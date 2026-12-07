@@ -1,0 +1,9 @@
+target/
+node_modules/
+/ui/dist/
+*.mrmv
+*.mrmv.*
+crates/app/binaries/
+# Collected release packages (packaging/wydanie.sh).
+wydanie/
+crates/app/sesja.log

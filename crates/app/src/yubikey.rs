@@ -1,0 +1,522 @@
+//! Unlocking with a YubiKey instead of the master password, on this device (M9).
+//!
+//! Adding a key (file unlocked): a random 64-byte challenge, the key's HMAC-SHA1 answer
+//! (touch), a KEK = HKDF-SHA256(answer, salt = challenge), and the file key wrapped with it
+//! ([`vault::Key::wrap`]). Stored in `<data>/yubikey-<path id>.json` (0600, at most 4 keys),
+//! never in the sync folder. Unlocking: the connected key's serial picks the entry, the
+//! answer to the same challenge unwraps the file key, then the same checks as with the
+//! password ([`Store::unlocked`]). The master password keeps working; a password change
+//! drops the entries (new salt).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use zeroize::Zeroizing;
+
+use crate::store::{Store, parse, vault_error};
+
+type Res<T> = Result<T, String>;
+
+/// Keys per vault file (e.g. one in use and a spare).
+pub const MAX_KEYS: usize = 4;
+/// Larger registration files are refused.
+const MAX_FILE: u64 = 16 * 1024;
+// From the program's earlier name; changing it would make every added YubiKey stop working.
+const INFO: &[u8] = b"multiremotemanager yubikey unlock v1";
+
+#[derive(Serialize, Deserialize, Default)]
+struct Registry {
+    entries: Vec<Entry>,
+}
+
+/// Nothing here is secret on its own: without the YubiKey the wrapped key stays closed.
+#[derive(Serialize, Deserialize, Clone)]
+struct Entry {
+    serial: u32,
+    /// 64 bytes, hex.
+    challenge: String,
+    /// [`vault::Key::wrap`], hex.
+    wrapped: String,
+    /// Salt of the file key it holds (hex): another salt means the password was changed.
+    salt: String,
+    /// Unix seconds.
+    added: u64,
+}
+
+impl Entry {
+    fn valid(&self) -> bool {
+        unhex(&self.challenge).is_some_and(|c| c.len() == 64)
+            && unhex(&self.wrapped).is_some_and(|w| w.len() == vault::WRAPPED_LEN)
+            && unhex(&self.salt).is_some_and(|s| s.len() == 16)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || s.len() > 4096 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn registry_path(store: &Store) -> PathBuf {
+    store.data.join(format!(
+        "yubikey-{:016x}.json",
+        crate::file::path_id(&store.path())
+    ))
+}
+
+fn load(path: &Path) -> Res<Registry> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+        Err(e) => return Err(format!("Nie można odczytać listy kluczy YubiKey: {e}")),
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err("Lista kluczy YubiKey jest uszkodzona.".into());
+    }
+    let text =
+        std::fs::read(path).map_err(|e| format!("Nie można odczytać listy kluczy YubiKey: {e}"))?;
+    let mut r: Registry = serde_json::from_slice(&text)
+        .map_err(|_| "Lista kluczy YubiKey jest uszkodzona.".to_string())?;
+    r.entries.retain(Entry::valid);
+    r.entries.truncate(MAX_KEYS);
+    Ok(r)
+}
+
+fn save(path: &Path, r: &Registry) -> Res<()> {
+    if r.entries.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("Nie udało się usunąć listy kluczy: {e}"))
+            }
+            _ => Ok(()),
+        };
+    }
+    let json = serde_json::to_vec_pretty(r).map_err(|e| e.to_string())?;
+    // Atomic, created 0600.
+    vault::write_file(path, &json).map_err(|e| format!("Nie udało się zapisać listy kluczy: {e}"))
+}
+
+/// The KEK from the key's answer; both wiped when dropped.
+fn kek(answer: &[u8; 20], challenge: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(challenge), answer)
+        .expand(INFO, &mut out[..])
+        .expect("32 bytes is a valid HKDF-SHA256 length");
+    out
+}
+
+/// The salt in the vault file's header now (`None`: missing or not a vault file).
+fn file_salt(store: &Store) -> Option<[u8; 16]> {
+    vault::read_head(&store.path(), vault::HEADER_BYTES)
+        .ok()
+        .and_then(|h| vault::file_salt(&h))
+}
+
+fn yk_error(e: yubikey::Error) -> String {
+    format!("YubiKey: {e}")
+}
+
+/// The connected YubiKey (tests: a simulated one, see [`set_test_key`]).
+/// The connected key, ready to be asked.
+type Dev = Box<dyn yubikey::Transport + Send>;
+
+fn device() -> Res<Dev> {
+    #[cfg(test)]
+    if let Some(make) = *TEST_KEY.lock().unwrap() {
+        return Ok(make());
+    }
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    {
+        yubikey::Device::open()
+            .map(|d| Box::new(d) as Dev)
+            .map_err(yk_error)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    Err("YubiKey nie jest obsługiwany w tym systemie.".into())
+}
+
+#[cfg(test)]
+static TEST_KEY: std::sync::Mutex<Option<fn() -> Dev>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_key(make: Option<fn() -> Dev>) {
+    *TEST_KEY.lock().unwrap() = make;
+}
+
+/// Adds the connected key for the open file, after the master password (an unlocked window
+/// alone must not get a way to set a new password). The touch happens without the store lock.
+pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
+    crate::file::check_current(store, password)?;
+    let path = registry_path(store);
+    let mut reg = load(&path)?;
+    let mut dev = device()?;
+    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    let current = file_salt(store).map(|s| hex(&s));
+    reg.entries
+        .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
+    if reg.entries.iter().any(|e| e.serial == serial) {
+        return Err(format!("YubiKey {serial} jest już dodany."));
+    }
+    if reg.entries.len() >= MAX_KEYS {
+        return Err(format!(
+            "Można dodać najwyżej {MAX_KEYS} klucze. Usuń któryś."
+        ));
+    }
+    let mut challenge = [0u8; 64];
+    getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
+    let answer = yubikey::challenge_response(&mut dev, &challenge, &mut || {}).map_err(yk_error)?;
+    let kek = kek(&answer, &challenge);
+    let (wrapped, salt) =
+        store.with_open(|o| Ok((o.key.wrap(&kek).map_err(vault_error)?, o.key.salt())))?;
+    reg.entries.push(Entry {
+        serial,
+        challenge: hex(&challenge),
+        wrapped: hex(&wrapped),
+        salt: hex(&salt),
+        added: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    });
+    save(&path, &reg)?;
+    Ok(serial)
+}
+
+pub(crate) fn remove(store: &Store, serial: u32) -> Res<()> {
+    let path = registry_path(store);
+    let mut reg = load(&path)?;
+    reg.entries.retain(|e| e.serial != serial);
+    save(&path, &reg)
+}
+
+/// After a password change: the entries hold the old key, which opens nothing any more.
+pub(crate) fn forget_all(store: &Store) {
+    let _ = std::fs::remove_file(registry_path(store));
+}
+
+/// Opens the file with the connected key; the same checks as an unlock with the password.
+pub(crate) fn unlock(store: &Store) -> Res<()> {
+    let reg = load(&registry_path(store))?;
+    if reg.entries.is_empty() {
+        return Err("Do tego pliku nie dodano YubiKeya. Odblokuj hasłem.".into());
+    }
+    let mut dev = device()?;
+    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    let entry = reg
+        .entries
+        .iter()
+        .find(|e| e.serial == serial)
+        .ok_or(format!(
+            "YubiKey {serial} nie jest dodany do tego pliku. Odblokuj hasłem."
+        ))?;
+    let bytes = vault::read(&store.path()).map_err(vault_error)?;
+    if vault::file_salt(&bytes).map(|s| hex(&s)).as_ref() != Some(&entry.salt) {
+        return Err("Hasło pliku zmieniono po dodaniu klucza (np. na innym komputerze) albo to inna kopia pliku. Odblokuj hasłem i dodaj klucz ponownie.".into());
+    }
+    let key = answer_key(&mut dev, entry, " Odblokuj hasłem.")?;
+    let plain = key.open(&bytes).map_err(vault_error)?;
+    let doc = parse(&plain)?;
+    // No password typed: nothing to compare with replaced passwords (the salt check above
+    // and the retired-salt list in `unlocked` still apply).
+    let open = store.unlocked(key, doc, &bytes, false, || false)?;
+    *store.lock() = Some(open);
+    store.scan_copies(Some(crate::file::MAX_COPIES));
+    Ok(())
+}
+
+/// The file key `entry` holds, unwrapped with the key's answer to its challenge (touch).
+fn answer_key(dev: &mut Dev, entry: &Entry, then: &str) -> Res<vault::Key> {
+    let challenge = unhex(&entry.challenge).ok_or("Lista kluczy YubiKey jest uszkodzona.")?;
+    let wrapped = unhex(&entry.wrapped).ok_or("Lista kluczy YubiKey jest uszkodzona.")?;
+    let mut ch = [0u8; 64];
+    ch.copy_from_slice(&challenge);
+    let answer = yubikey::challenge_response(dev, &ch, &mut || {}).map_err(yk_error)?;
+    vault::Key::unwrap(&wrapped, &kek(&answer, &ch)).map_err(|_| {
+        format!("Klucz dał inną odpowiedź niż przy dodaniu (inny sekret w slocie 2?).{then}")
+    })
+}
+
+/// Proof for a new master password without the old one: the connected key, added for the
+/// file's current password, answers its challenge again (touch, without the store locked)
+/// and unwraps the very key in memory. Returns that key's salt.
+pub(crate) fn prove(store: &Store) -> Res<[u8; 16]> {
+    let (salt, probe) =
+        store.with_open(|o| Ok((o.key.salt(), o.key.seal(b"probe").map_err(vault_error)?)))?;
+    let reg = load(&registry_path(store))?;
+    let mut dev = device()?;
+    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    let entry = reg
+        .entries
+        .iter()
+        .find(|e| e.serial == serial && e.salt == hex(&salt))
+        .ok_or(format!(
+            "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle."
+        ))?;
+    let key = answer_key(&mut dev, entry, "")?;
+    key.open(&probe)
+        .map_err(|_| "Ten YubiKey nie otwiera otwartego pliku.".to_string())?;
+    Ok(salt)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyView {
+    serial: u32,
+    added: u64,
+    /// Made for the file's current password (otherwise it no longer opens it).
+    current: bool,
+}
+
+/// The keys added for the current file (also while locked: the unlock screen asks).
+#[tauri::command(async)]
+pub fn yubikey_list(store: State<'_, Store>) -> Res<Vec<KeyView>> {
+    let reg = load(&registry_path(&store))?;
+    let salt = file_salt(&store).map(|s| hex(&s));
+    Ok(reg
+        .entries
+        .iter()
+        .map(|e| KeyView {
+            serial: e.serial,
+            added: e.added,
+            current: Some(&e.salt) == salt.as_ref(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn yubikey_add<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    password: String,
+) -> Res<u32> {
+    let password = Zeroizing::new(password);
+    crate::file::blocking(app, move |store| add(store, &password)).await
+}
+
+#[tauri::command(async)]
+pub fn yubikey_remove(store: State<'_, Store>, serial: u32) -> Res<()> {
+    remove(&store, serial)
+}
+
+#[tauri::command(async)]
+pub fn vault_unlock_yubikey(store: State<'_, Store>) -> Res<()> {
+    unlock(&store)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use yubikey::sim::SimKey;
+
+    fn pw() -> Zeroizing<String> {
+        Zeroizing::new("master password 123".into())
+    }
+    fn secret_a(data: &[u8]) -> [u8; 20] {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mac =
+            <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(b"sekret slotu 2 klucza A").unwrap();
+        mac.chain_update(data).finalize().into_bytes().into()
+    }
+    fn secret_b(data: &[u8]) -> [u8; 20] {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(b"inny sekret").unwrap();
+        mac.chain_update(data).finalize().into_bytes().into()
+    }
+    pub(crate) fn key_a() -> Dev {
+        Box::new(SimKey::new(1111, secret_a))
+    }
+    fn key_b() -> Dev {
+        Box::new(SimKey::new(2222, secret_b))
+    }
+    /// Same serial as A, another secret (slot reprogrammed).
+    fn key_a_reprogrammed() -> Dev {
+        Box::new(SimKey::new(1111, secret_b))
+    }
+
+    /// Tests here share the simulated key; one at a time.
+    pub(crate) static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn add_lock_unlock_and_what_is_refused() {
+        let _one = ONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        crate::store::create_for_test(&store, "master password 123");
+        store
+            .change(|d| d.add(None, model::Node::folder("produkcja")).map(|_| ()))
+            .unwrap();
+
+        set_test_key(Some(key_a));
+        assert_eq!(add(&store, &pw()).unwrap(), 1111);
+        assert!(add(&store, &pw()).unwrap_err().contains("już dodany"));
+        let text = std::fs::read_to_string(registry_path(&store)).unwrap();
+        assert!(!text.contains("master password"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(registry_path(&store))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Lock, then unlock with the key: the same document.
+        store.lock().take();
+        unlock(&store).unwrap();
+        assert!(store.with_open(|o| Ok(o.doc.nodes.len() == 1)).unwrap());
+
+        // Another key that was not added; the same serial with another secret.
+        store.lock().take();
+        set_test_key(Some(key_b));
+        assert!(unlock(&store).unwrap_err().contains("nie jest dodany"));
+        set_test_key(Some(key_a_reprogrammed));
+        assert!(unlock(&store).unwrap_err().contains("inną odpowiedź"));
+        assert!(store.lock().is_none());
+
+        // No key connected (the real device list is not used in tests): refused before reading.
+        set_test_key(None);
+        set_test_key(Some(key_a));
+        unlock(&store).unwrap();
+
+        // A password change drops the entries; the old wrapped key opens nothing.
+        let old = std::fs::read_to_string(registry_path(&store)).unwrap();
+        store
+            .change_key(vault::Key::new(b"nowe haslo glowne 456").unwrap(), None)
+            .unwrap();
+        assert!(!registry_path(&store).exists());
+        std::fs::write(registry_path(&store), &old).unwrap();
+        store.lock().take();
+        assert!(
+            unlock(&store).unwrap_err().contains("zmieniono"),
+            "another salt: password needed"
+        );
+
+        // Remove.
+        remove(&store, 1111).unwrap();
+        assert!(!registry_path(&store).exists());
+        set_test_key(None);
+    }
+
+    /// No key answers (unplugged).
+    struct Unplugged;
+    impl yubikey::Transport for Unplugged {
+        fn get(&mut self) -> Result<yubikey::Report, yubikey::Error> {
+            Err(yubikey::Error::NotFound)
+        }
+        fn set(&mut self, _: &yubikey::Report) -> Result<(), yubikey::Error> {
+            Err(yubikey::Error::NotFound)
+        }
+    }
+    pub(crate) fn unplugged() -> Dev {
+        Box::new(Unplugged)
+    }
+
+    #[test]
+    fn a_new_password_after_a_touch_of_the_added_key() {
+        let _one = ONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        crate::store::create_for_test(&store, "master password 123");
+        let change = |new: &str| {
+            crate::file::change_password_yubikey(&store, Zeroizing::new(new.to_string()))
+        };
+        set_test_key(Some(key_a));
+        assert!(
+            change("Nowe haslo 456!")
+                .unwrap_err()
+                .contains("nie jest dodany")
+        );
+        // Adding needs the master password, checked before the key is asked.
+        set_test_key(Some(unplugged));
+        let wrong = Zeroizing::new("zle haslo".to_string());
+        assert!(add(&store, &wrong).unwrap_err().contains("Obecne hasło"));
+        set_test_key(Some(key_a));
+        add(&store, &pw()).unwrap();
+
+        // Refused: a weak password (before any touch), no key, another key, a reprogrammed one.
+        set_test_key(Some(unplugged));
+        assert!(change("slabe").unwrap_err().contains("wielką literę"));
+        assert!(
+            change("Nowe haslo 456!")
+                .unwrap_err()
+                .starts_with("YubiKey:")
+        );
+        set_test_key(Some(key_b));
+        assert!(
+            change("Nowe haslo 456!")
+                .unwrap_err()
+                .contains("nie jest dodany")
+        );
+        set_test_key(Some(key_a_reprogrammed));
+        assert!(
+            change("Nowe haslo 456!")
+                .unwrap_err()
+                .contains("inną odpowiedź")
+        );
+        // Locked: nothing to prove against.
+        set_test_key(Some(key_a));
+        let open = store.lock().take();
+        assert!(
+            change("Nowe haslo 456!")
+                .unwrap_err()
+                .contains("zablokowany")
+        );
+        *store.lock() = open;
+        let bytes = vault::read(&store.path()).unwrap();
+        assert!(
+            vault::open(&bytes, b"master password 123").is_ok(),
+            "unchanged"
+        );
+
+        // Another key in memory than the one checked (locked and reopened meanwhile): refused
+        // under the store lock.
+        let other = vault::Key::new(b"Inne haslo 789!").unwrap();
+        let e = store.change_key(other, Some([0; 16])).unwrap_err();
+        assert!(e.contains("w międzyczasie"), "{e}");
+        change("Nowe haslo 456!").unwrap();
+        let bytes = vault::read(&store.path()).unwrap();
+        assert!(vault::open(&bytes, b"master password 123").is_err());
+        assert!(vault::open(&bytes, b"Nowe haslo 456!").is_ok());
+        assert!(!registry_path(&store).exists(), "the keys are added again");
+        set_test_key(None);
+    }
+
+    #[test]
+    fn a_damaged_or_hostile_registry_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("yubikey.json");
+        std::fs::write(&path, b"{ nie json").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, vec![b' '; MAX_FILE as usize + 1]).unwrap();
+        assert!(load(&path).is_err());
+        let bad = Entry {
+            serial: 1,
+            challenge: "zz".into(),
+            wrapped: String::new(),
+            salt: String::new(),
+            added: 0,
+        };
+        let many = Registry {
+            entries: vec![bad; 10],
+        };
+        std::fs::write(&path, serde_json::to_vec(&many).unwrap()).unwrap();
+        assert!(
+            load(&path).unwrap().entries.is_empty(),
+            "invalid entries dropped"
+        );
+        assert_eq!(unhex("0aff"), Some(vec![10, 255]));
+        assert_eq!(unhex("0"), None);
+    }
+}

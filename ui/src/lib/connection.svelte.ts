@@ -1,0 +1,154 @@
+import { api, type OpenError } from './api';
+import { dropPassword, forget, remember, takeAll, type PendingSave } from './loginSave';
+
+export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
+
+/** The backend's word for a connection that went away by itself (`sessions::DROPPED`). */
+export const DROPPED = 'Połączenie zostało zerwane.';
+/** Waits before each automatic reconnect, in seconds. */
+const RETRY_AFTER = [5, 10, 20, 30, 60];
+/** `waiting`: the program asks the user something (host key, password, user name). */
+export type TabStatus = 'connecting' | 'waiting' | 'open' | 'closed' | 'error';
+
+/** Connect/retry state shared by terminal and RDP views: host keys and one-time passwords
+ * are gathered over retries, one decision per host on the way. */
+export class Connection {
+  stage = $state<Stage>('connecting');
+  problem = $state<OpenError | null>(null);
+  message = $state('');
+  /** `saveLogin` failed after a good connect (a short text, never the password). */
+  saveError = $state('');
+  readonly trust: Record<string, string> = {};
+  /** Set when the view is gone; a session that connects afterwards must be closed. */
+  destroyed = false;
+  readonly passwords: Record<string, string> = {};
+  /** Passphrases of SSH key files, per host; kept only while the view lives. */
+  readonly passphrases: Record<string, string> = {};
+  /** User names typed for hosts without one; asked again by every new view. */
+  readonly users: Record<string, string> = {};
+  /** "Zapisz w hoście" ticked in a login window: saved only after a connect worked. */
+  private readonly pending: PendingSave = {};
+  /** `Opened.passwordUsed` of the connect in progress, set by the view: only these passwords are saved. */
+  passwordUsed: string[] = [];
+  /** Number of the connect in progress, for cancelling it (new for every try). */
+  attemptId = 0;
+  /** The host asks to connect again by itself after a dropped connection. */
+  autoReconnect = false;
+  /** Automatic reconnects since the last good connection. */
+  retries = 0;
+  /** Seconds until the next automatic try (stage `retry`). */
+  countdown = $state(0);
+  private retryTimer: ReturnType<typeof setInterval> | undefined;
+
+  constructor(
+    private readonly onstatus: (s: TabStatus) => void,
+    /** One connection attempt using `trust` / `passwords`; throws an OpenError. */
+    private readonly attempt: () => Promise<void>,
+  ) {}
+
+  private set(s: Stage) {
+    this.stage = s;
+    // Waiting for the user's decision (key, password) is not an error.
+    const waiting = s === 'trust' || s === 'password' || s === 'passphrase' || s === 'user';
+    this.onstatus(s === 'open' || s === 'closed' ? s : s === 'changed' || s === 'error' ? 'error' : waiting ? 'waiting' : 'connecting');
+  }
+
+  async connect() {
+    this.attemptId = crypto.getRandomValues(new Uint32Array(1))[0];
+    this.set('connecting');
+    this.problem = null;
+    this.passwordUsed = [];
+    try {
+      await this.attempt();
+      this.retries = 0;
+      this.set('open');
+      // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
+      for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = `Nie zapisano logowania w hoście: ${typeof e === 'object' && e && 'message' in e ? e.message : e}`));
+    } catch (e) {
+      const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
+      this.problem = err;
+      if (err.kind === 'unknownHostKey') this.set('trust');
+      else if (err.kind === 'hostKeyChanged') this.set('changed');
+      else if (err.kind === 'authFailed') {
+        if (err.triedPassword) dropPassword(this.pending, err.hostId);
+        this.set('password');
+      }
+      else if (err.kind === 'keyPassphrase') this.set('passphrase');
+      else if (err.kind === 'needUser') this.set('user');
+      else if (err.kind === 'cancelled') this.closed('Łączenie przerwane.');
+      else {
+        this.message = err.message;
+        this.set('error');
+      }
+    }
+  }
+
+  trustAndRetry() {
+    if (this.problem?.kind === 'unknownHostKey') this.trust[this.problem.hostId] = this.problem.fingerprint;
+    this.connect();
+  }
+
+  passwordAndRetry(password: string) {
+    if (this.problem?.kind === 'authFailed') this.passwords[this.problem.hostId] = password;
+    if (this.problem?.kind === 'keyPassphrase') this.passphrases[this.problem.hostId] = password;
+    if (this.problem?.kind === 'needUser') this.users[this.problem.hostId] = password;
+    this.connect();
+  }
+
+  /** User name and/or password from one login window; `save`: also keep them in the host after a good login. */
+  loginAndRetry(user: string, password: string, save: boolean) {
+    const p = this.problem;
+    if (p?.kind !== 'needUser' && p?.kind !== 'authFailed') return;
+    if (p.kind === 'needUser') this.users[p.hostId] = user;
+    if (password) this.passwords[p.hostId] = password;
+    if (save) remember(this.pending, p.hostId, { username: p.kind === 'needUser' ? user : undefined, password });
+    else forget(this.pending, p.hostId);
+    this.connect();
+  }
+
+  /** Whether a "save in host" choice for the host in question is already made (the second window keeps it). */
+  get saving() {
+    const p = this.problem;
+    return !!p && 'hostId' in p && !!this.pending[p.hostId];
+  }
+
+  closed(reason: string) {
+    this.message = reason;
+    if (this.autoReconnect && reason === DROPPED && !this.destroyed && this.retries < RETRY_AFTER.length) {
+      this.countdown = RETRY_AFTER[this.retries++];
+      this.set('retry');
+      this.retryTimer = setInterval(() => {
+        if (--this.countdown <= 0) this.retryNow();
+      }, 1000);
+      return;
+    }
+    this.set('closed');
+  }
+
+  /** "Połącz teraz" during the countdown, or its end. */
+  retryNow() {
+    clearInterval(this.retryTimer);
+    if (!this.destroyed) this.connect();
+  }
+
+  /** "Nie łącz ponownie": the tab ends as closed. */
+  stopRetrying() {
+    clearInterval(this.retryTimer);
+    this.retries = RETRY_AFTER.length;
+    this.set('closed');
+  }
+
+  /** Stops the connect in progress ("Przerwij", or the view is gone). */
+  cancel() {
+    if (this.stage === 'connecting') api.cancelOpen(this.attemptId).catch(() => {});
+  }
+
+  wipe() {
+    clearInterval(this.retryTimer);
+    this.cancel();
+    this.destroyed = true;
+    for (const k of Object.keys(this.passwords)) delete this.passwords[k];
+    for (const k of Object.keys(this.passphrases)) delete this.passphrases[k];
+    takeAll(this.pending, []);
+  }
+}

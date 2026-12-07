@@ -1,0 +1,105 @@
+// The program's colour theme: chosen on each computer (kept in this window's storage, not
+// in the hosts file). Terminals with the "Jak motyw programu" colours follow it.
+import { appScheme, SCHEMES, type Palette } from './vt';
+
+export type ThemeName = 'system' | 'dark' | 'light' | 'dracula' | 'custom';
+export interface CustomTheme { bg: string; surface: string; fg: string; accent: string }
+
+export const THEMES: { id: ThemeName; label: string; swatch: string[] }[] = [
+  { id: 'system', label: 'Jak w systemie', swatch: ['#f5f7fa', '#0f151c', '#3cc8b4'] },
+  { id: 'dark', label: 'Ciemny', swatch: ['#0f151c', '#131a22', '#3cc8b4'] },
+  { id: 'light', label: 'Jasny', swatch: ['#f5f7fa', '#ffffff', '#0f766e'] },
+  { id: 'dracula', label: 'Dracula', swatch: ['#282a36', '#343746', '#bd93f9'] },
+  { id: 'custom', label: 'Własny', swatch: [] },
+];
+
+const DEFAULT_CUSTOM: CustomTheme = { bg: '#1e1e2e', surface: '#27273a', fg: '#e4e4ef', accent: '#7aa2f7' };
+const HEX = /^#[0-9a-f]{6}$/i;
+
+export const theme = $state({
+  name: 'system' as ThemeName,
+  custom: { ...DEFAULT_CUSTOM },
+  /** The system asks for dark (followed by "Jak w systemie"). */
+  systemDark: false,
+});
+
+/** Relative luminance of `#rrggbb` (WCAG). */
+function luminance(hex: string): number {
+  const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+}
+
+/** WCAG contrast of two `#rrggbb` colours (1 to 21). */
+export function contrast(a: string, b: string): number {
+  const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+}
+
+/** `a` mixed with `b`, `t` of the way (0 to 1). */
+function mix(a: string, b: string, t: number): string {
+  const ch = (h: string, i: number) => parseInt(h.slice(i, i + 2), 16);
+  return '#' + [1, 3, 5].map((i) => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).padStart(2, '0')).join('');
+}
+
+/** The theme actually shown ("Jak w systemie" resolved). */
+const shown = () => (theme.name === 'system' ? (theme.systemDark ? 'dark' : 'light') : theme.name);
+
+/** Terminal colours for "Jak motyw programu". */
+appScheme.palette = (): Palette => {
+  const t = shown();
+  if (t !== 'custom') return SCHEMES[t];
+  const c = theme.custom;
+  const dark = luminance(c.bg) < 0.4;
+  return { background: c.bg, foreground: c.fg, cursor: c.accent, selection: mix(c.bg, c.accent, 0.35), ansi: SCHEMES[dark ? 'dark' : 'light'].ansi };
+};
+
+/** CSS variables of an own theme, everything else worked out from its four colours. */
+function customVars(c: CustomTheme): Record<string, string> {
+  const dark = luminance(c.bg) < 0.4;
+  return {
+    '--bg': c.bg, '--surface': c.surface, '--fg': c.fg, '--accent': c.accent,
+    '--muted': mix(c.surface, c.fg, 0.1), '--fg-muted': mix(c.fg, c.bg, 0.35), '--border': mix(c.bg, c.fg, 0.4), '--line': mix(c.bg, c.fg, 0.15),
+    '--ring': c.fg, '--selection': mix(c.surface, c.accent, 0.25), '--term-bg': c.bg, '--term-fg': c.fg,
+    '--on-accent': luminance(c.accent) > 0.35 ? '#0b0b0b' : '#ffffff',
+    '--danger': dark ? '#f87171' : '#b91c1c', '--warn': dark ? '#f2b84b' : '#b45309', '--warn-bg': dark ? '#422006' : '#fef3c7', '--warn-fg': dark ? '#fde68a' : '#78350f',
+    'color-scheme': dark ? 'dark' : 'light',
+  };
+}
+
+const KEYS = Object.keys(customVars(DEFAULT_CUSTOM));
+
+/** Shows the current theme on the page. */
+function applyTheme() {
+  const root = document.documentElement;
+  root.dataset.theme = theme.name;
+  for (const k of KEYS) root.style.removeProperty(k);
+  if (theme.name === 'custom') for (const [k, v] of Object.entries(customVars(theme.custom))) root.style.setProperty(k, v);
+}
+
+/** Remembers the theme on this computer (missing storage, e.g. a private window: not kept). */
+export function saveTheme() {
+  try {
+    localStorage.setItem('theme', JSON.stringify({ name: theme.name, custom: theme.custom }));
+  } catch {
+    // not kept
+  }
+  applyTheme();
+}
+
+/** At start: the saved theme (only known names and `#rrggbb` colours), and the system's choice. */
+export function loadTheme() {
+  try {
+    const t = JSON.parse(localStorage.getItem('theme') ?? '{}');
+    if (THEMES.some((x) => x.id === t.name)) theme.name = t.name;
+    for (const k of ['bg', 'surface', 'fg', 'accent'] as const) if (HEX.test(t.custom?.[k])) theme.custom[k] = t.custom[k];
+  } catch {
+    // nothing saved, or storage not available
+  }
+  const media = matchMedia('(prefers-color-scheme: dark)');
+  theme.systemDark = media.matches;
+  media.addEventListener('change', (e) => (theme.systemDark = e.matches));
+  applyTheme();
+}
+
+export const resetCustom = () => Object.assign(theme.custom, DEFAULT_CUSTOM);

@@ -1,0 +1,888 @@
+//! Runs the client against in-process russh servers on 127.0.0.1.
+//! Host keys in tests/fixtures are test-only keys, used by nothing else.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::keys::known_hosts::learn_known_hosts_path;
+use russh::keys::{PrivateKey, decode_secret_key};
+use russh::server::{
+    self, Auth, ChannelOpenHandle, Msg, Session as ServerSession, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, Preferred, cipher, kex, mac};
+use ssh::{Error, Hop, HopError, KeyFile, Options, Output, Session, Target};
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct EchoShell {
+    size: (u32, u32),
+    term: String,
+    /// Only shell channels echo; tunnel (direct-tcpip) channels carry raw bytes.
+    shells: std::collections::HashSet<ChannelId>,
+    /// Session channels not yet used, for a subsystem to take.
+    channels: std::collections::HashMap<ChannelId, Channel<Msg>>,
+    /// Keyboard-interactive lets anyone in after one round with no questions.
+    open_interactive: bool,
+    /// Tunnel opens to [`STALL`] kept unanswered (a bastion that never replies).
+    stalled: Vec<ChannelOpenHandle>,
+}
+
+/// A tunnel target the test bastion never answers for.
+const STALL: &str = "stall.test";
+
+/// SFTP that knows only its home folder.
+struct Home;
+
+impl russh_sftp::server::Handler for Home {
+    type Error = russh_sftp::protocol::StatusCode;
+    fn unimplemented(&self) -> Self::Error {
+        russh_sftp::protocol::StatusCode::OpUnsupported
+    }
+    async fn realpath(
+        &mut self,
+        id: u32,
+        _path: russh_sftp::protocol::SftpString,
+    ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+        Ok(russh_sftp::protocol::Name {
+            id,
+            files: vec![russh_sftp::protocol::File::dummy("/home/admin")],
+        })
+    }
+}
+
+impl server::Handler for EchoShell {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(if user == "admin" && password == "secret" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(match (self.open_interactive, response) {
+            (false, _) => Auth::reject(),
+            (true, None) => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: Vec::new().into(),
+            },
+            (true, Some(_)) => Auth::Accept,
+        })
+    }
+
+    /// The test-only client keys in tests/fixtures log in as "admin".
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let allowed = [
+            include_str!("fixtures/client_ed25519.pub"),
+            include_str!("fixtures/client_ed25519_enc.pub"),
+        ]
+        .map(|k| russh::keys::PublicKey::from_openssh(k.trim()).unwrap());
+        Ok(
+            if user == "admin"
+                && allowed
+                    .iter()
+                    .any(|k| k.key_data() == key.public_key.key_data())
+            {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.shells.insert(channel.id());
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    /// Lets this server act as a bastion.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if host == STALL {
+            self.stalled.push(reply);
+            return Ok(());
+        }
+        let Ok(mut tcp) = tokio::net::TcpStream::connect((host, port as u16)).await else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut tcp).await;
+        });
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        _pw: u32,
+        _ph: u32,
+        _modes: &[(russh::Pty, u32)],
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        self.size = (cols, rows);
+        self.term = term.to_string();
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        // The shell is answered by the handler callbacks: its channel object must go, or its
+        // data would wait in a queue nobody reads.
+        self.channels.remove(&channel);
+        session.data(
+            channel,
+            format!("ready {}x{} {}\r\n", self.size.0, self.size.1, self.term).into_bytes(),
+        )
+    }
+
+    /// A real SFTP server (just enough: version and the home folder) on its own channel.
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.shells.remove(&channel);
+        match (name, self.channels.remove(&channel)) {
+            ("sftp", Some(c)) => {
+                session.channel_success(channel)?;
+                russh_sftp::server::run(c.into_stream(), Home).await;
+            }
+            _ => session.channel_failure(channel)?,
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if self.shells.contains(&channel) {
+            if data == b"exit\r" {
+                // Like a shell that ends: exit status, EOF, close.
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
+            session.data(channel, data.to_vec())?;
+        }
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        cols: u32,
+        rows: u32,
+        _pw: u32,
+        _ph: u32,
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        session.data(channel, format!("size {cols}x{rows}\r\n").into_bytes())
+    }
+}
+
+/// The test host keys are all ED25519.
+fn unknown(fingerprint: String) -> Error {
+    Error::UnknownHostKey {
+        fingerprint,
+        key_type: "ED25519".into(),
+    }
+}
+
+fn host_key(name: &str) -> PrivateKey {
+    let pem = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    decode_secret_key(&pem, None).unwrap()
+}
+
+/// Starts a server with the given host key; returns its port.
+async fn server(key: PrivateKey) -> u16 {
+    server_with(key, Preferred::default(), false).await
+}
+
+async fn server_with(key: PrivateKey, preferred: Preferred, open_interactive: bool) -> u16 {
+    let config = Arc::new(server::Config {
+        keys: vec![key],
+        preferred,
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(running) = server::run_stream(
+                    config,
+                    stream,
+                    EchoShell {
+                        open_interactive,
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    let _ = running.await;
+                }
+            });
+        }
+    });
+    port
+}
+
+fn hop(port: u16, password: Option<&str>) -> Hop {
+    Hop {
+        target: Target {
+            host: "127.0.0.1".into(),
+            port,
+            user: "admin".into(),
+        },
+        password: password.map(|p| Zeroizing::new(p.to_string())),
+        key: None,
+        legacy: false,
+        trust: None,
+        id: None,
+        user_known_hosts: None,
+    }
+}
+
+fn trusting(mut h: Hop, fingerprint: &str) -> Hop {
+    h.trust = Some(fingerprint.to_string());
+    h
+}
+
+fn opts(known_hosts: &std::path::Path) -> Options {
+    Options {
+        keepalive: Some(Duration::from_secs(30)),
+        timeout: Duration::from_secs(15),
+        compression: false,
+        known_hosts: known_hosts.to_path_buf(),
+        use_agent: false,
+        cols: 80,
+        rows: 24,
+        term: ssh::DEFAULT_TERM.into(),
+    }
+}
+
+async fn connect(hops: Vec<Hop>, o: Options) -> Result<Session, HopError> {
+    ssh::connect(&hops, &o).await
+}
+
+fn err(hop: usize, error: Error) -> Option<HopError> {
+    Some(HopError { hop, error })
+}
+
+async fn read_until(out: &mut Output, needle: &str) -> String {
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !seen.contains(needle) {
+            let chunk = out.next().await.expect("shell closed early");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {needle:?}, got {seen:?}"));
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_key_is_asked_then_trusted_and_the_shell_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+
+    let Some(HopError {
+        hop: 0,
+        error: Error::UnknownHostKey {
+            fingerprint,
+            key_type,
+        },
+    }) = connect(vec![hop(port, Some("secret"))], opts(&kh))
+        .await
+        .err()
+    else {
+        panic!("an unknown host must not connect without the user's consent");
+    };
+    assert!(fingerprint.starts_with("SHA256:"));
+    assert_eq!(key_type, "ED25519", "the type of the key the server showed");
+
+    let mut s = connect(
+        vec![trusting(hop(port, Some("secret")), &fingerprint)],
+        opts(&kh),
+    )
+    .await
+    .unwrap();
+    let recorded = std::fs::read_to_string(&kh).unwrap();
+    assert!(
+        recorded
+            .lines()
+            .any(|l| l.starts_with(&format!("[127.0.0.1]:{port} ssh-ed25519 "))),
+        "{recorded}"
+    );
+    read_until(&mut s.output, "ready 80x24 xterm-256color").await;
+    s.input.send(b"hello").await.unwrap();
+    read_until(&mut s.output, "hello").await;
+    // The file panel's SFTP opens on the same connection, beside the shell.
+    let step = Duration::from_secs(5);
+    let stream = tokio::time::timeout(step, s.input.sftp())
+        .await
+        .expect("channel")
+        .unwrap();
+    let sftp = russh_sftp::client::RawSftpSession::new(stream);
+    tokio::time::timeout(step, sftp.init())
+        .await
+        .expect("init")
+        .unwrap();
+    let home = tokio::time::timeout(step, sftp.realpath("."))
+        .await
+        .expect("realpath")
+        .unwrap();
+    assert_eq!(home.files[0].filename.as_bytes(), b"/home/admin");
+    s.input.send(b"still here").await.unwrap();
+    read_until(&mut s.output, "still here").await;
+    s.input.resize(120, 40).await.unwrap();
+    read_until(&mut s.output, "size 120x40").await;
+    s.input.close().await;
+
+    // Now known: connects without asking; terminal type and size from the options.
+    let vt = Options {
+        cols: 132,
+        rows: 24,
+        term: "vt220".into(),
+        ..opts(&kh)
+    };
+    let mut again = connect(vec![hop(port, Some("secret"))], vt)
+        .await
+        .expect("known host should connect");
+    read_until(&mut again.output, "ready 132x24 vt220").await;
+    // Logging out ends the shell: no reconnect for that.
+    again.input.send(b"exit\r").await.unwrap();
+    while again.output.next().await.is_some() {}
+    assert!(!again.output.dropped());
+    again.input.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_host_key_is_refused_even_when_trust_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_b")).await;
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_a").public_key(), &kh).unwrap();
+    let real = host_key("host_b")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+
+    let result = connect(vec![trusting(hop(port, Some("secret")), &real)], opts(&kh)).await;
+    // russh starts a new known_hosts file with an empty line, so the entry is on line 2.
+    assert_eq!(
+        result.err(),
+        err(
+            0,
+            Error::HostKeyChanged {
+                fingerprint: real,
+                line: 2,
+                user_file: false,
+            }
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_or_missing_password_is_an_auth_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_a").public_key(), &kh).unwrap();
+
+    let wrong = connect(vec![hop(port, Some("nope"))], opts(&kh)).await;
+    assert_eq!(
+        wrong.err(),
+        err(
+            0,
+            Error::AuthFailed {
+                tried_password: true
+            }
+        )
+    );
+    let none = connect(vec![hop(port, None)], opts(&kh)).await;
+    assert_eq!(
+        none.err(),
+        err(
+            0,
+            Error::AuthFailed {
+                tried_password: false
+            }
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bastion_chain_checks_every_hop_and_reaches_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let bastion = server(host_key("host_a")).await;
+    let target = server(host_key("host_b")).await;
+    let hops = |trust: &[Option<String>; 2]| {
+        let mut h = vec![hop(bastion, Some("secret")), hop(target, Some("secret"))];
+        h[0].trust = trust[0].clone();
+        h[1].trust = trust[1].clone();
+        h
+    };
+
+    let mut trust: [Option<String>; 2] = [None, None];
+    for expected_hop in [0, 1] {
+        match connect(hops(&trust), opts(&kh)).await.err() {
+            Some(HopError {
+                hop,
+                error: Error::UnknownHostKey { fingerprint, .. },
+            }) => {
+                assert_eq!(hop, expected_hop, "keys are asked hop by hop");
+                trust[hop] = Some(fingerprint);
+            }
+            other => panic!("expected an unknown key at hop {expected_hop}, got {other:?}"),
+        }
+    }
+    let mut s = connect(hops(&trust), opts(&kh)).await.unwrap();
+    assert_eq!(s.password_used, [true, true], "per hop, bastion first");
+    read_until(&mut s.output, "ready 80x24").await;
+    s.input.send(b"through the bastion").await.unwrap();
+    read_until(&mut s.output, "through the bastion").await;
+    s.input.close().await;
+
+    // A wrong password on the target is reported for the target, not the bastion.
+    let bad = connect(
+        vec![hop(bastion, Some("secret")), hop(target, Some("nope"))],
+        opts(&kh),
+    )
+    .await;
+    assert_eq!(
+        bad.err(),
+        err(
+            1,
+            Error::AuthFailed {
+                tried_password: true
+            }
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_algorithms_are_offered_only_in_legacy_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let old = Preferred {
+        kex: vec![kex::DH_G14_SHA1].into(),
+        cipher: vec![cipher::AES_128_CBC].into(),
+        mac: vec![mac::HMAC_SHA1].into(),
+        ..Preferred::default()
+    };
+    let port = server_with(host_key("host_a"), old, false).await;
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_a").public_key(), &kh).unwrap();
+
+    let modern = connect(vec![hop(port, Some("secret"))], opts(&kh)).await;
+    assert!(matches!(
+        modern.err(),
+        Some(HopError {
+            hop: 0,
+            error: Error::Protocol(_)
+        })
+    ));
+
+    let mut legacy = hop(port, Some("secret"));
+    legacy.legacy = true;
+    let mut s = connect(vec![legacy], opts(&kh)).await.unwrap();
+    read_until(&mut s.output, "ready").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_key_of_another_type_is_a_change_not_a_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    // ed25519 on record; the server (or someone in between) now offers an ECDSA key.
+    let port = server(host_key("host_c")).await;
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_a").public_key(), &kh).unwrap();
+    let offered = host_key("host_c")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+
+    let result = connect(
+        vec![trusting(hop(port, Some("secret")), &offered)],
+        opts(&kh),
+    )
+    .await;
+    assert_eq!(
+        result.err(),
+        err(
+            0,
+            Error::HostKeyChanged {
+                fingerprint: offered,
+                line: 2,
+                user_file: false,
+            }
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_given_for_the_bastion_does_not_cover_the_host_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let bastion = server(host_key("host_a")).await;
+    let target = server(host_key("host_b")).await;
+    let fa = host_key("host_a")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let fb = host_key("host_b")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+
+    // Bastion trusted; the target's key must still be asked about, even if the bastion's
+    // fingerprint is what a malicious bastion would present for it.
+    let mut b = hop(bastion, Some("secret"));
+    b.trust = Some(fa.clone());
+    let mut t = hop(target, Some("secret"));
+    t.trust = Some(fa);
+    let r = connect(vec![b, t], opts(&kh)).await;
+    assert_eq!(r.err(), err(1, unknown(fb)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_bastions_open_further_tunnels() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let bastion = server(host_key("host_a")).await;
+    // Plain TCP echo behind the bastion (stands in for an RDP server).
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    let mut h = hop(bastion, Some("secret"));
+    let Err(HopError {
+        error: Error::UnknownHostKey { fingerprint, .. },
+        ..
+    }) = ssh::tunnel(
+        &[hop(bastion, Some("secret"))],
+        "127.0.0.1",
+        echo_port,
+        &opts(&kh),
+    )
+    .await
+    else {
+        panic!("first use asks for the key")
+    };
+    h.trust = Some(fingerprint);
+    let (first, keep) = ssh::tunnel(&[h], "127.0.0.1", echo_port, &opts(&kh))
+        .await
+        .unwrap();
+    assert_eq!(keep.password_used, [true]);
+    // The first tunnel, and a second one later over the same SSH connection (RDP reconnect).
+    let second = keep.open("127.0.0.1", echo_port).await.unwrap();
+    for mut s in [first, second] {
+        s.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bastion_that_never_answers_a_tunnel_open_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let key = host_key("host_a");
+    let fp = key.public_key().fingerprint(Default::default()).to_string();
+    let bastion = server(key).await;
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let mut o = opts(&kh);
+    o.timeout = Duration::from_millis(500);
+    let b = || [trusting(hop(bastion, Some("secret")), &fp)];
+    let started = std::time::Instant::now();
+    let r = ssh::tunnel(&b(), STALL, 3389, &o).await;
+    assert_eq!(
+        r.err(),
+        err(1, Error::Network("connection timed out".into())),
+        "the target's hop, not the bastion's"
+    );
+    // A kept connection (RDP reconnect) that asks again is bounded too.
+    let (_first, keep) = ssh::tunnel(&b(), "127.0.0.1", echo_port, &o).await.unwrap();
+    let Err(e) = keep.open(STALL, 3389).await else {
+        panic!("a stalled open must fail")
+    };
+    assert_eq!(e, Error::Network("connection timed out".into()));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyboard_interactive_success_without_the_password_is_not_a_password_login() {
+    let key = host_key("host_a");
+    let fp = key.public_key().fingerprint(Default::default()).to_string();
+    let port = server_with(key, Preferred::default(), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+
+    // The password is refused, then keyboard-interactive asks nothing and lets us in: the
+    // typed password was never checked, so it must not be saved.
+    let s = connect(vec![trusting(hop(port, Some("nope")), &fp)], opts(&kh))
+        .await
+        .expect("let in by keyboard-interactive");
+    assert_eq!(s.password_used, [false]);
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn with_key(mut h: Hop, file: &str, passphrase: Option<&str>) -> Hop {
+    h.key = Some(KeyFile {
+        path: fixture(file),
+        passphrase: passphrase.map(|p| Zeroizing::new(p.to_string())),
+    });
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_file_logs_in_without_a_password() {
+    let key = decode_secret_key(include_str!("fixtures/host_a"), None).unwrap();
+    let fp = key.public_key().fingerprint(Default::default()).to_string();
+    let port = server(key).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+
+    let s = connect(
+        vec![with_key(
+            trusting(hop(port, None), &fp),
+            "client_ed25519",
+            None,
+        )],
+        opts(&kh),
+    )
+    .await
+    .expect("logged in with the key file");
+    assert_eq!(s.password_used, [false]);
+    drop(s);
+
+    // A password typed as well is never checked when the key logs in: it must not be saved.
+    let both = with_key(
+        trusting(hop(port, Some("secret")), &fp),
+        "client_ed25519",
+        None,
+    );
+    let s = connect(vec![both], opts(&kh)).await.unwrap();
+    assert_eq!(
+        s.password_used,
+        [false],
+        "the key logged in, not the password"
+    );
+    let s = connect(vec![trusting(hop(port, Some("secret")), &fp)], opts(&kh))
+        .await
+        .unwrap();
+    assert_eq!(s.password_used, [true], "only the password could log in");
+
+    // Encrypted: the passphrase is asked for before anything is sent, then checked.
+    let enc = |p| with_key(trusting(hop(port, None), &fp), "client_ed25519_enc", p);
+    assert_eq!(
+        connect(vec![enc(None)], opts(&kh)).await.err(),
+        err(0, Error::KeyPassphrase { wrong: false })
+    );
+    assert_eq!(
+        connect(vec![enc(Some("zle"))], opts(&kh)).await.err(),
+        err(0, Error::KeyPassphrase { wrong: true })
+    );
+    connect(vec![enc(Some("haslo-klucza"))], opts(&kh))
+        .await
+        .expect("the right passphrase opens the key");
+}
+
+#[test]
+fn unusable_key_files_are_refused_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = |path: std::path::PathBuf| {
+        ssh::load_key(&KeyFile {
+            path,
+            passphrase: None,
+        })
+    };
+    assert!(matches!(
+        load(dir.path().join("brak")),
+        Err(Error::KeyFile(_))
+    ));
+    assert!(matches!(
+        load(dir.path().to_path_buf()),
+        Err(Error::KeyFile(_))
+    ));
+    let big = dir.path().join("big");
+    std::fs::write(&big, vec![b'a'; ssh::MAX_KEY_FILE as usize + 1]).unwrap();
+    assert!(matches!(load(big), Err(Error::KeyFile(_))));
+    let public = load(fixture("client_ed25519.pub"));
+    assert!(matches!(public, Err(Error::KeyFile(_))), "{public:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_known_hosts_is_trusted_only_when_allowed_and_never_against_the_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let mine = dir.path().join("user_known_hosts");
+    let port = server(host_key("host_b")).await;
+    let fp = host_key("host_b")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    // The user's file in OpenSSH's own form (as `ssh` writes it, with a comment).
+    std::fs::write(
+        &mine,
+        format!(
+            "# from ssh\n[127.0.0.1]:{port} {} user@pc\n",
+            host_key("host_b").public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let with_user = |mut h: Hop| {
+        h.user_known_hosts = Some(mine.clone());
+        h
+    };
+
+    let off = connect(vec![hop(port, Some("secret"))], opts(&kh)).await;
+    assert_eq!(
+        off.err(),
+        err(0, unknown(fp.clone())),
+        "not allowed for this host: the user's file is not read"
+    );
+    let mut on = connect(vec![with_user(hop(port, Some("secret")))], opts(&kh))
+        .await
+        .expect("the user's file knows the key");
+    read_until(&mut on.output, "ready").await;
+    on.input.close().await;
+    assert!(!kh.exists(), "nothing learned into the app's file");
+
+    // The app's file says otherwise: refused, whatever the user's file says.
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_a").public_key(), &kh).unwrap();
+    let both = connect(vec![with_user(hop(port, Some("secret")))], opts(&kh)).await;
+    assert_eq!(
+        both.err(),
+        err(
+            0,
+            Error::HostKeyChanged {
+                fingerprint: fp.clone(),
+                line: 2,
+                user_file: false,
+            }
+        )
+    );
+
+    // The user's file disagrees with the server: refused, the line is in the user's file.
+    std::fs::remove_file(&kh).unwrap();
+    std::fs::write(
+        &mine,
+        format!(
+            "[127.0.0.1]:{port} {}\n",
+            host_key("host_a").public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let theirs = connect(
+        vec![trusting(with_user(hop(port, Some("secret"))), &fp)],
+        opts(&kh),
+    )
+    .await;
+    assert_eq!(
+        theirs.err(),
+        err(
+            0,
+            Error::HostKeyChanged {
+                fingerprint: fp,
+                line: 1,
+                user_file: true,
+            }
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_learned_for_one_tree_host_is_not_used_for_another_with_the_same_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let fp = host_key("host_a")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let as_host = |id: &str| {
+        let mut h = hop(port, Some("secret"));
+        h.id = Some(id.into());
+        h
+    };
+    let mut first = connect(vec![trusting(as_host("aaa"), &fp)], opts(&kh))
+        .await
+        .expect("trusted once");
+    read_until(&mut first.output, "ready").await;
+    first.input.close().await;
+    let mut again = connect(vec![as_host("aaa")], opts(&kh))
+        .await
+        .expect("remembered");
+    read_until(&mut again.output, "ready").await;
+    again.input.close().await;
+    let other = connect(vec![as_host("bbb")], opts(&kh)).await;
+    assert_eq!(
+        other.err(),
+        err(0, unknown(fp)),
+        "same address, another host in the tree: asked again, not accepted"
+    );
+}

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Connections Name="Connections" Export="False" Protected="rRtqT8CE3GWjyD5OqM+xvwIXip65xTOXJoRvqE507+Hfy7iQXw6BZxaNEr04yUJ/" ConfVersion="2.5">
+  <Node Name="old-rdp" Type="Connection" Descr="" Hostname="10.1.1.1" Protocol="RDP" Port="3390" Username="adm" Domain="" Password="PQbwYGGIuGcaNfcS83HLKU7fmV+UKqbG/llu6CpzV4s=" InheritUsername="false" InheritPassword="false" InheritDomain="false" InheritPort="false" InheritProtocol="false" />
+</Connections>

@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Linux system libraries for Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:ui
+      # Release builds embed ui/dist, so the frontend is built before cargo.
+      - run: npm run build
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+      # The RDP process is its own workspace (IronRDP and russh pin incompatible crates).
+      - run: cargo fmt --manifest-path crates/rdp/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/rdp/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path crates/rdp/Cargo.toml --locked
+
+  # Known vulnerabilities, licenses and sources of all dependencies (deny.toml), both workspaces.
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny check
+      - run: cargo deny --manifest-path crates/rdp/Cargo.toml --config deny.toml check
+      # cargo audit also lists unmaintained/unsound transitive crates (warnings only).
+      # The RDP ignores are the ones in deny.toml, where the reasons are.
+      - run: cargo audit --file Cargo.lock
+      - run: cargo audit --file crates/rdp/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+      - run: npm audit --audit-level=moderate

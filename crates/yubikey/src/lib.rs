@@ -1,0 +1,432 @@
+//! YubiKey HMAC-SHA1 challenge-response (the "slot 2" KeePassXC also uses) over the OTP HID
+//! interface, as `ykpers` and `ykman` speak it: 8-byte feature reports, a 70-byte frame
+//! (64 data, slot, CRC-16) sent 7 bytes at a time, the answer read back the same way.
+//!
+//! The slot is set up by the user (`ykman otp chalresp --touch --generate 2`); this crate
+//! only asks the key and reads its serial number. Answers are secrets: zeroized, never logged.
+
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
+
+/// Yubico's USB vendor id.
+pub const VENDOR: u16 = 0x1050;
+/// HMAC-SHA1 challenge-response in slot 2.
+const SLOT_CHAL_HMAC2: u8 = 0x38;
+/// Read the serial number (no touch).
+const SLOT_DEVICE_SERIAL: u8 = 0x10;
+
+const DATA: usize = 7;
+const SLOT_DATA: usize = 64;
+const FRAME: usize = SLOT_DATA + 6;
+const WRITE_FLAG: u8 = 0x80;
+const RESP_PENDING: u8 = 0x40;
+const TIMEOUT_WAIT: u8 = 0x20;
+const SEQUENCE_MASK: u8 = 0x1f;
+const DUMMY_REPORT_WRITE: u8 = 0x8f;
+/// CRC-16 of a block ending in its own (inverted, little-endian) CRC.
+const CRC_OK_RESIDUAL: u16 = 0xf0b8;
+/// Longest wait for an answer; the key itself gives up waiting for a touch after ~15 s.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub type Report = [u8; 8];
+
+/// One 8-byte feature report each way (the report id is the transport's business).
+pub trait Transport {
+    fn get(&mut self) -> Result<Report, Error>;
+    fn set(&mut self, report: &Report) -> Result<(), Error>;
+}
+
+impl Transport for Box<dyn Transport + Send> {
+    fn get(&mut self) -> Result<Report, Error> {
+        (**self).get()
+    }
+    fn set(&mut self, report: &Report) -> Result<(), Error> {
+        (**self).set(report)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// No YubiKey with an OTP interface is connected.
+    NotFound,
+    /// The device exists but may not be opened (Linux: no udev rule for this user).
+    NoAccess(String),
+    /// Nobody touched the key in time.
+    TouchTimeout,
+    /// The key refused (slot 2 not set up for challenge-response).
+    Rejected,
+    /// Wrong length, bad CRC, a broken transfer.
+    Protocol(String),
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NotFound => write!(f, "nie znaleziono YubiKeya (podłącz klucz)"),
+            Error::NoAccess(e) => write!(
+                f,
+                "brak dostępu do YubiKeya ({e}); na Linuksie potrzebna jest reguła udev dla urządzeń Yubico"
+            ),
+            Error::TouchTimeout => write!(f, "nie dotknięto klucza na czas"),
+            Error::Rejected => write!(
+                f,
+                "klucz odmówił: slot 2 nie jest ustawiony na challenge-response HMAC-SHA1 (ykman otp chalresp --touch --generate 2)"
+            ),
+            Error::Protocol(e) => write!(f, "błąd komunikacji z kluczem: {e}"),
+            Error::Io(e) => write!(f, "błąd urządzenia: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// CRC-16 (ISO 13239, as ykpers' `yubikey_crc16`).
+pub fn crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xffff;
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            let low = crc & 1;
+            crc >>= 1;
+            if low != 0 {
+                crc ^= 0x8408;
+            }
+        }
+    }
+    crc
+}
+
+/// The key's serial number (no touch needed).
+pub fn serial(t: &mut impl Transport) -> Result<u32, Error> {
+    let answer = exchange(t, SLOT_DEVICE_SERIAL, &[], &mut || {})?;
+    let data = checked(&answer, 4)?;
+    Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+/// HMAC-SHA1 of `challenge` with slot 2's secret. `touch` is called once the key waits for
+/// a touch (to tell the user).
+pub fn challenge_response(
+    t: &mut impl Transport,
+    challenge: &[u8; SLOT_DATA],
+    touch: &mut dyn FnMut(),
+) -> Result<Zeroizing<[u8; 20]>, Error> {
+    let answer = Zeroizing::new(exchange(t, SLOT_CHAL_HMAC2, challenge, touch)?);
+    let data = checked(&answer, 20)?;
+    let mut out = Zeroizing::new([0u8; 20]);
+    out.copy_from_slice(&data[..20]);
+    Ok(out)
+}
+
+/// The first `len` bytes of an answer whose CRC follows them.
+fn checked(answer: &[u8], len: usize) -> Result<&[u8], Error> {
+    if answer.len() < len + 2 {
+        return Err(Error::Protocol(format!(
+            "krótka odpowiedź ({} B)",
+            answer.len()
+        )));
+    }
+    if crc16(&answer[..len + 2]) != CRC_OK_RESIDUAL {
+        return Err(Error::Protocol("zła suma kontrolna odpowiedzi".into()));
+    }
+    Ok(&answer[..len])
+}
+
+/// Sends one command frame and reads the answer (the bytes of every answer report).
+fn exchange(
+    t: &mut impl Transport,
+    slot: u8,
+    data: &[u8],
+    touch: &mut dyn FnMut(),
+) -> Result<Vec<u8>, Error> {
+    let mut frame = [0u8; FRAME];
+    frame[..data.len()].copy_from_slice(data);
+    frame[SLOT_DATA] = slot;
+    let crc = crc16(&frame[..SLOT_DATA]).to_le_bytes();
+    frame[SLOT_DATA + 1..SLOT_DATA + 3].copy_from_slice(&crc);
+    let result = send_frame(t, &frame).and_then(|prog_seq| read_answer(t, prog_seq, touch));
+    // The challenge was in it.
+    zeroize::Zeroize::zeroize(&mut frame);
+    result
+}
+
+fn send_frame(t: &mut impl Transport, frame: &[u8; FRAME]) -> Result<u8, Error> {
+    let prog_seq = t.get()?[4];
+    for (seq, part) in frame.chunks(DATA).enumerate() {
+        // Parts of zeros may be skipped, except the first and the last.
+        if seq != 0 && seq != FRAME / DATA - 1 && part.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let mut report = [0u8; 8];
+        report[..DATA].copy_from_slice(part);
+        report[DATA] = WRITE_FLAG | seq as u8;
+        wait_writable(t)?;
+        t.set(&report)?;
+        zeroize::Zeroize::zeroize(&mut report);
+    }
+    Ok(prog_seq)
+}
+
+fn wait_writable(t: &mut impl Transport) -> Result<(), Error> {
+    for _ in 0..40 {
+        if t.get()?[DATA] & WRITE_FLAG == 0 {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(Error::Protocol("klucz nie przyjmuje danych".into()))
+}
+
+fn read_answer(
+    t: &mut impl Transport,
+    prog_seq: u8,
+    touch: &mut dyn FnMut(),
+) -> Result<Vec<u8>, Error> {
+    let start = Instant::now();
+    let mut answer = Vec::new();
+    let mut seq = 0u8;
+    let mut waiting_for_touch = false;
+    loop {
+        if start.elapsed() > ANSWER_TIMEOUT {
+            reset(t);
+            return Err(Error::TouchTimeout);
+        }
+        let report = t.get()?;
+        let status = report[DATA];
+        if status & RESP_PENDING != 0 {
+            if status & SEQUENCE_MASK == seq {
+                answer.extend_from_slice(&report[..DATA]);
+                seq += 1;
+                if answer.len() > 64 {
+                    reset(t);
+                    return Err(Error::Protocol("za długa odpowiedź".into()));
+                }
+            } else if status & SEQUENCE_MASK == 0 {
+                reset(t);
+                return Ok(answer);
+            }
+        } else if status == 0 {
+            // A status report: no answer is coming.
+            if !answer.is_empty() {
+                return Err(Error::Protocol("przerwana odpowiedź".into()));
+            }
+            if waiting_for_touch {
+                return Err(Error::TouchTimeout);
+            }
+            let _ = prog_seq;
+            return Err(Error::Rejected);
+        } else {
+            if status & TIMEOUT_WAIT != 0 && !waiting_for_touch {
+                waiting_for_touch = true;
+                touch();
+            }
+            std::thread::sleep(Duration::from_millis(if waiting_for_touch {
+                100
+            } else {
+                20
+            }));
+        }
+    }
+}
+
+/// Ends reading an answer (the key starts over at sequence 0).
+fn reset(t: &mut impl Transport) {
+    let mut report = [0u8; 8];
+    report[DATA] = DUMMY_REPORT_WRITE;
+    let _ = t.set(&report);
+}
+
+/// A connected YubiKey's OTP interface over HID.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+pub struct Device(hidapi::HidDevice);
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+impl Device {
+    /// The first YubiKey with an OTP (keyboard) interface.
+    pub fn open() -> Result<Device, Error> {
+        let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
+        let info = api
+            .device_list()
+            .find(|d| d.vendor_id() == VENDOR && d.usage_page() == 1 && d.usage() == 6)
+            .ok_or(Error::NotFound)?;
+        info.open_device(&api)
+            .map(Device)
+            .map_err(|e| Error::NoAccess(e.to_string()))
+    }
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+impl Transport for Device {
+    fn get(&mut self) -> Result<Report, Error> {
+        let mut buf = [0u8; 9];
+        let n = self
+            .0
+            .get_feature_report(&mut buf)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        // With the report id first (hidapi's convention), or without it on some systems.
+        let mut r = [0u8; 8];
+        match n {
+            9 => r.copy_from_slice(&buf[1..]),
+            8 => r.copy_from_slice(&buf[..8]),
+            _ => return Err(Error::Protocol(format!("raport {n} B"))),
+        }
+        Ok(r)
+    }
+
+    fn set(&mut self, report: &Report) -> Result<(), Error> {
+        let mut buf = Zeroizing::new([0u8; 9]);
+        buf[1..].copy_from_slice(report);
+        self.0
+            .send_feature_report(&buf[..])
+            .map_err(|e| Error::Io(e.to_string()))
+    }
+}
+
+/// A YubiKey in memory, answering like the real one (for tests of this crate and the app).
+pub mod sim {
+    use super::*;
+
+    /// `hmac`: computes HMAC-SHA1 with the slot's secret (the tests bring their own).
+    pub struct SimKey {
+        pub serial: u32,
+        pub hmac: fn(&[u8]) -> [u8; 20],
+        /// Status reports before the answer while "waiting for a touch".
+        pub touch_polls: u32,
+        /// Slot 2 not set up: every challenge is refused.
+        pub empty_slot: bool,
+        frame: Vec<u8>,
+        out: Vec<Report>,
+        polls: u32,
+        prog_seq: u8,
+    }
+
+    impl SimKey {
+        pub fn new(serial: u32, hmac: fn(&[u8]) -> [u8; 20]) -> Self {
+            SimKey {
+                serial,
+                hmac,
+                touch_polls: 2,
+                empty_slot: false,
+                frame: vec![0; FRAME],
+                out: Vec::new(),
+                polls: 0,
+                prog_seq: 3,
+            }
+        }
+
+        fn answer(&mut self, data: &[u8]) {
+            let mut block = data.to_vec();
+            block.extend_from_slice(&(!crc16(data)).to_le_bytes());
+            self.out = block
+                .chunks(DATA)
+                .enumerate()
+                .map(|(i, c)| {
+                    let mut r = [0u8; 8];
+                    r[..c.len()].copy_from_slice(c);
+                    r[DATA] = RESP_PENDING | i as u8;
+                    r
+                })
+                .collect();
+            // The end: pending with sequence 0.
+            self.out.push([0, 0, 0, 0, 0, 0, 0, RESP_PENDING]);
+        }
+    }
+
+    impl Transport for SimKey {
+        fn get(&mut self) -> Result<Report, Error> {
+            if !self.out.is_empty() {
+                if self.polls < self.touch_polls {
+                    self.polls += 1;
+                    return Ok([0, 0, 0, 0, 0, 0, 0, TIMEOUT_WAIT]);
+                }
+                return Ok(self.out.remove(0));
+            }
+            Ok([0, 5, 4, 3, self.prog_seq, 0, 0, 0])
+        }
+
+        fn set(&mut self, r: &Report) -> Result<(), Error> {
+            if r[DATA] == DUMMY_REPORT_WRITE {
+                self.out.clear();
+                return Ok(());
+            }
+            assert!(r[DATA] & WRITE_FLAG != 0, "a write report");
+            let seq = usize::from(r[DATA] & SEQUENCE_MASK);
+            if seq == 0 {
+                self.frame = vec![0; FRAME];
+            }
+            self.frame[seq * DATA..seq * DATA + DATA].copy_from_slice(&r[..DATA]);
+            if seq == FRAME / DATA - 1 {
+                let crc = u16::from_le_bytes([self.frame[65], self.frame[66]]);
+                assert_eq!(crc, crc16(&self.frame[..SLOT_DATA]), "frame CRC");
+                self.polls = 0;
+                match self.frame[SLOT_DATA] {
+                    SLOT_DEVICE_SERIAL => {
+                        self.polls = self.touch_polls;
+                        self.answer(&self.serial.to_be_bytes());
+                    }
+                    SLOT_CHAL_HMAC2 if !self.empty_slot => {
+                        let mac = (self.hmac)(&self.frame[..SLOT_DATA]);
+                        self.answer(&mac);
+                    }
+                    _ => self.out.clear(),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sim::SimKey;
+    use super::*;
+    use hmac::{Hmac, KeyInit, Mac};
+
+    fn hmac_rfc2202(data: &[u8]) -> [u8; 20] {
+        let mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&[0x0b; 20]).unwrap();
+        mac.chain_update(data).finalize().into_bytes().into()
+    }
+
+    #[test]
+    fn crc16_matches_ykpers_and_the_residual() {
+        // ykpers test vector: CRC of "123456789" (ISO 13239 without the final inversion).
+        assert_eq!(crc16(b"123456789"), !0x906e);
+        let mut block = b"answer".to_vec();
+        block.extend_from_slice(&(!crc16(b"answer")).to_le_bytes());
+        assert_eq!(crc16(&block), CRC_OK_RESIDUAL);
+    }
+
+    #[test]
+    fn hmac_sha1_over_the_full_64_byte_challenge_rfc_2202() {
+        // RFC 2202 test case 1 key (0x0b * 20); the key computes over all 64 bytes.
+        let mut challenge = [0u8; 64];
+        challenge[..8].copy_from_slice(b"Hi There");
+        let mut key = SimKey::new(1234567, hmac_rfc2202);
+        let mut touched = 0;
+        let r = challenge_response(&mut key, &challenge, &mut || touched += 1).unwrap();
+        assert_eq!(*r, hmac_rfc2202(&challenge));
+        assert_eq!(touched, 1, "told once to touch the key");
+        assert_eq!(serial(&mut key).unwrap(), 1234567);
+        // Again: the same challenge, the same answer.
+        let again = challenge_response(&mut key, &challenge, &mut || {}).unwrap();
+        assert_eq!(*again, *r);
+    }
+
+    #[test]
+    fn an_empty_slot_is_rejected() {
+        let mut key = SimKey::new(1, hmac_rfc2202);
+        key.empty_slot = true;
+        key.touch_polls = 0;
+        assert_eq!(
+            challenge_response(&mut key, &[1; 64], &mut || {}).unwrap_err(),
+            Error::Rejected
+        );
+    }
+
+    #[test]
+    fn a_damaged_answer_is_refused() {
+        assert!(checked(&[1, 2, 3, 4, 0, 0], 4).is_err());
+        assert!(checked(&[1, 2], 4).is_err());
+    }
+}

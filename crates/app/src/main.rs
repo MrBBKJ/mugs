@@ -1,0 +1,1985 @@
+//! Tauri layer: sessions, flow control, file lock and settings.
+
+// No console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod charsets;
+mod codec;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
+mod embed;
+mod file;
+mod fonts;
+mod import;
+mod known_keys;
+mod migrate;
+mod os_clipboard;
+mod rdp;
+mod rdp_files;
+mod sessions;
+mod sftp;
+mod store;
+mod yubikey;
+
+use tauri::Manager;
+
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// A bell or a session gone quiet: flashes the taskbar entry, only when the window is not in front.
+#[tauri::command]
+fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
+    if !window.is_focused().unwrap_or(true) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+}
+
+/// Only the app's own pages may load in the webview. Stops e.g. an HTML file dropped
+/// on the window from replacing the UI with a look-alike password prompt.
+fn is_app_url(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" if url.host_str() == Some("tauri.localhost") => {
+            url.port().is_none() // default port only
+        }
+        "http" if cfg!(debug_assertions) => dev_url.is_some_and(|d| d.origin() == url.origin()),
+        "about" => url.as_str() == "about:blank",
+        _ => false,
+    }
+}
+
+/// Commands the frontend may call and the navigation guard (shared with the IPC test).
+fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    let guard = tauri::plugin::Builder::<R>::new("navigation-guard")
+        .on_navigation(|webview, url| is_app_url(url, webview.config().build.dev_url.as_ref()))
+        .build();
+    builder
+        .plugin(guard)
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            window_attention,
+            store::vault_status,
+            store::vault_create,
+            store::vault_unlock,
+            store::vault_lock,
+            store::tree,
+            store::node_details,
+            store::inherited_for_new,
+            store::node_save,
+            store::defaults_get,
+            store::defaults_save,
+            store::node_save_login,
+            store::node_delete,
+            store::node_move,
+            store::node_sort,
+            store::node_duplicate,
+            fonts::system_fonts,
+            sessions::pick_ssh_key,
+            sessions::session_open,
+            sessions::session_write,
+            sessions::session_resize,
+            sessions::session_ack,
+            sessions::session_close,
+            sessions::session_cancel,
+            known_keys::known_keys_list,
+            known_keys::known_keys_remove,
+            yubikey::yubikey_list,
+            yubikey::yubikey_add,
+            yubikey::yubikey_remove,
+            yubikey::vault_unlock_yubikey,
+            file::vault_copies,
+            file::vault_restore,
+            sessions::session_log,
+            store::keymaps_get,
+            store::keymap_save,
+            store::keymap_delete,
+            store::snippets_get,
+            store::snippet_save,
+            store::snippet_delete,
+            import::import_pick,
+            import::import_preview,
+            import::import_apply,
+            sftp::sftp_list,
+            sftp::sftp_download,
+            sftp::sftp_pick_upload,
+            sftp::sftp_upload,
+            sftp::sftp_cancel,
+            store::session_look,
+            sessions::rdp_input,
+            sessions::rdp_clipboard_sync,
+            sessions::rdp_save_files,
+            sessions::rdp_keygrab,
+            embed::rdp_embed_place,
+            file::vault_events,
+            file::vault_activity,
+            file::vault_conflict,
+            file::vault_resolve,
+            file::settings_get,
+            file::settings_auto_lock,
+            file::settings_folder,
+            file::settings_confirm_quit,
+            file::app_quit,
+            sessions::session_log_auto,
+            file::vault_move,
+            file::vault_open_other,
+            file::vault_start_over,
+            file::vault_new_location,
+            file::old_data_remove,
+            file::vault_change_password,
+            file::vault_change_password_yubikey,
+        ])
+}
+
+fn main() {
+    with_commands(tauri::Builder::default())
+        // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // Before anything opens the data folder (the window's web view does): the data of
+            // the program's earlier name. A failure leaves the new folder empty, never broken.
+            for dir in [app.path().app_data_dir(), app.path().app_local_data_dir()]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(e) = migrate::from_old_folder(&dir) {
+                    migrate::remember_failure(&dir, &e);
+                }
+            }
+            // Before the window: its title bar icon comes from this entry under Wayland.
+            #[cfg(target_os = "linux")]
+            desktop_entry::integrate_appimage();
+            // The window is made here, not from the config, to refuse `window.open` and
+            // target=_blank: WebView2 would otherwise open its own browser window.
+            let window = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or("brak okna w tauri.conf.json")?;
+            let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                // WebView2 "Suggestions" would keep what is typed in fields (a password shown
+                // as text included) and ignores autocomplete=off. Password autosave is off by
+                // default in WebView2 and wry never turns it on. Ignored by other engines.
+                .general_autofill_enabled(false)
+                .build()?;
+            // Closing with sessions open: the page asks first (when the user wants that).
+            let handle = app.handle().clone();
+            main.on_window_event(move |event| {
+                let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                    return;
+                };
+                let open = handle.state::<sessions::Sessions>().count();
+                let store = handle.state::<store::Store>();
+                if open > 0
+                    && file::Config::load(&store.data).confirm_quit
+                    && store
+                        .file
+                        .emit(file::FileEvent::QuitAsked { sessions: open })
+                {
+                    api.prevent_close();
+                }
+            });
+            let dir = app.path().app_data_dir()?;
+            // The webview may have created it already with default permissions.
+            let _ = file::private_dir(&dir);
+            app.manage(store::Store::new(dir.clone()));
+            let sessions = sessions::Sessions::new(dir.join("known_hosts"));
+            sessions.start_keygrab();
+            app.manage(sessions);
+            // Credentials a previous run left for mstsc (it ended without cleaning up).
+            mstsc::forget_all();
+            file::start(app.handle().clone());
+            Ok(())
+        })
+        .build(context())
+        .expect("failed to start the Tauri application")
+        // The process exits right after this event: session tasks never get to clean up.
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                mstsc::forget_all();
+            }
+        });
+}
+
+/// The app's config, assets and icons. Generated in one place: on macOS the macro also embeds
+/// crates/app/Info.plist under a fixed symbol name, which may exist only once per binary.
+fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
+/// Calls commands with the same JSON bodies `ui/src/lib/api.ts` sends.
+#[cfg(test)]
+mod ipc_tests {
+    use serde_json::{Value, json};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder};
+    use tauri::webview::InvokeRequest;
+
+    type Window = tauri::WebviewWindow<tauri::test::MockRuntime>;
+
+    /// The app with its commands and its real config and capabilities (so the permission
+    /// setup is tested too), its data in `dir`, and the main window. Keep the app alive.
+    fn app(dir: &std::path::Path) -> (tauri::App<tauri::test::MockRuntime>, Window) {
+        let app = super::with_commands(mock_builder())
+            .manage(super::store::Store::new(dir.to_path_buf()))
+            .manage(super::sessions::Sessions::new(dir.join("known_hosts")))
+            .build(super::context())
+            .unwrap();
+        let w = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        (app, w)
+    }
+
+    fn call(w: &Window, cmd: &str, args: Value) -> Result<Value, Value> {
+        // Debug builds treat the devUrl as the local origin.
+        call_from(w, "http://localhost:1420", cmd, args)
+    }
+
+    fn call_from(w: &Window, origin: &str, cmd: &str, args: Value) -> Result<Value, Value> {
+        let request = InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: origin.parse().unwrap(),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        };
+        get_ipc_response(w, request).map(|b| b.deserialize::<Value>().unwrap())
+    }
+
+    #[test]
+    fn only_app_pages_may_load() {
+        let dev: tauri::Url = "http://localhost:1420".parse().unwrap();
+        let ok = |u: &str| super::is_app_url(&u.parse().unwrap(), Some(&dev));
+        assert!(ok("tauri://localhost/index.html") && ok("http://tauri.localhost/"));
+        assert!(!ok("http://tauri.localhost:8080/"), "only the default port");
+        assert!(ok("http://localhost:1420/src/main.ts") && ok("about:blank"));
+        for bad in [
+            "file:///tmp/phish.html",
+            "https://example.com/",
+            "http://localhost:8080/",
+            "tauri://evil/",
+        ] {
+            assert!(!ok(bad), "{bad} must not load");
+        }
+    }
+
+    #[test]
+    fn create_refuses_to_bury_old_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hosts.mrmv.bak1"), b"old").unwrap();
+        let (_app, w) = app(dir.path());
+        assert_eq!(
+            call(&w, "vault_status", json!({})).unwrap()["backups"],
+            true
+        );
+        assert!(
+            call(
+                &w,
+                "vault_create",
+                json!({ "password": "Master password 123!" })
+            )
+            .is_err()
+        );
+        assert!(!dir.path().join("hosts.mrmv").exists());
+    }
+
+    /// A local "telnetd" that reports whether the client hung up (EOF) within `wait`.
+    fn hangup_watcher() -> (
+        u16,
+        std::sync::mpsc::Receiver<std::sync::mpsc::Receiver<bool>>,
+    ) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (conns_tx, conns) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let (tx, rx) = std::sync::mpsc::channel();
+                conns_tx.send(rx).unwrap();
+                std::thread::spawn(move || {
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0u8; 64];
+                    let eof = loop {
+                        match s.read(&mut buf) {
+                            Ok(0) => break true,
+                            Ok(_) => continue,
+                            Err(_) => break false,
+                        }
+                    };
+                    let _ = tx.send(eof);
+                });
+            }
+        });
+        (port, conns)
+    }
+
+    #[test]
+    fn terminal_type_and_fixed_screen_reach_the_server() {
+        use std::io::{Read, Write};
+        use telnet::{DO, IAC, OPT_NAWS, OPT_TTYPE, SB, SE};
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        // A Telnet server that asks for the terminal type and size, then reports the replies.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.write_all(&[
+                IAC, DO, OPT_TTYPE, IAC, DO, OPT_NAWS, IAC, SB, OPT_TTYPE, 1, IAC, SE,
+            ])
+            .unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 256]);
+            while got.iter().filter(|&&b| b == SE).count() < 2 {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let _ = tx.send(got);
+        });
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let save = |id: Value, term: &str, screen: Value| {
+            call(
+                &w,
+                "node_save",
+                json!({ "input": {
+                "id": id, "parent": null, "folder": false, "name": "vt", "address": "127.0.0.1",
+                "settings": { "protocol": "telnet", "port": port, "username": null, "password": { "action": "keep" },
+                              "encoding": null, "keymap": null, "legacySsh": null, "jump": null,
+                              "terminalType": term, "screen": screen, "columnSwitch": false } } }),
+            )
+        };
+        let fixed = json!({ "mode": "fixed", "cols": 132, "rows": 24 });
+        for (term, screen) in [
+            ("vt 220", fixed.clone()),
+            ("vt220\r\nTERM=evil", fixed.clone()),
+            (
+                "vt220",
+                json!({ "mode": "fixed", "cols": 1000, "rows": 24 }),
+            ),
+            ("vt220", json!({ "mode": "fixed", "cols": 80, "rows": 0 })),
+        ] {
+            assert!(
+                save(Value::Null, term, screen).is_err(),
+                "{term} must be refused"
+            );
+        }
+        let host = save(Value::Null, " VT220 ", fixed.clone()).unwrap();
+        let d = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(
+            d["own"]["terminalType"], "vt220",
+            "stored trimmed, lower case"
+        );
+        assert_eq!(d["own"]["screen"], fixed);
+        assert_eq!(d["own"]["columnSwitch"], false);
+        assert_eq!(d["inheritedTerminal"]["screen"]["value"]["mode"], "fit");
+        assert_eq!(d["inheritedTerminal"]["columnSwitch"]["value"], true);
+        assert!(
+            d["inheritedTerminal"]["terminalType"].is_null(),
+            "protocol default"
+        );
+
+        // The window is 80x24, but the host's fixed 132x24 is what the server is told.
+        let opened = call(
+            &w,
+            "session_open",
+            json!({
+            "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+        )
+        .unwrap();
+        assert_eq!(opened["terminalType"], "VT220");
+        assert_eq!(
+            opened["screen"],
+            json!({ "cols": 132, "rows": 24, "mode": "fixed" })
+        );
+        assert_eq!(opened["columnSwitch"], false);
+        // Telnet logs in on the server's side: no typed password is known to be good.
+        assert_eq!(opened["passwordUsed"], json!([]));
+        assert_eq!(opened["keys"]["bindings"], json!([]));
+        assert_eq!(opened["look"]["fontSize"], 14);
+        assert_eq!(
+            (opened["udk"].as_bool(), opened["nrcs"].is_null()),
+            (Some(false), true)
+        );
+        let got = replies
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        for needed in [
+            &[IAC, SB, OPT_TTYPE, 0, b'V', b'T', b'2', b'2', b'0', IAC, SE][..],
+            &[IAC, SB, OPT_NAWS, 0, 132, 0, 24, IAC, SE],
+        ] {
+            assert!(
+                got.windows(needed.len()).any(|w| w == needed),
+                "missing {needed:?} in {got:?}"
+            );
+        }
+        call(&w, "session_close", json!({ "id": opened["id"] })).unwrap();
+    }
+
+    #[test]
+    fn new_host_settings_are_checked_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let save = |extra: Value| {
+            let mut settings = json!({ "protocol": "ssh", "port": null, "username": null,
+                "password": { "action": "keep" }, "encoding": null, "keymap": null, "legacySsh": null, "jump": null });
+            for (k, v) in extra.as_object().unwrap() {
+                settings[k] = v.clone();
+            }
+            call(
+                &w,
+                "node_save",
+                json!({ "input": { "id": null, "parent": null, "folder": false,
+                "name": "h", "address": "10.0.0.1", "settings": settings } }),
+            )
+        };
+        for (bad, field) in [
+            (json!({ "connectTimeout": 2 }), "f-connect-timeout"),
+            (json!({ "rdpColors": 8 }), "f-rdp-colors"),
+            (
+                json!({ "loginCommands": "x".repeat(2000) }),
+                "f-login-commands",
+            ),
+        ] {
+            assert_eq!(save(bad.clone()).unwrap_err()["field"], field, "{bad}");
+        }
+        let id = save(json!({ "connectTimeout": 60, "autoReconnect": true, "sshCompression": true,
+            "loginCommands": "uptime\r\nwho", "bell": "visual", "copyOnSelect": true, "rightClickPaste": true,
+            "autoLog": true, "rdpSound": "off", "rdpDrives": true, "rdpPrinters": false, "rdpColors": 16,
+            "rdpSpeed": "modem" }))
+        .unwrap();
+        let d = call(&w, "node_details", json!({ "id": id })).unwrap();
+        let own = &d["own"];
+        assert_eq!(own["connectTimeout"], 60);
+        assert_eq!(own["loginCommands"], "uptime\nwho", "line ends made plain");
+        assert_eq!(
+            (own["bell"].as_str(), own["rdpSpeed"].as_str()),
+            (Some("visual"), Some("modem"))
+        );
+        assert_eq!(d["inheritedTerminal"]["connectTimeout"]["value"], 20);
+        assert_eq!(d["inheritedTerminal"]["rdpSound"]["value"], "local");
+    }
+
+    #[test]
+    fn the_file_panel_is_for_ssh_sessions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let id = tauri::Manager::state::<super::sessions::Sessions>(&app).fake_windows_client();
+        let e = call(
+            &w,
+            "sftp_list",
+            json!({ "id": id, "path": null, "child": null }),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("tylko w sesjach SSH"), "{e}");
+        let e = call(&w, "sftp_cancel", json!({ "id": 999_999 })).unwrap_err();
+        assert!(e.to_string().contains("zamknięta"), "{e}");
+    }
+
+    #[test]
+    fn notes_and_saved_commands_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let settings = json!({ "protocol": "telnet", "port": null, "username": null,
+            "password": { "action": "keep" }, "encoding": null, "keymap": null, "legacySsh": null, "jump": null });
+        let save = |notes: &str| {
+            call(
+                &w,
+                "node_save",
+                json!({ "input": {
+                "id": null, "parent": null, "folder": false, "name": "aix01", "address": "10.0.0.7",
+                "notes": notes, "settings": settings.clone() } }),
+            )
+        };
+        assert!(save(&"x".repeat(model::MAX_NOTES + 1)).is_err(), "too long");
+        let host = save("Kontakt: dział AIX\r\n\u{202e}pager").unwrap();
+        let d = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(d["notes"], "Kontakt: dział AIX\npager", "cleaned");
+        assert_eq!(call(&w, "tree", json!({})).unwrap()[0]["hasNotes"], true);
+
+        let snippet = |id: Value, name: &str, text: &str, target: Value| {
+            call(
+                &w,
+                "snippet_save",
+                json!({ "snippet": {
+                "id": id, "name": name, "text": text, "enter": true, "target": target } }),
+            )
+        };
+        for (name, text, target) in [
+            ("", "ls", json!(null)),
+            ("ls", "", json!(null)),
+            ("clear", "\u{1b}[2J", json!(null)),
+            ("ls", "ls", json!(uuid::Uuid::new_v4())),
+        ] {
+            assert!(
+                snippet(json!(null), name, text, target).is_err(),
+                "{name} {text}"
+            );
+        }
+        let id = snippet(json!(null), " errpt ", "errpt | head", json!(host)).unwrap();
+        let all = call(&w, "snippets_get", json!({})).unwrap();
+        assert_eq!(all[0]["name"], "errpt");
+        assert_eq!(all[0]["target"], json!(host));
+        snippet(id.clone(), "errpt", "errpt -a", json!(null)).unwrap();
+        assert_eq!(
+            call(&w, "snippets_get", json!({})).unwrap()[0]["text"],
+            "errpt -a"
+        );
+        assert!(
+            snippet(json!(uuid::Uuid::new_v4()), "x", "x", json!(null)).is_err(),
+            "gone"
+        );
+        call(&w, "snippet_delete", json!({ "id": id })).unwrap();
+        assert_eq!(call(&w, "snippets_get", json!({})).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn imports_show_no_passwords_and_refuse_a_changed_file() {
+        let _one = super::import::PICK_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let defaults = |group: &str| {
+            call(&w, "defaults_get", json!({ "group": group })).unwrap()["own"].clone()
+        };
+        let before = [defaults("terminal"), defaults("rdp")];
+        let file = dir.path().join("confCons.xml");
+        std::fs::write(&file, include_bytes!("import/fixtures/gcm-default.xml")).unwrap();
+        super::import::pick_for_test(super::import::Source::Mremoteng, file.clone());
+        let preview = call(
+            &w,
+            "import_preview",
+            json!({ "source": "mremoteng", "picked": true, "password": null }),
+        )
+        .unwrap();
+        assert_eq!(preview["passwords"], "read");
+        assert_eq!(
+            (preview["hosts"].as_u64(), preview["folders"].as_u64()),
+            (Some(4), Some(1))
+        );
+        let text = preview.to_string();
+        for secret in ["Haslo-Folderu1", "aix-pass", "r0uter"] {
+            assert!(!text.contains(secret), "a password reached the UI");
+        }
+        let win = preview["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "win01")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            (win["hasPassword"].as_bool(), win["user"].as_str()),
+            (Some(true), Some("CORP\\admin"))
+        );
+
+        let apply = |hash: &Value| {
+            call(
+                &w,
+                "import_apply",
+                json!({ "source": "mremoteng", "picked": true, "password": null,
+                "hash": hash, "withPasswords": true, "folder": "Z mRemoteNG" }),
+            )
+        };
+        assert!(
+            apply(&json!("0".repeat(64))).is_err(),
+            "another file than the preview"
+        );
+        let folder = apply(&preview["hash"]).unwrap();
+        let tree = call(&w, "tree", json!({})).unwrap();
+        let top = tree
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == folder)
+            .unwrap()
+            .clone();
+        assert_eq!(top["name"], "Z mRemoteNG");
+        let prod = &top["children"][0];
+        let win = prod["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "win01")
+            .unwrap();
+        let d = call(&w, "node_details", json!({ "id": win["id"] })).unwrap();
+        assert_eq!(d["own"]["hasPassword"], true);
+        assert_eq!(d["own"]["username"], "CORP\\admin");
+        assert_eq!(d["notes"], "Serwer plików\npiętro 2");
+
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host web\n HostName 10.0.0.5\n User deploy\nHost *\n Port 22\n",
+        )
+        .unwrap();
+        super::import::pick_for_test(super::import::Source::SshConfig, config.clone());
+        let p = call(
+            &w,
+            "import_preview",
+            json!({ "source": "ssh-config", "picked": true, "password": null }),
+        )
+        .unwrap();
+        assert_eq!(
+            (p["hosts"].as_u64(), p["passwords"].as_str()),
+            (Some(1), Some("none"))
+        );
+        call(
+            &w,
+            "import_apply",
+            json!({ "source": "ssh-config", "picked": true, "password": null,
+            "hash": p["hash"], "withPasswords": false, "folder": "Z ~/.ssh/config" }),
+        )
+        .unwrap();
+
+        // Every imported host has its own protocol; the defaults stay as they were.
+        fn hosts(nodes: &Value, out: &mut Vec<Value>) {
+            for n in nodes.as_array().unwrap() {
+                match n["folder"].as_bool().unwrap() {
+                    true => hosts(&n["children"], out),
+                    false => out.push(n["id"].clone()),
+                }
+            }
+        }
+        let mut ids = vec![];
+        hosts(&call(&w, "tree", json!({})).unwrap(), &mut ids);
+        assert_eq!(ids.len(), 5);
+        for id in ids {
+            let own = &call(&w, "node_details", json!({ "id": id })).unwrap()["own"];
+            assert!(own["protocol"].is_string(), "{own}");
+        }
+        assert_eq!([defaults("terminal"), defaults("rdp")], before);
+    }
+
+    #[test]
+    fn imports_take_the_picked_rows_into_a_new_or_an_existing_folder() {
+        let _one = super::import::PICK_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host bastion\n HostName b.example\nHost web\n HostName 10.0.0.5\n ProxyJump bastion\n\
+             Host db\n HostName 10.0.0.6\n ProxyJump bastion\n",
+        )
+        .unwrap();
+        super::import::pick_for_test(super::import::Source::SshConfig, config);
+        let p = call(
+            &w,
+            "import_preview",
+            json!({ "source": "ssh-config", "picked": true, "password": null }),
+        )
+        .unwrap();
+        let row = |name: &str| {
+            p["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|r| r["name"] == name)
+                .unwrap()
+        };
+        let apply = |folder: Value, parent: Value, selected: Value| {
+            call(
+                &w,
+                "import_apply",
+                json!({ "source": "ssh-config", "picked": true, "password": null,
+                    "hash": p["hash"], "withPasswords": false,
+                    "folder": folder, "parent": parent, "selected": selected }),
+            )
+        };
+        let children = |id: &Value| {
+            let tree = call(&w, "tree", json!({})).unwrap();
+            fn find(nodes: &Value, id: &Value) -> Option<Value> {
+                nodes.as_array()?.iter().find_map(|n| {
+                    (n["id"] == *id)
+                        .then(|| n["children"].clone())
+                        .or_else(|| find(&n["children"], id))
+                })
+            }
+            find(&tree, id).unwrap()
+        };
+        let own =
+            |id: &Value| call(&w, "node_details", json!({ "id": id })).unwrap()["own"].clone();
+
+        // Refused: nothing picked, a row that is not a host of the file, both or neither target.
+        let f = json!("Import");
+        for (folder, parent, selected) in [
+            (f.clone(), json!(null), json!([])),
+            (f.clone(), json!(null), json!([99])),
+            (f.clone(), json!(uuid::Uuid::new_v4()), json!(null)),
+            (json!(null), json!(null), json!(null)),
+            (json!(null), json!(uuid::Uuid::new_v4()), json!(null)),
+        ] {
+            assert!(apply(folder, parent, selected).is_err());
+        }
+
+        // Only "web": its bastion was left out, so it has none set (not one of the tree's).
+        let one = apply(f.clone(), json!(null), json!([row("web")])).unwrap();
+        let kids = children(&one);
+        assert_eq!(kids.as_array().unwrap().len(), 1);
+        assert_eq!(kids[0]["name"], "web");
+        assert_eq!(own(&kids[0]["id"])["jump"], Value::Null);
+
+        // Into that folder: "bastion" and "db", and db goes through the bastion just imported.
+        assert!(
+            apply(json!(null), kids[0]["id"].clone(), json!(null)).is_err(),
+            "a host is not a folder"
+        );
+        let into = apply(json!(null), one.clone(), json!([row("db"), row("bastion")])).unwrap();
+        assert_eq!(into, one);
+        let kids = children(&one);
+        let names: Vec<_> = kids
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("web"), json!("bastion"), json!("db")]);
+        assert_eq!(own(&kids[2]["id"])["jump"], kids[1]["id"]);
+
+        // A folder comes only with picked hosts in it; one with none stays out.
+        let file = dir.path().join("confCons.xml");
+        std::fs::write(&file, include_bytes!("import/fixtures/gcm-default.xml")).unwrap();
+        super::import::pick_for_test(super::import::Source::Mremoteng, file);
+        let m = call(
+            &w,
+            "import_preview",
+            json!({ "source": "mremoteng", "picked": true, "password": null }),
+        )
+        .unwrap();
+        let rows = m["rows"].as_array().unwrap();
+        let at = |name: &str| rows.iter().position(|r| r["name"] == name).unwrap();
+        let pick = |selected: Value| {
+            call(
+                &w,
+                "import_apply",
+                json!({ "source": "mremoteng", "picked": true, "password": null,
+                    "hash": m["hash"], "withPasswords": false, "folder": "M", "selected": selected }),
+            )
+        };
+        assert!(
+            pick(json!([at("Produkcja")])).is_err(),
+            "a folder row is not a host"
+        );
+        let top = pick(json!([at("aix01")])).unwrap();
+        let kids = children(&top);
+        assert_eq!(kids.as_array().unwrap().len(), 1, "{kids}");
+        assert_eq!(kids[0]["name"], "Produkcja");
+        assert_eq!(kids[0]["children"].as_array().unwrap().len(), 1);
+        assert_eq!(kids[0]["children"][0]["name"], "aix01");
+    }
+
+    #[test]
+    fn keymaps_and_appearance_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let k = call(&w, "keymaps_get", json!({})).unwrap();
+        assert_eq!(k["maps"], json!([]));
+        assert_eq!(k["templates"].as_array().unwrap().len(), 6);
+        assert!(k["vtKeys"].as_array().unwrap().contains(&json!("pf1")));
+        let vt220 = &k["templates"][2];
+        assert_eq!(vt220["template"], "vt220");
+        assert!(
+            vt220["bindings"].as_array().unwrap().contains(
+                &json!({ "key": "Home", "action": { "kind": "terminal", "key": "find" } })
+            )
+        );
+
+        // Refused: bad terminal key, too long text, duplicate key, empty name.
+        let map = |name: &str, bindings: Value| {
+            json!({ "map": {
+            "id": null, "name": name, "template": "vt220", "bindings": bindings,
+            "buttons": [ { "label": "ls", "action": { "kind": "send", "text": "ls\r" } } ],
+            "rdp": [ { "from": "CapsLock", "to": "ControlLeft" } ] } })
+        };
+        for (name, bindings) in [
+            (
+                "m",
+                json!([{ "key": "F1", "action": { "kind": "terminal", "key": "reboot" } }]),
+            ),
+            (
+                "m",
+                json!([{ "key": "F1", "action": { "kind": "send", "text": "x".repeat(257) } }]),
+            ),
+            (
+                "m",
+                json!([{ "key": "F1", "action": { "kind": "nothing" } },
+                         { "key": "F1", "action": { "kind": "copy" } }]),
+            ),
+            (" ", json!([])),
+        ] {
+            assert!(
+                call(&w, "keymap_save", map(name, bindings.clone())).is_err(),
+                "{bindings}"
+            );
+        }
+        let id = call(&w, "keymap_save", map(" AIX ", json!([
+            { "key": "F1", "shift": true, "action": { "kind": "send", "text": "\u{1b}[OP" } },
+            { "key": "KeyQ", "ctrl": true, "alt": true, "action": { "kind": "nothing" } },
+        ])))
+        .unwrap();
+        let maps = call(&w, "keymaps_get", json!({})).unwrap()["maps"].clone();
+        assert_eq!(maps[0]["name"], "AIX", "trimmed");
+
+        // A host using it, with appearance and the stage 5 settings.
+        let host = |keymap: Value, extra: Value| {
+            let mut settings = json!({ "protocol": "ssh", "port": null, "username": null,
+                "password": { "action": "keep" }, "encoding": null, "keymap": keymap,
+                "legacySsh": null, "jump": null });
+            for (k, v) in extra.as_object().unwrap() {
+                settings[k] = v.clone();
+            }
+            call(
+                &w,
+                "node_save",
+                json!({ "input": {
+                "id": null, "parent": null, "folder": false, "name": "h", "address": "127.0.0.1",
+                "settings": settings } }),
+            )
+        };
+        assert!(
+            host(json!({ "custom": uuid::Uuid::new_v4() }), json!({})).is_err(),
+            "unknown map"
+        );
+        for bad in [
+            json!({ "appearance": { "fontSize": 99 } }),
+            json!({ "appearance": { "fontFamily": "x'; y" } }),
+            json!({ "appearance": { "colors": { "scheme": "custom", "background": "#000",
+                "foreground": "#ffffff", "cursor": "#ffffff", "selection": "#ffffff", "ansi": [] } } }),
+            json!({ "answerback": "a\rb" }),
+        ] {
+            assert!(host(json!(null), bad.clone()).is_err(), "{bad}");
+        }
+        let h = host(json!({ "custom": id }), json!({
+            "appearance": { "fontFamily": " Fira Code ", "fontSize": 16, "colors": { "scheme": "amber" },
+                            "cursorStyle": "bar", "tabColor": "red" },
+            "udk": true, "nrcs": "german", "answerback": "AIX01" }))
+        .unwrap();
+        let d = call(&w, "node_details", json!({ "id": h })).unwrap();
+        assert_eq!(d["own"]["keymap"], json!({ "custom": id }));
+        assert_eq!(d["own"]["appearance"]["fontFamily"], "Fira Code");
+        assert_eq!(d["own"]["nrcs"], "german");
+        assert_eq!(d["inheritedTerminal"]["look"]["fontSize"]["value"], 14);
+        let look = call(&w, "session_look", json!({ "host": h })).unwrap();
+        assert_eq!(
+            look,
+            json!({ "fontFamily": "Fira Code", "fontSize": 16, "colors": { "scheme": "amber" },
+            "cursorStyle": "bar", "cursorBlink": true, "scrollback": 10000, "lineHeight": 100,
+            "boldBright": true, "tabColor": "red" })
+        );
+
+        // Removing the map: the host inherits again.
+        call(&w, "keymap_delete", json!({ "id": id })).unwrap();
+        let d = call(&w, "node_details", json!({ "id": h })).unwrap();
+        assert!(d["own"]["keymap"].is_null());
+        assert!(call(&w, "keymap_delete", json!({ "id": id })).is_err());
+        let no_session = call(
+            &w,
+            "session_log",
+            json!({ "id": 999, "on": false, "stopped": "__CHANNEL__:3" }),
+        );
+        assert!(
+            no_session
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("zamknięta")),
+            "{no_session:?}"
+        );
+
+        // Tree order: by hand (before a sibling) and sorted on request.
+        let names = |w: &tauri::WebviewWindow<tauri::test::MockRuntime>| -> Vec<String> {
+            call(w, "tree", json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let second = host(json!(null), json!({})).unwrap();
+        call(
+            &w,
+            "node_move",
+            json!({ "id": second, "parent": null, "before": h }),
+        )
+        .unwrap();
+        assert_eq!(call(&w, "tree", json!({})).unwrap()[0]["id"], second);
+        call(
+            &w,
+            "node_sort",
+            json!({ "parent": null, "by": "name-desc", "recursive": true }),
+        )
+        .unwrap();
+        assert!(names(&w).len() >= 2);
+        assert!(
+            call(
+                &w,
+                "node_sort",
+                json!({ "parent": null, "by": "size", "recursive": false })
+            )
+            .is_err()
+        );
+
+        // Duplicate: a new id right after the original, settings and password kept (only
+        // `hasPassword` reaches the UI).
+        let before = call(&w, "node_details", json!({ "id": h })).unwrap();
+        let copy = call(&w, "node_duplicate", json!({ "id": h })).unwrap();
+        assert_ne!(copy, json!(h));
+        let after = call(&w, "node_details", json!({ "id": copy })).unwrap();
+        assert_eq!(
+            after["name"],
+            format!("{} (kopia)", before["name"].as_str().unwrap())
+        );
+        assert_eq!(after["own"]["hasPassword"], before["own"]["hasPassword"]);
+        assert_eq!(after["own"]["appearance"], before["own"]["appearance"]);
+        assert!(!after.to_string().contains("tajne"));
+        assert!(call(&w, "node_duplicate", json!({ "id": uuid::Uuid::new_v4() })).is_err());
+
+        // SSH key file: the path is kept (trimmed); a missing file fails before connecting.
+        assert!(host(json!(null), json!({ "sshKey": "/klucz\u{7}" })).is_err());
+        let k = host(
+            json!(null),
+            json!({ "sshKey": "  /nie/ma/klucza  ", "username": "root" }),
+        )
+        .unwrap();
+        let d = call(&w, "node_details", json!({ "id": k })).unwrap();
+        assert_eq!(d["own"]["sshKey"], "/nie/ma/klucza");
+        let e = call(
+            &w,
+            "session_open",
+            json!({ "host": k, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+                "output": "__CHANNEL__:7", "closed": "__CHANNEL__:8" }),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("klucz SSH"), "{e}");
+
+        // No user name: asked for (every time), then the one typed is used for this connect.
+        let nu = host(json!(null), json!({ "sshKey": "/nie/ma/klucza" })).unwrap();
+        let open = |users: Value| {
+            call(
+                &w,
+                "session_open",
+                json!({ "host": nu, "trust": {}, "passwords": {}, "users": users, "cols": 80,
+                    "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10" }),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(open(json!({})).contains("needUser"));
+        assert!(open(json!({ nu.as_str().unwrap(): " " })).contains("needUser"));
+        assert!(open(json!({ nu.as_str().unwrap(): "ala" })).contains("klucz SSH"));
+
+        // Schema 5: "no bastion" (nil id), "no tab colour", the RDP clipboard switch.
+        let none = uuid::Uuid::nil().to_string();
+        let r = host(
+            json!(null),
+            json!({ "protocol": "rdp", "jump": none, "rdpClipboard": false,
+                "userKnownHosts": true, "appearance": { "tabColor": "none" } }),
+        )
+        .unwrap();
+        let d = call(&w, "node_details", json!({ "id": r })).unwrap();
+        assert_eq!(
+            (
+                &d["own"]["jump"],
+                &d["own"]["rdpClipboard"],
+                &d["own"]["appearance"]["tabColor"]
+            ),
+            (&json!(none), &json!(false), &json!("none"))
+        );
+        assert_eq!(d["inheritedRdp"]["rdpClipboard"]["value"], true);
+        assert_eq!(d["own"]["userKnownHosts"], true);
+        assert_eq!(
+            d["inheritedRdp"]["userKnownHosts"]["value"], false,
+            "opt-in"
+        );
+        let look = call(&w, "session_look", json!({ "host": r })).unwrap();
+        assert_eq!(
+            look["tabColor"],
+            Value::Null,
+            "no colour reaches the tab as none"
+        );
+        assert!(host(json!(null), json!({ "jump": uuid::Uuid::new_v4() })).is_err());
+
+        // Own colours are accepted (only #rrggbb, 16 ANSI).
+        let palette = json!({ "scheme": "custom", "background": "#000000", "foreground": "#ffb000",
+            "cursor": "#ffb000", "selection": "#523800", "ansi": vec!["#101010"; 16] });
+        let p = host(
+            json!("vt220"),
+            json!({ "appearance": { "colors": palette } }),
+        )
+        .unwrap();
+        let look = call(&w, "session_look", json!({ "host": p })).unwrap();
+        assert_eq!(look["colors"], palette);
+    }
+
+    #[test]
+    fn under_the_lock_screen_settings_cannot_be_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        call(&w, "vault_lock", json!({})).unwrap();
+        for (cmd, args) in [
+            ("settings_auto_lock", json!({ "minutes": 0 })),
+            ("settings_confirm_quit", json!({ "on": false })),
+            ("settings_folder", json!({ "kind": "log", "clear": true })),
+        ] {
+            let e = call(&w, cmd, args).unwrap_err();
+            assert!(e.to_string().contains("zablokowany"), "{cmd}: {e}");
+        }
+        // Nothing changed: auto-lock still 15 minutes.
+        assert_eq!(
+            call(&w, "settings_get", json!({})).unwrap()["autoLockMinutes"],
+            15
+        );
+        call(
+            &w,
+            "vault_unlock",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        call(&w, "settings_auto_lock", json!({ "minutes": 30 })).unwrap();
+        assert_eq!(
+            call(&w, "settings_get", json!({})).unwrap()["autoLockMinutes"],
+            30
+        );
+    }
+
+    #[test]
+    fn the_previous_versions_folder_is_shown_and_removed_only_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("dev.mugs.app");
+        let old = dir.path().join(crate::migrate::OLD_ID);
+        std::fs::create_dir_all(old.join("conflicts")).unwrap();
+        std::fs::write(old.join("hosts.mrmv"), b"old vault").unwrap();
+        let (_app, w) = app(&data);
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let shown = call(&w, "settings_get", json!({})).unwrap()["oldFolder"].clone();
+        assert_eq!(shown, json!(old.display().to_string()));
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(call(&w, "old_data_remove", json!({})).is_err());
+        assert!(old.join("hosts.mrmv").exists());
+        call(
+            &w,
+            "vault_unlock",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        call(&w, "old_data_remove", json!({})).unwrap();
+        assert!(!old.exists());
+        assert_eq!(
+            call(&w, "settings_get", json!({})).unwrap()["oldFolder"],
+            json!(null)
+        );
+        // A password change mentions the folder while it is there.
+        std::fs::create_dir_all(&old).unwrap();
+        let warning = call(
+            &w,
+            "vault_change_password",
+            json!({ "current": "Master password 123!", "new": "Another password 456!" }),
+        )
+        .unwrap();
+        assert!(
+            warning
+                .as_str()
+                .unwrap_or_default()
+                .contains("poprzedniej wersji"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_disconnects_and_locking_keeps_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let (port, conns) = hangup_watcher();
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let host = call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": null, "folder": false, "name": "t", "address": "127.0.0.1",
+            "settings": { "protocol": "telnet", "port": port, "username": null, "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null } } }))
+        .unwrap();
+        let open = || {
+            call(
+                &w,
+                "session_open",
+                json!({
+                "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            )
+            .unwrap()["id"]
+                .clone()
+        };
+        let quick = std::time::Duration::from_millis(300);
+
+        let id = open();
+        let hangup = conns.recv().unwrap();
+        assert!(
+            hangup.recv_timeout(quick).is_err(),
+            "still connected before closing"
+        );
+        call(&w, "session_close", json!({ "id": id })).unwrap();
+        assert_eq!(
+            hangup.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "closing the tab must hang up"
+        );
+
+        let id = open();
+        let hangup = conns.recv().unwrap();
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(
+            hangup
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_err(),
+            "locking keeps open sessions (behind the lock screen)"
+        );
+        assert!(
+            call(&w, "tree", json!({})).is_err(),
+            "but the file is locked"
+        );
+        call(&w, "session_write", json!({ "id": id, "data": "x" })).unwrap();
+        call(&w, "session_close", json!({ "id": id })).unwrap();
+        assert_eq!(
+            hangup.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "closed after the lock, it hangs up"
+        );
+    }
+
+    #[test]
+    fn an_idle_telnet_session_sends_keepalives() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(12)))
+                .unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if all.windows(2).filter(|w| w == &[255, 241]).count() >= 1 {
+                    break;
+                }
+            }
+            let _ = got_tx.send(all);
+        });
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let save = |keepalive: u32| {
+            call(
+                &w,
+                "node_save",
+                json!({ "input": {
+                "id": null, "parent": null, "folder": false, "name": "t", "address": "127.0.0.1",
+                "settings": { "protocol": "telnet", "port": port, "username": null, "password": { "action": "keep" },
+                              "encoding": null, "keymap": null, "legacySsh": null, "jump": null,
+                              "keepalive": keepalive } } }),
+            )
+        };
+        let e = save(3).unwrap_err();
+        assert_eq!(e["field"], "f-keepalive", "{e}");
+        let host = save(5).unwrap();
+        let d = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(
+            (
+                d["own"]["keepalive"].as_u64(),
+                d["inheritedTerminal"]["keepalive"]["value"].as_u64()
+            ),
+            (Some(5), Some(30))
+        );
+        call(
+            &w,
+            "session_open",
+            json!({
+            "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+        )
+        .unwrap();
+        // Nobody types: IAC NOP comes anyway, every 5 s as the host says.
+        let all = got
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        assert!(all.windows(2).any(|w| w == [255, 241]), "{all:?}");
+    }
+
+    #[test]
+    fn a_server_that_stops_reading_closes_the_session_instead_of_filling_memory() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        // Takes the connection, reads nothing until told to, then reads to the end.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let (eof_tx, eof) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            go.recv().unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = [0u8; 1 << 16];
+            let _ = eof_tx.send(loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break true,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            });
+        });
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let host = call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": null, "folder": false, "name": "t", "address": "127.0.0.1",
+            "settings": { "protocol": "telnet", "port": port, "username": null, "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null } } }))
+        .unwrap();
+        let id = call(
+            &w,
+            "session_open",
+            json!({
+            "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+        )
+        .unwrap()["id"]
+            .clone();
+        let piece = "x".repeat(1 << 16);
+        let refused = (0..20_000)
+            .find_map(|_| call(&w, "session_write", json!({ "id": id, "data": piece })).err());
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("przestał odbierać")),
+            "a full queue must end the session: {refused:?}"
+        );
+        assert!(call(&w, "session_write", json!({ "id": id, "data": "x" })).is_err());
+        go_tx.send(()).unwrap();
+        assert_eq!(
+            eof.recv_timeout(std::time::Duration::from_secs(15)),
+            Ok(true),
+            "the connection must be closed"
+        );
+    }
+
+    #[test]
+    fn a_connect_can_be_cancelled_and_its_socket_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        // A server that accepts and never answers: SSH waits for its version line.
+        let (port, conns) = hangup_watcher();
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let host = call(
+            &w,
+            "node_save",
+            json!({ "input": {
+            "id": null, "parent": null, "folder": false, "name": "cisza", "address": "127.0.0.1",
+            "settings": { "protocol": "ssh", "port": port, "username": "root",
+                          "password": { "action": "set", "value": "x" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null } } }),
+        )
+        .unwrap();
+        let open = |attempt: u64| {
+            let w = w.clone();
+            let host = host.clone();
+            std::thread::spawn(move || {
+                call(
+                    &w,
+                    "session_open",
+                    json!({ "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "attempt": attempt }),
+                )
+            })
+        };
+        let quick = std::time::Duration::from_millis(300);
+        let soon = std::time::Duration::from_secs(5);
+
+        let pending = open(41);
+        let hangup = conns.recv_timeout(soon).unwrap();
+        assert!(hangup.recv_timeout(quick).is_err(), "still connecting");
+        call(&w, "session_cancel", json!({ "attempt": 999 })).unwrap();
+        assert!(
+            hangup.recv_timeout(quick).is_err(),
+            "another attempt is not this one"
+        );
+        call(&w, "session_cancel", json!({ "attempt": 41 })).unwrap();
+        assert_eq!(
+            hangup.recv_timeout(soon),
+            Ok(true),
+            "cancel closes the socket"
+        );
+        let e = pending.join().unwrap().unwrap_err();
+        assert_eq!(e["kind"], "cancelled");
+
+        // Locking the file stops connects in progress too.
+        let pending = open(42);
+        let hangup = conns.recv_timeout(soon).unwrap();
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert_eq!(
+            hangup.recv_timeout(soon),
+            Ok(true),
+            "lock closes the socket"
+        );
+        assert!(pending.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn nothing_starts_logging_or_shows_a_desktop_while_the_file_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let auto = json!({ "id": 1, "name": "aix01", "stopped": "__CHANNEL__:3" });
+        let e = call(&w, "session_log_auto", auto.clone()).unwrap_err();
+        assert!(e.to_string().contains("zablokowany"), "{e}");
+        let place =
+            json!({ "handle": 1, "rect": [0, 0, 800, 600], "desktop": null, "focus": true });
+        call(&w, "rdp_embed_place", place).unwrap();
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let e = call(&w, "session_log_auto", auto).unwrap_err();
+        assert!(e.to_string().contains("zamknięta"), "past the gate: {e}");
+    }
+
+    #[test]
+    fn remembered_server_keys_are_listed_and_removed_only_when_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let ed = "AAAAC3NzaC1lZDI1NTE5AAAAIDFTPYb4wG7bevSXeoaW3FCr6tsqHuK3EnTqBVW9t2fo";
+        std::fs::write(&kh, format!("a ssh-ed25519 {ed}\nb ssh-ed25519 {ed}\n")).unwrap();
+        std::fs::write(
+            dir.path().join("rdp_known_hosts"),
+            "win01:3389 SHA256:abc\n",
+        )
+        .unwrap();
+        let (_app, w) = app(dir.path());
+        assert!(call(&w, "known_keys_list", json!({})).is_err(), "locked");
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let list = call(&w, "known_keys_list", json!({})).unwrap();
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            (&list[2]["kind"], &list[2]["host"]),
+            (&json!("rdp"), &json!("win01:3389"))
+        );
+        let fp = list[0]["fingerprint"].clone();
+        let remove = |line: u64, host: &str| {
+            call(
+                &w,
+                "known_keys_remove",
+                json!({ "kind": "ssh", "line": line, "host": host, "fingerprint": fp }),
+            )
+        };
+        assert!(remove(1, "b").is_err(), "line 1 is not b");
+        remove(1, "a").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&kh).unwrap(),
+            format!("b ssh-ed25519 {ed}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&kh).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(remove(1, "b").is_err(), "locked");
+    }
+
+    #[test]
+    fn a_yubikey_is_added_only_with_the_master_password() {
+        use super::yubikey::tests::{ONE, key_a, unplugged};
+        let _one = ONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        // Refused before the key is asked: no key answers, yet the error is about the password.
+        super::yubikey::set_test_key(Some(unplugged));
+        assert!(call(&w, "yubikey_add", json!({})).is_err(), "no password");
+        let e = call(&w, "yubikey_add", json!({ "password": "wrong password!" })).unwrap_err();
+        assert!(e.as_str().unwrap().contains("Obecne hasło"), "{e}");
+        super::yubikey::set_test_key(Some(key_a));
+        let serial = call(
+            &w,
+            "yubikey_add",
+            json!({ "password": "Master password 123!" }),
+        );
+        assert_eq!(serial.unwrap(), 1111);
+        assert_eq!(
+            call(&w, "yubikey_list", json!({})).unwrap()[0]["serial"],
+            1111
+        );
+        super::yubikey::set_test_key(None);
+    }
+
+    #[test]
+    fn frontend_payloads_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let keep = json!({ "protocol": null, "port": null, "username": null, "password": { "action": "keep" } });
+
+        assert!(
+            call_from(&w, "https://example.com", "vault_status", json!({})).is_err(),
+            "remote origin must be refused"
+        );
+        assert_eq!(
+            call(&w, "vault_status", json!({})).unwrap()["exists"],
+            false
+        );
+        assert!(call(&w, "vault_create", json!({ "password": "short" })).is_err());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+
+        // Folders only group hosts: settings sent for a folder are dropped.
+        let folder = call(
+            &w,
+            "node_save",
+            json!({ "input": {
+            "id": null, "parent": null, "folder": true, "name": "AIX", "address": null,
+            "settings": { "protocol": "rdp", "port": 1, "username": "ignored",
+                          "password": { "action": "set", "value": "pw-folder" } } } }),
+        )
+        .unwrap();
+        let f = call(&w, "node_details", json!({ "id": folder })).unwrap();
+        assert_eq!(
+            (
+                f["own"]["protocol"].is_null(),
+                f["own"]["hasPassword"].as_bool()
+            ),
+            (true, Some(false))
+        );
+        // The defaults hold no protocol, port, user or password: each refused at its field.
+        let defaults_save = |group: &str, settings: &Value| {
+            call(
+                &w,
+                "defaults_save",
+                json!({ "group": group, "settings": settings }),
+            )
+        };
+        for (field, key, value) in [
+            ("f-protocol", "protocol", json!("telnet")),
+            ("f-port", "port", json!(2222)),
+            ("f-user", "username", json!("admin")),
+            (
+                "f-password",
+                "password",
+                json!({ "action": "set", "value": "pw-aix" }),
+            ),
+        ] {
+            let mut s = keep.clone();
+            s[key] = value;
+            for group in ["terminal", "rdp"] {
+                let e = defaults_save(group, &s).unwrap_err();
+                assert_eq!(e["field"], field, "{e}");
+            }
+        }
+        assert!(defaults_save("ssh", &keep).is_err(), "no such group");
+        // Each group its own: terminals (SSH, Telnet) and RDP.
+        let mut terminal = keep.clone();
+        terminal["encoding"] = json!("latin2");
+        terminal["appearance"] = json!({ "tabColor": "red" });
+        defaults_save("terminal", &terminal).unwrap();
+        let mut rdp = keep.clone();
+        rdp["rdpColors"] = json!(16);
+        rdp["appearance"] = json!({ "tabColor": "blue" });
+        defaults_save("rdp", &rdp).unwrap();
+
+        // A host saved without a protocol gets SSH, explicitly.
+        let host = call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": folder, "folder": false, "name": "aix01", "address": "10.0.0.5", "settings": keep } }))
+        .unwrap();
+        let details = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(details["own"]["protocol"], "ssh");
+        let (t, r) = (&details["inheritedTerminal"], &details["inheritedRdp"]);
+        assert_eq!(t["encoding"]["value"], "ISO-8859-2");
+        assert_eq!(r["encoding"]["value"], "UTF-8", "RDP: its own defaults");
+        assert_eq!(
+            (&t["rdpColors"]["value"], &r["rdpColors"]["value"]),
+            (&json!(32), &json!(16))
+        );
+        assert_eq!(t["passwordInherited"], false);
+        assert!(
+            call(&w, "node_details", json!({ "id": null })).is_err(),
+            "defaults_get"
+        );
+        let new_child = call(&w, "inherited_for_new", json!({ "parent": folder })).unwrap();
+        assert_eq!(
+            (
+                &new_child["inheritedTerminal"]["port"],
+                &new_child["inheritedRdp"]["port"]
+            ),
+            (&json!({ "value": 22 }), &json!({ "value": 3389 }))
+        );
+        assert_eq!(new_child["inheritedTerminal"]["portBuiltin"], true);
+        let nowhere = json!({ "parent": uuid::Uuid::new_v4() });
+        assert!(call(&w, "inherited_for_new", nowhere).is_err());
+        let defaults = call(&w, "defaults_get", json!({ "group": "terminal" })).unwrap();
+        assert_eq!(defaults["own"]["encoding"], "ISO-8859-2");
+        assert_eq!(defaults["own"]["protocol"], Value::Null);
+        assert_eq!(
+            defaults["inheritedTerminal"]["encoding"]["value"], "UTF-8",
+            "under the defaults: the built-in values"
+        );
+        let rdp_defaults = call(&w, "defaults_get", json!({ "group": "rdp" })).unwrap();
+        assert_eq!(rdp_defaults["own"]["rdpColors"], 16);
+        assert_eq!(
+            rdp_defaults["inheritedRdp"]["protocol"],
+            json!({ "value": "rdp" })
+        );
+
+        let tree = call(&w, "tree", json!({})).unwrap();
+        assert_eq!(tree[0]["children"][0]["protocol"], "ssh");
+
+        // The colour by each host in the tree: its own or its group's defaults', none for "no
+        // colour", never on a folder.
+        let mut plain = keep.clone();
+        plain["appearance"] = json!({ "tabColor": "none" });
+        plain["legacySsh"] = json!(true);
+        call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": folder, "folder": false, "name": "bez-koloru", "address": "10.0.0.6", "settings": plain } }))
+        .unwrap();
+        let mut win = keep.clone();
+        win["protocol"] = json!("rdp");
+        win["legacySsh"] = json!(true);
+        call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": folder, "folder": false, "name": "win", "address": "10.0.0.7", "settings": win } }))
+        .unwrap();
+        let colors = call(&w, "tree", json!({})).unwrap();
+        let c = &colors[0]["children"];
+        assert_eq!(
+            (
+                &colors[0]["tabColor"],
+                &c[0]["tabColor"],
+                &c[1]["tabColor"],
+                &c[2]["tabColor"]
+            ),
+            (&Value::Null, &json!("red"), &Value::Null, &json!("blue"))
+        );
+        // The weak-crypto mark: an SSH host's own legacySsh, else the terminal defaults'; never
+        // on RDP (even with its own set) or a folder.
+        let legacy = |t: &Value| {
+            let c = &t[0]["children"];
+            [&t[0], &c[0], &c[1], &c[2]].map(|n| n["legacySsh"].as_bool().unwrap())
+        };
+        assert_eq!(legacy(&colors), [false, false, true, false]);
+        let mut weak = terminal.clone();
+        weak["legacySsh"] = json!(true);
+        defaults_save("terminal", &weak).unwrap();
+        let inherited = call(&w, "tree", json!({})).unwrap();
+        assert_eq!(legacy(&inherited), [false, true, true, false]);
+        defaults_save("terminal", &terminal).unwrap();
+
+        // "Zapisz w hoście" after a login: the user name and password only, nothing back.
+        let login = |args: Value| call(&w, "node_save_login", args);
+        let saved = login(json!({ "id": host, "username": " root ",
+            "password": { "action": "set", "value": "pw-login" } }))
+        .unwrap();
+        assert_eq!(saved, Value::Null);
+        let after = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(
+            (&after["own"]["username"], &after["own"]["hasPassword"]),
+            (&json!("root"), &json!(true))
+        );
+        assert_eq!(after["own"]["protocol"], "ssh", "nothing else changes");
+        login(json!({ "id": host, "username": "admin" })).unwrap();
+        let only_user = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(
+            (
+                &only_user["own"]["username"],
+                &only_user["own"]["hasPassword"]
+            ),
+            (&json!("admin"), &json!(true)),
+            "no password given: the saved one stays"
+        );
+        let long = login(json!({ "id": host, "username": "u".repeat(257) })).unwrap_err();
+        assert_eq!(long["field"], "f-user", "{long}");
+        let long = login(json!({ "id": host,
+            "password": { "action": "set", "value": "p".repeat(1025) } }))
+        .unwrap_err();
+        assert_eq!(long["field"], "f-password", "{long}");
+        assert!(
+            login(json!({ "id": folder, "username": "x" })).is_err(),
+            "hosts only"
+        );
+        assert!(login(json!({ "id": uuid::Uuid::new_v4(), "username": "x" })).is_err());
+        let clear = login(json!({ "id": host, "password": { "action": "clear" } })).unwrap_err();
+        assert_eq!(clear["field"], "f-password", "only set or keep: {clear}");
+        let kept = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(kept["own"]["hasPassword"], true);
+        // Everything the UI reads, fetched again now that a password is saved.
+        let views = [
+            kept,
+            call(&w, "defaults_get", json!({ "group": "terminal" })).unwrap(),
+            call(&w, "defaults_get", json!({ "group": "rdp" })).unwrap(),
+            call(&w, "inherited_for_new", json!({ "parent": folder })).unwrap(),
+            call(&w, "tree", json!({})).unwrap(),
+        ];
+        // The defaults never hold a password (refused on save, dropped on load), so no host
+        // and no new host inherits one.
+        for v in &views[..4] {
+            for g in ["inheritedTerminal", "inheritedRdp"] {
+                assert_eq!(v[g]["passwordInherited"], false, "{g}");
+            }
+        }
+        for v in views.iter().chain([
+            &details,
+            &new_child,
+            &tree,
+            &defaults,
+            &rdp_defaults,
+            &after,
+            &only_user,
+            &colors,
+        ]) {
+            for secret in ["pw-aix", "pw-login"] {
+                assert!(
+                    !v.to_string().contains(secret),
+                    "a password reached the UI: {v}"
+                );
+            }
+        }
+        // Back to a host without a user name or password and empty defaults, as the rest of
+        // the test expects.
+        let mut clear = keep.clone();
+        clear["password"] = json!({ "action": "clear" });
+        call(&w, "node_save", json!({ "input": {
+            "id": host, "parent": null, "folder": false, "name": "aix01", "address": "10.0.0.5", "settings": clear } }))
+        .unwrap();
+        defaults_save("terminal", &keep).unwrap();
+        defaults_save("rdp", &keep).unwrap();
+
+        call(&w, "node_move", json!({ "id": host, "parent": null })).unwrap();
+        assert!(call(&w, "node_move", json!({ "id": folder, "parent": host })).is_err());
+        call(&w, "node_delete", json!({ "id": folder })).unwrap();
+
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(call(&w, "tree", json!({})).is_err());
+        assert!(call(&w, "vault_unlock", json!({ "password": "wrong password!" })).is_err());
+        call(
+            &w,
+            "vault_unlock",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let tree = call(&w, "tree", json!({})).unwrap();
+        assert_eq!(
+            (tree[0]["name"].as_str(), tree[0]["protocol"].as_str()),
+            (Some("aix01"), Some("ssh"))
+        );
+
+        // Sessions: arguments as api.ts sends them (channels are passed by id).
+        let open = |host: &Value| {
+            call(
+                &w,
+                "session_open",
+                json!({
+                "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
+                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            )
+        };
+        // No user name set: asked for (like PuTTY's "login as:"), nothing is connected.
+        let no_user = open(&host).unwrap_err();
+        assert_eq!(no_user["kind"], "needUser", "{no_user}");
+        assert_eq!(no_user["hostId"], json!(host));
+        assert!(call(&w, "session_write", json!({ "id": 999, "data": "x" })).is_err());
+        call(&w, "session_close", json!({ "id": 999 })).unwrap();
+
+        // M3 settings: encoding normalised, bad encoding / bastion refused, key map stored.
+        let telnet = |encoding: &str, jump: Value| {
+            json!({ "input": {
+                "id": host, "parent": null, "folder": false, "name": "aix01", "address": "127.0.0.1",
+                "settings": { "protocol": "telnet", "port": 1, "username": null, "password": { "action": "keep" },
+                              "encoding": encoding, "keymap": "backspace-ctrl-h", "legacySsh": true, "jump": jump } } })
+        };
+        // A refused value says which form field it is about.
+        let bad = call(&w, "node_save", telnet("klingon", Value::Null)).unwrap_err();
+        assert_eq!(bad["field"], "f-encoding", "{bad}");
+        assert!(bad["message"].as_str().unwrap().contains("klingon"));
+        let folder2 = call(&w, "node_save", json!({ "input": {
+            "id": null, "parent": null, "folder": true, "name": "F", "address": null, "settings": keep } }))
+        .unwrap();
+        assert!(
+            call(&w, "node_save", telnet("latin2", folder2)).is_err(),
+            "a folder is not a bastion"
+        );
+        assert!(
+            call(&w, "node_save", telnet("latin2", host.clone())).is_err(),
+            "not its own bastion"
+        );
+        call(&w, "node_save", telnet("latin2", Value::Null)).unwrap();
+        let own = &call(&w, "node_details", json!({ "id": host })).unwrap()["own"];
+        assert_eq!(
+            (own["encoding"].as_str(), own["keymap"].as_str()),
+            (Some("ISO-8859-2"), Some("backspace-ctrl-h"))
+        );
+        assert_eq!(own["legacySsh"], true);
+
+        // Telnet to a closed port fails cleanly (and needs no user name).
+        let closed_port = open(&host).unwrap_err();
+        assert_eq!(closed_port["kind"], "failed", "{closed_port}");
+        assert!(
+            closed_port["message"].as_str().unwrap().contains("aix01"),
+            "{closed_port}"
+        );
+
+        // RDP without a password asks for one (before starting any process).
+        let rdp = json!({ "input": {
+            "id": host, "parent": null, "folder": false, "name": "win01", "address": "127.0.0.1",
+            "settings": { "protocol": "rdp", "port": 1, "username": "CORP\\admin", "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null } } });
+        call(&w, "node_save", rdp).unwrap();
+        let ask = open(&host).unwrap_err();
+        assert_eq!(
+            (ask["kind"].as_str(), ask["host"].as_str()),
+            (Some("authFailed"), Some("win01")),
+            "{ask}"
+        );
+        // The input JSON format parses (the error is about the session, not the arguments).
+        let input = json!({ "id": 999, "input": [ { "Key": { "scancode": 30, "down": true } }, "ReleaseAll" ] });
+        let err = call(&w, "rdp_input", input).unwrap_err();
+        assert!(err.as_str().unwrap().contains("Sesja"), "{err}");
+
+        // System RDP client: stored and shown; outside Windows a clear refusal, no process.
+        let system = json!({ "input": {
+            "id": host, "parent": null, "folder": false, "name": "win01", "address": "127.0.0.1",
+            "settings": { "protocol": "rdp", "port": 1, "username": "admin", "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null,
+                          "rdpBackend": "system" } } });
+        call(&w, "node_save", system).unwrap();
+        let d = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(d["own"]["rdpBackend"], "system");
+        assert_eq!(d["inheritedRdp"]["rdpBackend"]["value"], "builtin");
+        if !mstsc::supported() {
+            let err = open(&host).unwrap_err();
+            assert!(
+                err["message"].as_str().unwrap().contains("Windows"),
+                "{err}"
+            );
+        }
+        // Windows' client in the tab: same refusal outside Windows; placing an unknown
+        // handle does nothing.
+        let embedded = json!({ "input": {
+            "id": host, "parent": null, "folder": false, "name": "win01", "address": "127.0.0.1",
+            "settings": { "protocol": "rdp", "port": 1, "username": "admin", "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null,
+                          "rdpBackend": "embedded" } } });
+        call(&w, "node_save", embedded).unwrap();
+        let d = call(&w, "node_details", json!({ "id": host })).unwrap();
+        assert_eq!(d["own"]["rdpBackend"], "embedded");
+        if !mstsc::supported() {
+            let err = open(&host).unwrap_err();
+            assert!(
+                err["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tylko na Windows"),
+                "{err}"
+            );
+        }
+        let place = json!({ "handle": 999, "rect": [0, 0, 800, 600], "desktop": [800, 600, 100], "focus": true });
+        call(&w, "rdp_embed_place", place).unwrap();
+        call(&w, "rdp_keygrab", json!({ "id": 999 })).unwrap();
+        call(&w, "rdp_keygrab", json!({ "id": null })).unwrap();
+
+        // M6: file settings, conflicts, password change (the pickers need a real window).
+        let settings = call(&w, "settings_get", json!({})).unwrap();
+        assert_eq!(
+            (
+                settings["local"].as_bool(),
+                settings["autoLockMinutes"].as_u64()
+            ),
+            (Some(true), Some(15))
+        );
+        assert!(call(&w, "settings_auto_lock", json!({ "minutes": 7 })).is_err());
+        call(&w, "settings_auto_lock", json!({ "minutes": 30 })).unwrap();
+        assert_eq!(
+            call(&w, "settings_get", json!({})).unwrap()["autoLockMinutes"],
+            30
+        );
+        assert_eq!(call(&w, "vault_conflict", json!({})).unwrap(), Value::Null);
+        assert!(call(&w, "vault_resolve", json!({ "keep": "ours" })).is_err());
+        call(&w, "vault_activity", json!({})).unwrap();
+        assert_eq!(
+            call(&w, "vault_move", json!({ "local": true })).unwrap(),
+            true,
+            "already there"
+        );
+        let wrong = call(
+            &w,
+            "vault_change_password",
+            json!({ "current": "not the password", "new": "A new password!" }),
+        )
+        .unwrap_err();
+        assert!(wrong.as_str().unwrap().contains("Obecne"), "{wrong}");
+        // The rule for a new master password: 8 characters, an upper-case letter, a special one.
+        for weak in [
+            "Sh0rt!",
+            "no upper case 1!",
+            "No special char 1",
+            "ZAŻÓŁĆ GĘŚLĄ",
+        ] {
+            let e = call(
+                &w,
+                "vault_change_password",
+                json!({ "current": "Master password 123!", "new": weak }),
+            )
+            .unwrap_err();
+            assert!(e.as_str().unwrap().contains("wielką literę"), "{weak}: {e}");
+        }
+        // Without the old password (YubiKey): the same rule, checked before any touch.
+        let e = call(
+            &w,
+            "vault_change_password_yubikey",
+            json!({ "new": "Sh0rt!" }),
+        )
+        .unwrap_err();
+        assert!(e.as_str().unwrap().contains("wielką literę"), "{e}");
+        assert!(
+            call(&w, "vault_create", json!({ "password": "Ab#45678" })).is_err(),
+            "a file is there already"
+        );
+        call(
+            &w,
+            "vault_change_password",
+            json!({ "current": "Master password 123!", "new": "Another password 456!" }),
+        )
+        .unwrap();
+        call(&w, "vault_lock", json!({})).unwrap();
+        let locked = call(
+            &w,
+            "vault_change_password_yubikey",
+            json!({ "new": "Third password 789!" }),
+        )
+        .unwrap_err();
+        assert!(locked.as_str().unwrap().contains("zablokowany"), "{locked}");
+        assert!(
+            call(
+                &w,
+                "vault_unlock",
+                json!({ "password": "Master password 123!" })
+            )
+            .is_err()
+        );
+        call(
+            &w,
+            "vault_unlock",
+            json!({ "password": "Another password 456!" }),
+        )
+        .unwrap();
+        let tree = call(&w, "tree", json!({})).unwrap().to_string();
+        assert!(
+            tree.contains("win01"),
+            "same hosts after the change: {tree}"
+        );
+    }
+}

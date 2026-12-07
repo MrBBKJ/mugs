@@ -1,0 +1,120 @@
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import { PROTOCOLS, type TreeNode } from './api';
+  import { TAB_COLORS } from './vt';
+  import { when, type Recent } from './recent';
+  import { shortcuts, type ActionId } from './shortcuts.svelte';
+
+  /** What the start screen shows of a host. */
+  export type HostBrief = { name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] };
+
+  /** The session area with no tab open: hosts used last, tabs to open again, shortcuts. */
+  let { recent, reopen, host, sidebarOpen, onsidebar, empty, onnew, onimport, onconnect, onrestore, ondismiss }: {
+    recent: Recent[];
+    /** Hosts of the tabs open last time (offered once after unlocking). */
+    reopen: string[];
+    host: (id: string) => HostBrief;
+    sidebarOpen: boolean;
+    onsidebar: () => void;
+    /** No host at all: offer a new one or an import. */
+    empty: boolean;
+    onnew: () => void;
+    onimport: () => void;
+    onconnect: (id: string) => void;
+    onrestore: () => void;
+    ondismiss: () => void;
+  } = $props();
+
+  /** Up and down move between the rows of the recent hosts (Tab enters the list, Enter connects). */
+  function arrows(e: KeyboardEvent) {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    const rows = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('button')];
+    const next = rows[rows.indexOf(document.activeElement as HTMLButtonElement) + step];
+    if (next) { e.preventDefault(); next.focus(); }
+  }
+
+  const START_KEYS: [string, ActionId][] = [['szukaj', 'search'], ['nowy host', 'newHost'], ['ustawienia', 'settings']];
+</script>
+
+<section class="start" aria-labelledby="start-title">
+  <div class="start-in">
+    {#if empty}
+      <h1 id="start-title">Brak hostów</h1>
+      <div class="actions">
+        <button type="button" class="primary" onclick={onnew}><Icon name="plus" size={15} /> Nowy host</button>
+        <button type="button" onclick={onimport}><Icon name="download" size={15} /> Importuj hosty…</button>
+      </div>
+    {:else}
+      <h1 id="start-title">{recent.length ? 'Ostatnio używane' : 'Brak ostatnio używanych'}</h1>
+      {#if !sidebarOpen}<p><button type="button" onclick={onsidebar}>Pokaż drzewo hostów</button></p>{/if}
+      {#if reopen.length}
+        <div class="reopen">
+          <span><Icon name="history" size={16} /> Ostatnio otwarte: {reopen.map((h) => host(h).name).join(', ')}</span>
+          <button type="button" class="primary" onclick={onrestore}>Otwórz ponownie ({reopen.length})</button>
+          <button type="button" onclick={ondismiss}>Nie teraz</button>
+        </div>
+      {/if}
+      {#if recent.length}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <ul class="recent" aria-label="Ostatnio używane hosty" onkeydown={arrows}>
+          {#each recent as r (r.id)}
+            {@const n = host(r.id)}
+            {@const color = n.tabColor ? TAB_COLORS[n.tabColor] : null}
+            <li>
+              <button type="button" class="recent-host" onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
+                class:colored={!!color?.css}
+                aria-label="Połącz: {n.name} ({PROTOCOLS[n.protocol ?? 'ssh'].label}, {n.address}{color?.css ? `, kolor: ${color.label.toLowerCase()}` : ''}), ostatnio {when(r.at)}">
+                <span class="recent-icon" aria-hidden="true"><Icon name={n.protocol === 'rdp' ? 'monitor' : 'terminal'} size={16} /></span>
+                <span class="recent-name">{#if n.tabColor === 'red'}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}<span class="ellipsis">{n.name}</span></span>
+                <span class="recent-addr ellipsis">{n.address}</span>
+                <span class="recent-proto">{PROTOCOLS[n.protocol ?? 'ssh'].label}</span>
+                <span class="recent-when ellipsis">{when(r.at)}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+    <ul class="chips" aria-label="Skróty">
+      {#each START_KEYS as [what, id] (id)}
+        {#if shortcuts.label(id)}<li><kbd>{shortcuts.label(id)}</kbd> {what}</li>{/if}
+      {/each}
+    </ul>
+  </div>
+</section>
+
+<style>
+  .start { height: 100%; overflow: auto; display: flex; justify-content: center; padding: 96px 32px 32px; }
+  .start-in { width: 100%; max-width: 640px; display: flex; flex-direction: column; gap: 8px; }
+  .start h1 { margin: 0 0 16px 16px; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; }
+  .actions { display: flex; gap: 8px; margin-left: 16px; }
+  .actions button { display: flex; align-items: center; gap: 8px; }
+  .start p { margin: 0 0 0 16px; }
+  .reopen {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px;
+    border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
+  }
+  .reopen span { flex: 1; min-width: 200px; display: flex; align-items: center; gap: 8px; color: var(--fg-muted); }
+  /* The last hosts as a list: one 44 px row each, columns line up from row to row. */
+  .recent { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+  .recent-host {
+    width: 100%; height: 44px; display: grid; grid-template-columns: 20px minmax(72px, 1.2fr) minmax(0, 1fr) 52px 104px; align-items: center;
+    gap: 12px; padding: 0 16px; text-align: left; border: 1px solid transparent; border-radius: var(--radius); background: none; font-weight: 400;
+  }
+  .recent-host:hover:not(:disabled) { background: var(--muted); }
+  /* The host's colour, as in the tree (red ones also get the warning icon). */
+  .recent-host.colored { box-shadow: inset 3px 0 0 var(--host-color); }
+  .recent-name { display: flex; align-items: center; gap: 4px; min-width: 0; font-weight: 500; }
+  .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .danger-mark { color: var(--danger); display: grid; flex: none; }
+  .recent-icon { display: grid; place-items: center; color: var(--fg-muted); }
+  .recent-addr, .recent-proto, .recent-when { color: var(--fg-muted); font-size: var(--text-sm); }
+  .recent-when { text-align: right; font-variant-numeric: tabular-nums; }
+  .chips { list-style: none; display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 24px 0 0 16px; padding: 0; color: var(--fg-muted); font-size: var(--text-sm); }
+  .chips li { display: inline-flex; align-items: center; gap: 8px; }
+  kbd {
+    font: 500 12px var(--font-ui); color: var(--fg-muted); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 1px 6px; white-space: nowrap;
+  }
+</style>

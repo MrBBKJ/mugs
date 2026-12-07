@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#0f151c"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(-28 40)">
+    <!-- Steam -->
+    <path d="M410 300c-46-42 46-78 0-128" stroke="#9aa8b8" stroke-width="40"/>
+    <path d="M540 300c-46-42 46-78 0-128" stroke="#9aa8b8" stroke-width="40"/>
+    <!-- Mug -->
+    <path d="M260 380h420v220a160 160 0 0 1-160 160H420a160 160 0 0 1-160-160z" stroke="#3cc8b4" stroke-width="60"/>
+    <path d="M680 430h40a95 95 0 0 1 0 190h-40" stroke="#3cc8b4" stroke-width="60"/>
+    <!-- Prompt -->
+    <path d="M360 500l80 66-80 66" stroke="#e4e9ef" stroke-width="52"/>
+    <path d="M488 640h96" stroke="#e4e9ef" stroke-width="52"/>
+  </g>
+</svg>

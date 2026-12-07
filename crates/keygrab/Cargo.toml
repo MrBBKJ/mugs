@@ -1,0 +1,20 @@
+[package]
+name = "keygrab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+# Not the workspace's `forbid`: the Windows hook needs FFI. `unsafe` is allowed only in
+# the `win` module (see src/lib.rs).
+[lints.rust]
+unsafe_code = "deny"

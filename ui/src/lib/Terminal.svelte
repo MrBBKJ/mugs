@@ -1,0 +1,566 @@
+<script lang="ts">
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { Terminal } from '@xterm/xterm';
+  import { FitAddon } from '@xterm/addon-fit';
+  import '@xterm/xterm/css/xterm.css';
+  import { api, type Action, type Binding, type LookValues, type Opened } from './api';
+  import { BASE_FONT,
+    actionText, applyUdk, deviceAttributes, fits, fontFor, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
+    palette, TAB_COLORS, WIDE_COLS, xtermTheme, type Cell, type UdkState,
+  } from './vt';
+  import { Connection, type TabStatus } from './connection.svelte';
+  import { Acks } from './acks';
+  import { settingsRevision } from './revision.svelte';
+  import Icon from './Icon.svelte';
+  import SessionOverlay from './SessionOverlay.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import { pasteCheck, pastePreview, pasteQuestion } from './paste';
+  import WarningBar from './WarningBar.svelte';
+  import FilesPanel from './FilesPanel.svelte';
+
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false }: {
+    host: string;
+    /** Shown (alone or in a split pane). */
+    active: boolean;
+    /** Has the keyboard (in a split, only one of the shown panes). */
+    keyboard?: boolean;
+    onstatus: (s: TabStatus) => void;
+    /** Cancel in a connect question: the parent closes the tab. */
+    ongiveup?: () => void;
+    onopened: (o: Opened) => void;
+    /** The appearance changed (tab colour). */
+    onlook?: (l: LookValues) => void;
+    /** Session logging, for the tab menu. */
+    onlog?: (log: { on: boolean; toggle: () => void }) => void;
+    /** Gives the parent a way to type into this session (writing to several panes at once). */
+    onwriter?: (write: (data: string, paste?: boolean) => void) => void;
+    /** Set while this pane's typing should also go to the other panes. A paste goes as text, so
+     *  each pane wraps it its own way (bracketed paste). */
+    onbroadcast?: (data: string, paste?: boolean) => void;
+    /** Output arrived / the server rang the bell (activity marks on the tab). */
+    onoutput?: () => void;
+    onbell?: () => void;
+    /** SSH: the file panel (SFTP), for the tab bar and the tab menu. */
+    onfiles?: (files: { open: boolean; toggle: () => void }) => void;
+    /** Columns × rows now (for the pane header). */
+    onsize?: (cols: number, rows: number) => void;
+    /** The host's name, for the automatic log file. */
+    name?: string;
+    /** The hosts file is locked: the session goes on, its log stops (the backend ends it). */
+    locked?: boolean;
+  } = $props();
+
+  /** The server's files beside the terminal (SSH only). */
+  let filesOpen = $state(false);
+
+  let box: HTMLDivElement;
+  let term: Terminal;
+  const fit = new FitAddon();
+  let id: number | null = null;
+  // The session may have just ended: a refused ack is fine.
+  const acks = new Acks((id, n) => api.ack(id, n).catch(() => {}));
+  let opened = $state<Opened | null>(null);
+  /** The host's size and what a window resize does; `null`: as many cells as fit. */
+  let fixed: Opened['screen'] = null;
+  /** 132 columns after the server's `ESC[?3h`; `ESC[?3l` goes back to the host's own size. */
+  let wide = false;
+  let columnSwitch = false;
+  let terminalType: string | null = null;
+  let bindings: Binding[] = [];
+  /** Key whose keydown a binding took: its keypress and keyup must not reach xterm either. */
+  let swallowed: string | null = null;
+  let udkAllowed = false;
+  let udk: UdkState = { keys: new Map(), locked: false };
+  let answerback: string | null = null;
+  const DEFAULT_LOOK: LookValues = {
+    fontFamily: null, fontSize: BASE_FONT, colors: { scheme: 'app' }, cursorStyle: 'block', cursorBlink: true,
+    scrollback: 10000, lineHeight: 100, boldBright: true, tabColor: null,
+  };
+  let look = $state<LookValues>(DEFAULT_LOOK);
+  /** Ctrl+wheel / Ctrl+Shift+plus and minus, this tab only (a window-sized screen). */
+  let zoom = 0;
+  /** Where the output is being saved, if it is. */
+  let logging = $state<string | null>(null);
+  let toolbarError = $state('');
+
+  const conn = new Connection((s) => onstatus(s), async () => {
+    wide = false;
+    logging = null;
+    udk = { keys: new Map(), locked: false };
+    const o = await api.openSession(
+      host,
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, attempt: conn.attemptId, cols: term.cols, rows: term.rows },
+      (bytes) => {
+        // ENQ: the server asks for the answerback message.
+        if (answerback && id !== null && bytes.includes(5)) api.write(id, answerback);
+        // Ack after xterm has parsed the chunk: this is the flow control.
+        term.write(bytes, () => acks.add(bytes.length));
+        onoutput?.();
+        if (pendingLogin) sendLoginSoon(500);
+      },
+      (reason) => { id = null; acks.stop(); logging = null; conn.closed(reason); },
+    );
+    conn.passwordUsed = o.passwordUsed;
+    if (conn.destroyed) {
+      api.closeSession(o.id);
+      return;
+    }
+    id = o.id;
+    acks.start(id);
+    bindings = o.keys.bindings;
+    fixed = o.screen;
+    // A locked size also refuses the server's 80/132 switch.
+    columnSwitch = o.columnSwitch && o.screen?.mode !== 'locked';
+    terminalType = o.terminalType;
+    udkAllowed = o.udk;
+    answerback = o.answerback;
+    // xterm.js only honours DECCOLM with this option (it then resizes to 80/132 and resets).
+    term.options.windowOptions = { ...term.options.windowOptions, setWinLines: columnSwitch };
+    if (o.nrcs) term.write('\x1b(' + NRCS_FINAL[o.nrcs]);
+    opened = o;
+    conn.autoReconnect = !!o.autoReconnect;
+    pendingLogin = o.loginCommands ?? null;
+    if (pendingLogin) sendLoginSoon(1500);
+    if (o.autoLog) startAutoLog();
+    onopened(o);
+    onsize?.(term.cols, term.rows);
+    applyLook(o.look);
+    await tick();
+    layout();
+    term.focus();
+  });
+
+  const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  onMount(() => {
+    term = new Terminal({
+      fontFamily: css('--font-mono'),
+      fontSize: DEFAULT_LOOK.fontSize,
+      cursorBlink: true,
+      scrollback: DEFAULT_LOOK.scrollback,
+      // Server-sent (OSC 8) links stay inert: a server must not be able to open URLs here.
+      linkHandler: { activate: () => {} },
+      theme: xtermTheme(DEFAULT_LOOK.colors),
+    });
+    term.loadAddon(fit);
+    term.open(box);
+    term.attachCustomKeyEventHandler(keys);
+    // DECCOLM: note the switch; xterm.js resizes the buffer, then `layout` fits the font.
+    for (const final of ['h', 'l'] as const) {
+      term.parser.registerCsiHandler({ prefix: '?', final }, (params) => {
+        if (columnSwitch && params.includes(3)) {
+          wide = final === 'h';
+          setTimeout(layout);
+        }
+        return false;
+      });
+    }
+    // "Who are you" (primary DA): answer as the VT type the server was told about.
+    term.parser.registerCsiHandler({ final: 'c' }, (params) => {
+      const reply = deviceAttributes(terminalType);
+      if (!reply || (params.length > 0 && params[0] !== 0)) return false;
+      term.input(reply, false);
+      return true;
+    });
+    // DECUDK: keys programmed by the server, only where the host allows it.
+    term.parser.registerDcsHandler({ final: '|' }, (data, params) => {
+      if (udkAllowed) udk = applyUdk(udk, params.map((p) => (typeof p === 'number' ? p : 0)), data);
+      return true;
+    });
+    // Only what the user typed is shared (pastes: `pasteNow`), never the terminal's own replies
+    // (DA, cursor reports, mouse, focus): xterm.js marks user input itself (its core service is
+    // not public API; without it nothing typed is shared). Keys go as this pane encodes them
+    // (application cursor mode, key map), so panes in other modes may get other bytes than
+    // their own keyboard would send.
+    let user = false;
+    (term as any)._core?.coreService?.onUserInput?.(() => (user = true));
+    // The mouse makes "user input" too: the wheel in less/vim becomes arrow keys, Alt+click
+    // moves the cursor with arrows. Those belong to this pane: while a mouse event is being
+    // handled nothing is shared (the flag ends in the next task, after xterm.js handled it).
+    let pointer = false;
+    for (const type of ['wheel', 'mousedown', 'mouseup'])
+      box.addEventListener(type, () => { pointer = true; setTimeout(() => (pointer = false)); }, { capture: true, passive: true });
+    term.onData((d) => {
+      if (id === null) return;
+      api.write(id, d);
+      const typed = user;
+      user = false;
+      // Mouse reports count as user input in xterm.js, but a click belongs to this pane only.
+      if (typed && !pasting && !pointer && !/^\x1b\[(M|<|\d+;\d+;\d+M)/.test(d)) onbroadcast?.(d);
+    });
+    term.onBell(() => {
+      onbell?.();
+      ring();
+    });
+    // Copy on select (when the host asks): after the mouse settles, not on every move.
+    let selecting: ReturnType<typeof setTimeout> | undefined;
+    term.onSelectionChange(() => {
+      if (!opened?.copyOnSelect) return;
+      clearTimeout(selecting);
+      selecting = setTimeout(() => {
+        if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+      }, 150);
+    });
+    // Right button pastes (when the host asks), through the same checks as every paste.
+    box.addEventListener('contextmenu', (e) => {
+      if (!opened?.rightClickPaste) return;
+      e.preventDefault();
+      navigator.clipboard.readText().then(paste, () => (toolbarError = 'Nie udało się odczytać schowka.'));
+    }, { capture: true });
+    term.onResize(({ cols, rows }) => {
+      onsize?.(cols, rows);
+      if (id !== null) api.resize(id, cols, rows);
+    });
+    const observer = new ResizeObserver(() => layout());
+    observer.observe(box);
+    box.addEventListener('wheel', wheelZoom, { passive: false, capture: true });
+    // The browser's own paste (menu of the window, middle button): before xterm.js sends it.
+    box.addEventListener('paste', (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      paste(e.clipboardData?.getData('text/plain') ?? '');
+    }, { capture: true });
+    layout();
+    conn.connect();
+    return () => {
+      observer.disconnect();
+      box.removeEventListener('wheel', wheelZoom, { capture: true });
+    };
+  });
+
+  onDestroy(() => {
+    clearTimeout(loginTimer);
+    audio?.close().catch(() => {});
+    acks.stop();
+    if (id !== null) api.closeSession(id);
+    term?.dispose();
+    conn.wipe();
+  });
+
+  // A tab that becomes visible again needs its size recomputed.
+  $effect(() => {
+    // Read before the await, so taking the keyboard (a split pane picked in the tab bar) re-runs this.
+    const takeKeys = keyboard;
+    if (active && term) tick().then(() => { layout(); if (takeKeys) term.focus(); });
+  });
+
+  // Host settings changed: take the new appearance (key maps apply from the next connection).
+  $effect(() => {
+    if (settingsRevision.n && opened) {
+      untrack(() => api.sessionLook(host).then(applyLook).catch(() => {}));
+    }
+  });
+
+  // "Jak motyw programu": a theme change in Settings recolours the open terminal at once.
+  $effect(() => {
+    const t = xtermTheme(look.colors);
+    if (term) term.options.theme = t;
+  });
+
+  function applyLook(l: LookValues) {
+    look = l;
+    term.options.fontFamily = fontStack(l.fontFamily, css('--font-mono'));
+    term.options.theme = xtermTheme(l.colors);
+    term.options.cursorStyle = l.cursorStyle;
+    term.options.cursorBlink = l.cursorBlink;
+    term.options.scrollback = l.scrollback;
+    term.options.lineHeight = l.lineHeight / 100;
+    term.options.drawBoldTextInBrightColors = l.boldBright;
+    onlook?.(l);
+    layout();
+  }
+
+  const baseFont = () => Math.max(MIN_FONT, Math.min(MAX_FONT, look.fontSize + zoom));
+
+  /** Cell size in CSS pixels (the same private field FitAddon reads). */
+  function cell(): Cell | null {
+    const c = (term as any)._core?._renderService?.dimensions?.css?.cell;
+    return c?.width && c?.height ? { width: c.width, height: c.height } : null;
+  }
+
+  /**
+   * Window-sized screen: the host's font size (plus zoom), as many cells as fit. Fixed
+   * columns (the host's size or 132 after DECCOLM): the font scales so they fit, rows fixed
+   * or as many as fit.
+   */
+  /** The app's window fills the screen (or is full screen): the "maximised" mode. */
+  const maximised = () =>
+    !!document.fullscreenElement
+    || (window.outerWidth >= screen.availWidth - 8 && window.outerHeight >= screen.availHeight - 8);
+
+  function layout() {
+    if (!active || !term) return;
+    // "maximised": the host's size only while the window is maximised, else as many as fit.
+    const grid = fixed && (fixed.mode !== 'maximised' || maximised()) ? fixed : null;
+    if (grid?.mode === 'locked') {
+      // "Forbid resizing completely": the size and the font stay; the rest is cut off.
+      if (term.options.fontSize !== baseFont()) term.options.fontSize = baseFont();
+      if (term.cols !== grid.cols || term.rows !== grid.rows) term.resize(grid.cols, grid.rows);
+      return;
+    }
+    const cols = wide ? WIDE_COLS : grid?.cols;
+    if (!cols) {
+      if (term.options.fontSize !== baseFont()) term.options.fontSize = baseFont();
+      fit.fit();
+      return;
+    }
+    const rows = grid?.rows ?? null;
+    const scrollbar = term.options.scrollback ? 14 : 0;
+    const width = box.clientWidth - scrollbar;
+    const height = box.clientHeight;
+    let c = cell();
+    if (!c || width <= 0 || height <= 0) return;
+    // A window-sized screen switched to 132 columns only shrinks the font, never grows it.
+    let size = fontFor(width, height, cols, rows, c, term.options.fontSize ?? baseFont(), grid ? MAX_FONT : baseFont());
+    term.options.fontSize = size;
+    // Cells are rounded to device pixels: step down until the grid really fits.
+    while (size > MIN_FONT && (c = cell()) && !fits(width, height, cols, rows, c)) {
+      size -= 0.5;
+      term.options.fontSize = size;
+    }
+    const r = rows ?? Math.max(5, Math.floor(height / (cell()?.height ?? height)));
+    if (term.cols !== cols || term.rows !== r) term.resize(cols, r);
+  }
+
+  function setZoom(z: number) {
+    zoom = Math.max(MIN_FONT - look.fontSize, Math.min(MAX_FONT - look.fontSize, z));
+    layout();
+  }
+
+  function wheelZoom(e: WheelEvent) {
+    if (!e.ctrlKey || !e.deltaY) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setZoom(zoom - Math.sign(e.deltaY));
+  }
+
+  /** SSH login commands, typed once the server has been quiet a moment (its prompt is there). */
+  let pendingLogin: string | null = null;
+  let loginTimer: ReturnType<typeof setTimeout> | undefined;
+  function sendLoginSoon(ms: number) {
+    clearTimeout(loginTimer);
+    loginTimer = setTimeout(() => {
+      const text = pendingLogin;
+      pendingLogin = null;
+      if (!text || id === null) return;
+      // Each line with Enter, as if typed.
+      api.write(id, text.replace(/\s+$/, '').split('\n').map((l) => l + '\r').join(''));
+    }, ms);
+  }
+
+  // "Zapis sesji: zawsze" starts again in a new file once the file is unlocked, unless the
+  // user turned logging off in this tab.
+  let wasLocked = false;
+  let userOff = false;
+  $effect(() => {
+    if (locked) wasLocked = true;
+    else if (wasLocked) {
+      wasLocked = false;
+      if (opened?.autoLog && !userOff && logging === null && id !== null) {
+        toolbarError = '';
+        startAutoLog();
+      }
+    }
+  });
+
+  /** "Zapis sesji: zawsze": into this computer's log folder, as <host>_<local time>.log. */
+  async function startAutoLog() {
+    if (id === null) return;
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+    try {
+      logging = await api.sessionLogAuto(id, `${name}_${stamp}`, (why) => { logging = null; toolbarError = why; });
+    } catch (e) {
+      toolbarError = String(e);
+    }
+  }
+
+  /** The bell as the host says: a flash or a short tone (at most a few a second). */
+  let flashing = $state(false);
+  let lastRing = 0;
+  let audio: AudioContext | null = null;
+  function ring() {
+    const now = Date.now();
+    if (now - lastRing < 250) return;
+    lastRing = now;
+    if (opened?.bell === 'visual') {
+      flashing = true;
+      setTimeout(() => (flashing = false), 150);
+    } else if (opened?.bell === 'sound') {
+      try {
+        audio ??= new AudioContext();
+        const tone = audio.createOscillator();
+        const gain = audio.createGain();
+        tone.frequency.value = 880;
+        gain.gain.value = 0.05;
+        tone.connect(gain).connect(audio.destination);
+        tone.start();
+        tone.stop(audio.currentTime + 0.12);
+      } catch {
+        // no audio here
+      }
+    }
+  }
+
+  /** A paste in progress (shared as text by `pasteNow`, not as the bytes xterm.js makes of it). */
+  let pasting = false;
+  function pasteNow(text: string) {
+    // Ctrl+Shift+V is a key press too: the paste must not go out twice.
+    pasting = true;
+    term.paste(text);
+    pasting = false;
+    onbroadcast?.(text, true);
+  }
+
+  /** A paste waiting for a yes (more lines, control characters or a lot of text). */
+  let pasteAsk = $state<{ text: string; question: string } | null>(null);
+  /** Every paste goes through here: Ctrl+Shift+V, the key map's "Wklej", the browser's paste. */
+  function paste(text: string) {
+    if (!text || id === null) return;
+    const check = pasteCheck(text);
+    if (!check) pasteNow(text);
+    else pasteAsk = { text, question: pasteQuestion(check, pastePreview(text)) };
+  }
+  function pasteAnswer(yes: boolean) {
+    const text = pasteAsk?.text;
+    pasteAsk = null;
+    if (yes && text && id !== null) pasteNow(text);
+    // After the dialog is gone (closing it would take the focus away again).
+    tick().then(() => term.focus());
+  }
+
+  function run(a: Action) {
+    switch (a.kind) {
+      case 'copy':
+        if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection());
+        return;
+      case 'paste':
+        navigator.clipboard.readText().then(paste, () => (toolbarError = 'Nie udało się odczytać schowka.'));
+        return;
+      case 'nothing':
+        return;
+      default: {
+        const modes = { appCursor: term.modes.applicationCursorKeysMode, appKeypad: term.modes.applicationKeypadMode };
+        const text = actionText(a, modes, udk.keys);
+        if (text && id !== null) {
+          api.write(id, text);
+          // Keys this server programmed (DECUDK) stay with it: their text is the server's
+          // choice, not the user's, so it is never typed into the other panes (audit run-2).
+          if (!(a.kind === 'terminal' && a.key.startsWith('udk-'))) onbroadcast?.(text);
+        }
+      }
+    }
+  }
+
+  /**
+   * The key map first (a bound key never reaches xterm.js), then the app's own keys:
+   * Ctrl+Shift+C / V copy and paste; Ctrl+plus / minus / 0 zoom (xterm.js sends nothing
+   * for those, while Ctrl+Shift+minus is ^_ and stays with the server).
+   */
+  function keys(e: KeyboardEvent): boolean {
+    if (e.type !== 'keydown') {
+      if (swallowed !== e.code) return true;
+      if (e.type === 'keyup') swallowed = null;
+      return false;
+    }
+    const b = bindings.find((b) => matches(b, e));
+    if (b) {
+      // Like xterm.js for its own keys: nothing else on the page may act on it.
+      e.preventDefault();
+      e.stopPropagation();
+      swallowed = e.code;
+      run(b.action);
+      return false;
+    }
+    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
+    // Plus with or without Shift (it is Shift+= on many layouts); minus and 0 without.
+    const zoomBy: Record<string, number> = e.shiftKey
+      ? { Equal: 1, NumpadAdd: 1 }
+      : { Equal: 1, NumpadAdd: 1, Minus: -1, NumpadSubtract: -1, Digit0: 0, Numpad0: 0 };
+    if (e.code in zoomBy) {
+      e.preventDefault();
+      setZoom(zoomBy[e.code] === 0 ? 0 : zoom + zoomBy[e.code]);
+      return false;
+    }
+    if (!e.shiftKey) return true;
+    if (e.code === 'KeyC' && term.hasSelection()) {
+      run({ kind: 'copy' });
+      return false;
+    }
+    if (e.code === 'KeyV') {
+      run({ kind: 'paste' });
+      return false;
+    }
+    // Everything else goes to the server: the program's shortcuts work only outside a session.
+    return true;
+  }
+
+  async function toggleLog() {
+    if (id === null) return;
+    toolbarError = '';
+    userOff = !!logging;
+    try {
+      // Logging stops by itself at 1 GiB or when the file cannot be written: show it.
+      logging = await api.sessionLog(id, !logging, (why) => { logging = null; toolbarError = why; });
+    } catch (e) {
+      toolbarError = String(e);
+    }
+    term.focus();
+  }
+
+  $effect(() => { if (opened) onlog?.({ on: !!logging, toggle: toggleLog }); });
+  $effect(() => { if (opened?.protocol === 'ssh') onfiles?.({ open: filesOpen, toggle: () => (filesOpen = !filesOpen) }); });
+  // A paste shared from another pane was already confirmed there.
+  $effect(() => { if (opened) onwriter?.((d, paste) => id !== null && (paste ? term.paste(d) : api.write(id, d))); });
+
+  const tab = $derived(look.tabColor ? TAB_COLORS[look.tabColor].css : null);
+</script>
+
+<div class="session" class:hidden={!active} style:background={palette(look.colors).background}
+  style:box-shadow={tab ? `inset 0 0 0 3px ${tab}` : null}>
+  <WarningBar {opened} />
+  <!-- Only when there is something to show: on-screen buttons, logging or its error (start logging: tab menu). -->
+  {#if opened && (opened.keys.buttons.length || logging || toolbarError)}
+    <div class="toolbar" role="toolbar" aria-label="Sesja">
+      {#each opened.keys.buttons as b, i (i)}
+        <button type="button" class="pad" title={b.label} onclick={() => { run(b.action); term.focus(); }}>{b.label}</button>
+      {/each}
+      <span class="spacer"></span>
+      {#if toolbarError}<span class="err" role="alert">{toolbarError}</span>{/if}
+      {#if logging}<span class="rec" title="{logging}. Plik zawiera sekwencje sterujące serwera: czytaj go w edytorze albo less, nie przez cat w terminalu.">Zapis: {logging.split(/[\\/]/).pop()}</span>{/if}
+      {#if logging}
+        <button type="button" class="icon on" aria-pressed="true" title="Zatrzymaj zapis sesji"
+          aria-label="Zatrzymaj zapis sesji" onclick={toggleLog}>
+          <Icon name="record" size={14} />
+        </button>
+      {/if}
+    </div>
+  {/if}
+  <div class="main">
+    <div class="term" class:flash={flashing} bind:this={box}></div>
+    {#if filesOpen && opened}<FilesPanel id={opened.id} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
+  </div>
+  <SessionOverlay {conn} {ongiveup} />
+  {#if pasteAsk}
+    <ConfirmDialog title="Wkleić do terminala?" text={pasteAsk.question} ok="Wklej" onanswer={pasteAnswer} />
+  {/if}
+</div>
+
+<style>
+  .session { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term-bg); }
+  .hidden { visibility: hidden; }
+  .main { flex: 1; min-height: 0; display: flex; }
+  /* Visual bell: a short brightening of the terminal. */
+  .term.flash { filter: brightness(1.8); }
+  .term { position: relative; flex: 1; min-width: 0; min-height: 0; margin: 8px 0 0 8px; overflow: hidden; }
+  .toolbar {
+    flex: none; display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2);
+    background: var(--surface); border-bottom: 1px solid var(--border); font-size: var(--text-sm);
+  }
+  .toolbar button { height: 24px; padding: 0 var(--space-2); font-size: var(--text-sm); }
+  .toolbar .icon { width: 26px; min-height: 24px; padding: 0; display: grid; place-items: center; }
+  .toolbar .on { color: var(--danger); border-color: var(--danger); }
+  .rec { color: var(--danger); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+  .err { color: var(--danger); }
+</style>

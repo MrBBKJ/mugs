@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Own workspace and lock file: IronRDP and russh need incompatible curve25519-dalek versions.
+exclude = ["crates/rdp"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Argon2 is unusably slow unoptimized; keep dev unlock times close to release.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# Smaller debug builds (target/ had ~26 GB in target/debug): our code keeps file and line
+# numbers for backtraces, dependencies carry no debug info. Release builds are unaffected.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

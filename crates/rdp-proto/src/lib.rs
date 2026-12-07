@@ -1,0 +1,557 @@
+//! Framed protocol between the app and the separate RDP process (over its stdin/stdout).
+//!
+//! Each message is a little-endian `u32` length followed by a postcard-encoded body.
+//! Lengths above [`MAX_MESSAGE`] are refused before allocating. Buffers of messages that may
+//! carry a secret (a password, typed keys, clipboard, file bytes) are wiped after use; screen
+//! updates and pointer shapes are not, so the large ones skip it ([`Wipe`]). Byte fields are
+//! `serde_bytes`: one copy instead of a byte at a time, the same bytes on the wire.
+
+use std::io;
+
+pub mod image;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroize as _;
+
+/// Largest accepted message. The RDP process splits screen updates into bands well below this.
+pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+/// Largest screen update band the RDP process sends (RGBA bytes).
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Largest clipboard text accepted in either direction (UTF-8 bytes). Server data is untrusted.
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+/// Largest piece of a file moved through the clipboard in one message.
+pub const FILE_CHUNK: u32 = 1024 * 1024;
+/// Most files in one clipboard copy, either way.
+pub const MAX_CLIPBOARD_FILES: usize = 100;
+/// Longest file name accepted from either side (characters, as the protocol allows).
+pub const MAX_FILE_NAME: usize = 259;
+
+/// A file on a clipboard: its name (no directories) and size in bytes.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClipFile {
+    pub name: String,
+    pub size: u64,
+}
+
+/// App -> RDP process.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum Request {
+    Connect(Connect),
+    Input(Vec<Input>),
+    /// New desktop size in physical pixels; `scale` is the desktop scale factor in percent.
+    Resize {
+        width: u16,
+        height: u16,
+        scale: u32,
+    },
+    /// The local clipboard text, offered to the server (sent when the session gets focus).
+    ClipboardText(String),
+    /// Local files offered to the server instead (names and sizes; contents only on request).
+    ClipboardFiles(Vec<ClipFile>),
+    /// Get one piece (at most [`FILE_CHUNK`] bytes) of the server's file `index`, from `position`.
+    FileChunkWanted {
+        index: u32,
+        position: u64,
+    },
+    /// The answer to [`Event::FileRead`]: bytes of a local file, or `None` if it could not be read.
+    FileData {
+        stream_id: u32,
+        #[serde(with = "serde_bytes")]
+        data: Option<Vec<u8>>,
+    },
+    Close,
+    /// The local clipboard image, offered to the server (PNG, at most
+    /// [`image::MAX_CLIPBOARD_IMAGE_BYTES`]). Last, so earlier messages keep their numbers.
+    ClipboardImage(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct Connect {
+    /// Where to connect (the target, or a local port forwarded through an SSH bastion).
+    pub host: String,
+    pub port: u16,
+    /// The server's real name, for TLS and CredSSP (equals `host` without a bastion).
+    pub server_name: String,
+    pub username: String,
+    pub password: String,
+    pub domain: Option<String>,
+    /// Desktop size in physical pixels.
+    pub width: u16,
+    pub height: u16,
+    /// Desktop scale factor in percent (100 = no scaling; 200 on a 2x HiDPI screen).
+    pub scale: u32,
+    /// Certificate fingerprint recorded for this host earlier, if any.
+    pub known_cert: Option<String>,
+    /// Fingerprint the user accepted for an unknown certificate.
+    pub trust_cert: Option<String>,
+    /// Through a bastion: sent first on every connection to the local forwarding port, so
+    /// that port serves only this process.
+    pub tunnel_token: Option<[u8; 16]>,
+    /// Share the clipboard (text); `false`: the clipboard channel is not even offered.
+    pub clipboard: bool,
+    /// TCP keepalive on the connection, in seconds; 0: off.
+    pub keepalive: u32,
+    /// Seconds to wait for the connection.
+    pub connect_timeout: u32,
+    /// Colour depth (16, 24 or 32 bits).
+    pub colors: u8,
+    /// Visual effects off for slower links (RDP performance flags).
+    pub performance_flags: u32,
+}
+
+impl Drop for Connect {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
+impl std::fmt::Debug for Connect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connect")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"***")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Keyboard and mouse input, in desktop pixel coordinates.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    /// 0 = left, 1 = middle, 2 = right, 3/4 = back/forward (DOM `MouseEvent.button`).
+    MouseButton {
+        button: u8,
+        down: bool,
+    },
+    /// Positive = away from the user / to the right.
+    Wheel {
+        units: i16,
+        horizontal: bool,
+    },
+    /// PC set-1 scancode; extended keys have 0xE0 in the high byte (e.g. 0xE048 = Up).
+    Key {
+        scancode: u16,
+        down: bool,
+    },
+    /// Release every pressed key and button (window lost focus).
+    ReleaseAll,
+}
+
+/// RDP process -> app.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Not seen before: ask the user, then reconnect with `trust_cert`.
+    UnknownCertificate {
+        fingerprint: String,
+    },
+    /// Differs from `known_cert`: possible interception. The process refuses to continue.
+    CertificateChanged {
+        fingerprint: String,
+    },
+    Connected {
+        width: u16,
+        height: u16,
+        fingerprint: String,
+    },
+    /// RGBA pixels of a rectangle, row by row.
+    Frame {
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        #[serde(with = "serde_bytes")]
+        rgba: Vec<u8>,
+    },
+    /// The desktop size changed (after a resize or reactivation); the screen must be redrawn.
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    /// The server's mouse pointer shape.
+    Pointer(Pointer),
+    /// Text the server put on its clipboard (already limited to `MAX_CLIPBOARD_BYTES`).
+    ClipboardText(String),
+    /// The server copied files: only their list, nothing is downloaded until the app asks.
+    RemoteFiles(Vec<ClipFile>),
+    /// A piece of a server file asked for with [`Request::FileChunkWanted`]; `None`: refused.
+    /// Shorter than asked: the end of the file.
+    FileChunk {
+        index: u32,
+        #[serde(with = "serde_bytes")]
+        data: Option<Vec<u8>>,
+    },
+    /// The server wants bytes of a local file the app offered; answer with [`Request::FileData`].
+    FileRead {
+        stream_id: u32,
+        index: u32,
+        position: u64,
+        size: u32,
+    },
+    /// Connecting failed (bad password, unreachable host, ...).
+    Error {
+        message: String,
+    },
+    Closed {
+        reason: String,
+    },
+    /// An image the server put on its clipboard (PNG made by the RDP process from the server's
+    /// bitmap, at most [`image::MAX_CLIPBOARD_IMAGE_BYTES`]). Last, so earlier ones keep their numbers.
+    ClipboardImage(#[serde(with = "serde_bytes")] Vec<u8>),
+}
+
+/// Whether an `Event::Error` message means the credentials were rejected (so the app
+/// can ask for a password instead of just showing the error).
+pub fn is_auth_failure(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "credssp",
+        "logon",
+        "authentication",
+        "access denied",
+        "logon_failure",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
+/// Largest pointer image passed on (pixels per side); bigger ones fall back to the default.
+pub const MAX_POINTER_SIDE: u16 = 256;
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Default,
+    Hidden,
+    /// RGBA (not premultiplied), `hot_x`/`hot_y` is the click point.
+    Bitmap {
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        #[serde(with = "serde_bytes")]
+        rgba: Vec<u8>,
+    },
+}
+
+/// Whether a message's buffers are wiped after use. Exhaustive on purpose: a new message
+/// must decide. Only screen pixels and pointer shapes are left as they are.
+pub trait Wipe {
+    fn wipe(&self) -> bool;
+}
+
+impl Wipe for Request {
+    fn wipe(&self) -> bool {
+        match self {
+            // Passwords, typed keys (also on a remote login screen), clipboard, file bytes.
+            Request::Connect(_)
+            | Request::Input(_)
+            | Request::ClipboardText(_)
+            | Request::ClipboardFiles(_)
+            | Request::FileData { .. }
+            | Request::Resize { .. }
+            | Request::FileChunkWanted { .. }
+            | Request::Close
+            | Request::ClipboardImage(_) => true,
+        }
+    }
+}
+
+impl Wipe for Event {
+    fn wipe(&self) -> bool {
+        match self {
+            Event::Frame { .. } | Event::Pointer(_) => false,
+            Event::UnknownCertificate { .. }
+            | Event::CertificateChanged { .. }
+            | Event::Connected { .. }
+            | Event::Resized { .. }
+            | Event::ClipboardText(_)
+            | Event::RemoteFiles(_)
+            | Event::FileChunk { .. }
+            | Event::FileRead { .. }
+            | Event::Error { .. }
+            | Event::Closed { .. }
+            | Event::ClipboardImage(_) => true,
+        }
+    }
+}
+
+/// A message's bytes; wiped when dropped (also when a write is abandoned) if `wipe`.
+struct Body {
+    bytes: Vec<u8>,
+    wipe: bool,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if self.wipe {
+            self.bytes.zeroize();
+        }
+    }
+}
+
+/// The message's body, refused above [`MAX_MESSAGE`].
+fn encode<T: Serialize + Wipe>(message: &T) -> io::Result<Body> {
+    let body = Body {
+        bytes: postcard::to_stdvec(message).map_err(io::Error::other)?,
+        wipe: message.wipe(),
+    };
+    if body.bytes.len() > MAX_MESSAGE {
+        return Err(io::Error::other("message too large"));
+    }
+    Ok(body)
+}
+
+/// A buffer for the body announced by `len` (after `prefix`, the read of it); `None` when the
+/// stream ended cleanly instead.
+fn body_for(prefix: io::Result<()>, len: [u8; 4]) -> io::Result<Option<Body>> {
+    match prefix {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too large",
+        ));
+    }
+    // Wiped unless it turns out to be a message that needs no wiping.
+    Ok(Some(Body {
+        bytes: vec![0u8; len],
+        wipe: true,
+    }))
+}
+
+fn decode<T: DeserializeOwned + Wipe>(mut body: Body) -> io::Result<T> {
+    let message: T = postcard::from_bytes(&body.bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    body.wipe = message.wipe();
+    Ok(message)
+}
+
+pub async fn write<W: AsyncWrite + Unpin, T: Serialize + Wipe>(
+    w: &mut W,
+    message: &T,
+) -> io::Result<()> {
+    let body = encode(message)?;
+    w.write_all(&(body.bytes.len() as u32).to_le_bytes())
+        .await?;
+    w.write_all(&body.bytes).await?;
+    w.flush().await
+}
+
+/// Next message, or `None` at a clean end of stream.
+pub async fn read<R: AsyncRead + Unpin, T: DeserializeOwned + Wipe>(
+    r: &mut R,
+) -> io::Result<Option<T>> {
+    let mut len = [0u8; 4];
+    let prefix = r.read_exact(&mut len).await.map(drop);
+    let Some(mut body) = body_for(prefix, len)? else {
+        return Ok(None);
+    };
+    r.read_exact(&mut body.bytes).await?;
+    decode(body).map(Some)
+}
+
+/// [`write`] on a blocking writer. The RDP process writes its stdout like this, on a thread of
+/// its own: tokio's stdout hands every write to its blocking pool and copies it into a buffer
+/// of its own (not wiped).
+pub fn write_blocking<W: io::Write, T: Serialize + Wipe>(w: &mut W, message: &T) -> io::Result<()> {
+    let body = encode(message)?;
+    w.write_all(&(body.bytes.len() as u32).to_le_bytes())?;
+    w.write_all(&body.bytes)?;
+    w.flush()
+}
+
+/// [`read`] on a blocking reader (the RDP process's stdin, on a thread of its own).
+pub fn read_blocking<R: io::Read, T: DeserializeOwned + Wipe>(r: &mut R) -> io::Result<Option<T>> {
+    let mut len = [0u8; 4];
+    let prefix = r.read_exact(&mut len);
+    let Some(mut body) = body_for(prefix, len)? else {
+        return Ok(None);
+    };
+    r.read_exact(&mut body.bytes)?;
+    decode(body).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn roundtrip<T: Serialize + DeserializeOwned + Wipe>(m: &T) -> T {
+        let mut buf = Vec::new();
+        write(&mut buf, m).await.unwrap();
+        read(&mut buf.as_slice()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn messages_roundtrip() {
+        let c = Request::Connect(Connect {
+            host: "win01".into(),
+            port: 3389,
+            server_name: "win01".into(),
+            username: "admin".into(),
+            password: "pw".into(),
+            domain: Some("CORP".into()),
+            width: 1280,
+            height: 720,
+            scale: 100,
+            known_cert: None,
+            trust_cert: Some("SHA256:x".into()),
+            tunnel_token: Some([7; 16]),
+            clipboard: false,
+            keepalive: 0,
+            connect_timeout: 20,
+            colors: 16,
+            performance_flags: 1,
+        });
+        assert_eq!(roundtrip(&c).await, c);
+        let i = Request::Input(vec![
+            Input::Key {
+                scancode: 0xE048,
+                down: true,
+            },
+            Input::ReleaseAll,
+        ]);
+        assert_eq!(roundtrip(&i).await, i);
+        let f = Event::Frame {
+            x: 1,
+            y: 2,
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        };
+        assert_eq!(roundtrip(&f).await, f);
+    }
+
+    /// The blocking pair (the RDP process's side) puts the same bytes on the wire.
+    #[tokio::test]
+    async fn blocking_and_async_frames_are_the_same_bytes() {
+        let m = Request::ClipboardText("zażółć".into());
+        let mut a = Vec::new();
+        write(&mut a, &m).await.unwrap();
+        let mut b = Vec::new();
+        write_blocking(&mut b, &m).unwrap();
+        assert_eq!(a, b);
+        let mut r = b.as_slice();
+        assert_eq!(read_blocking::<_, Request>(&mut r).unwrap(), Some(m));
+        // A clean end, then a message cut short.
+        assert_eq!(read_blocking::<_, Request>(&mut r).unwrap(), None);
+        assert!(read_blocking::<_, Request>(&mut &a[..a.len() - 1]).is_err());
+        let too_big = ((MAX_MESSAGE + 1) as u32).to_le_bytes();
+        assert!(read_blocking::<_, Request>(&mut &too_big[..]).is_err());
+    }
+
+    /// Bytes the app and the RDP process exchanged before byte fields were `serde_bytes`: an
+    /// older RDP process (or app) must still be understood.
+    #[test]
+    fn byte_fields_keep_their_wire_format() {
+        let cases: [(Event, &[u8]); 4] = [
+            (
+                Event::Frame {
+                    x: 1,
+                    y: 2,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![1, 2, 3, 255],
+                },
+                &[3, 1, 2, 1, 1, 4, 1, 2, 3, 255],
+            ),
+            (
+                Event::Pointer(Pointer::Bitmap {
+                    width: 1,
+                    height: 1,
+                    hot_x: 0,
+                    hot_y: 0,
+                    rgba: vec![9, 8, 7, 6],
+                }),
+                &[5, 2, 1, 1, 0, 0, 4, 9, 8, 7, 6],
+            ),
+            (
+                Event::FileChunk {
+                    index: 3,
+                    data: Some(vec![200, 201]),
+                },
+                &[8, 3, 1, 2, 200, 201],
+            ),
+            (
+                Event::FileChunk {
+                    index: 3,
+                    data: None,
+                },
+                &[8, 3, 0],
+            ),
+        ];
+        for (event, bytes) in cases {
+            assert_eq!(postcard::to_stdvec(&event).unwrap(), bytes, "{event:?}");
+            assert_eq!(postcard::from_bytes::<Event>(bytes).unwrap(), event);
+        }
+        let data = Request::FileData {
+            stream_id: 5,
+            data: Some(vec![1; 130]),
+        };
+        let bytes = postcard::to_stdvec(&data).unwrap();
+        assert_eq!(
+            &bytes[..6],
+            &[6, 5, 1, 130, 1, 1],
+            "a varint length past 127"
+        );
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), data);
+    }
+
+    #[test]
+    fn only_screen_updates_skip_the_wipe() {
+        assert!(Request::Close.wipe() && Request::Input(Vec::new()).wipe());
+        assert!(!Event::Pointer(Pointer::Default).wipe());
+        assert!(Event::ClipboardText(String::new()).wipe());
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let c = Connect {
+            host: "h".into(),
+            port: 1,
+            server_name: "h".into(),
+            username: "u".into(),
+            password: "topsecret".into(),
+            domain: None,
+            width: 1,
+            height: 1,
+            scale: 100,
+            known_cert: None,
+            trust_cert: None,
+            tunnel_token: None,
+            clipboard: true,
+            keepalive: 30,
+            connect_timeout: 20,
+            colors: 32,
+            performance_flags: 0,
+        };
+        assert!(!format!("{c:?}").contains("topsecret"));
+    }
+
+    #[tokio::test]
+    async fn oversized_length_is_refused_before_allocating() {
+        let huge = (u32::MAX).to_le_bytes();
+        let r: io::Result<Option<Request>> = read(&mut &huge[..]).await;
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn eof_truncation_and_garbage() {
+        let r: Option<Request> = read(&mut &[][..]).await.unwrap();
+        assert!(r.is_none(), "clean end of stream");
+        let truncated = [10u8, 0, 0, 0, 1, 2];
+        assert!(read::<_, Request>(&mut &truncated[..]).await.is_err());
+        let garbage = [3u8, 0, 0, 0, 0xff, 0xff, 0xff];
+        assert!(read::<_, Event>(&mut &garbage[..]).await.is_err());
+    }
+}

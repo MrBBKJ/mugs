@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 440" width="660" height="440">
+  <!-- DMG window background. The window content is about 660x400 pt (the extra 40 pt at the bottom
+       only covers a taller title bar); icons sit at (180,170) and (480,170), 128 pt (dmg-settings.py).
+       Render: packaging/macos/render-dmg-background.sh -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#141c25"/>
+      <stop offset="1" stop-color="#0b1016"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="330" cy="175" r="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3cc8b4" stop-opacity="0.16"/>
+      <stop offset="0.55" stop-color="#3cc8b4" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#3cc8b4" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="0.9" fill="#9aa8b8" fill-opacity="0.13"/>
+    </pattern>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="0.25" stop-color="#fff" stop-opacity="1"/>
+      <stop offset="0.8" stop-color="#fff" stop-opacity="1"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="dotmask"><rect width="660" height="440" fill="url(#fade)"/></mask>
+    <linearGradient id="arrow" x1="266" y1="0" x2="384" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3cc8b4" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#3cc8b4"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="660" height="440" fill="url(#bg)"/>
+  <rect width="660" height="440" fill="url(#dots)" mask="url(#dotmask)"/>
+  <rect width="660" height="440" fill="url(#glow)"/>
+
+  <!-- Soft plates under the two icons -->
+  <circle cx="180" cy="170" r="74" fill="#3cc8b4" fill-opacity="0.05" stroke="#3cc8b4" stroke-opacity="0.18" stroke-width="1"/>
+  <circle cx="480" cy="170" r="74" fill="#9aa8b8" fill-opacity="0.04" stroke="#9aa8b8" stroke-opacity="0.16" stroke-width="1"/>
+
+  <!-- Arrow from the app to Applications -->
+  <g fill="none" stroke="url(#arrow)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M266 168 Q328 138 382 165" stroke-dasharray="1 10"/>
+  </g>
+  <path d="M370 154 L386 167 L366 174" fill="none" stroke="#3cc8b4" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Heading -->
+  <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <text x="330" y="52" font-size="22" font-weight="600" fill="#e4e9ef" letter-spacing="0.5">Mugs</text>
+    <text x="330" y="72" font-size="11.5" fill="#9aa8b8" letter-spacing="2.2">SSH · TELNET · RDP</text>
+    <text x="330" y="338" font-size="13" fill="#c3ccd6">Drag Mugs to the Applications folder</text>
+  </g>
+
+  <!-- Prompt glyph under the hint -->
+  <g fill="none" stroke="#3cc8b4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.85">
+    <path d="M318 356 l6 5 -6 5"/>
+    <path d="M330 366 h12"/>
+  </g>
+</svg>

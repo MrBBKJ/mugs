@@ -1,0 +1,3 @@
+# Mugs (menedżer sesji): the logged-in user may talk to a YubiKey's OTP interface (hidraw), for
+# unlocking the hosts file with HMAC-SHA1 challenge-response (slot 2). Yubico: vendor 1050.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1050", TAG+="uaccess"

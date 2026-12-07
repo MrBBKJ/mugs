@@ -1,0 +1,17 @@
+[package]
+name = "telnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+socket2 = "0.6.5"
+tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
+
+[dev-dependencies]
+socket2 = "0.6.5"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }

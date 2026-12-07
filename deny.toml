@@ -1,0 +1,49 @@
+# cargo-deny policy for both workspaces:
+#   cargo deny check
+#   cargo deny --manifest-path crates/rdp/Cargo.toml check --config deny.toml
+
+[graph]
+all-features = false
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained/unsound crates fail when we depend on them
+# directly; transitive ones (GTK bindings under Tauri, sspi/winscard under IronRDP) are
+# listed by `cargo audit` and reviewed by hand.
+# The ignores below are for the RDP workspace; the main one warns advisory-not-detected.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa =0.10.0-rc.18 is pinned by picky (IronRDP). Marvin is a timing attack on private-key decryption; the RDP client only does public-key operations (the private key is used by the test server). Revisit when IronRDP updates picky." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek =5.0.0-rc.1 is pinned by picky/sspi (IronRDP) in the RDP process; the main app uses 5.1.0. The bug is in the AVX-512 backend, which is only used when built with that target feature (no target-cpu/target-feature/curve25519_dalek_backend anywhere in our builds). Revisit when IronRDP updates picky." },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    # File-level copyleft, unmodified libraries under Tauri (cssparser, selectors).
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

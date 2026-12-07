@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "mugs",
+  "bundle": {
+    "linux": {
+      "deb": { "desktopTemplate": "../../packaging/linux/mugs.desktop" }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS 15+ blocks connections to the local network (EHOSTUNREACH, os error 65) until the
+	     user allows it; Tauri merges this file into the bundle's Info.plist. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Mugs łączy się z serwerami SSH, Telnet i RDP w Twojej sieci lokalnej.</string>
+</dict>
+</plist>

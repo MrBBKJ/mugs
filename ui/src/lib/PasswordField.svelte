@@ -1,0 +1,41 @@
+<script lang="ts">
+  import Icon from './Icon.svelte';
+
+  /** A 40 px password field with a lock and a "show" button (one-task screens). */
+  let { value = $bindable(''), label, id, autocomplete, invalid = false, input = $bindable(), toggle = true, required = true, maxlength }: {
+    value: string;
+    /** The visible placeholder and the accessible name. */
+    label: string;
+    id: string;
+    autocomplete: 'current-password' | 'new-password';
+    invalid?: boolean;
+    input?: HTMLInputElement;
+    toggle?: boolean;
+    required?: boolean;
+    maxlength?: number;
+  } = $props();
+  let shown = $state(false);
+</script>
+
+<div class="pw">
+  <span class="lock"><Icon name="lock" /></span>
+  <input {id} bind:this={input} bind:value type={shown ? 'text' : 'password'} placeholder={label} aria-label={label}
+    {autocomplete} aria-invalid={invalid} spellcheck="false" autocapitalize="off" {required} {maxlength} />
+  {#if toggle}
+    <button type="button" class="icon" aria-label={shown ? 'Ukryj hasło' : 'Pokaż hasło'} aria-pressed={shown} onclick={() => (shown = !shown)}>
+      <Icon name={shown ? 'eyeOff' : 'eye'} />
+    </button>
+  {/if}
+</div>
+
+<style>
+  .pw {
+    display: flex; align-items: center; height: 40px; padding: 0 var(--space-1) 0 var(--space-3);
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+  }
+  .pw:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .lock { display: grid; color: var(--fg-muted); }
+  input { flex: 1; height: 100%; padding: 0 var(--space-2); border: 0; border-radius: 0; background: transparent; outline: none; font-size: var(--text-md); }
+  button.icon { width: 32px; height: 32px; }
+  button.icon:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+</style>

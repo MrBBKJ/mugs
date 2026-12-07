@@ -1,0 +1,2567 @@
+//! Where the vault file lives and keeping this device in step with copies of it in a sync
+//! folder: newer versions are taken, conflicting ones are put to the user, who picks one
+//! whole version (nothing is merged). Also the master password change and auto-lock.
+//!
+//! The file in a sync folder is untrusted input: it is size-limited, opened only with the
+//! key already held (another salt means another password or another file), and the names
+//! shown from it are shortened.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use model::{Document, Kind, Node};
+use serde::{Deserialize, Serialize};
+use sync::Relation;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager, Runtime, State};
+use zeroize::Zeroizing;
+
+use crate::sessions::Sessions;
+use crate::store::{Open, Store, check_master_password, parse, vault_error};
+
+type Res<T> = Result<T, String>;
+
+pub const CONFLICT_PENDING: &str = "Plik z hostami zmienił się na innym komputerze. Najpierw wybierz wersję, potem powtórz zmianę.";
+const FOREIGN: &str = "Plik z hostami w folderze jest zaszyfrowany innym hasłem (zmienionym na innym komputerze albo plik podmieniono). Zmiany są wstrzymane: zablokuj plik i odblokuj go aktualnym hasłem.";
+pub(crate) const OTHER_VERSION: &str = "Plik z hostami zapisała inna (nowsza) wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.";
+const BUSY: &str =
+    "Plik z hostami jest właśnie zmieniany (synchronizacja). Spróbuj ponownie za chwilę.";
+/// How often the file is checked for changes from other devices.
+const POLL: Duration = Duration::from_secs(2);
+/// Unreadable reads in a row before a changed file counts as damaged (not half-written).
+const BAD_READS: u8 = 3;
+/// Other files examined per scan for sync-client conflict copies.
+pub(crate) const MAX_COPIES: usize = 10;
+const AUTO_LOCK_CHOICES: [u32; 5] = [0, 5, 15, 30, 60];
+
+// ---- device-local configuration ----
+
+/// This device's settings, outside the vault (`<data>/config.json`, never synced).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Config {
+    /// The vault file, when it is not in the data directory (e.g. in a sync folder).
+    #[serde(default)]
+    pub vault: Option<PathBuf>,
+    #[serde(default = "default_auto_lock")]
+    pub auto_lock_minutes: u32,
+    /// Where sessions with "Zapis sesji: zawsze" are saved.
+    #[serde(default)]
+    pub log_folder: Option<PathBuf>,
+    /// Files from servers (SFTP, RDP clipboard) are saved here without asking.
+    #[serde(default)]
+    pub download_folder: Option<PathBuf>,
+    /// Ask before the program closes while sessions are open.
+    #[serde(default = "yes")]
+    pub confirm_quit: bool,
+}
+
+fn default_auto_lock() -> u32 {
+    15
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            vault: None,
+            auto_lock_minutes: default_auto_lock(),
+            log_folder: None,
+            download_folder: None,
+            confirm_quit: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(data: &Path) -> Config {
+        std::fs::read(data.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self, data: &Path) -> Res<()> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        vault::write_file(&data.join("config.json"), &json)
+            .map_err(|e| format!("Nie udało się zapisać ustawień: {e}"))
+    }
+}
+
+pub fn default_path(data: &Path) -> PathBuf {
+    data.join("hosts.mrmv")
+}
+
+// ---- state ----
+
+pub struct FileState {
+    events: Mutex<Option<Channel<FileEvent>>>,
+    /// Both clocks: `Instant` may not advance while the system sleeps, the wall clock does.
+    last_activity: Mutex<(Instant, SystemTime)>,
+    auto_lock_minutes: AtomicU32,
+    /// Files next to the vault already found not to be ours (name, size, time): not re-read.
+    not_copies: Mutex<HashSet<(PathBuf, Option<Stat>)>>,
+}
+
+impl FileState {
+    pub fn new(config: &Config) -> Self {
+        FileState {
+            events: Mutex::new(None),
+            last_activity: Mutex::new((Instant::now(), SystemTime::now())),
+            auto_lock_minutes: AtomicU32::new(config.auto_lock_minutes),
+            not_copies: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// `false` when no window listens (nothing was told).
+    pub(crate) fn emit(&self, event: FileEvent) -> bool {
+        if let Some(c) = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return c.send(event).is_ok();
+        }
+        false
+    }
+
+    pub fn touch(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (Instant::now(), SystemTime::now());
+    }
+
+    fn auto_lock_due(&self) -> Option<u32> {
+        let minutes = self.auto_lock_minutes.load(Ordering::Relaxed);
+        let (instant, wall) = *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let limit = Duration::from_secs(u64::from(minutes) * 60);
+        let slept = wall.elapsed().unwrap_or_default();
+        (minutes > 0 && (instant.elapsed() >= limit || slept >= limit)).then_some(minutes)
+    }
+}
+
+/// Size and modification time of a file.
+type Stat = (u64, SystemTime);
+
+/// A sealed version on its way to the disk.
+pub(crate) struct Write {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    /// The last good version, backed up before it is replaced.
+    previous: Vec<u8>,
+}
+
+/// What this device last read from or wrote to the vault file.
+#[derive(Default)]
+pub struct Disk {
+    fingerprint: u64,
+    /// Size and modification time: unchanged means no need to read the file again.
+    stat: Option<(u64, SystemTime)>,
+    bad_reads: u8,
+    /// The last version known to be good (encrypted): what the next save backs up.
+    bytes: Vec<u8>,
+    /// A file sealed with another key that was already reported.
+    foreign: Option<u64>,
+    /// A file with our key that this version cannot read, already reported.
+    other_version: Option<u64>,
+}
+
+impl Disk {
+    pub(crate) fn of(path: &Path, bytes: &[u8]) -> Disk {
+        Disk {
+            fingerprint: fingerprint(bytes),
+            stat: stat(path),
+            bad_reads: 0,
+            bytes: bytes.to_vec(),
+            foreign: None,
+            other_version: None,
+        }
+    }
+}
+
+/// The vault file as read (outside the store lock): size and time, then the contents.
+pub(crate) struct Look {
+    stat: Option<(u64, SystemTime)>,
+    read: Result<Vec<u8>, vault::Error>,
+}
+
+pub(crate) fn look(path: &Path) -> Look {
+    Look {
+        stat: stat(path),
+        read: vault::read(path),
+    }
+}
+
+fn stat(path: &Path) -> Option<(u64, SystemTime)> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Keyed per process: tells our own writes apart from other versions, nothing more.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::BuildHasher as _;
+    static KEY: LazyLock<std::hash::RandomState> = LazyLock::new(std::hash::RandomState::new);
+    KEY.hash_one(bytes)
+}
+
+/// Stable across runs (FNV-1a): names this vault file's last seen version.
+pub(crate) fn path_id(path: &Path) -> u64 {
+    path.to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
+/// Same directory, also when written differently (case on Windows, symlinks).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// This device's own directories: no other local user may read the copies kept there.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Removes characters that could disguise a file name shown to the user (control and
+/// bidirectional-override characters), and shortens it.
+fn shown_name(name: &str) -> String {
+    name.chars()
+        .filter(|&c| !model::hidden_char(c))
+        .take(120)
+        .collect()
+}
+
+/// Another version that does not continue ours.
+pub struct Conflict {
+    theirs: Document,
+    relation: Relation,
+    /// A sync client's conflict copy (otherwise: the vault file itself).
+    copy: Option<PathBuf>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FileEvent {
+    /// A newer version from another device was taken.
+    Reloaded { saved_by: String, saved_at: u64 },
+    /// The user has to pick a version (see `vault_conflict`).
+    Conflict,
+    /// The file was locked (auto-lock).
+    Locked { reason: String },
+    /// The file changed and cannot be read (damaged): saving would replace it.
+    Unreadable,
+    /// The file is now sealed with another password: changes are paused until the user
+    /// locks and unlocks with the current one. Sessions keep running.
+    Foreign,
+    /// Another (newer) program version wrote the file: changes are paused, nothing is
+    /// overwritten. Sessions keep running.
+    OtherVersion,
+    /// The window is closing with sessions open: ask, then `app_quit`.
+    QuitAsked { sessions: usize },
+}
+
+/// Outcome of looking at the vault file.
+enum Check {
+    Unchanged,
+    Reloaded,
+    Conflict,
+    /// Changed but unreadable; `damaged` after several reads in a row.
+    Unreadable {
+        damaged: bool,
+    },
+    /// Sealed with another key (password changed elsewhere, or a planted file); `new` the
+    /// first time this file is seen.
+    Foreign {
+        new: bool,
+    },
+    /// Opens with our key but this version cannot read the content: another program
+    /// version wrote it (not damage, which the key would have caught). Never overwritten.
+    OtherVersion {
+        new: bool,
+    },
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// This device's name, shown when versions conflict.
+fn device() -> &'static str {
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        let from_cmd = || {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .or_else(from_cmd)
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "nieznany komputer".into())
+    });
+    &NAME
+}
+
+/// Why an unlock was refused although the password opened the file.
+pub const OLD_PASSWORD: &str = "Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono już nowszym. Może to być przywrócona stara kopia (np. z historii wersji synchronizacji). Odblokuj aktualnym hasłem albo otwórz mimo to, jeśli to zamierzone.";
+
+impl Store {
+    /// Base name for this file's `.bak1..3`: always in the data directory, so a sync
+    /// folder never carries one device's backups to the others.
+    pub(crate) fn backups(&self, path: &Path) -> PathBuf {
+        self.data.join(path.file_name().unwrap_or_default())
+    }
+
+    /// The last version this device read or wrote of the current vault file (encrypted), to
+    /// notice on unlock that it was replaced by an older or a branched-off copy meanwhile.
+    fn shadow(&self) -> PathBuf {
+        self.shadow_for(&self.path())
+    }
+
+    fn shadow_for(&self, path: &Path) -> PathBuf {
+        self.data
+            .join(format!("last-seen-{:016x}.mrmv", path_id(path)))
+    }
+
+    /// Salts of master passwords this device knows were replaced. Kept here, outside the
+    /// synced document, so a file sealed with an old password cannot vouch for itself.
+    /// Salts are not secret; the file is plain hex, one per line.
+    fn retired_salts(&self) -> HashSet<[u8; 16]> {
+        let text = std::fs::read_to_string(self.data.join("retired-salts")).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                (l.len() == 32)
+                    .then(|| {
+                        let mut salt = [0u8; 16];
+                        (0..16)
+                            .all(|i| {
+                                u8::from_str_radix(&l[2 * i..2 * i + 2], 16)
+                                    .map(|b| salt[i] = b)
+                                    .is_ok()
+                            })
+                            .then_some(salt)
+                    })
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn set_retired_salts(&self, salts: &HashSet<[u8; 16]>) {
+        let mut lines: Vec<String> = salts
+            .iter()
+            .map(|s| s.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        lines.sort();
+        let _ = private_dir(&self.data);
+        let _ = vault::write_file(
+            &self.data.join("retired-salts"),
+            lines.join("\n").as_bytes(),
+        );
+    }
+
+    /// Keeps a marker sealed with a replaced password (no data in it), so a file sealed with
+    /// that same password under a fresh salt is still recognised as the old password.
+    fn keep_password_marker(&self, old: &vault::Key) {
+        let dir = self.data.join("retired-passwords");
+        let name: String = old.salt().iter().map(|b| format!("{b:02x}")).collect();
+        if private_dir(&dir).is_ok()
+            && let Ok(bytes) = old.seal(b"retired master password")
+        {
+            let _ = vault::write_file(&dir.join(format!("{name}.mrmv")), &bytes);
+        }
+    }
+
+    /// The typed password is one this device replaced (it opens one of the newest markers).
+    /// Costs a key derivation per marker, so it runs only for a file with an unknown salt.
+    pub(crate) fn is_retired_password(&self, password: &[u8]) -> bool {
+        let Ok(entries) = std::fs::read_dir(self.data.join("retired-passwords")) else {
+            return false;
+        };
+        let mut markers: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        markers.sort_by_key(|m| std::cmp::Reverse(m.0));
+        markers
+            .iter()
+            .take(MAX_PASSWORD_MARKERS)
+            .any(|(_, p)| vault::read(p).is_ok_and(|b| vault::open(&b, password).is_ok()))
+    }
+
+    fn retire_locally(&self, salt: [u8; 16]) {
+        let mut salts = self.retired_salts();
+        if salts.insert(salt) {
+            self.set_retired_salts(&salts);
+        }
+    }
+
+    fn conflicts_dir(&self) -> PathBuf {
+        self.data.join("conflicts")
+    }
+
+    /// Saves `next` as a new version, sealed with `key` (default: the open key).
+    // shortcut: the write itself happens under the store lock; a hung network share then holds
+    // up locking until it returns (auto-lock and the UI stay responsive, the key stays).
+    pub(crate) fn save(
+        &self,
+        open: &mut Open,
+        mut next: Document,
+        key: Option<&vault::Key>,
+    ) -> Res<()> {
+        let write = self.seal(open, &mut next, key)?;
+        self.write_out(&write)?;
+        open.disk = Disk::of(&write.path, &write.bytes);
+        open.doc = next;
+        Ok(())
+    }
+
+    /// Stamps `next` as a new version and encrypts it (no disk access: done under the lock).
+    pub(crate) fn seal(
+        &self,
+        open: &Open,
+        next: &mut Document,
+        key: Option<&vault::Key>,
+    ) -> Res<Write> {
+        next.stamp(device(), now());
+        let bytes = key
+            .unwrap_or(&open.key)
+            .seal(&next.to_json())
+            .map_err(vault_error)?;
+        Ok(Write {
+            path: self.path(),
+            bytes,
+            previous: open.disk.bytes.clone(),
+        })
+    }
+
+    /// Writes sealed bytes (atomically, with backups) and this device's copy of them.
+    pub(crate) fn write_out(&self, w: &Write) -> Res<()> {
+        if let Some(dir) = w.path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+        }
+        private_dir(&self.data).map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+        let previous = (!w.previous.is_empty()).then_some(w.previous.as_slice());
+        match previous {
+            Some(previous) => {
+                vault::write_atomic(&w.path, &w.bytes, &self.backups(&w.path), Some(previous))
+            }
+            // A new file: never in place of one that appeared meanwhile (a sync client).
+            None => vault::write_first(&w.path, &w.bytes),
+        }
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "W tym miejscu pojawił się w międzyczasie plik z hostami (np. z synchronizacji). Otwórz go przez „Mam już plik z hostami…”.".to_string(),
+            _ => format!("Nie udało się zapisać pliku: {e}"),
+        })?;
+        let _ = vault::write_file(&self.shadow(), &w.bytes);
+        Ok(())
+    }
+
+    /// The open state right after the password opened `disk_bytes` (parsed as `doc`).
+    /// Refuses ([`OLD_PASSWORD`]) a file sealed with a password this device knows was
+    /// replaced, unless `accept_old`: a restored old copy must not silently bring back a
+    /// changed (maybe leaked) password.
+    pub(crate) fn unlocked(
+        &self,
+        key: vault::Key,
+        doc: Document,
+        disk_bytes: &[u8],
+        accept_old: bool,
+        is_old_password: impl FnOnce() -> bool,
+    ) -> Res<Open> {
+        let path = self.path();
+        let shadow_bytes = vault::read(&self.shadow()).ok();
+        let seen = shadow_bytes.as_deref().and_then(vault::file_salt);
+        let mut retired = self.retired_salts();
+        if accept_old {
+            // The user chose this copy: its password is the current one again.
+            if retired.remove(&key.salt()) {
+                self.set_retired_salts(&retired);
+            }
+        } else {
+            // A password this device replaced, whatever the file says about itself.
+            if retired.contains(&key.salt()) {
+                return Err(OLD_PASSWORD.into());
+            }
+            // Another salt than last seen here: only a file that names ours as retired (a
+            // password changed on another device) continues it, and only if the password is
+            // not one this device replaced (sealed again under a fresh salt). Without a last
+            // seen copy for this path (another file, an old path) the markers still decide.
+            if seen != Some(key.salt()) {
+                if seen.is_some_and(|seen| !doc.retired_salts.contains(&seen)) || is_old_password()
+                {
+                    return Err(OLD_PASSWORD.into());
+                }
+                if let Some(seen) = seen {
+                    self.retire_locally(seen);
+                }
+            }
+        }
+        self.file.touch();
+        let shadow = shadow_bytes
+            .and_then(|b| key.open(&b).ok())
+            .and_then(|p| parse(&p).ok());
+        let mut open = Open {
+            disk: Disk::of(&path, disk_bytes),
+            key,
+            doc,
+            conflict: None,
+            pending: None,
+        };
+        match shadow.map(|ours| (sync::relation(&ours, &open.doc), ours)) {
+            Some((relation @ (Relation::Older | Relation::Diverged), ours)) => {
+                let theirs = std::mem::replace(&mut open.doc, ours);
+                open.conflict = Some(Conflict {
+                    theirs,
+                    relation,
+                    copy: None,
+                });
+            }
+            _ => {
+                let _ = private_dir(&self.data);
+                let _ = vault::write_file(&self.shadow(), disk_bytes);
+            }
+        }
+        Ok(open)
+    }
+
+    /// Before an edit: takes a newer version, refuses while the file is unreadable or foreign.
+    /// `seen` is the file read just before (always read: a sync client may keep the time).
+    pub(crate) fn refresh(&self, open: &mut Open, seen: Look) -> Res<()> {
+        match self.judge(open, seen) {
+            Check::Foreign { .. } => Err(FOREIGN.into()),
+            Check::OtherVersion { .. } => Err(OTHER_VERSION.into()),
+            Check::Unreadable { damaged: false } => Err(BUSY.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the file as read means for the open state (memory only, no file access).
+    fn judge(&self, open: &mut Open, seen: Look) -> Check {
+        let st = seen.stat;
+        let bytes = match seen.read {
+            Ok(b) => b,
+            // Deleted (e.g. by the sync client): the next save writes it again.
+            Err(vault::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                open.disk.stat = None;
+                return Check::Unchanged;
+            }
+            Err(_) => return unreadable(open, st),
+        };
+        let fp = fingerprint(&bytes);
+        if fp == open.disk.fingerprint {
+            open.disk.stat = st;
+            open.disk.bad_reads = 0;
+            return Check::Unchanged;
+        }
+        let theirs = match open.key.open(&bytes) {
+            Err(vault::Error::OtherKey) => {
+                let new = open.disk.foreign != Some(fp);
+                open.disk.foreign = Some(fp);
+                return Check::Foreign { new };
+            }
+            Err(_) => return unreadable(open, st),
+            Ok(plain) => match parse(&plain) {
+                Ok(doc) => doc,
+                Err(_) => {
+                    let new = open.disk.other_version != Some(fp);
+                    open.disk.other_version = Some(fp);
+                    return Check::OtherVersion { new };
+                }
+            },
+        };
+        open.disk = Disk {
+            fingerprint: fp,
+            stat: st,
+            bad_reads: 0,
+            bytes,
+            foreign: None,
+            other_version: None,
+        };
+        match sync::relation(&open.doc, &theirs) {
+            Relation::Same => Check::Unchanged,
+            Relation::Newer => {
+                let _ = vault::write_file(&self.shadow(), &open.disk.bytes);
+                open.doc = theirs;
+                // Continues ours: whatever conflicted with the file is settled there.
+                if open.conflict.as_ref().is_some_and(|c| c.copy.is_none()) {
+                    open.conflict = None;
+                }
+                Check::Reloaded
+            }
+            relation => {
+                open.conflict = Some(Conflict {
+                    theirs,
+                    relation,
+                    copy: None,
+                });
+                Check::Conflict
+            }
+        }
+    }
+
+    /// Looks for conflict copies a sync client made of the vault file (e.g.
+    /// `hosts.sync-conflict-….mrmv`, `hosts (conflicted copy).mrmv`): regular files next to
+    /// it whose name starts the same and whose header carries our salt. One file at a time:
+    /// read without holding the store lock, then decrypted under it and dropped. Files that
+    /// are not usable copies are remembered (until they change). Copies ours already
+    /// contains are moved aside; the first other one becomes the conflict. `limit`: files and
+    /// bytes to read per scan (`None`: all, for the password change). Returns whether a
+    /// conflict is now pending.
+    pub(crate) fn scan_copies(&self, limit: Option<usize>) -> bool {
+        let Some((salt, pending)) = self
+            .lock()
+            .as_ref()
+            .map(|o| (o.key.salt(), o.conflict.is_some()))
+        else {
+            return false;
+        };
+        if pending {
+            return false;
+        }
+        let path = self.path();
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        // In this device's own folder there is no sync client, and the backups live there.
+        if same_dir(dir, &self.data) {
+            return false;
+        }
+        let name = name.to_string_lossy().into_owned();
+        let stem = name.split('.').next().unwrap_or(&name).to_string();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let remember = |key: (PathBuf, Option<Stat>)| {
+            let mut known = self
+                .file
+                .not_copies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if known.len() < 10_000 {
+                known.insert(key);
+            }
+        };
+        let (mut files, mut bytes_read) = (0usize, 0u64);
+        for entry in entries.flatten().take(5000) {
+            if limit.is_some_and(|l| files >= l || bytes_read >= SCAN_BUDGET) {
+                break;
+            }
+            let n = entry.file_name().to_string_lossy().into_owned();
+            if n == name || n.starts_with('.') || !n.starts_with(&stem) {
+                continue;
+            }
+            let candidate = entry.path();
+            let key = (candidate.clone(), stat(&candidate));
+            let known = self
+                .file
+                .not_copies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&key);
+            if known {
+                continue;
+            }
+            let head = vault::read_head(&candidate, vault::HEADER_BYTES);
+            if !head.is_ok_and(|h| vault::file_salt(&h) == Some(salt)) {
+                // Not ours (another file, an old password): never read again unless it changes.
+                remember(key);
+                continue;
+            }
+            let Ok(bytes) = vault::read(&candidate) else {
+                remember(key);
+                continue;
+            };
+            files += 1;
+            bytes_read += bytes.len() as u64;
+            let stale = {
+                let mut guard = self.lock();
+                let Some(open) = guard.as_mut() else {
+                    return false;
+                };
+                match open.key.open(&bytes).ok().and_then(|p| parse(&p).ok()) {
+                    // Our header but not a readable version: junk, remembered.
+                    None => {
+                        drop(guard);
+                        remember(key);
+                        continue;
+                    }
+                    Some(theirs) => match sync::relation(&open.doc, &theirs) {
+                        Relation::Same | Relation::Older => true,
+                        relation if open.conflict.is_none() => {
+                            open.conflict = Some(Conflict {
+                                theirs,
+                                relation,
+                                copy: Some(candidate.clone()),
+                            });
+                            false
+                        }
+                        _ => false,
+                    },
+                }
+            };
+            if stale {
+                self.move_aside(&candidate, &bytes);
+            }
+        }
+        self.lock().as_ref().is_some_and(|o| o.conflict.is_some())
+    }
+
+    /// Settles the conflict with the version the user picked. The other one is kept aside in
+    /// this device's data directory. The saved version names both in its history, so every
+    /// device sees it as the newer one. On failure the conflict stays as it was.
+    pub(crate) fn resolve(&self, keep: Keep) -> Res<()> {
+        let _writing = self.writer();
+        let copy = self.with_open(|open| {
+            let c = open
+                .conflict
+                .take()
+                .ok_or("Nie ma konfliktu do rozstrzygnięcia.")?;
+            let ours = open.doc.clone();
+            let (mut next, dropped, label) = match keep {
+                Keep::Ours => (ours, c.theirs.clone(), "druga-wersja"),
+                Keep::Theirs => (c.theirs.clone(), ours, "ta-wersja"),
+            };
+            if let Some(v) = dropped.version()
+                && !next.history.contains(&v)
+            {
+                next.history.push(v);
+            }
+            let saved = self
+                .keep_aside(&open.key, &dropped, label)
+                .and_then(|()| self.save(open, next, None));
+            match saved {
+                Ok(()) => Ok(c.copy),
+                Err(e) => {
+                    open.conflict = Some(c);
+                    Err(e)
+                }
+            }
+        })?;
+        // The copy's content is kept (aside, or as the file itself): its original in the sync
+        // folder only has to go. After the lock, and only unlinked: nothing is opened there.
+        if let Some(copy) = copy {
+            let _ = std::fs::remove_file(copy);
+        }
+        Ok(())
+    }
+
+    /// Re-encrypts everything with `new` (password change), after the caller checked the
+    /// current password: the file (which records the old password as retired), the backups,
+    /// the last seen version and the versions kept aside. Copies of this file the old key
+    /// cannot re-encrypt are deleted; files of another vault in `conflicts/` stay. Returns a
+    /// warning when something could not be handled.
+    /// `expected`: the salt of the key the caller checked the user against (current password
+    /// or YubiKey); another key in memory by now (locked and reopened) refuses the change.
+    pub(crate) fn change_key(
+        &self,
+        new: vault::Key,
+        expected: Option<[u8; 16]>,
+    ) -> Res<Option<String>> {
+        // Copies still lying in the sync folder would keep the old password: move them out.
+        self.scan_copies(None);
+        let _writing = self.writer();
+        let seen = look(&self.path());
+        let failed = self.with_open(|open| {
+            if expected.is_some_and(|s| s != open.key.salt()) {
+                return Err("Plik z hostami zmienił się w międzyczasie. Spróbuj ponownie.".into());
+            }
+            self.refresh(open, seen)?;
+            if open.conflict.is_some() {
+                return Err(CONFLICT_PENDING.into());
+            }
+            let mut doc = open.doc.clone();
+            doc.retire_salt(open.key.salt());
+            self.save(open, doc, Some(&new))?;
+            self.retire_locally(open.key.salt());
+            self.keep_password_marker(&open.key);
+            let old = std::mem::replace(&mut open.key, new);
+            let path = self.path();
+            let backups = self.backups(&path);
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}.bak.tmp", backups.display())));
+            remove_temp_files(&path);
+            remove_temp_files(&backups);
+            let mut failed = 0;
+            // `save` just wrote the last seen version with the new key; if that write failed,
+            // the old one (old key) must not stay.
+            let shadow = self.shadow();
+            if !vault::read_head(&shadow, vault::HEADER_BYTES).is_ok_and(|h| open.key.owns(&h)) {
+                let _ = std::fs::remove_file(&shadow);
+            }
+            for copy in vault::backup_paths(&backups) {
+                failed += usize::from(
+                    old.rekey_file(&copy, &open.key, vault::Leftover::Remove)
+                        .is_err(),
+                );
+            }
+            // Last seen versions of this vault under earlier paths (before a move) too;
+            // those of other vaults stay as they are.
+            if let Ok(entries) = std::fs::read_dir(&self.data) {
+                for e in entries.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.starts_with("last-seen-") && n.ends_with(".mrmv") {
+                        failed += usize::from(
+                            old.rekey_file(&e.path(), &open.key, vault::Leftover::KeepForeign)
+                                .is_err(),
+                        );
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(self.conflicts_dir()) {
+                for e in entries.flatten() {
+                    failed += usize::from(
+                        old.rekey_file(&e.path(), &open.key, vault::Leftover::KeepAll)
+                            .is_err(),
+                    );
+                }
+            }
+            Ok(failed)
+        })?;
+        // YubiKey entries hold the old file key: they open nothing any more.
+        crate::yubikey::forget_all(self);
+        Ok((failed > 0).then(|| {
+            format!("Hasło zmienione, ale {failed} kopii na tym komputerze nie udało się przeszyfrować ani usunąć.")
+        }))
+    }
+
+    /// Moves a sync client's conflict copy out of the sync folder into this device's data
+    /// directory (kept, never deleted; at most `MAX_KEPT` there, beyond that left in place).
+    /// `bytes` is what was read (as a regular file, size-limited) and verified: that is what
+    /// is kept, and the original is only unlinked, never opened again.
+    fn move_aside(&self, copy: &Path, bytes: &[u8]) {
+        let dir = self.conflicts_dir();
+        if private_dir(&dir).is_err()
+            || std::fs::read_dir(&dir).map_or(0, Iterator::count) >= MAX_KEPT
+        {
+            return;
+        }
+        let name = shown_name(&copy.file_name().unwrap_or_default().to_string_lossy());
+        if vault::write_file(&dir.join(format!("{}-{name}", now())), bytes).is_ok() {
+            let _ = std::fs::remove_file(copy);
+        }
+    }
+
+    /// Keeps the version the user did not pick, encrypted, in this device's data directory.
+    fn keep_aside(&self, key: &vault::Key, doc: &Document, label: &str) -> Res<()> {
+        let bytes = key.seal(&doc.to_json()).map_err(vault_error)?;
+        let dir = self.conflicts_dir();
+        private_dir(&dir).map_err(|e| format!("Nie udało się zachować drugiej wersji: {e}"))?;
+        vault::write_file(&dir.join(format!("{}-{label}.mrmv", now())), &bytes)
+            .map_err(|e| format!("Nie udało się zachować drugiej wersji: {e}"))
+    }
+}
+
+/// Removes leftover temporary files of `path` (`.<name>.<random>.tmp`, after a crash).
+fn remove_temp_files(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!(".{}.", name.to_string_lossy());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&prefix) && n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Replaced-password markers checked at an unlock with an unknown salt (newest first).
+const MAX_PASSWORD_MARKERS: usize = 8;
+/// Versions kept aside in `conflicts/` at most.
+const MAX_KEPT: usize = 200;
+/// Bytes a periodic or unlock-time scan for conflict copies reads at most.
+const SCAN_BUDGET: u64 = 64 * 1024 * 1024;
+
+fn unreadable(open: &mut Open, st: Option<(u64, SystemTime)>) -> Check {
+    open.disk.bad_reads = open.disk.bad_reads.saturating_add(1);
+    let damaged = open.disk.bad_reads >= BAD_READS;
+    if damaged {
+        // Stop re-reading until it changes again; a save may now replace it (it is backed up).
+        open.disk.stat = st;
+    }
+    Check::Unreadable { damaged }
+}
+
+/// Locks: wipes the key (and documents), then stops connects in progress. Open sessions keep
+/// running behind the lock screen (decision of the user, 2026-12-04), without the keyboard:
+/// Windows' own client in a tab is hidden; session logs and offers of local files to RDP
+/// servers end. Nothing new can start until the file is unlocked (connecting needs the file).
+pub fn lock_now(store: &Store, sessions: &Sessions) {
+    let open = store.lock().take();
+    drop(open);
+    sessions.cancel_pending();
+    sessions.locked();
+    crate::embed::hide_all();
+}
+
+/// Background work while the app runs: auto-lock (its own task, no file access, so a hung
+/// network share cannot keep the file open) and checking the file (every 2 s, conflict
+/// copies every ~20 s; reads happen on a blocking thread).
+pub fn start(app: AppHandle) {
+    let lock_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(POLL);
+        loop {
+            interval.tick().await;
+            auto_lock(&lock_app.state::<Store>(), &lock_app.state::<Sessions>());
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(POLL);
+        let mut n: u32 = 0;
+        loop {
+            interval.tick().await;
+            n = n.wrapping_add(1);
+            let app = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                tick(&app.state::<Store>(), n);
+            })
+            .await;
+        }
+    });
+}
+
+pub(crate) fn auto_lock(store: &Store, sessions: &Sessions) {
+    if store.lock().is_none() {
+        return;
+    }
+    if let Some(minutes) = store.file.auto_lock_due() {
+        lock_now(store, sessions);
+        store.file.emit(FileEvent::Locked {
+            reason: format!("Plik zablokowano po {minutes} min bez aktywności."),
+        });
+    } else if sessions.windows_client_open() || sessions.transferring() {
+        // Work in Windows' own client never reaches the page, and a long transfer needs no
+        // keys (decisions of the user, 2026-12-03). Checked after the due time, so a long
+        // sleep still locks.
+        store.file.touch();
+    }
+}
+
+/// One check of the file. It is read without holding the store lock.
+pub(crate) fn tick(store: &Store, n: u32) {
+    let Some(known) = store.lock().as_ref().map(|o| o.disk.stat) else {
+        return; // locked
+    };
+    let path = store.path();
+    let st = stat(&path);
+    let check = if st.is_none() || st != known {
+        let seen = look(&path);
+        let mut guard = store.lock();
+        let Some(open) = guard.as_mut() else { return };
+        store.judge(open, seen)
+    } else if n.is_multiple_of(10) && store.scan_copies(Some(MAX_COPIES)) {
+        Check::Conflict
+    } else {
+        Check::Unchanged
+    };
+    match check {
+        Check::Foreign { new: true } => {
+            store.file.emit(FileEvent::Foreign);
+        }
+        Check::OtherVersion { new: true } => {
+            store.file.emit(FileEvent::OtherVersion);
+        }
+        Check::Reloaded => {
+            let by = store
+                .lock()
+                .as_ref()
+                .map(|o| (o.doc.saved_by.clone(), o.doc.saved_at));
+            if let Some((saved_by, saved_at)) = by {
+                store.file.emit(FileEvent::Reloaded { saved_by, saved_at });
+            }
+        }
+        Check::Conflict => {
+            store.file.emit(FileEvent::Conflict);
+        }
+        Check::Unreadable { damaged: true } => {
+            store.file.emit(FileEvent::Unreadable);
+        }
+        Check::Unchanged
+        | Check::Unreadable { damaged: false }
+        | Check::Foreign { new: false }
+        | Check::OtherVersion { new: false } => {}
+    }
+}
+
+// ---- commands ----
+
+/// The UI's channel for file events; kept across lock and unlock.
+#[tauri::command]
+pub fn vault_events(store: State<'_, Store>, events: Channel<FileEvent>) {
+    *store
+        .file
+        .events
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(events);
+}
+
+/// The user did something in the app (resets the auto-lock timer).
+#[tauri::command]
+pub fn vault_activity(store: State<'_, Store>) {
+    store.file.touch();
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionView {
+    saved_by: String,
+    saved_at: u64,
+    hosts: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictView {
+    /// The other version is an older copy of ours (restored or rolled back).
+    older: bool,
+    /// The other version was saved earlier than ours (whatever its history says).
+    older_date: bool,
+    /// The other version is a sync client's conflict copy with this name.
+    copy: Option<String>,
+    ours: VersionView,
+    theirs: VersionView,
+    only_ours: Vec<String>,
+    only_theirs: Vec<String>,
+    changed: Vec<String>,
+    more: bool,
+}
+
+fn version_view(doc: &Document) -> VersionView {
+    fn hosts(nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .map(|n| match &n.kind {
+                Kind::Host { .. } => 1,
+                Kind::Folder { children } => hosts(children),
+            })
+            .sum()
+    }
+    VersionView {
+        saved_by: doc.saved_by.clone(),
+        saved_at: doc.saved_at,
+        hosts: hosts(&doc.nodes),
+    }
+}
+
+/// The pending conflict, if any (names only, never passwords).
+#[tauri::command]
+pub fn vault_conflict(store: State<'_, Store>) -> Res<Option<ConflictView>> {
+    store.with_open(|open| {
+        Ok(open.conflict.as_ref().map(|c| {
+            let d = sync::diff(&open.doc, &c.theirs);
+            ConflictView {
+                older: c.relation == Relation::Older,
+                older_date: c.theirs.saved_at < open.doc.saved_at,
+                copy: c
+                    .copy
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| shown_name(&n.to_string_lossy())),
+                ours: version_view(&open.doc),
+                theirs: version_view(&c.theirs),
+                only_ours: d.only_ours,
+                only_theirs: d.only_theirs,
+                changed: d.changed,
+                more: d.more,
+            }
+        }))
+    })
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Keep {
+    Ours,
+    Theirs,
+}
+
+/// Settles the conflict with the version the user picked (see [`Store::resolve`]).
+#[tauri::command(async)]
+pub fn vault_resolve(store: State<'_, Store>, keep: Keep) -> Res<()> {
+    store.resolve(keep)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    vault_path: String,
+    /// In this device's data directory (not a sync folder).
+    local: bool,
+    auto_lock_minutes: u32,
+    log_folder: Option<String>,
+    download_folder: Option<String>,
+    confirm_quit: bool,
+    /// The previous version's data folder (copied at the first start of Mugs), while it is
+    /// there: it still opens with the password it had then.
+    old_folder: Option<String>,
+}
+
+#[tauri::command]
+pub fn settings_get(store: State<'_, Store>) -> SettingsView {
+    let path = store.path();
+    let config = Config::load(&store.data);
+    SettingsView {
+        local: path == default_path(&store.data),
+        vault_path: path.display().to_string(),
+        auto_lock_minutes: store.file.auto_lock_minutes.load(Ordering::Relaxed),
+        log_folder: config.log_folder.map(|p| p.display().to_string()),
+        download_folder: config.download_folder.map(|p| p.display().to_string()),
+        confirm_quit: config.confirm_quit,
+        old_folder: crate::migrate::old_folder(&store.data).map(|p| p.display().to_string()),
+    }
+}
+
+/// Removes the previous version's data folder (the user confirmed in the UI). Not while it
+/// holds the hosts file in use.
+#[tauri::command]
+pub async fn old_data_remove(store: State<'_, Store>) -> Res<()> {
+    store.require_unlocked()?;
+    let Some(old) = crate::migrate::old_folder(&store.data) else {
+        return Ok(());
+    };
+    if store.path().starts_with(&old) {
+        return Err("Plik z hostami w użyciu leży w tym folderze.".into());
+    }
+    // `remove_dir_all` does not follow links inside the folder.
+    tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(&old))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Nie udało się usunąć folderu: {e}"))
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderKind {
+    /// Session logs ("Zapis sesji: zawsze").
+    Log,
+    /// Files from servers.
+    Download,
+}
+
+/// Picks (or with `clear` forgets) a folder of this computer; returns what is set now.
+#[tauri::command]
+pub async fn settings_folder<R: Runtime>(
+    app: AppHandle<R>,
+    store: State<'_, Store>,
+    kind: FolderKind,
+    clear: bool,
+) -> Res<Option<String>> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    let slot = match kind {
+        FolderKind::Log => &mut config.log_folder,
+        FolderKind::Download => &mut config.download_folder,
+    };
+    if clear {
+        *slot = None;
+    } else {
+        let Some(dir) = pick(&app, true).await else {
+            return Ok(slot.as_ref().map(|p| p.display().to_string()));
+        };
+        // The same rules as a folder picked for each save: never the program's own or a
+        // hidden one (a server's file there could act as a key, setting or program).
+        crate::rdp_files::check_save_folder(&store, &dir)?;
+        *slot = Some(dir);
+    }
+    let now = slot.as_ref().map(|p| p.display().to_string());
+    config.save(&store.data)?;
+    Ok(now)
+}
+
+#[tauri::command]
+pub fn settings_confirm_quit(store: State<'_, Store>, on: bool) -> Res<()> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    config.confirm_quit = on;
+    config.save(&store.data)
+}
+
+/// The user said yes to closing with sessions open.
+#[tauri::command]
+pub fn app_quit<R: Runtime>(app: AppHandle<R>) {
+    app.exit(0);
+}
+
+#[tauri::command]
+pub fn settings_auto_lock(store: State<'_, Store>, minutes: u32) -> Res<()> {
+    store.require_unlocked()?;
+    if !AUTO_LOCK_CHOICES.contains(&minutes) {
+        return Err("Niedozwolony czas automatycznej blokady.".into());
+    }
+    let mut config = Config::load(&store.data);
+    config.auto_lock_minutes = minutes;
+    config.save(&store.data)?;
+    store
+        .file
+        .auto_lock_minutes
+        .store(minutes, Ordering::Relaxed);
+    store.file.touch();
+    Ok(())
+}
+
+/// Where files from a server go: the download folder set on this computer, else one the user
+/// picks now (`None`: cancelled). The caller still checks it (`check_save_folder`).
+pub(crate) async fn download_folder<R: Runtime>(
+    app: &AppHandle<R>,
+    store: &Store,
+) -> Option<PathBuf> {
+    match Config::load(&store.data)
+        .download_folder
+        .filter(|d| d.is_dir())
+    {
+        Some(d) => Some(d),
+        None => pick(app, true).await,
+    }
+}
+
+pub(crate) async fn pick<R: Runtime>(app: &AppHandle<R>, folder: bool) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt as _;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let dialog = app.dialog().file();
+    if folder {
+        dialog.pick_folder(move |p| {
+            let _ = tx.send(p);
+        });
+    } else {
+        dialog
+            .add_filter("Plik z hostami", &["mrmv"])
+            .pick_file(move |p| {
+                let _ = tx.send(p);
+            });
+    }
+    rx.await.ok().flatten().and_then(|p| p.into_path().ok())
+}
+
+fn remember_path(store: &Store, path: &Path) -> Res<()> {
+    let mut config = Config::load(&store.data);
+    config.vault = (path != default_path(&store.data)).then(|| path.to_path_buf());
+    config.save(&store.data)
+}
+
+/// A copy kept on this device ([`Store::copies`]): which one, and what it says about itself.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyView {
+    /// `last-seen`, `bak1`, `bak2` or `bak3`.
+    which: String,
+    saved_by: String,
+    saved_at: u64,
+    hosts: usize,
+}
+
+/// A copy that opened with the password typed.
+struct Opened {
+    which: String,
+    bytes: Vec<u8>,
+    /// Shared by the copies of one password (`vault::Key` is not `Clone`).
+    key: std::rc::Rc<vault::Key>,
+    doc: Document,
+}
+
+impl Store {
+    /// Copies on this device that open with `password` while the main file does not: only
+    /// when the main file is damaged (unreadable, not a vault file, or sealed with the same
+    /// password but broken). A main file with another password (changed on another computer)
+    /// gets no offer: an old copy must not replace a newer file. Nothing is written.
+    fn copies(&self, password: &[u8], only: Option<&str>) -> Vec<Opened> {
+        let path = self.path();
+        let main_salt = match vault::read(&path) {
+            Ok(bytes) => {
+                if vault::open(&bytes, password).is_ok() {
+                    return Vec::new();
+                }
+                vault::file_salt(&bytes)
+            }
+            Err(_) => None,
+        };
+        let backups = self.backups(&path);
+        // One key derivation for the copies of one password: the same salt and cost give
+        // the same key, so the key of the first copy opens the others.
+        let mut shared: Option<std::rc::Rc<vault::Key>> = None;
+        let mut found: Vec<Opened> = std::iter::once(("last-seen".to_string(), self.shadow()))
+            .chain(
+                vault::backup_paths(&backups)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (format!("bak{}", i + 1), p)),
+            )
+            .filter(|(which, _)| only.is_none_or(|w| w == which))
+            .filter_map(|(which, p)| {
+                let bytes = vault::read(&p).ok()?;
+                let salt = vault::file_salt(&bytes)?;
+                if main_salt.is_some_and(|m| m != salt) {
+                    return None;
+                }
+                let (key, plain) = match shared.as_ref().map(|k| (k.clone(), k.open(&bytes))) {
+                    Some((key, Ok(plain))) => (key, plain),
+                    // Same salt and cost: deriving again would give the same key and fail too.
+                    Some((_, Err(e))) if !matches!(e, vault::Error::OtherKey) => return None,
+                    _ => {
+                        let (key, plain) = vault::open(&bytes, password).ok()?;
+                        let key = std::rc::Rc::new(key);
+                        shared.get_or_insert_with(|| key.clone());
+                        (key, plain)
+                    }
+                };
+                let doc = parse(&plain).ok()?;
+                Some(Opened {
+                    which,
+                    bytes,
+                    key,
+                    doc,
+                })
+            })
+            .collect();
+        found.sort_by_key(|c| std::cmp::Reverse(c.doc.saved_at));
+        found
+    }
+}
+
+/// After an unlock failed: the copies that would open with this password instead (newest
+/// first). Empty for a mistyped password or a file whose password was changed elsewhere.
+// Off the main thread: a key derivation for the main file and one for its copies.
+#[tauri::command(async)]
+pub fn vault_copies(store: State<'_, Store>, password: String) -> Res<Vec<CopyView>> {
+    let password = Zeroizing::new(password);
+    if store.lock().is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(store
+        .copies(password.as_bytes(), None)
+        .into_iter()
+        .map(|c| CopyView {
+            which: c.which,
+            hosts: c.doc.host_names().len(),
+            saved_by: c.doc.saved_by,
+            saved_at: c.doc.saved_at,
+        })
+        .collect())
+}
+
+/// Opens the copy `which` and makes it the main file again. The damaged main file is kept
+/// in `conflicts/` (never deleted). Same checks as an unlock (a replaced password is refused).
+#[tauri::command(async)]
+pub fn vault_restore(store: State<'_, Store>, password: String, which: String) -> Res<()> {
+    store.restore(&Zeroizing::new(password), &which)
+}
+
+impl Store {
+    fn restore(&self, password: &Zeroizing<String>, which: &str) -> Res<()> {
+        let store = self;
+        if store.lock().is_some() {
+            return Err("Plik z hostami jest już odblokowany.".into());
+        }
+        let copy = store
+            .copies(password.as_bytes(), Some(which))
+            .pop()
+            .ok_or("Ta kopia już się nie otwiera tym hasłem. Spróbuj ponownie.")?;
+        // The only copy opened, so the only owner of its key.
+        let key = std::rc::Rc::into_inner(copy.key).ok_or("Błąd klucza kopii.")?;
+        let is_old = || store.is_retired_password(password.as_bytes());
+        let mut open = store.unlocked(key, copy.doc, &copy.bytes, false, is_old)?;
+        let path = store.path();
+        if path.exists() {
+            let dir = store.conflicts_dir();
+            private_dir(&dir).map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+            let name = shown_name(&path.file_name().unwrap_or_default().to_string_lossy());
+            let kept = dir.join(format!("{}-uszkodzony-{name}", now()));
+            // Moved, not read: a damaged file may be anything (too large, not a regular file).
+            // On another disk (USB, a network share) a move is a copy: only of a regular file
+            // within the size limit, then the original is removed.
+            if let Err(e) = std::fs::rename(&path, &kept) {
+                vault::read(&path)
+                    .ok()
+                    .and_then(|bytes| vault::write_file(&kept, &bytes).ok())
+                    .and_then(|()| std::fs::remove_file(&path).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "Nie udało się odłożyć uszkodzonego pliku (zostaje na miejscu): {e}"
+                        )
+                    })?;
+            }
+        }
+        let doc = open.doc.clone();
+        let _writing = store.writer();
+        store.save(&mut open, doc, None)?;
+        *store.lock() = Some(open);
+        Ok(())
+    }
+}
+
+/// Moves the open vault file into a folder the user picks (e.g. a sync folder), or back
+/// into this device's data directory (`local`). Returns false if the user cancelled.
+#[tauri::command]
+pub async fn vault_move<R: Runtime>(
+    app: AppHandle<R>,
+    store: State<'_, Store>,
+    local: bool,
+) -> Res<bool> {
+    let dir = if local {
+        store.data.clone()
+    } else {
+        match pick(&app, true).await {
+            Some(d) => d,
+            None => return Ok(false),
+        }
+    };
+    let old = store.path();
+    let target = dir.join(old.file_name().unwrap_or_default());
+    if target == old {
+        return Ok(true);
+    }
+    if target.exists() {
+        return Err("W tym folderze jest już plik z hostami. Użyj „Otwórz inny plik”.".into());
+    }
+    let _writing = store.writer();
+    let seen = look(&old);
+    store.with_open(|open| {
+        store.refresh(open, seen)?;
+        if open.conflict.is_some() {
+            return Err(CONFLICT_PENDING.into());
+        }
+        store.set_path(target.clone());
+        let doc = open.doc.clone();
+        if let Err(e) = store.save(open, doc, None) {
+            store.set_path(old.clone());
+            return Err(e);
+        }
+        Ok(())
+    })?;
+    remember_path(&store, &target)?;
+    let _ = std::fs::remove_file(&old);
+    // Its last seen version under the old path would keep today's key past a later
+    // password change; the new path has its own now.
+    let _ = std::fs::remove_file(store.shadow_for(&old));
+    Ok(true)
+}
+
+/// Switches to another vault file the user picks (e.g. one already in a sync folder).
+/// Locks first; the UI then asks for that file's password. Returns false if cancelled.
+#[tauri::command]
+pub async fn vault_open_other<R: Runtime>(
+    app: AppHandle<R>,
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+) -> Res<bool> {
+    let Some(file) = pick(&app, false).await else {
+        return Ok(false);
+    };
+    lock_now(&store, &sessions);
+    // Sessions of the other file's hosts do not go on under this one.
+    sessions.close_all();
+    store.set_path(file.clone());
+    remember_path(&store, &file)?;
+    Ok(true)
+}
+
+/// Forgotten master password: a new, empty file under a new name in the app's folder (the UI
+/// then asks for its password). The old file and its copies stay as they are: without the
+/// password nothing opens it, and it may be another device's too (a sync folder); "open
+/// another file" opens it again. Sessions of the old file end. Returns the old file's path.
+#[tauri::command]
+pub async fn vault_start_over(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+) -> Res<String> {
+    lock_now(&store, &sessions);
+    sessions.close_all();
+    start_over(&store)
+}
+
+fn start_over(store: &Store) -> Res<String> {
+    let old = store.path();
+    let dir = default_path(&store.data)
+        .parent()
+        .ok_or("Brak folderu programu.")?
+        .to_path_buf();
+    let path = free_name(store, &dir, &old)?;
+    store.set_path(path.clone());
+    remember_path(store, &path)?;
+    Ok(old.display().to_string())
+}
+
+/// A name for a new file in `dir`: `hosts.mrmv`, or `hosts-<time>-<n>.mrmv` when that one (or
+/// its copies, kept by file name) is taken; never `old`.
+fn free_name(store: &Store, dir: &Path, old: &Path) -> Res<PathBuf> {
+    let free = |p: &Path| p != old && !p.exists() && !vault::has_backups(&store.backups(p));
+    let name = default_path(&store.data)
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "hosts.mrmv".into());
+    std::iter::once(dir.join(name))
+        .chain((1..100).map(|n| dir.join(format!("hosts-{}-{n}.mrmv", now()))))
+        .find(|p| free(p))
+        .ok_or_else(|| "Nie udało się wybrać nazwy nowego pliku.".into())
+}
+
+/// Before the file is made: where it will be (`local`: the app's folder, else a folder the user
+/// picks, e.g. a sync folder). A folder that already holds a hosts file is refused (that one is
+/// opened with "I have a file"). Returns false if cancelled.
+#[tauri::command]
+pub async fn vault_new_location<R: Runtime>(
+    app: AppHandle<R>,
+    store: State<'_, Store>,
+    local: bool,
+) -> Res<bool> {
+    let dir = if local {
+        store.data.clone()
+    } else {
+        match pick(&app, true).await {
+            Some(d) => d,
+            None => return Ok(false),
+        }
+    };
+    new_location(&store, &dir)?;
+    Ok(true)
+}
+
+fn new_location(store: &Store, dir: &Path) -> Res<()> {
+    let old = store.path();
+    if old.exists() {
+        return Err("Plik z hostami już istnieje.".into());
+    }
+    if old.parent() == Some(dir) {
+        return Ok(());
+    }
+    if dir
+        .join(default_path(&store.data).file_name().unwrap_or_default())
+        .exists()
+    {
+        return Err(
+            "W tym folderze jest już plik z hostami. Otwórz go przez „Mam już plik z hostami…”."
+                .into(),
+        );
+    }
+    let path = free_name(store, dir, &old)?;
+    store.set_path(path.clone());
+    remember_path(store, &path)
+}
+
+/// Changes the master password (see [`Store::change_key`]). Other devices notice the new
+/// key, pause changes and ask for the new password. Returns a warning, if any.
+#[tauri::command]
+pub async fn vault_change_password<R: Runtime>(
+    app: AppHandle<R>,
+    current: String,
+    new: String,
+) -> Res<Option<String>> {
+    let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
+    blocking(app, move |store| {
+        check_master_password(&new)?;
+        let checked = check_current(store, &current)?;
+        let new_key = vault::Key::new(new.as_bytes()).map_err(vault_error)?;
+        password_changed(store, new_key, checked)
+    })
+    .await
+}
+
+/// Runs `job` on a blocking thread: Argon2 (~1 s) or a YubiKey touch inside an async command
+/// would hold a runtime worker, and with one CPU every session would wait for it.
+pub(crate) async fn blocking<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    job: impl FnOnce(&Store) -> Res<T> + Send + 'static,
+) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(move || job(&app.state::<Store>()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The typed master password opens the file open now (a probe sealed with our key, opened
+/// with it). Returns the salt of the key it was checked against.
+pub(crate) fn check_current(store: &Store, current: &Zeroizing<String>) -> Res<[u8; 16]> {
+    let (salt, probe) =
+        store.with_open(|o| Ok((o.key.salt(), o.key.seal(b"probe").map_err(vault_error)?)))?;
+    vault::open(&probe, current.as_bytes())
+        .map_err(|_| "Obecne hasło jest nieprawidłowe.".to_string())?;
+    Ok(salt)
+}
+
+/// A new master password without the old one (forgotten, the file opened with a YubiKey):
+/// the touch of a key added for the current password stands in for it. Returns a warning.
+#[tauri::command]
+pub async fn vault_change_password_yubikey<R: Runtime>(
+    app: AppHandle<R>,
+    new: String,
+) -> Res<Option<String>> {
+    let new = Zeroizing::new(new);
+    blocking(app, move |store| change_password_yubikey(store, new)).await
+}
+
+pub(crate) fn change_password_yubikey(
+    store: &Store,
+    new: Zeroizing<String>,
+) -> Res<Option<String>> {
+    check_master_password(&new)?;
+    let proven = crate::yubikey::prove(store)?;
+    let new_key = vault::Key::new(new.as_bytes()).map_err(vault_error)?;
+    password_changed(store, new_key, proven)
+}
+
+/// The rest of both password changes: the new key, and what still opens with the old one.
+fn password_changed(store: &Store, new_key: vault::Key, checked: [u8; 16]) -> Res<Option<String>> {
+    // Still the key the user was checked against (not locked and reopened meanwhile).
+    let warning = store.change_key(new_key, Some(checked))?;
+    // The copy the previous version left still opens with the old password.
+    let old = crate::migrate::old_folder(&store.data).map(|p| {
+        format!(
+            "Folder poprzedniej wersji ({}) dalej otwiera się starym hasłem: usuń go w tej sekcji (Dane poprzedniej wersji).",
+            p.display()
+        )
+    });
+    Ok(match (warning, old) {
+        (Some(w), Some(o)) => Some(format!("{w} {o}")),
+        (w, o) => w.or(o),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PW: &[u8] = b"master password 123";
+
+    /// A store whose vault sits in a "sync" folder next to (not in) the data directory.
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data"));
+        store.set_path(dir.path().join("sync").join("hosts.mrmv"));
+        (dir, store)
+    }
+
+    #[test]
+    fn a_damaged_file_is_restored_from_a_copy_only_with_the_same_password() {
+        let (_dir, store) = store();
+        open_new(&store);
+        for name in ["a", "b"] {
+            store
+                .change(|d| d.add(None, Node::folder(name)).map(|_| ()))
+                .unwrap();
+        }
+        store.lock().take();
+        let path = store.path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(vault::open(&bytes, PW).is_err());
+
+        assert!(
+            store.copies(b"zle haslo glowne", None).is_empty(),
+            "a typo offers nothing"
+        );
+        let copies = store.copies(PW, None);
+        assert!(copies.len() >= 2, "{}", copies.len());
+        assert_eq!(copies[0].which, "last-seen", "the newest first");
+        assert!(
+            copies
+                .iter()
+                .all(|c| std::rc::Rc::ptr_eq(&c.key, &copies[0].key)),
+            "one key derivation for all copies of one password"
+        );
+        let names: Vec<_> = copies.iter().map(|c| c.which.clone()).collect();
+        drop(copies);
+        assert!(
+            store
+                .restore(&Zeroizing::new("zle haslo glowne".into()), "last-seen")
+                .is_err()
+        );
+
+        let pw = Zeroizing::new(String::from_utf8(PW.to_vec()).unwrap());
+        store.restore(&pw, "last-seen").unwrap();
+        assert!(store.lock().is_some());
+        let restored = vault::read(&path).unwrap();
+        assert!(
+            vault::open(&restored, PW).is_ok(),
+            "the main file opens again"
+        );
+        let kept: Vec<_> = std::fs::read_dir(store.conflicts_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("-uszkodzony-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "the damaged file is kept, not deleted");
+        assert_eq!(std::fs::read(kept[0].path()).unwrap(), bytes);
+
+        // Main file gone: a copy under the same password but its own salt (a file made again)
+        // still opens, with its own key; a damaged copy is left out.
+        store.lock().take();
+        std::fs::remove_file(&path).unwrap();
+        let baks = vault::backup_paths(&store.backups(&path));
+        let again = vault::Key::new(PW).unwrap();
+        std::fs::write(&baks[0], again.seal(&Document::new().to_json()).unwrap()).unwrap();
+        let mut damaged = std::fs::read(&baks[1]).unwrap();
+        let end = damaged.len() - 1;
+        damaged[end] ^= 1;
+        std::fs::write(&baks[1], damaged).unwrap();
+        let listed: Vec<_> = store
+            .copies(PW, None)
+            .into_iter()
+            .map(|c| c.which)
+            .collect();
+        assert!(
+            listed.contains(&"bak1".to_string()),
+            "{listed:?} of {names:?}"
+        );
+        assert!(!listed.contains(&"bak2".to_string()), "{listed:?}");
+        assert!(listed.contains(&"last-seen".to_string()), "{listed:?}");
+
+        // The main file sealed with another password (changed elsewhere): no copy is offered.
+        store.lock().take();
+        let other = vault::Key::new(b"zupelnie inne haslo 99").unwrap();
+        std::fs::write(&path, other.seal(&Document::new().to_json()).unwrap()).unwrap();
+        assert!(store.copies(PW, None).is_empty());
+    }
+
+    #[test]
+    fn a_copy_under_a_replaced_password_is_not_restored() {
+        let (_dir, store) = store();
+        open_new(&store);
+        store
+            .change(|d| d.add(None, Node::folder("a")).map(|_| ()))
+            .unwrap();
+        store.lock().take();
+        let path = store.path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        store.retire_locally(vault::file_salt(&bytes).unwrap());
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let pw = Zeroizing::new(String::from_utf8(PW.to_vec()).unwrap());
+        let e = store.restore(&pw, "last-seen").unwrap_err();
+        assert_eq!(e, OLD_PASSWORD);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "nothing moved or written"
+        );
+    }
+
+    #[test]
+    fn locking_does_not_wait_for_a_hung_write_and_the_edit_is_not_kept() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static HOLD: AtomicBool = AtomicBool::new(false);
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        // Only the edit made on our thread hangs (other tests run alongside).
+        *crate::store::WRITE_HOOK.lock().unwrap() = || {
+            if std::thread::current().name() == Some("hung-write") {
+                ENTERED.store(true, SeqCst);
+                while HOLD.load(SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        };
+        let (_dir, store) = store();
+        open_new(&store);
+        let store = std::sync::Arc::new(store);
+        HOLD.store(true, SeqCst);
+        let edit = {
+            let store = store.clone();
+            std::thread::Builder::new()
+                .name("hung-write".into())
+                .spawn(move || {
+                    store.change(|d| d.add(None, model::Node::folder("nowy")).map(|_| ()))
+                })
+                .unwrap()
+        };
+        while !ENTERED.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The write hangs; locking must still go through at once and take the edit with it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let open = store.lock().take();
+                tx.send(open.is_some_and(|o| o.pending.is_some())).unwrap();
+            });
+        }
+        let had_pending = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("locking waited for the write");
+        assert!(had_pending, "the edited document went away with the key");
+        HOLD.store(false, SeqCst);
+        let result = edit.join().unwrap();
+        assert!(result.unwrap_err().contains("zablokowany"));
+        assert!(
+            store.lock().is_none(),
+            "not unlocked again by the late write"
+        );
+
+        // A normal edit afterwards (the hook does nothing on other threads).
+        open_new(&store);
+        store
+            .change(|d| d.add(None, model::Node::folder("drugi")).map(|_| ()))
+            .unwrap();
+        assert!(
+            store
+                .with_open(|o| Ok(o.pending.is_none() && o.doc.nodes.len() == 1))
+                .unwrap()
+        );
+    }
+
+    /// A new vault at the store's path, or (when a file is there) a fresh key saved over it as
+    /// an ordinary save with a backup (a first write never replaces a file).
+    fn open_new(store: &Store) {
+        let path = store.path();
+        let disk = std::fs::read(&path).map_or_else(|_| Disk::default(), |b| Disk::of(&path, &b));
+        let mut open = Open {
+            key: vault::Key::new(PW).unwrap(),
+            doc: Document::new(),
+            disk,
+            conflict: None,
+            pending: None,
+        };
+        store.save(&mut open, Document::new(), None).unwrap();
+        *store.lock() = Some(open);
+    }
+
+    /// What another device does: open the file with the password, change, save.
+    fn edit_elsewhere(path: &Path, f: impl FnOnce(&mut Document)) {
+        let (key, plain) = vault::open(&vault::read(path).unwrap(), PW).unwrap();
+        let mut doc = parse(&plain).unwrap();
+        f(&mut doc);
+        doc.stamp("other-pc", 2);
+        std::fs::write(path, key.seal(&doc.to_json()).unwrap()).unwrap();
+    }
+
+    fn names(store: &Store) -> Vec<String> {
+        let mut n: Vec<String> = store
+            .with_open(|o| Ok(o.doc.nodes.iter().map(|n| n.name.clone()).collect()))
+            .unwrap();
+        n.sort();
+        n
+    }
+
+    fn add(store: &Store, name: &str) -> Res<()> {
+        store.change(|d| d.add(None, Node::folder(name)))
+    }
+
+    /// Here and elsewhere both change the same version.
+    fn diverge(store: &Store) {
+        let path = store.path();
+        let before = std::fs::read(&path).unwrap();
+        add(store, "here").unwrap();
+        std::fs::write(&path, &before).unwrap();
+        edit_elsewhere(&path, |d| d.add(None, Node::folder("there")).unwrap());
+    }
+
+    fn sessions(dir: &tempfile::TempDir) -> Sessions {
+        Sessions::new(dir.path().join("known_hosts"))
+    }
+
+    #[test]
+    fn a_newer_version_is_taken_before_an_edit_lands_on_it() {
+        let (_d, store) = store();
+        open_new(&store);
+        edit_elsewhere(&store.path(), |d| {
+            d.add(None, Node::folder("from-other")).unwrap()
+        });
+        add(&store, "here").unwrap();
+        assert_eq!(names(&store), ["from-other", "here"], "nothing lost");
+    }
+
+    #[test]
+    fn a_branched_version_stops_edits_until_one_is_picked() {
+        let (_d, store) = store();
+        open_new(&store);
+        diverge(&store);
+        assert_eq!(add(&store, "more").unwrap_err(), CONFLICT_PENDING);
+        let d = store
+            .with_open(|o| Ok(sync::diff(&o.doc, &o.conflict.as_ref().unwrap().theirs)))
+            .unwrap();
+        assert_eq!(
+            (d.only_ours, d.only_theirs),
+            (vec!["here".into()], vec!["there".into()])
+        );
+
+        store.resolve(Keep::Theirs).unwrap();
+        assert_eq!(names(&store), ["there"]);
+        assert_eq!(
+            std::fs::read_dir(store.conflicts_dir()).unwrap().count(),
+            1,
+            "ours kept aside"
+        );
+        add(&store, "more").unwrap();
+        assert!(
+            store.resolve(Keep::Ours).is_err(),
+            "nothing left to resolve"
+        );
+    }
+
+    #[test]
+    fn keeping_ours_makes_the_other_device_take_it_as_newer() {
+        let (_d, store) = store();
+        open_new(&store);
+        diverge(&store);
+        add(&store, "x").unwrap_err();
+        let theirs = store
+            .with_open(|o| Ok(o.conflict.as_ref().unwrap().theirs.clone()))
+            .unwrap();
+        store.resolve(Keep::Ours).unwrap();
+        let saved = store.with_open(|o| Ok(o.doc.clone())).unwrap();
+        assert_eq!(sync::relation(&theirs, &saved), Relation::Newer);
+        assert_eq!(names(&store), ["here"]);
+    }
+
+    #[test]
+    fn a_failed_resolve_keeps_the_conflict() {
+        let (dir, store) = store();
+        open_new(&store);
+        diverge(&store);
+        add(&store, "x").unwrap_err();
+        // The versions kept aside cannot be written: `conflicts` is a file.
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(store.conflicts_dir(), b"").unwrap();
+        assert!(store.resolve(Keep::Theirs).is_err());
+        assert_eq!(
+            add(&store, "x").unwrap_err(),
+            CONFLICT_PENDING,
+            "nothing overwritten"
+        );
+    }
+
+    #[test]
+    fn an_older_copy_put_back_is_a_conflict_not_a_silent_rollback() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let old = std::fs::read(&path).unwrap();
+        add(&store, "newer").unwrap();
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(add(&store, "x").unwrap_err(), CONFLICT_PENDING);
+        let relation = store
+            .with_open(|o| Ok(o.conflict.as_ref().unwrap().relation))
+            .unwrap();
+        assert_eq!(relation, Relation::Older);
+    }
+
+    #[test]
+    fn another_password_on_disk_is_foreign_and_never_tried() {
+        let (_d, store) = store();
+        open_new(&store);
+        let other = vault::Key::new(PW).unwrap(); // same password, new salt
+        std::fs::write(
+            store.path(),
+            other.seal(&Document::new().to_json()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(add(&store, "x").unwrap_err(), FOREIGN);
+    }
+
+    #[test]
+    fn a_file_from_another_program_version_pauses_edits_and_is_never_overwritten() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        // Sealed with our key, content this version does not know (as a newer one would write).
+        let (key, plain) = vault::open(&vault::read(&path).unwrap(), PW).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        json["schema"] = 99.into();
+        json["defaults"]["keymap"] = "from-the-future".into();
+        let newer = key.seal(&serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::write(&path, &newer).unwrap();
+        for _ in 0..5 {
+            assert_eq!(add(&store, "x").unwrap_err(), OTHER_VERSION);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "never overwritten");
+        let seen = look(&path);
+        let mut guard = store.lock();
+        let open = guard.as_mut().unwrap();
+        assert!(matches!(
+            store.judge(open, seen),
+            Check::OtherVersion { new: false }
+        ));
+    }
+
+    #[test]
+    fn a_half_written_file_is_retried_then_treated_as_damaged() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(add(&store, "x").unwrap_err(), BUSY);
+        let _ = add(&store, "x");
+        add(&store, "x").unwrap();
+        assert_eq!(names(&store), ["x"]);
+    }
+
+    #[test]
+    fn sync_client_conflict_copies_are_found_and_stale_ones_moved_aside() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let dir = path.parent().unwrap();
+        let stale = dir.join("hosts.sync-conflict-1.mrmv");
+        std::fs::copy(&path, &stale).unwrap();
+        let unrelated = dir.join("notes.txt");
+        std::fs::write(&unrelated, b"x").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        add(&store, "here").unwrap();
+        let branched = dir.join("hosts (conflicted copy).mrmv");
+        std::fs::write(&branched, &before).unwrap();
+        edit_elsewhere(&branched, |d| d.add(None, Node::folder("there")).unwrap());
+
+        let decoy = dir.join("hosts-old.mrmv");
+        std::fs::write(&decoy, vec![b'x'; 4096]).unwrap();
+        assert!(store.scan_copies(Some(MAX_COPIES)));
+        assert!(!stale.exists(), "contained in ours: moved aside");
+        assert!(unrelated.exists() && decoy.exists());
+        let copy = store
+            .with_open(|o| Ok(o.conflict.as_ref().unwrap().copy.clone()))
+            .unwrap();
+        assert_eq!(copy.as_deref(), Some(branched.as_path()));
+        let remembered = store.file.not_copies.lock().unwrap();
+        assert!(
+            remembered.iter().any(|(p, _)| p == &decoy),
+            "not ours: not read again"
+        );
+    }
+
+    #[test]
+    fn backups_in_the_local_folder_are_never_taken_for_conflict_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("data")); // default: vault in the data folder
+        open_new(&store);
+        for i in 0..4 {
+            add(&store, &format!("f{i}")).unwrap();
+        }
+        let backups = vault::backup_paths(&store.backups(&store.path()));
+        assert!(backups.iter().all(|b| b.exists()));
+        assert!(!store.scan_copies(None));
+        assert!(
+            backups.iter().all(|b| b.exists()),
+            "backups stay where they are"
+        );
+        assert!(!store.conflicts_dir().exists());
+    }
+
+    #[test]
+    fn unlock_notices_the_file_was_replaced_while_closed() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let before = std::fs::read(&path).unwrap();
+        add(&store, "mine").unwrap();
+        drop(store.lock().take()); // locked
+        std::fs::write(&path, &before).unwrap();
+        edit_elsewhere(&path, |d| d.add(None, Node::folder("theirs")).unwrap());
+
+        let bytes = std::fs::read(&path).unwrap();
+        let (key, plain) = vault::open(&bytes, PW).unwrap();
+        let open = store
+            .unlocked(key, parse(&plain).unwrap(), &bytes, false, || false)
+            .unwrap();
+        let c = open
+            .conflict
+            .as_ref()
+            .expect("this device's changes are not in the file");
+        assert_eq!(c.relation, Relation::Diverged);
+        assert_eq!(
+            open.doc.nodes[0].name, "mine",
+            "ours shown until the user picks"
+        );
+    }
+
+    #[test]
+    fn password_change_leaves_nothing_the_old_password_opens() {
+        let (_d, store) = store();
+        open_new(&store);
+        for i in 0..3 {
+            add(&store, &format!("f{i}")).unwrap();
+        }
+        diverge(&store);
+        add(&store, "x").unwrap_err();
+        store.resolve(Keep::Ours).unwrap(); // something in conflicts/
+        assert_eq!(
+            store
+                .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+                .unwrap(),
+            None
+        );
+        let mut files = vault::backup_paths(&store.backups(&store.path()));
+        files.push(store.path());
+        files.push(store.shadow());
+        files.extend(
+            std::fs::read_dir(store.conflicts_dir())
+                .unwrap()
+                .map(|e| e.unwrap().path()),
+        );
+        let existing: Vec<_> = files.iter().filter(|f| f.exists()).collect();
+        assert!(existing.len() >= 5);
+        for f in existing {
+            let bytes = std::fs::read(f).unwrap();
+            assert!(
+                vault::open(&bytes, PW).is_err(),
+                "{} opens with the old password",
+                f.display()
+            );
+            assert!(
+                vault::open(&bytes, b"a brand new password").is_ok(),
+                "{}",
+                f.display()
+            );
+        }
+        add(&store, "after").unwrap();
+    }
+
+    #[test]
+    fn the_background_check_takes_changes_and_pauses_on_a_foreign_key() {
+        let (_d, store) = store();
+        open_new(&store);
+        tick(&store, 1);
+        edit_elsewhere(&store.path(), |d| {
+            d.add(None, Node::folder("other")).unwrap()
+        });
+        tick(&store, 2);
+        assert_eq!(names(&store), ["other"], "another device's save taken");
+
+        // A file sealed with another key (or just such a header): no lock, sessions keep
+        // running, but nothing is written over it.
+        let other = vault::Key::new(PW).unwrap();
+        std::fs::write(
+            store.path(),
+            other.seal(&Document::new().to_json()).unwrap(),
+        )
+        .unwrap();
+        tick(&store, 3);
+        assert!(store.lock().is_some(), "not locked");
+        assert_eq!(add(&store, "x").unwrap_err(), FOREIGN);
+    }
+
+    #[test]
+    fn auto_lock_counts_idle_time_including_sleep() {
+        let (dir, store) = store();
+        let sessions = sessions(&dir);
+        open_new(&store);
+        auto_lock(&store, &sessions);
+        assert!(store.lock().is_some());
+        // Asleep: the monotonic clock may stand still, the wall clock moves on.
+        store.file.last_activity.lock().unwrap().1 =
+            SystemTime::now() - Duration::from_secs(16 * 60);
+        auto_lock(&store, &sessions);
+        assert!(store.lock().is_none(), "auto-locked");
+    }
+
+    #[test]
+    fn an_open_windows_client_counts_as_activity_but_a_long_sleep_still_locks() {
+        let (dir, store) = store();
+        let sessions = sessions(&dir);
+        open_new(&store);
+        sessions.fake_windows_client();
+        let idle = |secs| {
+            *store.file.last_activity.lock().unwrap() = (
+                Instant::now() - Duration::from_secs(secs),
+                SystemTime::now(),
+            );
+        };
+        // Just under the limit: not locked, and the activity is renewed.
+        idle(14 * 60);
+        auto_lock(&store, &sessions);
+        assert!(store.lock().is_some());
+        assert!(store.file.last_activity.lock().unwrap().0.elapsed() < Duration::from_secs(5));
+        // Over it (e.g. the computer slept): locked even with the session open.
+        store.file.last_activity.lock().unwrap().1 =
+            SystemTime::now() - Duration::from_secs(16 * 60);
+        auto_lock(&store, &sessions);
+        assert!(store.lock().is_none(), "auto-locked");
+    }
+
+    #[test]
+    fn a_running_transfer_counts_as_activity_and_stops_counting_when_done() {
+        let (dir, store) = store();
+        let sessions = sessions(&dir);
+        open_new(&store);
+        let id = sessions.fake_session(false);
+        let slot = sessions.sftp_slot(id).unwrap();
+        slot.fake_transfer(true);
+        let idle = || {
+            *store.file.last_activity.lock().unwrap() = (
+                Instant::now() - Duration::from_secs(14 * 60),
+                SystemTime::now(),
+            );
+        };
+        idle();
+        auto_lock(&store, &sessions);
+        assert!(store.file.last_activity.lock().unwrap().0.elapsed() < Duration::from_secs(5));
+        slot.fake_transfer(false);
+        idle();
+        auto_lock(&store, &sessions);
+        assert!(store.file.last_activity.lock().unwrap().0.elapsed() > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_copy_from_before_a_password_change_is_not_opened_silently() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let before = std::fs::read(&path).unwrap(); // sealed with the old password
+        store
+            .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+            .unwrap();
+        drop(store.lock().take());
+        std::fs::write(&path, &before).unwrap(); // put back from version history
+
+        let (key, plain) = vault::open(&before, PW).unwrap();
+        let doc = parse(&plain).unwrap();
+        let err = store
+            .unlocked(key, doc.clone(), &before, false, || false)
+            .err()
+            .unwrap();
+        assert_eq!(err, OLD_PASSWORD);
+        let (key, _) = vault::open(&before, PW).unwrap();
+        assert!(
+            store.unlocked(key, doc, &before, true, || false).is_ok(),
+            "only when the user insists"
+        );
+    }
+
+    #[test]
+    fn a_password_changed_on_another_device_is_accepted() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        drop(store.lock().take());
+        // The other device changes the password: its file names ours as retired.
+        let (old, plain) = vault::open(&std::fs::read(&path).unwrap(), PW).unwrap();
+        let mut doc = parse(&plain).unwrap();
+        doc.retire_salt(old.salt());
+        doc.stamp("other-pc", 3);
+        let new = vault::Key::new(b"a brand new password").unwrap();
+        std::fs::write(&path, new.seal(&doc.to_json()).unwrap()).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let (key, plain) = vault::open(&bytes, b"a brand new password").unwrap();
+        let open = store
+            .unlocked(key, parse(&plain).unwrap(), &bytes, false, || false)
+            .unwrap();
+        assert!(open.conflict.is_none());
+    }
+
+    // ---- regressions from the M7 audit (findings.json) ----
+
+    #[test]
+    fn a_file_cannot_vouch_for_its_own_old_password() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let before = std::fs::read(&path).unwrap(); // sealed with PW
+        store
+            .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+            .unwrap();
+        drop(store.lock().take());
+        // The holder of the old password crafts a file that names the current salt retired.
+        let current = vault::file_salt(&std::fs::read(&path).unwrap()).unwrap();
+        let (key, plain) = vault::open(&before, PW).unwrap();
+        let mut doc = parse(&plain).unwrap();
+        doc.retire_salt(current);
+        let crafted = key.seal(&doc.to_json()).unwrap();
+        std::fs::write(&path, &crafted).unwrap();
+
+        let (key, plain) = vault::open(&crafted, PW).unwrap();
+        let err = store
+            .unlocked(key, parse(&plain).unwrap(), &crafted, false, || false)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err, OLD_PASSWORD,
+            "this device retired that password itself"
+        );
+    }
+
+    #[test]
+    fn the_old_password_under_a_fresh_salt_is_still_refused() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        store
+            .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+            .unwrap();
+        drop(store.lock().take());
+        // Old password, new salt, and a document naming the current salt retired.
+        let current = vault::file_salt(&std::fs::read(&path).unwrap()).unwrap();
+        let mut doc = Document::new();
+        doc.retire_salt(current);
+        doc.stamp("attacker", 9);
+        let crafted = vault::Key::new(PW).unwrap().seal(&doc.to_json()).unwrap();
+        std::fs::write(&path, &crafted).unwrap();
+
+        let (key, plain) = vault::open(&crafted, PW).unwrap();
+        let is_old = || store.is_retired_password(PW);
+        let err = store
+            .unlocked(key, parse(&plain).unwrap(), &crafted, false, is_old)
+            .err()
+            .unwrap();
+        assert_eq!(err, OLD_PASSWORD);
+        assert!(
+            !store.retired_salts().contains(&current),
+            "the genuine current password is not retired by the attempt"
+        );
+        assert!(!store.is_retired_password(b"a brand new password"));
+    }
+
+    #[test]
+    fn the_old_password_is_refused_also_where_this_device_has_no_last_seen_copy() {
+        let (dir, store) = store();
+        open_new(&store);
+        store
+            .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+            .unwrap();
+        drop(store.lock().take());
+        // A file sealed again with the replaced password, opened as "another file" (no last
+        // seen copy for that path), and the same at the usual path after its copy is gone.
+        let crafted = vault::Key::new(PW)
+            .unwrap()
+            .seal(&Document::new().to_json())
+            .unwrap();
+        let elsewhere = dir.path().join("elsewhere").join("hosts.mrmv");
+        for path in [elsewhere, store.path()] {
+            store.set_path(path);
+            let (key, plain) = vault::open(&crafted, PW).unwrap();
+            let _ = std::fs::remove_file(store.shadow());
+            let err = store
+                .unlocked(key, parse(&plain).unwrap(), &crafted, false, || {
+                    store.is_retired_password(PW)
+                })
+                .err()
+                .unwrap();
+            assert_eq!(err, OLD_PASSWORD);
+            drop(store.lock().take());
+        }
+        // The user may still choose that copy, and a password never replaced opens.
+        let (key, plain) = vault::open(&crafted, PW).unwrap();
+        assert!(
+            store
+                .unlocked(key, parse(&plain).unwrap(), &crafted, true, || true)
+                .is_ok()
+        );
+        drop(store.lock().take());
+        let fresh = vault::Key::new(b"another fresh password").unwrap();
+        let bytes = fresh.seal(&Document::new().to_json()).unwrap();
+        let (key, plain) = vault::open(&bytes, b"another fresh password").unwrap();
+        let _ = std::fs::remove_file(store.shadow());
+        assert!(
+            store
+                .unlocked(key, parse(&plain).unwrap(), &bytes, false, || {
+                    store.is_retired_password(b"another fresh password")
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_password_change_also_rekeys_last_seen_copies_of_earlier_paths() {
+        let (dir, store) = store();
+        open_new(&store);
+        add(&store, "secret-host").unwrap();
+        // The vault lived elsewhere before (its last seen copy there stays behind).
+        let old_path = store.path();
+        store.set_path(dir.path().join("elsewhere").join("hosts.mrmv"));
+        store
+            .with_open(|open| {
+                let doc = open.doc.clone();
+                store.save(open, doc, None)
+            })
+            .unwrap();
+        assert!(store.shadow_for(&old_path).exists());
+        store
+            .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
+            .unwrap();
+        for e in std::fs::read_dir(&store.data).unwrap().flatten() {
+            if let Ok(bytes) = vault::read(&e.path()) {
+                assert!(
+                    vault::open(&bytes, PW).is_err(),
+                    "{} opens with the old password",
+                    e.path().display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolving_never_opens_the_copy_again_under_the_lock() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let dir = path.parent().unwrap().to_path_buf();
+        let before = std::fs::read(&path).unwrap();
+        add(&store, "here").unwrap();
+        let copy = dir.join("hosts.sync-conflict-1.mrmv");
+        std::fs::write(&copy, &before).unwrap();
+        edit_elsewhere(&copy, |d| d.add(None, Node::folder("there")).unwrap());
+        assert!(store.scan_copies(Some(MAX_COPIES)));
+        // Swapped for a FIFO after the scan: opening it would block until a writer appears.
+        std::fs::remove_file(&copy).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| tx.send(store.resolve(Keep::Ours)).unwrap());
+            let done = rx.recv_timeout(Duration::from_secs(5));
+            if done.is_err() {
+                // Unblock the stuck thread before failing.
+                let _ = std::fs::OpenOptions::new().write(true).open(&copy);
+            }
+            assert!(done.expect("resolve blocked on the FIFO").is_ok());
+        });
+        assert!(!copy.exists(), "the original is gone");
+        assert!(store.lock().is_some());
+        for e in std::fs::read_dir(store.conflicts_dir()).unwrap().flatten() {
+            assert!(
+                std::fs::symlink_metadata(e.path())
+                    .unwrap()
+                    .file_type()
+                    .is_file(),
+                "only regular files are kept aside"
+            );
+        }
+    }
+
+    #[test]
+    fn junk_with_our_header_is_read_once_and_scans_stay_bounded() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let header = std::fs::read(&path).unwrap()[..vault::HEADER_BYTES].to_vec();
+        let dir = path.parent().unwrap();
+        for i in 0..4 {
+            let mut junk = header.clone();
+            junk.resize(1024 * 1024, 0);
+            std::fs::write(dir.join(format!("hosts-junk-{i}.mrmv")), junk).unwrap();
+        }
+        assert!(!store.scan_copies(Some(MAX_COPIES)));
+        let remembered = store.file.not_copies.lock().unwrap().len();
+        assert_eq!(remembered, 4, "junk remembered after one read");
+        assert!(!store.scan_copies(None));
+        assert_eq!(
+            store.file.not_copies.lock().unwrap().len(),
+            4,
+            "not read again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_link_in_the_sync_folder_never_blocks_a_scan() {
+        let (dir, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let folder = path.parent().unwrap().to_path_buf();
+        let fifo = |p: &Path| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        };
+        fifo(&folder.join("hosts-fifo.mrmv"));
+        std::os::unix::fs::symlink(&path, folder.join("hosts-link.mrmv")).unwrap();
+        let main_fifo = folder.join("other.mrmv");
+        fifo(&main_fifo);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = store.scan_copies(None);
+            let main = look(&main_fifo).read;
+            let _ = tx.send((found, matches!(main, Err(vault::Error::NotAVaultFile))));
+            drop(dir);
+        });
+        // A blocking open would hang forever: fail instead.
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(
+            got,
+            Ok((false, true)),
+            "no copy taken, the FIFO refused at once"
+        );
+    }
+
+    #[test]
+    fn starting_over_leaves_the_old_file_and_picks_a_free_name() {
+        let (_dir, store) = store();
+        open_new(&store);
+        let synced = store.path();
+        let before = std::fs::read(&synced).unwrap();
+        *store.lock() = None;
+        // The file in the sync folder stays; the new one goes to the app's folder.
+        assert_eq!(start_over(&store).unwrap(), synced.display().to_string());
+        assert_eq!(store.path(), default_path(&store.data));
+        assert_eq!(std::fs::read(&synced).unwrap(), before);
+        assert_eq!(Config::load(&store.data).vault, None);
+        // There is a file there now (and copies of it): the next one gets a name of its own.
+        open_new(&store);
+        open_new(&store);
+        let first = store.path();
+        *store.lock() = None;
+        start_over(&store).unwrap();
+        let next = store.path();
+        assert_ne!(next, first);
+        assert!(!next.exists() && !vault::has_backups(&store.backups(&next)));
+        assert_eq!(Config::load(&store.data).vault, Some(next));
+        assert!(first.exists());
+    }
+
+    #[test]
+    fn a_new_file_goes_where_the_user_picks_but_never_over_another() {
+        let (dir, store) = store();
+        let sync = dir.path().join("Sync");
+        std::fs::create_dir_all(&sync).unwrap();
+        new_location(&store, &sync).unwrap();
+        assert_eq!(store.path(), sync.join("hosts.mrmv"));
+        assert_eq!(
+            Config::load(&store.data).vault,
+            Some(sync.join("hosts.mrmv"))
+        );
+        // Back to the app's folder.
+        new_location(&store, &store.data.clone()).unwrap();
+        assert_eq!(store.path(), default_path(&store.data));
+        // A folder with a hosts file in it: refused, nothing changes.
+        std::fs::write(sync.join("hosts.mrmv"), b"x").unwrap();
+        assert!(new_location(&store, &sync).is_err());
+        assert_eq!(store.path(), default_path(&store.data));
+        // Once the file exists, it is moved elsewhere ("Przenieś"), not here.
+        open_new(&store);
+        let other = dir.path().join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(new_location(&store, &other).is_err());
+    }
+}

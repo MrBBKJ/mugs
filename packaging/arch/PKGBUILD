@@ -1,0 +1,28 @@
+# Arch Linux package of Mugs (menedżer sesji), made from the project's own .deb (like AUR "-bin"
+# packages). Build it with packaging/arch/build.sh, which first copies the .deb here.
+pkgname=mugs-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Mugs: menedżer sesji SSH, Telnet i RDP z zaszyfrowanym plikiem hostów"
+arch=('x86_64')
+url="https://github.com/MrBBKJ/mugs"
+license=('MIT OR Apache-2.0')
+# Shared libraries the two binaries link (checked with ldd + pacman -Qo).
+depends=(DEPENDS_PLACEHOLDER)
+# Earlier name of the program (multiremotemanager): installing this one replaces it.
+provides=('mugs')
+conflicts=('mugs' 'multiremotemanager' 'multiremotemanager-bin')
+replaces=('multiremotemanager-bin')
+options=('!strip' '!debug')
+source=("mugs_${pkgver}_amd64.deb")
+sha256sums=('SHA256_PLACEHOLDER')
+
+package() {
+  # makepkg has already unpacked the .deb (an ar archive) into $srcdir.
+  bsdtar -xf "$srcdir"/data.tar.* -C "$pkgdir"
+  chmod 755 "$pkgdir"/usr "$pkgdir"/usr/bin "$pkgdir"/usr/share
+  chmod 755 "$pkgdir"/usr/bin/mugs "$pkgdir"/usr/bin/mugs-rdp
+  # A full path, not the theme name: Plasma's task bar keeps a name it once failed to find and
+  # shows an empty tile until the next login (the AppImage tool needs the name, so not in the deb).
+  sed -i 's|^Icon=mugs$|Icon=/usr/share/icons/hicolor/128x128/apps/mugs.png|' "$pkgdir"/usr/share/applications/mugs.desktop
+}

@@ -1,0 +1,1201 @@
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import TreeItem from './TreeItem.svelte';
+  import { filterTree, hostsOf } from './treeFilter';
+  import Editor, { type EditorMode } from './Editor.svelte';
+  import Terminal from './Terminal.svelte';
+  import RdpView from './RdpView.svelte';
+  import { api, PROTOCOLS, type Snippet, type SortBy, type TreeNode } from './api';
+  import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import { untrack } from 'svelte';
+  import ConflictDialog from './ConflictDialog.svelte';
+  import SettingsDialog, { type SettingsTab } from './SettingsDialog.svelte';
+  import ImportDialog from './ImportDialog.svelte';
+  import StartScreen from './StartScreen.svelte';
+  import TabEntry from './TabEntry.svelte';
+  import PaneHead from './PaneHead.svelte';
+  import { settingsRevision } from './revision.svelte';
+  import { TAB_COLORS } from './vt';
+  import { fileState } from './fileState.svelte';
+  import { TreeState } from './treeState.svelte';
+  import { ancestors } from './treeNav';
+  import { TabsState, type Tab, type Zone } from './tabsState.svelte';
+  import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
+  import { lastTabs, recentHosts, rememberTabs, when } from './recent';
+  import { shortcuts, type ActionId } from './shortcuts.svelte';
+
+  let { onlock, onswitched = onlock, locked = false }: {
+    onlock: () => void;
+    /** Another hosts file was opened: its sessions are gone, start afresh. */
+    onswitched?: () => void;
+    /** The file is locked: the lock screen covers this; sessions keep running. */
+    locked?: boolean;
+  } = $props();
+  // Locked: nothing of this window may stay on top of the lock screen (dialogs, menus).
+  // Unlocked again: the tree is read anew (the file may have changed meanwhile).
+  let wasLocked = false;
+  $effect(() => {
+    if (locked) {
+      editor = null;
+      settings = null;
+      importing = false;
+      menu = null;
+      wasLocked = true;
+    } else if (wasLocked) {
+      wasLocked = false;
+      untrack(reload);
+    }
+  });
+
+  let nodes = $state<TreeNode[]>([]);
+  let error = $state('');
+  let editor = $state<EditorMode | null>(null);
+  /** The settings window, on this tab; `null`: closed. */
+  let settings = $state<SettingsTab | null>(null);
+  let importing = $state(false);
+  /** Another version of the file waits for the user's choice (edits are refused meanwhile). */
+  let conflictPending = $state(false);
+  let showConflict = $state(false);
+
+  async function checkConflict() {
+    try {
+      const c = await api.conflict();
+      conflictPending = !!c;
+      if (c) showConflict = true;
+    } catch {
+      // locked meanwhile
+    }
+  }
+
+  checkConflict();
+  $effect(() => {
+    if (fileState.conflict) untrack(checkConflict);
+  });
+  $effect(() => {
+    if (fileState.reloaded) untrack(reload);
+  });
+  const version = api.version().catch(() => '?');
+
+  const tabs = new TabsState((host) => index.get(host));
+  let views: HTMLDivElement;
+
+  const tree = new TreeState(
+    (id) => (index.get(id)?.folder ? tree.toggle(id) : tabs.connect(id)),
+    (id, parent, before) => run(() => api.move(id, parent, before)),
+    openMenu,
+  );
+  // Hosts with a session, for the tree: waiting for the user first (it needs an answer),
+  // then open, then connecting.
+  $effect(() => {
+    const live: Record<string, 'open' | 'connecting' | 'waiting'> = {};
+    const rank = { waiting: 3, open: 2, connecting: 1 } as const;
+    for (const t of tabs.list) {
+      if (t.status !== 'waiting' && t.status !== 'open' && t.status !== 'connecting') continue;
+      if (!live[t.host] || rank[t.status] > rank[live[t.host]]) live[t.host] = t.status;
+    }
+    tree.live = live;
+  });
+  const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
+  /** Hosts connected to lately that are still in the tree (start screen). */
+  /** Tabs open last time (before locking or closing the program), offered on the start screen. */
+  let restorable = $state(lastTabs());
+  const reopen = $derived(restorable.filter((h) => index.get(h)?.folder === false));
+  $effect(() => {
+    const hosts = tabs.list.map((t) => t.host);
+    // An empty start keeps the offer until it is used or new tabs replace it.
+    if (!hosts.length && untrack(() => restorable.length)) return;
+    restorable = [];
+    rememberTabs(hosts);
+  });
+  function restoreTabs() {
+    const hosts = reopen;
+    restorable = [];
+    for (const h of hosts) tabs.connect(h);
+    if (hosts.length > 1) tabs.grid();
+  }
+  const recent = $derived(tabs.list.length ? [] : recentHosts().filter((r) => index.get(r.id)?.folder === false).slice(0, 6));
+  /** The tree as shown: everything, or only what the search finds. */
+  const visible = $derived(filterTree(nodes, tree.filter));
+  let search: HTMLInputElement;
+  function searchKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (tree.filter) tree.filter = '';
+      else search.blur();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = hostsOf(visible)[0];
+      if (first) {
+        tree.selected = first.id;
+        tabs.connect(first.id);
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      document.querySelector<HTMLElement>('.tree .label')?.focus();
+    }
+  }
+  /** Ends the search and shows the selected host where it is in the whole tree. */
+  function endSearch() {
+    const sel = tree.selected;
+    tree.filter = '';
+    if (sel) showInTree(sel);
+  }
+
+  /** The left panel with the tree; collapsed, only the tabs remain. Remembered per device. */
+  let sidebarOpen = $state(readSidebar());
+  function readSidebar(): boolean {
+    try {
+      return localStorage.getItem('sidebar') !== 'closed';
+    } catch {
+      return true;
+    }
+  }
+  function toggleSidebar() {
+    sidebarOpen = !sidebarOpen;
+    try {
+      localStorage.setItem('sidebar', sidebarOpen ? 'open' : 'closed');
+    } catch {
+      // private window: not remembered
+    }
+  }
+
+  /** Width of the tree panel (px), draggable by its edge. Remembered per device. */
+  const SIDEBAR_DEFAULT = 300, SIDEBAR_MIN = 200, SIDEBAR_MAX = 520, SIDEBAR_STEP = 16;
+  /** The program's own width (not `innerWidth`, which can count a scrollbar or zoom). */
+  let winWidth = $state(1280);
+  let sidebarRaw = $state(readSidebarWidth());
+  const sidebarMax = $derived(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.floor(winWidth * 0.6))));
+  const sidebarWidth = $derived(Math.min(sidebarMax, Math.max(SIDEBAR_MIN, sidebarRaw)));
+  function readSidebarWidth(): number {
+    try {
+      const n = Number(localStorage.getItem('sidebarWidth'));
+      return Number.isFinite(n) && n > 0 ? n : SIDEBAR_DEFAULT;
+    } catch {
+      return SIDEBAR_DEFAULT;
+    }
+  }
+  function setSidebarWidth(w: number, save = true) {
+    // Kept within the absolute limits only: a narrow window shows less (sidebarWidth) but does not
+    // shrink what is remembered, so a double click or a wider window gets the real width back.
+    sidebarRaw = Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w)));
+    if (!save) return;
+    try {
+      localStorage.setItem('sidebarWidth', String(sidebarRaw));
+    } catch {
+      // private window: not remembered
+    }
+  }
+  function dragSidebar(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const bar = e.currentTarget as HTMLElement;
+    bar.setPointerCapture(e.pointerId);
+    const left = (bar.closest('.shell') as HTMLElement).getBoundingClientRect().left;
+    const move = (m: PointerEvent) => setSidebarWidth(m.clientX - left, false);
+    const up = () => {
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', up);
+      bar.removeEventListener('pointercancel', up);
+      setSidebarWidth(sidebarRaw);
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', up);
+    bar.addEventListener('pointercancel', up);
+  }
+  function sidebarKey(e: KeyboardEvent) {
+    const to = { ArrowLeft: sidebarWidth - SIDEBAR_STEP, ArrowRight: sidebarWidth + SIDEBAR_STEP, Home: SIDEBAR_MIN, End: sidebarMax }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    setSidebarWidth(to);
+  }
+
+  /** Right-click menu of the tree. */
+  let menu = $state<{ x: number; y: number; items: MenuItem[]; label: string; back: HTMLElement | null } | null>(null);
+
+  /** The list a node sits in (its siblings, itself included). */
+  function siblings(parent: string | null): TreeNode[] {
+    if (parent === null) return nodes;
+    const find = (list: TreeNode[]): TreeNode[] | null => {
+      for (const n of list) {
+        if (n.id === parent) return n.children;
+        const r = find(n.children);
+        if (r) return r;
+      }
+      return null;
+    };
+    return find(nodes) ?? [];
+  }
+
+  /** Moves a node one place up (`-1`) or down (`1`) among its siblings. */
+  function shift(id: string, by: -1 | 1) {
+    const parent = index.get(id)?.parent ?? null;
+    const list = siblings(parent);
+    const i = list.findIndex((n) => n.id === id);
+    if (i < 0 || i + by < 0 || i + by >= list.length) return;
+    const before = by < 0 ? list[i - 1].id : (list[i + 2]?.id ?? null);
+    run(() => api.move(id, parent, before));
+  }
+
+  /** The sort entries of the whole tree (every option with all subfolders). */
+  function sortItems(disabled: boolean): MenuItem[] {
+    const by = (label: string, s: SortBy): MenuItem => ({
+      label, name: `Sortuj drzewo: ${label[0].toLowerCase()}${label.slice(1)}`, disabled, indent: true, action: () => run(() => api.sort(null, s, true)),
+    });
+    return [{ heading: 'Sortuj drzewo' }, by('Nazwa A–Z', 'name'), by('Nazwa Z–A', 'name-desc'), by('Adres', 'address'), by('Protokół', 'protocol')];
+  }
+
+  /** What the "⋯" button and the empty area share: import, sort, open and close every folder. */
+  function treeItems(): MenuItem[] {
+    return [
+      { label: 'Importuj hosty…', icon: 'download', action: () => (importing = true) },
+      'separator',
+      ...sortItems(!nodes.length),
+      'separator',
+      { label: 'Rozwiń wszystkie', icon: 'expandAll', action: () => expandAll(true) },
+      { label: 'Zwiń wszystkie', icon: 'collapseAll', action: () => expandAll(false) },
+    ];
+  }
+
+  function openMenu(e: MouseEvent | KeyboardEvent, node: TreeNode | null) {
+    e.preventDefault();
+    const at = e instanceof MouseEvent && e.clientX ? { x: e.clientX, y: e.clientY } : (() => {
+      const r = (e.target as HTMLElement).getBoundingClientRect();
+      return { x: r.left + 16, y: r.bottom };
+    })();
+    const back = e.target instanceof HTMLElement ? e.target.closest<HTMLElement>('button, [tabindex], nav') : null;
+    let items: MenuItem[];
+    if (!node) {
+      items = [
+        { label: 'Nowy host', icon: 'plus', action: () => create(false, null) },
+        { label: 'Nowy folder', icon: 'folderPlus', action: () => create(true, null) },
+        'separator',
+        ...treeItems(),
+      ];
+    } else {
+      items = node.folder
+        ? [
+            { label: 'Połącz ze wszystkimi', icon: 'plug', action: () => connectAll(node), disabled: !hostsIn(node).length },
+            { label: 'Nowy host tutaj', icon: 'plus', action: () => create(false, node.id) },
+            { label: 'Nowy folder tutaj', icon: 'folderPlus', action: () => create(true, node.id) },
+            'separator',
+            { ...fixed('Zmień nazwę', 'F2'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
+            'separator',
+            { ...fixed('Usuń…', 'Delete'), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+          ]
+        : [
+            { ...fixed('Połącz', 'Enter'), icon: 'plug', action: () => tabs.connect(node.id) },
+            { label: 'Połącz obok', icon: 'columns', action: () => tabs.connectBeside(node.id), disabled: !tabs.list.length || tabs.shown.length >= MAX_PANES },
+            'separator',
+            { ...fixed('Edytuj…', 'F2'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
+            { label: 'Kopiuj adres', icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
+            'separator',
+            { ...fixed('Usuń…', 'Delete'), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+          ];
+    }
+    menu = { ...at, items, label: node ? `Menu: ${node.name}` : 'Menu drzewa', back };
+  }
+
+  /** The "⋯" button above the tree. */
+  function moreMenu(e: MouseEvent) {
+    const b = e.currentTarget as HTMLElement;
+    const r = b.getBoundingClientRect();
+    menu = { x: r.left, y: r.bottom + 4, label: 'Menu drzewa', back: b, items: treeItems() };
+  }
+
+  /** A copy right after the original (with its password, copied by the backend), selected. */
+  function duplicate(id: string) {
+    run(async () => {
+      const copy = await api.duplicate(id);
+      tree.selected = copy;
+    });
+  }
+
+  /** Right click on a tab or a pane's header. */
+  function tabMenu(e: MouseEvent | KeyboardEvent, tab: Tab) {
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const at = e instanceof MouseEvent && e.clientX ? { x: e.clientX, y: e.clientY } : { x: r.left + 8, y: r.bottom };
+    const others = tabs.list.filter((t) => t.key !== tab.key).map((t) => t.key);
+    menu = {
+      ...at,
+      label: `Menu karty: ${tab.title}`,
+      back: e.currentTarget instanceof HTMLElement ? e.currentTarget.querySelector<HTMLElement>('button') : null,
+      items: [
+        { label: 'Połącz ponownie', icon: 'refresh', action: () => tabs.reconnect(tab.key) },
+        { ...keyed('Powiel', 'duplicate'), icon: 'copy', action: () => tabs.duplicate(tab.key, false) },
+        { label: 'Powiel obok', icon: 'columns', action: () => tabs.duplicate(tab.key, true), disabled: tabs.shown.length >= MAX_PANES },
+        'separator',
+        ...(tab.rdp ? [] : [tab.watchQuiet
+          ? { label: 'Nie powiadamiaj', icon: 'coffee' as const, action: () => (tab.watchQuiet = false) }
+          : { label: 'Powiadom, gdy skończy', icon: 'coffee' as const, action: () => watchQuiet(tab) }]),
+        ...(tab.log ? [tab.log.on
+          ? { label: 'Zatrzymaj zapis', icon: 'record' as const, action: tab.log.toggle }
+          : { label: 'Zapisuj do pliku…', icon: 'record' as const, action: tab.log.toggle }] : []),
+        { label: 'Edytuj host…', icon: 'pencil', action: () => (editor = { kind: 'edit', id: tab.host }), disabled: !index.has(tab.host) },
+        'separator',
+        { ...keyed('Zamknij', 'closeTab'), icon: 'x', action: () => tabs.close(tab.key) },
+        { label: 'Zamknij pozostałe', action: () => others.forEach((k) => tabs.close(k)), disabled: !others.length },
+      ],
+    };
+    if (tabs.groupOf(tab.key) >= 0) {
+      menu.items.splice(3, 0, { label: 'Wyjmij z podziału', icon: 'ungroup', action: () => tabs.detach(tab.key) });
+    }
+  }
+
+  /** Arrows, Home and End move between the tab bar's entries (Enter or Space then opens one). */
+  let tabStrip: HTMLDivElement | undefined;
+  /** The wheel scrolls the (scrollbar-less) tab strip sideways. */
+  function tabWheel(e: WheelEvent) {
+    if (tabStrip && e.deltaX === 0 && e.deltaY !== 0) tabStrip.scrollLeft += e.deltaY;
+  }
+  $effect(() => {
+    void [tabs.active, tabs.view, tabs.bar.length];
+    // The whole entry with its close button, after the new tab has its width; scroll-padding keeps it clear of the buttons.
+    requestAnimationFrame(() => tabStrip?.querySelector('[role="tab"][aria-selected="true"]')?.closest('.tab')
+      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
+  });
+
+  function tabKeys(e: KeyboardEvent) {
+    const list = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role=tab]')];
+    const i = list.indexOf(e.target as HTMLElement);
+    if (i < 0) return;
+    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: list.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    list[(to + list.length) % list.length].focus();
+  }
+
+  /** The menu of a split's entry in the tab bar. */
+  function groupMenu(e: MouseEvent, g: number) {
+    e.preventDefault();
+    const keys = leaves(tabs.groups[g]);
+    // From the keyboard (menu key, Shift+F10) there is no pointer: under the entry.
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    menu = {
+      ...(e.clientX ? { x: e.clientX, y: e.clientY } : { x: r.left + 8, y: r.bottom }), label: 'Menu podziału',
+      back: e.currentTarget instanceof HTMLElement ? e.currentTarget.querySelector<HTMLElement>('button') : null,
+      items: [
+        { label: 'Pokaż podział', action: () => tabs.selectGroup(g) },
+        { label: 'Rozdziel na osobne karty (sesje zostają otwarte)', action: () => tabs.ungroup(g) },
+        'separator',
+        { label: `Zamknij wszystkie sesje podziału (${keys.length})`, action: () => keys.forEach((k) => tabs.close(k)) },
+      ],
+    };
+  }
+
+  /** Hosts inside a folder (with subfolders), in tree order. */
+  const hostsIn = (n: TreeNode) => hostsOf(n.children).map((h) => h.id);
+
+  /** Every host of the folder (up to 16) in new tabs, in an even grid. */
+  function connectAll(n: TreeNode) {
+    const all = hostsIn(n);
+    tabs.openGrid(all);
+    if (all.length > MAX_PANES) error = `Otwarto 16 pierwszych hostów z ${all.length} (więcej nie zmieści się w siatce).`;
+  }
+
+  /** Opens (`open`) or closes every folder of the tree. */
+  function expandAll(open: boolean) {
+    const walk = (list: TreeNode[]) => list.forEach((c) => {
+      if (!c.folder) return;
+      if (open) tree.expanded.add(c.id);
+      else tree.expanded.delete(c.id);
+      walk(c.children);
+    });
+    walk(nodes);
+  }
+
+  /** Selects the host in the tree: opens its folders and the panel. */
+  function showInTree(host: string, openPanel = true) {
+    if (openPanel && !sidebarOpen) toggleSidebar();
+    for (const p of ancestors(host, (id) => index.get(id)?.parent)) tree.expanded.add(p);
+    tree.selected = host;
+    setTimeout(() => document.querySelector(`[data-node="${host}"]`)?.scrollIntoView({ block: 'nearest' }));
+  }
+
+  // A tab chosen: its host is selected in the tree (its folders open), the panel stays as it is.
+  $effect(() => {
+    // Reads only the chosen tab: closing another one must not move the selection (`find` scans the list).
+    const key = tabs.active;
+    const host = key === null ? undefined : untrack(() => tabs.find(key)?.host);
+    if (host) untrack(() => index.has(host) && showInTree(host, false));
+  });
+
+  async function copyText(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      error = 'Nie udało się skopiować do schowka.';
+    }
+  }
+
+  /** Asks before deleting a host or a folder; open sessions to it keep running. */
+  let ask = $state<{ title: string; text: string; ok: string; action: () => void } | null>(null);
+  function askRemove(id: string) {
+    const n = index.get(id);
+    if (!n) return;
+    const find = (list: TreeNode[]): TreeNode | undefined => list.find((x) => x.id === id) ?? list.map((x) => find(x.children)).find(Boolean);
+    const node = find(nodes);
+    const inside = node ? hostsIn(node).length : 0;
+    ask = n.folder
+      ? {
+          title: 'Usunąć folder?',
+          text: `Folder „${n.name}” zniknie razem z całą zawartością${inside ? ` (hostów w środku: ${inside})` : ''}.\nOtwarte sesje działają dalej.`,
+          ok: 'Usuń folder',
+          action: () => run(() => api.remove(id)),
+        }
+      : {
+          title: 'Usunąć host?',
+          text: `Host „${n.name}” zniknie z drzewa razem z zapisanym hasłem.\nOtwarte sesje działają dalej.`,
+          ok: 'Usuń host',
+          action: () => run(() => api.remove(id)),
+        };
+  }
+
+  function closeMenu() {
+    const back = menu?.back;
+    const inMenu = !!document.activeElement?.closest('[role=menu]');
+    menu = null;
+    // The focus goes back to the row the menu was opened from (a click elsewhere then moves it there).
+    if (inMenu && back?.isConnected) back.focus();
+  }
+
+  const index = $derived.by(() => {
+    const m = new Map<string, { parent: string | null; folder: boolean; name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] }>();
+    const walk = (list: TreeNode[], parent: string | null) =>
+      list.forEach((n) => {
+        m.set(n.id, { parent, folder: n.folder, name: n.name, address: n.address, protocol: n.protocol, tabColor: n.tabColor });
+        walk(n.children, n.id);
+      });
+    walk(nodes, null);
+    return m;
+  });
+  /** Folders an item can go into ("Produkcja / Linux"), in tree order, without `skip` and what is
+   *  inside it (a folder cannot go into itself). */
+  function folderChoices(skip: string | null): { id: string; label: string }[] {
+    const out: { id: string; label: string }[] = [];
+    const walk = (list: TreeNode[], path: string) =>
+      list.forEach((n) => {
+        if (!n.folder || n.id === skip) return;
+        const label = path ? `${path} / ${n.name}` : n.name;
+        out.push({ id: n.id, label });
+        walk(n.children, label);
+      });
+    walk(nodes, '');
+    return out;
+  }
+  /** Hosts (no folders) for the bastion lists of the editors. */
+  const hostList = $derived([...index].filter(([, n]) => !n.folder).map(([id, n]) => ({ id, name: n.name })));
+
+  /** A tab in words: name, protocol and address, state, colour (not only shown by colour). */
+  function tabAbout(t: Tab): string {
+    const state = { connecting: 'łączy się', waiting: 'czeka na Ciebie', open: 'połączona', closed: 'zakończona', error: 'błąd' }[t.status];
+    const color = Object.values(TAB_COLORS).find((c) => c.css && c.css === t.color);
+    const act = t.activity === 'bell' ? 'dzwonek' : t.activity === 'quiet' ? 'ucichła' : t.activity === 'output' ? 'nowe dane'
+      : t.watchQuiet ? 'powiadomi, gdy skończy' : '';
+    return [`${t.title}: ${t.protocol} ${t.address}`, state, act, color && `kolor: ${color.label.toLowerCase()}`, t.warning]
+      .filter(Boolean).join(', ');
+  }
+
+
+  /** A tab (or a pane's header) being dragged; where it would land on the session area. */
+  let tabDrag = $state<number | null>(null);
+  let dropZone = $state<Zone | null>(null);
+  /** Tab bar: the dragged tab would go before this one (`-1`: at the end). */
+  let tabBefore = $state<number | null>(null);
+
+  function startTabDrag(e: DragEvent, key: number) {
+    e.dataTransfer?.setData('application/x-mrm-tab', String(key));
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    // After the drag has started: the drop layer then covers the views (and the header).
+    setTimeout(() => (tabDrag = key));
+  }
+  /** A split's entry dragged along the tab bar (only reorders; it is not dropped on panes). */
+  let groupDrag = $state<number | null>(null);
+  function startGroupDrag(e: DragEvent, g: number) {
+    e.dataTransfer?.setData('application/x-mrm-group', String(g));
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+    setTimeout(() => (groupDrag = g));
+  }
+  const barDrag = () => tabDrag !== null || groupDrag !== null;
+  /** Over an entry of the tab bar: what is dragged would go before tab `before`. */
+  function barOver(e: DragEvent, before: number) {
+    if (!barDrag()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    tabBefore = before;
+  }
+  function barDrop(e: DragEvent, before: number) {
+    if (!barDrag()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (tabDrag !== null) tabs.move(tabDrag, before);
+    else if (groupDrag !== null) tabs.moveGroup(groupDrag, before);
+    endTabDrag();
+  }
+  function endTabDrag() {
+    groupDrag = null;
+    tabDrag = null;
+    dropZone = null;
+    tabBefore = null;
+  }
+
+  /** Where a tab dragged over the session area would land. */
+  function zoneAt(e: DragEvent): Zone {
+    const box = views.getBoundingClientRect();
+    return tabs.zoneAt((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
+  }
+
+  /** A host dragged from the tree (folders are only moved within the tree). */
+  const hostDrag = $derived(tree.dragging && index.get(tree.dragging)?.folder === false ? tree.dragging : null);
+
+  /** Drags the divider of the split at `path` (its part of the area is `rect`). */
+  function dragDivider(e: PointerEvent, path: string, dir: 'row' | 'column', [l, t, rr, b]: Rect) {
+    const bar = e.currentTarget as HTMLElement;
+    bar.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent) => {
+      if (!tabs.layout) return;
+      const box = views.getBoundingClientRect();
+      const ratio = dir === 'row'
+        ? ((m.clientX - box.left) / box.width - l) / (rr - l)
+        : ((m.clientY - box.top) / box.height - t) / (b - t);
+      tabs.layout = setRatio(tabs.layout, path, ratio);
+    };
+    const up = () => {
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', up);
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', up);
+  }
+
+  function dividerKey(e: KeyboardEvent, path: string, ratio: number) {
+    const step = { ArrowLeft: -0.05, ArrowUp: -0.05, ArrowRight: 0.05, ArrowDown: 0.05 }[e.key];
+    if (step === undefined || !tabs.layout) return;
+    e.preventDefault();
+    tabs.layout = setRatio(tabs.layout, path, clampRatio(ratio + step));
+  }
+
+  function edit() {
+    if (tree.selected) editor = { kind: 'edit', id: tree.selected };
+  }
+
+  /** The layout of the session area in words, for its button. */
+  /** The library of saved commands (Ustawienia → Polecenia). */
+  let snippets = $state<Snippet[]>([]);
+  /** Hosts and folders a command can be limited to. */
+  const targets = $derived([...index].map(([id, n]) => ({ id, name: n.name, folder: n.folder })));
+  /** Commands for a host: everywhere, for the host, or for a folder it is in. */
+  function snippetsFor(host: string): Snippet[] {
+    const up = new Set<string>();
+    for (let id: string | null = host; id; id = index.get(id)?.parent ?? null) up.add(id);
+    return snippets.filter((s) => !s.target || up.has(s.target));
+  }
+  /** Sends a saved command to the tab (and, when writing to all panes, to the others too). */
+  function sendSnippet(tab: Tab, s: Snippet) {
+    const text = s.text.replace(/\n/g, '\r') + (s.enter ? '\r' : '');
+    tab.write?.(text);
+    if (tabs.broadcast && group().includes(tab.key)) share(tab.key, text);
+  }
+  function snippetMenu(e: MouseEvent) {
+    const b = e.currentTarget as HTMLElement;
+    const r = b.getBoundingClientRect();
+    const tab = tabs.find(tabs.active ?? -1);
+    if (!tab) return;
+    const list = snippetsFor(tab.host);
+    menu = {
+      x: r.left, y: r.bottom + 4, label: 'Polecenia', back: b,
+      items: [
+        { heading: tabs.broadcast && group().includes(tab.key) ? `Do zaznaczonych paneli (${sharedPanes()})` : `Do: ${tab.title}` },
+        ...list.map((s) => ({ label: s.name, action: () => sendSnippet(tab, s), disabled: !tab.write })),
+        ...(list.length ? [] : [{ heading: 'Brak zapisanych poleceń dla tego hosta.' }]),
+        'separator' as const,
+        { label: 'Zarządzaj poleceniami…', action: () => (settings = 'polecenia') },
+      ],
+    };
+  }
+
+  /** How long without output counts as "gone quiet" (a long command finished). */
+  const QUIET_MS = 10_000;
+  const quietTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  function watchQuiet(tab: Tab) {
+    tab.watchQuiet = true;
+    restartQuiet(tab);
+  }
+  function restartQuiet(tab: Tab) {
+    clearTimeout(quietTimers.get(tab.key));
+    quietTimers.set(tab.key, setTimeout(() => {
+      const t = tabs.find(tab.key);
+      if (!t?.watchQuiet) return;
+      t.watchQuiet = false;
+      t.activity = 'quiet';
+      say(`Sesja ${t.title} ucichła.`);
+      api.attention().catch(() => {});
+    }, QUIET_MS));
+  }
+  function output(tab: Tab) {
+    if (!tabs.shown.includes(tab.key) && !tab.activity) tab.activity = 'output';
+    if (tab.watchQuiet) restartQuiet(tab);
+  }
+  /** The window is in front (a bell in the tab in view is then already seen). */
+  let windowFocused = $state(document.hasFocus());
+  function bell(tab: Tab) {
+    if (tab.key === tabs.active && windowFocused) return;
+    tab.activity = 'bell';
+    api.attention().catch(() => {});
+  }
+  // Looked at: the marks go (new data once on screen, a bell or "quiet" once selected).
+  $effect(() => {
+    for (const k of tabs.shown) {
+      const t = tabs.find(k);
+      if (t?.activity === 'output' || (t?.activity && k === tabs.active && windowFocused)) t.activity = undefined;
+    }
+  });
+
+  /** Terminal panes on screen (RDP panes never get shared typing). */
+  const terminalPanes = () => tabs.shown.filter((k) => tabs.find(k)?.rdp === false);
+  /** The panes typing goes to: terminal panes on screen the user did not leave out. */
+  const group = () => terminalPanes().filter((k) => tabs.find(k)?.listen === true);
+  const sharedPanes = () => group().length;
+  /** A Telnet pane among them: what is typed (also a password for sudo) goes there unencrypted. */
+  const sharedTelnet = () => group().some((k) => tabs.find(k)?.protocol === 'Telnet');
+  /** What is typed in pane `from` goes to the other chosen panes, as typed there. */
+  function share(from: number, data: string, paste = false) {
+    for (const k of group()) if (k !== from) tabs.find(k)?.write?.(data, paste);
+  }
+  /** Starts typing to several panes, all terminal panes on screen chosen. */
+  function startSharing() {
+    for (const k of terminalPanes()) { const t = tabs.find(k); if (t) t.listen = true; }
+    tabs.broadcast = true;
+  }
+  // Only while panes are on screen side by side.
+  $effect(() => { if (tabs.broadcast && terminalPanes().length < 2) tabs.broadcast = false; });
+
+  /** How the panes lie: splits all one way (side by side, one under another) or both (a grid). */
+  const layoutKind = $derived.by(() => {
+    const dirs = new Set<string>();
+    const walk = (n: Layout) => { if (!('tab' in n)) { dirs.add(n.dir); walk(n.a); walk(n.b); } };
+    if (tabs.layout) walk(tabs.layout);
+    return dirs.size === 0 ? 'single' : dirs.size > 1 ? 'grid' : dirs.has('row') ? 'row' : 'column';
+  });
+  const LAYOUT_NAMES = { single: 'jedna sesja', row: 'obok siebie', column: 'jedna pod drugą', grid: 'siatka' };
+  const layoutName = $derived(LAYOUT_NAMES[layoutKind] + (tabs.layout ? ` (${tabs.shown.length})` : ''));
+  function layoutMenu(e: MouseEvent) {
+    const b = e.currentTarget as HTMLElement;
+    const r = b.getBoundingClientRect();
+    const full = tabs.shown.length >= MAX_PANES;
+    menu = {
+      x: r.right - 320, y: r.bottom + 4, label: 'Układ sesji', back: b,
+      items: [
+        { label: 'Jedna sesja', help: 'Tylko bieżąca karta', keys: shortcuts.label('layoutSingle'), panes: [1, 1], checked: layoutKind === 'single', action: () => (tabs.layout = null) },
+        { label: 'Obok siebie', help: 'Dzieli panel z fokusem w pionie', keys: shortcuts.label('layoutRow'), panes: [2, 1], checked: layoutKind === 'row', action: () => tabs.split('row'), disabled: full },
+        { label: 'Jedna pod drugą', help: 'Dzieli panel z fokusem w poziomie', keys: shortcuts.label('layoutColumn'), panes: [1, 2], checked: layoutKind === 'column', action: () => tabs.split('column'), disabled: full },
+        { label: 'Siatka', help: 'Wszystkie karty, do 16', keys: shortcuts.label('layoutGrid'), panes: [2, 2], checked: layoutKind === 'grid', action: () => tabs.grid(), disabled: tabs.list.length < 2 },
+        'separator',
+        { heading: 'Karty można też przeciągać na krawędź panelu.' },
+      ],
+    };
+  }
+
+  async function reload() {
+    try {
+      [nodes, snippets] = await Promise.all([api.tree(), api.snippets()]);
+      if (tree.selected && !index.has(tree.selected)) tree.selected = null;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function run(action: () => Promise<unknown>) {
+    error = '';
+    try {
+      await action();
+    } catch (e) {
+      error = String(e);
+      await checkConflict();
+    }
+    await reload();
+  }
+
+  reload();
+
+  /** New items go into `into`, or else into the selected folder, or next to the selected host. */
+  function create(folder: boolean, into?: string | null) {
+    const sel = tree.selected ? index.get(tree.selected) : undefined;
+    const parent = into !== undefined ? into : !sel ? null : sel.folder ? tree.selected : sel.parent;
+    if (parent) tree.expanded.add(parent);
+    editor = { kind: 'new', folder, parent };
+  }
+
+  async function lock() {
+    editor = null;
+    await api.lock();
+    onlock();
+  }
+
+  /** A menu entry: the keys as a chip at the end, the full "label (keys)" as the accessible name. */
+  function keyed(label: string, id: ActionId, more?: string): { label: string; keys?: string; name?: string } {
+    const keys = shortcuts.label(id);
+    return keys ? { label, keys, name: withKeys(label, id, more) } : { label, name: more ? `${label} (${more})` : undefined };
+  }
+
+  /** A menu entry with fixed keys (not remappable): the chip at the end, the full name for screen readers. */
+  function fixed(label: string, keys: string): { label: string; keys: string; name: string } {
+    return { label, keys, name: `${label} (${keys})` };
+  }
+
+  /** "Zablokuj plik (Ctrl Shift L)": a label with the action's keys, when it has any. */
+  function withKeys(label: string, id: ActionId, more?: string): string {
+    const keys = [shortcuts.label(id), more].filter(Boolean).join(', ');
+    return keys ? `${label} (${keys})` : label;
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    // The program's shortcuts work only outside a session: in a terminal or a remote desktop
+    // every key belongs to the server (decision of the user, 2026-12-04), so nothing overlaps
+    // (e.g. Ctrl+L clears the screen there). Click the tree or the tab bar to use them.
+    if ((e.target as Element | null)?.closest?.('.xterm, canvas')) return;
+    // Under the lock screen none (it is typed into the password field).
+    if (locked) return;
+    const id = shortcuts.match(e);
+    if (!id) return;
+    // In a dialog (host editor, Settings) only locking and its own keys work.
+    if ((editor || settings) && id !== 'lock') return;
+    const full = tabs.shown.length >= MAX_PANES;
+    const act: Record<ActionId, () => void> = {
+      search: () => {
+        if (!sidebarOpen) toggleSidebar();
+        queueMicrotask(() => { search?.focus(); search?.select(); });
+      },
+      newHost: () => create(false),
+      settings: () => (settings ??= 'hosty'),
+      lock: () => lock(),
+      closeTab: () => tabs.active !== null && tabs.close(tabs.active),
+      duplicate: () => tabs.active !== null && tabs.duplicate(tabs.active, false),
+      nextTab: () => tabs.go(1),
+      prevTab: () => tabs.go(-1),
+      layoutSingle: () => (tabs.layout = null),
+      layoutRow: () => !full && tabs.split('row'),
+      layoutColumn: () => !full && tabs.split('column'),
+      layoutGrid: () => tabs.list.length > 1 && tabs.grid(),
+      broadcast: () => (tabs.broadcast ? (tabs.broadcast = false) : terminalPanes().length >= 2 && startSharing()),
+      sidebar: () => toggleSidebar(),
+    };
+    e.preventDefault();
+    act[id]();
+  }
+
+  /** "1 sesja", "3 sesje", "5 sesji". */
+  function sessionsText(n: number): string {
+    const few = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20);
+    return `${n} ${n === 1 ? 'sesja' : few ? 'sesje' : 'sesji'}`;
+  }
+
+  /** "Zapisano host …": shown a few seconds in the status bar after the editor closes. */
+  let saved = $state('');
+  let savedTimer: ReturnType<typeof setTimeout> | undefined;
+  function say(message: string) {
+    saved = message;
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => (saved = ''), 5000);
+  }
+  /** `connect`: the id of a host just added with "Dodaj i połącz". */
+  async function closeEditor(changed: boolean, message?: string, connect?: string) {
+    editor = null;
+    if (message) say(message);
+    if (changed) {
+      settingsRevision.n++;
+      await reload();
+    }
+    if (connect && index.get(connect) && !index.get(connect)?.folder) tabs.connect(connect);
+  }
+</script>
+
+<svelte:window {onkeydown} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
+
+<div class="shell" class:collapsed={!sidebarOpen} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
+  <aside class="sidebar" id="sidebar" hidden={!sidebarOpen}>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Szerokość listy hostów"
+      aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title="Przeciągnij, żeby zmienić szerokość (dwuklik: domyślna)"
+      onpointerdown={dragSidebar} onkeydown={sidebarKey} ondblclick={() => setSidebarWidth(SIDEBAR_DEFAULT)}></div>
+    <div class="brand" role="toolbar" aria-label="Hosty">
+      <span class="logo" aria-hidden="true"><Icon name="logo" size={21} stroke={1.75} /></span>
+      <span class="app-name" title="Mugs: menedżer sesji SSH, Telnet i RDP">Mugs</span>
+      <button class="icon" title="Nowy folder" aria-label="Nowy folder" onclick={() => create(true)}><Icon name="folderPlus" /></button>
+      <button class="icon" title="Edytuj zaznaczony (F2)" aria-label="Edytuj zaznaczony" disabled={!tree.selected}
+        onclick={edit}><Icon name="pencil" /></button>
+      <button class="icon" title="Sortuj, rozwiń, zwiń, importuj" aria-label="Menu drzewa" aria-haspopup="menu"
+        aria-expanded={menu?.label === 'Menu drzewa'} onclick={moreMenu}><Icon name="more" /></button>
+    </div>
+    <button class="primary new-host" onclick={() => create(false)}><Icon name="plus" size={15} /> Nowy host</button>
+
+    <div class="search">
+      <Icon name="search" size={14} />
+      <input type="search" bind:this={search} bind:value={tree.filter} placeholder="Szukaj hosta"
+        aria-label="Szukaj hostów po nazwie, adresie albo folderze{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
+        spellcheck="false" onkeydown={searchKey} />
+      {#if !tree.filter && shortcuts.label('search')}<kbd aria-hidden="true">{shortcuts.label('search')}</kbd>{/if}
+      {#if tree.filter}
+        <button class="icon" type="button" title="Pokaż całe drzewo (Esc)" aria-label="Wyczyść wyszukiwanie"
+          onclick={endSearch}><Icon name="x" size={14} /></button>
+      {/if}
+    </div>
+
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <nav class="tree" class:drop={!!tree.drop && tree.drop.row === null} aria-label="Drzewo hostów"
+      onclick={(e) => { if (e.target === e.currentTarget) tree.selected = null; }}
+      oncontextmenu={(e) => { if (!e.defaultPrevented) { tree.selected = null; openMenu(e, null); } }}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') {
+          if (tree.filter) endSearch();
+          else tree.selected = null;
+        }
+        if (e.key === 'F2') edit();
+        if (e.key === 'Delete' && tree.selected) {
+          e.preventDefault();
+          askRemove(tree.selected);
+        }
+        if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && tree.selected) {
+          e.preventDefault();
+          shift(tree.selected, e.key === 'ArrowUp' ? -1 : 1);
+        }
+        if (e.target === e.currentTarget && (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey))) openMenu(e, null);
+      }}
+      ondragover={(e) => {
+        if (!tree.dragging) return;
+        e.preventDefault();
+        tree.drop = { parent: null, before: null, row: null, at: 'into' };
+      }}
+      ondrop={(e) => {
+        if (!tree.dragging) return;
+        e.preventDefault();
+        // The empty area below the tree: to the end of the top level.
+        tree.move(tree.dragging, null, null);
+        tree.dragging = tree.drop = null;
+      }}>
+      {#if visible.length}
+        <ul>
+          {#each visible as node, i (node.id)}
+            <TreeItem {node} depth={0} parent={null} next={visible[i + 1]?.id ?? null} {tree} />
+          {/each}
+        </ul>
+      {:else if nodes.length}
+        <p class="empty">Brak wyników dla „{tree.filter}”</p>
+      {:else}
+        <p class="empty">Brak hostów</p>
+      {/if}
+    </nav>
+    {#if conflictPending && !showConflict}
+      <div class="conflict" role="alert">
+        Plik zmieniono też na innym komputerze.
+        <button type="button" onclick={() => (showConflict = true)}>Wybierz wersję</button>
+      </div>
+    {/if}
+    {#if error}<p class="error tree-error" role="alert">{error}</p>{/if}
+    <div class="side-foot">
+      <button class="icon" title="Ustawienia (Ctrl+,)" aria-label="Ustawienia" onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
+      <span class="spacer"></span>
+      <button type="button" title={withKeys('Zablokuj plik z hostami', 'lock', 'poza sesją')} onclick={lock}><Icon name="lock" size={14} /> Zablokuj</button>
+    </div>
+  </aside>
+
+  <main class="sessions">
+    <div class="tabbar">
+    <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
+      title={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'}
+      aria-label={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="tabs" role="tablist" aria-label="Sesje" tabindex="-1" onkeydown={tabKeys} onwheel={tabWheel} bind:this={tabStrip}
+      ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore ??= -1; } }}
+      ondragleave={(e) => { if (e.target === e.currentTarget) tabBefore = null; }}
+      ondrop={(e) => barDrop(e, tabBefore ?? -1)}>
+      {#each tabs.bar as item ('tab' in item ? item.tab.key : `g${item.tabs[0]?.key}`)}
+        {#if 'tab' in item}
+          <TabEntry {item} {tabs} about={tabAbout} dragged={tabDrag === item.tab.key}
+            dropBefore={tabBefore === item.tab.key && tabDrag !== item.tab.key}
+            ondragstart={(e) => startTabDrag(e, item.tab.key)} ondragend={endTabDrag}
+            oncontextmenu={(e) => tabMenu(e, item.tab)}
+            onover={(e) => barOver(e, item.tab.key)} ondrop={(e) => barDrop(e, item.tab.key)} />
+        {:else}
+          <TabEntry {item} {tabs} about={tabAbout} dragged={groupDrag === item.group}
+            dropBefore={tabBefore === item.tabs[0]?.key && groupDrag !== item.group}
+            ondragstart={(e) => startGroupDrag(e, item.group)} ondragend={endTabDrag}
+            oncontextmenu={(e) => groupMenu(e, item.group)}
+            onover={(e) => barOver(e, item.tabs[0]?.key ?? -1)} ondrop={(e) => barDrop(e, item.tabs[0]?.key ?? -1)} />
+        {/if}
+      {/each}
+    </div>
+      {#if tabs.find(tabs.active ?? -1)?.files}
+        {@const f = tabs.find(tabs.active ?? -1)!.files!}
+        <button type="button" class="layout-button" aria-pressed={f.open} class:pressed={f.open} aria-label="Pliki na serwerze (SFTP)"
+          title="Pliki na serwerze (SFTP)" onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">Pliki</span></button>
+      {/if}
+      {#if tabs.find(tabs.active ?? -1)?.rdp === false}
+        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === 'Polecenia'}
+          aria-label="Polecenia" title="Zapisane polecenia" onclick={snippetMenu}><Icon name="terminal" size={16} />
+          <span class="btn-label">Polecenia</span> <Icon name="chevronDown" size={14} /></button>
+      {/if}
+      {#if tabs.broadcast}
+        <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
+          title="To, co piszesz w zaznaczonym panelu, trafia do wszystkich zaznaczonych (pole „Pisz razem” w nagłówku panelu). Kliknij, aby wyłączyć."
+          aria-label="Piszesz do {sharedPanes()} paneli{sharedTelnet() ? ', w tym Telnet bez szyfrowania' : ''}, kliknij, aby wyłączyć">
+          <Icon name="keyboard" size={15} /><span class="btn-label">Piszesz do {sharedPanes()} paneli{sharedTelnet() ? ' (w tym Telnet: bez szyfrowania)' : ''}</span><span class="btn-short">{sharedPanes()}</span><Icon name="x" size={13} /></button>
+      {:else if terminalPanes().length >= 2}
+        <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label="Pisz do wielu paneli"
+          title="Pisz do kilku paneli naraz; w nagłówku panelu wybierzesz, które biorą udział">
+          <Icon name="keyboard" size={16} /><span class="btn-label">Pisz do wielu</span></button>
+      {/if}
+      {#if tabs.list.length}
+        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === 'Układ sesji'}
+          aria-label="Układ: {layoutName}" title="Układ: {layoutName}"
+          onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} /> <span class="btn-label">Układ: {layoutName}</span>
+          <Icon name="chevronDown" size={14} /></button>
+      {/if}
+    </div>
+    <div class="views" bind:this={views}>
+      {#each tabs.list as tab (tab.key)}
+        {@const pane = tabs.shown.indexOf(tab.key)}
+        {@const rect = tabs.layout ? tabs.geo.panes[pane]?.rect : undefined}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="slot" class:off={pane < 0} class:focus={!!tabs.layout && pane >= 0 && tab.key === tabs.active} class:shared={tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active} style:--tab-color={tab.color}
+          style:inset={rect ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
+          onpointerdown={() => { if (pane >= 0) tabs.active = tab.key; }}>
+          {#if tabs.layout && pane >= 0}
+            <PaneHead {tab} focused={tab.key === tabs.active} sharing={tabs.broadcast} onclose={() => tabs.close(tab.key)}
+              ondragstart={(e) => startTabDrag(e, tab.key)} ondragend={endTabDrag} oncontextmenu={(e) => tabMenu(e, tab)} />
+          {/if}
+          <div class="pane-body">
+          {#key tab.gen}
+          {#if tab.rdp}
+            <RdpView host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => (tab.via = o.via)} />
+          {:else}
+            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)}
+              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? 'Telnet: bez szyfrowania' : o.legacySsh ? 'Stare algorytmy SSH' : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
+              onsize={(c, r) => (tab.size = `${c} × ${r}`)}
+              onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
+              onwriter={(w) => (tab.write = w)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
+              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} name={tab.title} />
+          {/if}
+          {/key}
+          </div>
+        </div>
+      {:else}
+        <StartScreen {recent} {reopen} host={(id) => index.get(id)!} {sidebarOpen} onsidebar={toggleSidebar}
+          empty={!hostList.length} onnew={() => create(false)} onimport={() => (importing = true)}
+          onconnect={(id) => tabs.connect(id)} onrestore={restoreTabs}
+          ondismiss={() => { restorable = []; rememberTabs([]); }} />
+      {/each}
+      {#each tabs.geo.dividers as d (d.path)}
+        {@const [l, t, rr, b] = d.rect}
+        {@const at = d.dir === 'row' ? l + (rr - l) * d.ratio : t + (b - t) * d.ratio}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div class="divider {d.dir}" role="separator" tabindex="0" aria-label="Podział sesji: przeciągnij albo użyj strzałek"
+          aria-orientation={d.dir === 'row' ? 'vertical' : 'horizontal'} aria-valuenow={Math.round(d.ratio * 100)}
+          aria-valuemin={10} aria-valuemax={90}
+          style:left={d.dir === 'row' ? `calc(${at * 100}% - 3.5px)` : `${l * 100}%`}
+          style:top={d.dir === 'column' ? `calc(${at * 100}% - 3.5px)` : `${t * 100}%`}
+          style:width={d.dir === 'column' ? `${(rr - l) * 100}%` : null}
+          style:height={d.dir === 'row' ? `${(b - t) * 100}%` : null}
+          onpointerdown={(e) => dragDivider(e, d.path, d.dir, d.rect)} onkeydown={(e) => dividerKey(e, d.path, d.ratio)}></div>
+      {/each}
+      {#if tabDrag !== null || hostDrag}
+        <!-- Covers terminals and RDP canvases while a tab (or a host from the tree) is dragged. -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="drop-layer"
+          ondragover={(e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'; dropZone = zoneAt(e); }}
+          ondragleave={(e) => { if (e.target === e.currentTarget) dropZone = null; }}
+          ondrop={(e) => {
+            e.preventDefault();
+            const z = zoneAt(e);
+            if (tabDrag !== null) tabs.drop(tabDrag, z);
+            else if (hostDrag) tabs.openAt(hostDrag, z);
+            endTabDrag();
+            tree.dragging = tree.drop = null;
+          }}>
+          {#if dropZone}
+            <div class="drop-zone" style:inset={tabs.zoneInset(dropZone)}>
+              {dropZone.side === 'center' ? 'Pokaż tutaj' : 'Podziel'}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  </main>
+
+  <footer class="status">
+    <span class="unlocked"><Icon name="lockOpen" size={12} /> Plik odblokowany</span>
+    {#if tabs.list.length}<span class="notice">{sessionsText(tabs.list.length)}{waiting ? `, ${waiting} czeka na Ciebie` : ''}</span>{/if}
+    {#if !sidebarOpen && conflictPending && !showConflict}
+      <span class="notice">Plik zmieniono też na innym komputerze.
+        <button type="button" class="link" onclick={() => (showConflict = true)}>Wybierz wersję</button></span>
+    {/if}
+    {#if !sidebarOpen && error}<span class="notice msg error-text" role="alert" title={error}>{error}</span>{/if}
+    <span class="notice msg" role="status" title={saved}>{saved}</span>
+    {#if fileState.notice}
+      <span class="notice msg" title={fileState.notice}>{fileState.notice}</span>
+      <button class="dismiss" aria-label="Ukryj komunikat" onclick={() => (fileState.notice = '')}>×</button>
+    {/if}
+    <span class="spacer"></span>
+    {#await version then v}<span>Mugs {v}</span>{/await}
+  </footer>
+</div>
+
+{#if ask}
+  <ConfirmDialog title={ask.title} text={ask.text} ok={ask.ok} onanswer={(yes) => { const a = ask; ask = null; if (yes) a?.action(); }} />
+{/if}
+
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menu.items} label={menu.label} onclose={closeMenu} />
+{/if}
+
+{#if showConflict}
+  <ConflictDialog onclose={async (resolved) => {
+    showConflict = false;
+    // "Later" keeps the banner; after a choice, another pending conflict (if any) opens next.
+    if (resolved) { error = ''; await reload(); await checkConflict(); }
+  }} />
+{/if}
+
+{#if importing}
+  <ImportDialog folders={folderChoices(null)} onclose={async (folder, message) => {
+    importing = false;
+    if (!folder) return;
+    await reload();
+    tree.selected = folder;
+    if (message) say(message);
+  }} />
+{/if}
+{#if settings}
+  <SettingsDialog start={settings} hosts={hostList} {targets}
+    onclose={async (changed) => { settings = null; if (changed) settingsRevision.n++; await reload(); }}
+    onswitched={() => { settings = null; onswitched(); }} />
+{/if}
+
+{#if editor}
+  <Editor mode={editor} onclose={closeEditor}
+    hosts={hostList} folders={folderChoices(editor.kind === 'edit' ? editor.id : null)}
+    at={editor.kind === 'edit' ? (index.get(editor.id)?.parent ?? null) : editor.kind === 'new' ? editor.parent : null} />
+{/if}
+
+<style>
+  .shell {
+    display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: 1fr auto; height: 100%;
+  }
+  .shell.collapsed { grid-template-columns: 1fr; }
+  .sidebar[hidden] { display: none; }
+  .side-toggle {
+    flex: none; align-self: center; width: 32px; height: 32px; margin: 0 4px; padding: 0; display: grid; place-items: center;
+    border: 0; border-radius: var(--radius); background: none; color: var(--fg-muted);
+  }
+  .side-toggle:hover { color: var(--fg); background: var(--muted); }
+  .side-toggle[aria-expanded='false'] { color: var(--accent); }
+  .link { min-height: 24px; height: auto; padding: 0 var(--space-1); border: 0; background: none; color: var(--accent); text-decoration: underline; cursor: pointer; }
+  .error-text { color: var(--danger); }
+  .sidebar {
+    display: grid; grid-template-rows: auto auto auto 1fr auto auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
+    background: var(--surface); border-right: 1px solid var(--line); position: relative;
+  }
+  /* Same look as the session dividers: a wide grip, a line on hover and focus. */
+  .sizer { position: absolute; z-index: 3; top: 0; bottom: 0; right: -4px; width: 8px; cursor: col-resize; touch-action: none; }
+  .sizer::before { content: ''; position: absolute; inset: 0 3px; background: transparent; }
+  .sizer:hover::before, .sizer:focus-visible::before { inset: 0 2px; background: var(--accent); }
+  .sizer:focus-visible { outline: none; }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 16px; }
+  .logo {
+    flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius);
+    background: var(--accent); color: var(--on-accent);
+  }
+  .app-name { flex: 1; min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .new-host {
+    display: flex; align-items: center; justify-content: center; gap: 8px; height: 36px; margin: 0 16px;
+  }
+  .side-foot { display: flex; align-items: center; gap: 4px; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .side-foot button:not(.icon) { display: flex; align-items: center; gap: 8px; background: none; }
+  .search {
+    display: flex; align-items: center; gap: 8px; margin: 12px 16px 8px;
+    padding: 0 8px 0 12px; border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--bg); color: var(--fg-muted);
+  }
+  /* The field itself has no outline, so the box shows the keyboard focus (same ring as other fields). */
+  .search:focus-within { border-color: var(--accent); }
+  .search:has(input:focus-visible) { outline: 2px solid var(--ring, var(--accent)); outline-offset: 1px; }
+  .search input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; outline: 0; background: none; color: var(--fg); font: inherit; }
+  .search input::-webkit-search-cancel-button { display: none; }
+  .search .icon { width: 24px; height: 24px; }
+  kbd {
+    font: 500 12px var(--font-ui); color: var(--fg-muted); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    padding: 1px 6px; white-space: nowrap;
+  }
+  .tree { overflow: auto; padding: 4px 8px; border: 1px solid transparent; }
+  .tree.drop { border-color: var(--accent); }
+  .tree ul { margin: 0; padding: 0; }
+  .empty { padding: var(--space-3); margin: 0; color: var(--fg-muted); }
+  .tree-error { margin: 0; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line); }
+  .sessions { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
+  .tabbar {
+    display: flex; align-items: flex-end; min-width: 0; height: 48px; padding-right: 12px;
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  .tabs { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding-right: var(--space-2); }
+  .tabs::-webkit-scrollbar { display: none; }
+  .layout-button {
+    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px;
+    background: none; white-space: nowrap;
+  }
+  .views { position: relative; min-height: 0; background: var(--bg); }
+  /* The header's contents follow the pane's width (container queries below). */
+  .slot { position: absolute; display: flex; flex-direction: column; container-type: inline-size; }
+  .pane-body { position: relative; flex: 1; min-height: 0; }
+  .drop-layer { position: absolute; inset: 0; z-index: 10; }
+  .drop-zone {
+    position: absolute; display: grid; place-items: center; pointer-events: none;
+    background: color-mix(in srgb, var(--accent) 22%, transparent); border: 2px solid var(--accent); border-radius: var(--radius);
+    color: var(--fg); font-weight: 500;
+  }
+  .slot.off { visibility: hidden; pointer-events: none; }
+  /* The pane with the keyboard: framed in its host's colour (the accent when it has none). */
+  .slot.focus { outline: 1px solid var(--tab-color, var(--accent)); outline-offset: -1px; z-index: 1; }
+  .btn-short { display: none; }
+  .layout-button.pressed { border-color: var(--accent); }
+  /* A narrow window: the tabs keep the room, the buttons show icons (their names stay for screen readers). */
+  @media (max-width: 1200px) {
+    .btn-label { display: none; }
+    .btn-short { display: inline; }
+  }
+  /* Panes that get what is typed in the focused one. */
+  .slot.shared { outline: 2px dashed var(--warn); outline-offset: -2px; }
+  .broadcast-on {
+    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; margin-right: 8px; padding: 0 12px;
+    background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn); font-weight: 600; white-space: nowrap;
+  }
+  .broadcast-on:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
+  /* A 1 px line between the panes; the grab area around it is wider. */
+  .divider { position: absolute; z-index: 2; background: none; }
+  .divider::before { content: ''; position: absolute; background: var(--border); }
+  .divider:hover::before, .divider:focus-visible::before { background: var(--accent); }
+  .divider:focus-visible { outline: none; }
+  .divider.row { width: 7px; cursor: col-resize; }
+  .divider.row::before { inset: 0 3px; }
+  .divider.row:hover::before, .divider.row:focus-visible::before { inset: 0 2px; }
+  .divider.column { height: 7px; cursor: row-resize; }
+  .divider.column::before { inset: 3px 0; }
+  .divider.column:hover::before, .divider.column:focus-visible::before { inset: 2px 0; }
+  .conflict {
+    margin: var(--space-2); padding: 8px 12px; border-radius: var(--radius); font-size: var(--text-sm);
+    background: var(--warn-bg); color: var(--warn-fg); display: grid; gap: var(--space-1); justify-items: start;
+  }
+  .notice { margin-left: var(--space-1); }
+  .dismiss { min-width: 24px; min-height: 24px; height: 24px; padding: 0 4px; border: 0; background: none; color: inherit; cursor: pointer; }
+  .status {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; height: 28px; padding: 0 16px; overflow: hidden;
+    font-size: var(--text-sm); color: var(--fg-muted); background: var(--surface); border-top: 1px solid var(--line);
+  }
+  .status { font-variant-numeric: tabular-nums; }
+  .status > * { white-space: nowrap; flex: none; }
+  .status > .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .status .spacer { flex: 1 1 0; min-width: 0; }
+  .unlocked { display: flex; align-items: center; gap: 8px; }
+  .unlocked :global(svg) { color: var(--accent); }
+</style>

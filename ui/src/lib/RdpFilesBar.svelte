@@ -1,0 +1,59 @@
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import { barSummary, sizeText, type ClipFile } from './fmt';
+
+  /** Files the server copied to its clipboard: names and sizes first, nothing is saved until asked. */
+  let { files, note, saving, onsave, onhide }: {
+    files: ClipFile[] | null; note: string; saving: boolean; onsave: () => void; onhide: () => void;
+  } = $props();
+
+  const sum = $derived(files ? barSummary(files) : null);
+  // Several files: the whole list is open from the start (the server picks the names, not the user).
+  let shown = $state(true);
+</script>
+
+<div class="bar" role="status">
+  <span class="ic"><Icon name="file" size={16} /></span>
+  {#if sum && files}
+    <span class="what" class:wrap={files.length === 1}><span class="first" title={files.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
+    {#if sum.tooBig}
+      <span class="muted big">Za duże do zapisu: najwyżej 4 GB na plik i 16 GB razem.</span>
+    {:else}
+      <button type="button" class="primary save" disabled={saving} onclick={onsave}>Zapisz…</button>
+    {/if}
+    {#if files.length > 1}
+      <button type="button" class="quiet toggle" aria-expanded={shown} aria-controls="clip-files" onclick={() => (shown = !shown)}>
+        <Icon name={shown ? 'chevronDown' : 'chevron'} size={14} />{shown ? 'Ukryj pliki' : 'Pokaż pliki'}</button>
+    {/if}
+  {/if}
+  {#if note}<span class="muted">{note}</span>{/if}
+  <button type="button" class="icon x" aria-label="Ukryj" title="Ukryj" onclick={onhide}><Icon name="x" size={16} /></button>
+</div>
+{#if files && files.length > 1 && shown}
+  <ul id="clip-files" aria-label="Pliki w schowku">
+    {#each files as f, i (i)}<li><span class="nm">{f.name}</span><span class="muted">{sizeText(f.size)}</span></li>{/each}
+  </ul>
+{/if}
+
+<style>
+  .bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-height: 44px; padding: 4px var(--space-3) 4px var(--space-4);
+    background: var(--surface); color: var(--fg); border-top: 1px solid var(--line); font-size: var(--text-md);
+  }
+  .ic { display: grid; color: var(--fg-muted); flex: none; }
+  .what { flex: 1 1 12rem; min-width: 0; display: flex; gap: 6px; white-space: nowrap; }
+  .first { min-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
+  /* One file: the whole name from the server, wrapped (it is what gets saved). */
+  .what.wrap { white-space: normal; }
+  .wrap .first { overflow: visible; overflow-wrap: anywhere; }
+  .what .muted { flex: none; }
+  .muted { color: var(--fg-muted); }
+  .big { font-size: var(--text-sm); }
+  .save { height: var(--control-h); padding: 0 14px; }
+  .toggle { height: var(--control-h); display: flex; align-items: center; gap: 6px; padding: 0 var(--space-2); }
+  .x { width: var(--control-h); height: var(--control-h); flex: none; }
+  ul { list-style: none; margin: 0; padding: 4px var(--space-4); max-height: 9.5em; overflow: auto; background: var(--surface); border-top: 1px solid var(--line); font-size: var(--text-md); }
+  li { display: flex; align-items: center; min-height: var(--control-h); gap: var(--space-4); }
+  .nm { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  li .muted { font-size: var(--text-help); font-variant-numeric: tabular-nums; }
+</style>

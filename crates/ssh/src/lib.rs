@@ -1,0 +1,1021 @@
+//! SSH sessions over russh: agent or password auth, bastion chains, opt-in legacy algorithms.
+//!
+//! Host keys are checked against an app-owned `known_hosts` on every hop; login per hop by
+//! key file / agent / password / keyboard-interactive; one PTY shell on the last hop.
+
+pub mod known_hosts;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::client::{self, KeyboardInteractiveAuthResponse};
+use russh::keys::Algorithm;
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::AgentClient;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{
+    Channel, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Disconnect,
+    Preferred, cipher, compression, kex, mac,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
+
+/// Opening the SFTP channel on a connection that is already up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Terminal type when the host sets none.
+pub const DEFAULT_TERM: &str = "xterm-256color";
+
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
+/// A private key file (OpenSSH, PEM or PuTTY `.ppk`) to log in with.
+pub struct KeyFile {
+    pub path: PathBuf,
+    /// For an encrypted key; asked at connect time, never stored.
+    pub passphrase: Option<Zeroizing<String>>,
+}
+
+/// Larger is no private key; reading stops there.
+pub const MAX_KEY_FILE: u64 = 64 * 1024;
+
+/// One machine on the way: bastions first, the target last.
+pub struct Hop {
+    pub target: Target,
+    pub password: Option<Zeroizing<String>>,
+    /// Tried first, before the agent and the password.
+    pub key: Option<KeyFile>,
+    /// Also offer old algorithms (SHA-1 key exchange, CBC/3DES, hmac-sha1, DSA host keys).
+    pub legacy: bool,
+    /// Fingerprint the user accepted for THIS host's unknown key (never shared between hops,
+    /// so a bastion cannot answer in the name of the host behind it).
+    pub trust: Option<String>,
+    /// The tree host's id: a key learned for it is tagged with it, so another host with the
+    /// same address (behind another bastion) does not share it.
+    pub id: Option<String>,
+    /// Also trust the keys in this file (the user's `~/.ssh/known_hosts`); only read.
+    pub user_known_hosts: Option<PathBuf>,
+}
+
+pub struct Options {
+    /// The app's own known_hosts file (OpenSSH format).
+    pub known_hosts: PathBuf,
+    pub use_agent: bool,
+    pub cols: u32,
+    pub rows: u32,
+    /// Terminal type in the pty request (`TERM` on the server), e.g. "vt220".
+    pub term: String,
+    /// SSH keepalive on every hop; `None`: off.
+    pub keepalive: Option<Duration>,
+    /// For each step: connecting, logging in, opening the shell.
+    pub timeout: Duration,
+    /// Ask for zlib compression (the server may still say no).
+    pub compression: bool,
+}
+
+/// Which hop (index into the hops passed to [`connect`]) failed, and how.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HopError {
+    pub hop: usize,
+    pub error: Error,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// TCP connect failed or timed out.
+    Network(String),
+    /// Not in known_hosts. Ask the user, then retry with `Options::trust`.
+    UnknownHostKey {
+        fingerprint: String,
+        /// As `ssh-keygen -l` names it ("ED25519", "RSA"...), to compare with the admin's.
+        key_type: String,
+    },
+    /// known_hosts has a different key for this host: possible interception. Never auto-accepted.
+    HostKeyChanged {
+        fingerprint: String,
+        line: usize,
+        /// The line is in the user's `~/.ssh/known_hosts`, not the app's file.
+        user_file: bool,
+    },
+    /// Every offered method was rejected.
+    AuthFailed {
+        tried_password: bool,
+    },
+    /// The key file cannot be used (missing, too big, not a private key...).
+    KeyFile(String),
+    /// The key file is encrypted: ask for its passphrase (`wrong`: the one given did not open it).
+    KeyPassphrase {
+        wrong: bool,
+    },
+    Protocol(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Network(e) => write!(f, "network error: {e}"),
+            Error::UnknownHostKey {
+                fingerprint,
+                key_type,
+            } => write!(f, "unknown {key_type} host key {fingerprint}"),
+            Error::HostKeyChanged {
+                fingerprint, line, ..
+            } => {
+                write!(
+                    f,
+                    "host key changed (now {fingerprint}, known_hosts line {line})"
+                )
+            }
+            Error::AuthFailed { .. } => write!(f, "authentication failed"),
+            Error::KeyFile(e) => write!(f, "key file: {e}"),
+            Error::KeyPassphrase { wrong: false } => write!(f, "the key needs its passphrase"),
+            Error::KeyPassphrase { wrong: true } => write!(f, "wrong key passphrase"),
+            Error::Protocol(e) => write!(f, "SSH error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A host key's type as `ssh-keygen -l` names it; a fixed word, never the server's own name.
+fn key_type(a: &Algorithm) -> &'static str {
+    match a {
+        Algorithm::Ed25519 => "ED25519",
+        Algorithm::Rsa { .. } => "RSA",
+        Algorithm::Ecdsa { .. } => "ECDSA",
+        Algorithm::Dsa => "DSA",
+        Algorithm::SkEd25519 => "ED25519-SK",
+        Algorithm::SkEcdsaSha2NistP256 => "ECDSA-SK",
+        _ => "inny",
+    }
+}
+
+/// Outcome of the host key check, read after `client::connect` fails.
+type KeyVerdict = Arc<Mutex<Option<Error>>>;
+
+struct Client {
+    host: String,
+    port: u16,
+    known_hosts: PathBuf,
+    user_known_hosts: Option<PathBuf>,
+    id: Option<String>,
+    trust: Option<String>,
+    verdict: KeyVerdict,
+}
+
+/// Channels the server tries to open towards us (X11, agent, forwarding...) are refused:
+/// nothing here requests them, and accepting them would let a server pile up channels.
+async fn refuse(reply: client::ChannelOpenHandle) -> Result<(), russh::Error> {
+    reply
+        .reject(ChannelOpenFailure::AdministrativelyProhibited)
+        .await;
+    Ok(())
+}
+
+impl client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            self.reject(Error::Protocol(
+                "host certificates are not supported".into(),
+            ));
+            return Ok(false);
+        };
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let own = known_hosts::lookup(&self.known_hosts, &self.host, self.port, self.id.as_deref());
+        let user = match &self.user_known_hosts {
+            Some(p) => known_hosts::lookup(p, &self.host, self.port, None),
+            None => Ok(Vec::new()),
+        };
+        // A file that cannot be read refuses the connect: "nothing recorded" would ask the
+        // user to trust whatever key a man in the middle shows.
+        let (own, user) = match (own, user) {
+            (Ok(own), Ok(user)) => (own, user),
+            (Err(e), _) | (_, Err(e)) => {
+                self.reject(Error::Protocol(format!("known_hosts: {e}")));
+                return Ok(false);
+            }
+        };
+        let recorded: Vec<(&known_hosts::Recorded, bool)> = own
+            .iter()
+            .map(|r| (r, false))
+            .chain(user.iter().map(|r| (r, true)))
+            .collect();
+        let same = |r: &known_hosts::Recorded| r.key.key_data() == key.key_data();
+        if let Some((r, _)) = recorded.iter().find(|(r, _)| r.revoked && same(r)) {
+            self.reject(Error::Protocol(format!(
+                "klucz hosta jest odwołany (@revoked, wiersz {})",
+                r.line
+            )));
+            return Ok(false);
+        }
+        let live: Vec<_> = recorded.into_iter().filter(|(r, _)| !r.revoked).collect();
+        let changed = |(r, user_file): &(&known_hosts::Recorded, bool)| Error::HostKeyChanged {
+            fingerprint: fingerprint.clone(),
+            line: r.line,
+            user_file: *user_file,
+        };
+        // Any recorded key of this type that differs (in either file) wins over a match:
+        // two files that disagree are never resolved by accepting.
+        if let Some(r) = live
+            .iter()
+            .find(|(r, _)| r.key.algorithm() == key.algorithm() && !same(r))
+        {
+            self.reject(changed(r));
+            return Ok(false);
+        }
+        if live.iter().any(|(r, _)| same(r)) {
+            return Ok(true);
+        }
+        // Only a key of another type is recorded: the server changed (or someone pretends to
+        // be it); that must not become a first-use prompt.
+        if let Some(r) = live.first() {
+            self.reject(changed(r));
+            return Ok(false);
+        }
+        if self.trust.as_deref() == Some(fingerprint.as_str()) {
+            return match known_hosts::learn(
+                &self.known_hosts,
+                &self.host,
+                self.port,
+                key,
+                self.id.as_deref(),
+            ) {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    self.reject(Error::Protocol(format!("known_hosts: {e}")));
+                    Ok(false)
+                }
+            };
+        }
+        self.reject(Error::UnknownHostKey {
+            fingerprint,
+            key_type: key_type(&key.algorithm()).into(),
+        });
+        Ok(false)
+    }
+
+    async fn server_channel_open_session(
+        &mut self,
+        _: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _: Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+}
+
+impl Client {
+    fn reject(&self, e: Error) {
+        *self
+            .verdict
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+    }
+}
+
+/// The safe defaults: russh's, without `ssh-rsa` host keys signed with SHA-1 (OpenSSH turned
+/// those off in 8.8; `rsa-sha2-256/512` stay). SHA-1 comes back only with `legacy_preferred`.
+fn safe_preferred() -> Preferred {
+    let d = Preferred::DEFAULT;
+    let key: Vec<Algorithm> = d
+        .key
+        .iter()
+        .filter(|a| **a != Algorithm::Rsa { hash: None })
+        .cloned()
+        .collect();
+    Preferred {
+        key: key.into(),
+        ..d
+    }
+}
+
+/// Algorithms an old server (e.g. AIX with an old OpenSSH) may need, after the safe defaults.
+fn legacy_preferred() -> Preferred {
+    let d = Preferred::DEFAULT;
+    Preferred {
+        kex: [
+            &d.kex[..],
+            &[kex::DH_GEX_SHA1, kex::DH_G14_SHA1, kex::DH_G1_SHA1],
+        ]
+        .concat()
+        .into(),
+        key: [&d.key[..], &[Algorithm::Dsa]].concat().into(),
+        cipher: [
+            &d.cipher[..],
+            &[
+                cipher::AES_256_CBC,
+                cipher::AES_192_CBC,
+                cipher::AES_128_CBC,
+                cipher::TRIPLE_DES_CBC,
+            ],
+        ]
+        .concat()
+        .into(),
+        mac: [&d.mac[..], &[mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]]
+            .concat()
+            .into(),
+        ..d
+    }
+}
+
+/// Connects through `hops` (bastions first, target last), checking each host key and
+/// logging in on each, then starts a PTY shell on the target.
+pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> {
+    let (mut handles, password_used) = connect_chain(hops, opts).await?;
+    let last = hops.len().saturating_sub(1);
+    let at = |e| HopError {
+        hop: last,
+        error: protocol(e),
+    };
+    let handle = handles.pop().ok_or(HopError {
+        hop: 0,
+        error: Error::Protocol("no host to connect to".into()),
+    })?;
+    // A server that stalls here must not hang the connect forever.
+    let shell = async {
+        let channel = handle.channel_open_session().await?;
+        channel
+            .request_pty(false, &opts.term, opts.cols, opts.rows, 0, 0, &[])
+            .await?;
+        channel.request_shell(false).await?;
+        Ok::<_, russh::Error>(channel)
+    };
+    let channel = tokio::time::timeout(opts.timeout, shell)
+        .await
+        .map_err(|_| HopError {
+            hop: last,
+            error: Error::Network("the server did not open a shell in time".into()),
+        })?
+        .map_err(at)?;
+    let (read, write) = channel.split();
+    Ok(Session {
+        password_used,
+        output: Output { read, ended: false },
+        input: Input {
+            handle,
+            bastions: handles,
+            write,
+        },
+    })
+}
+
+/// A raw byte stream over an SSH channel (a tunnel or the SFTP subsystem).
+pub type Stream = russh::ChannelStream<client::Msg>;
+
+/// SSH connections that carry a tunnel; the tunnel closes when this is dropped.
+pub struct Bastions {
+    handles: Vec<client::Handle<Client>>,
+    /// Per bastion: the server accepted the stored password (see [`Session::password_used`]).
+    pub password_used: Vec<bool>,
+    /// [`Options::timeout`], for further tunnels.
+    timeout: std::time::Duration,
+}
+
+impl Bastions {
+    /// Another raw TCP stream to `host:port` from the last bastion (e.g. an RDP reconnect).
+    pub async fn open(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<russh::ChannelStream<client::Msg>, Error> {
+        let last = self
+            .handles
+            .last()
+            .ok_or_else(|| Error::Protocol("no bastion to tunnel through".into()))?;
+        direct(last, host, port, self.timeout).await
+    }
+}
+
+/// A direct-tcpip channel to `host:port` from `bastion`; a bastion that never answers the
+/// open is a timeout, not a connect that hangs until the user cancels.
+async fn direct(
+    bastion: &client::Handle<Client>,
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<Stream, Error> {
+    match tokio::time::timeout(
+        timeout,
+        bastion.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0),
+    )
+    .await
+    {
+        Err(_) => Err(Error::Network("connection timed out".into())),
+        Ok(Err(_)) => Err(Error::Network(
+            "the bastion could not reach this host".into(),
+        )),
+        Ok(Ok(channel)) => Ok(channel.into_stream()),
+    }
+}
+
+/// A raw TCP stream to `host:port` opened from the last of `bastions` (e.g. Telnet or RDP
+/// behind a jump host). Errors for the target itself use index `bastions.len()`.
+pub async fn tunnel(
+    bastions: &[Hop],
+    host: &str,
+    port: u16,
+    opts: &Options,
+) -> Result<(russh::ChannelStream<client::Msg>, Bastions), HopError> {
+    let (handles, password_used) = connect_chain(bastions, opts).await?;
+    let target = bastions.len();
+    let last = handles.last().ok_or(HopError {
+        hop: 0,
+        error: Error::Protocol("no bastion to tunnel through".into()),
+    })?;
+    let stream = direct(last, host, port, opts.timeout)
+        .await
+        .map_err(|error| HopError { hop: target, error })?;
+    Ok((
+        stream,
+        Bastions {
+            handles,
+            password_used,
+            timeout: opts.timeout,
+        },
+    ))
+}
+
+/// The logged-in connections, and per hop whether the stored password was what logged in.
+async fn connect_chain(
+    hops: &[Hop],
+    opts: &Options,
+) -> Result<(Vec<client::Handle<Client>>, Vec<bool>), HopError> {
+    // Every key first: a missing passphrase is asked before anything goes over the network.
+    let keys = hops
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            h.key
+                .as_ref()
+                .map(load_key)
+                .transpose()
+                .map_err(|error| HopError { hop: i, error })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut handles: Vec<client::Handle<Client>> = Vec::new();
+    let mut password_used = Vec::new();
+    for (i, (hop, key)) in hops.iter().zip(&keys).enumerate() {
+        let (handle, used) = connect_hop(hop, key.as_ref(), handles.last(), opts)
+            .await
+            .map_err(|error| HopError { hop: i, error })?;
+        handles.push(handle);
+        password_used.push(used);
+    }
+    Ok((handles, password_used))
+}
+
+async fn connect_hop(
+    hop: &Hop,
+    key: Option<&PrivateKey>,
+    via: Option<&client::Handle<Client>>,
+    opts: &Options,
+) -> Result<(client::Handle<Client>, bool), Error> {
+    let t = &hop.target;
+    let verdict = KeyVerdict::default();
+    let handler = Client {
+        host: t.host.clone(),
+        port: t.port,
+        known_hosts: opts.known_hosts.clone(),
+        user_known_hosts: hop.user_known_hosts.clone(),
+        id: hop.id.clone(),
+        trust: hop.trust.clone(),
+        verdict: verdict.clone(),
+    };
+    let config = Arc::new(client::Config {
+        keepalive_interval: opts.keepalive,
+        preferred: {
+            let mut p = if hop.legacy {
+                legacy_preferred()
+            } else {
+                safe_preferred()
+            };
+            if opts.compression {
+                // Only the delayed kind (after login): nothing about logging in is compressed.
+                p.compression = (&[compression::ZLIB_LEGACY, compression::NONE][..]).into();
+            }
+            p
+        },
+        ..Default::default()
+    });
+    let connecting = async {
+        match via {
+            None => client::connect(config, (t.host.as_str(), t.port), handler).await,
+            Some(bastion) => {
+                let tunnel = bastion
+                    .channel_open_direct_tcpip(t.host.as_str(), t.port.into(), "127.0.0.1", 0)
+                    .await?;
+                client::connect_stream(config, tunnel.into_stream(), handler).await
+            }
+        }
+    };
+    let mut handle = match tokio::time::timeout(opts.timeout, connecting).await {
+        Err(_) => return Err(Error::Network("connection timed out".into())),
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            let rejected = verdict
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            return Err(rejected.unwrap_or_else(|| match e {
+                russh::Error::IO(io) => Error::Network(io.to_string()),
+                russh::Error::ChannelOpenFailure(_) => {
+                    Error::Network("the bastion could not reach this host".into())
+                }
+                other => Error::Protocol(other.to_string()),
+            }));
+        }
+    };
+    let logged_in = tokio::time::timeout(
+        opts.timeout,
+        login(
+            &mut handle,
+            &t.user,
+            key,
+            hop.password.as_ref(),
+            opts.use_agent,
+        ),
+    )
+    .await
+    .map_err(|_| Error::Network("login timed out".into()))?;
+    match logged_in {
+        Login::Failed => Err(Error::AuthFailed {
+            tried_password: hop.password.is_some(),
+        }),
+        Login::WithoutPassword => Ok((handle, false)),
+        Login::WithPassword => Ok((handle, true)),
+    }
+}
+
+/// How a login ended. `WithPassword` only when the server accepted the stored password: a
+/// key or agent login leaves a typed password unchecked, so it must not be saved.
+#[derive(Debug, PartialEq, Eq)]
+enum Login {
+    Failed,
+    WithoutPassword,
+    WithPassword,
+}
+
+fn protocol(e: russh::Error) -> Error {
+    Error::Protocol(e.to_string())
+}
+
+/// Reads and decodes a private key file. Only a regular file up to [`MAX_KEY_FILE`] is read.
+pub fn load_key(k: &KeyFile) -> Result<PrivateKey, Error> {
+    let shown = k.path.display();
+    let meta = std::fs::metadata(&k.path).map_err(|e| Error::KeyFile(format!("{shown}: {e}")))?;
+    if !meta.is_file() {
+        return Err(Error::KeyFile(format!("{shown}: to nie jest zwykły plik")));
+    }
+    if meta.len() > MAX_KEY_FILE {
+        return Err(Error::KeyFile(format!(
+            "{shown}: plik jest za duży na klucz"
+        )));
+    }
+    let text = read_secret(&k.path).map_err(|e| Error::KeyFile(format!("{shown}: {e}")))?;
+    let pass = k.passphrase.as_ref().map(|p| p.as_str());
+    match russh::keys::decode_secret_key(&text, pass) {
+        Ok(key) => Ok(key),
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(Error::KeyPassphrase { wrong: false }),
+        Err(_) if pass.is_none() && looks_encrypted(&text) => {
+            Err(Error::KeyPassphrase { wrong: false })
+        }
+        Err(_) if pass.is_some() => Err(Error::KeyPassphrase { wrong: true }),
+        Err(e) => Err(Error::KeyFile(format!(
+            "{shown}: to nie jest obsługiwany klucz prywatny ({e})"
+        ))),
+    }
+}
+
+/// PEM ("Proc-Type: 4,ENCRYPTED") and PuTTY ("Encryption: aes256-cbc") mark encrypted keys.
+fn looks_encrypted(text: &str) -> bool {
+    text.contains("ENCRYPTED")
+        || text
+            .lines()
+            .any(|l| l.starts_with("Encryption:") && !l.trim_end().ends_with("none"))
+}
+
+/// The file's text in a buffer that is wiped when dropped (capacity reserved up front).
+fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
+    use std::io::Read as _;
+    let mut text = Zeroizing::new(String::with_capacity(MAX_KEY_FILE as usize));
+    std::fs::File::open(path)?
+        .take(MAX_KEY_FILE)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The key file first, then agent keys, then the stored password (plain, then
+/// keyboard-interactive, which many older servers such as AIX use for passwords).
+async fn login(
+    h: &mut client::Handle<Client>,
+    user: &str,
+    key: Option<&PrivateKey>,
+    password: Option<&Zeroizing<String>>,
+    use_agent: bool,
+) -> Login {
+    if let Some(key) = key {
+        let hash = rsa_hash(h, key.public_key()).await;
+        let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
+        if h.authenticate_publickey(user, with_hash)
+            .await
+            .is_ok_and(|r| r.success())
+        {
+            return Login::WithoutPassword;
+        }
+    }
+    if use_agent && agent_login(h, user).await {
+        return Login::WithoutPassword;
+    }
+    let Some(password) = password else {
+        return Login::Failed;
+    };
+    // russh 0.65 wipes this copy (`auth::Method::Password` zeroizes on drop).
+    if h.authenticate_password(user, password.as_str())
+        .await
+        .is_ok_and(|r| r.success())
+    {
+        return Login::WithPassword;
+    }
+    let Ok(mut reply) = h.authenticate_keyboard_interactive_start(user, None).await else {
+        return Login::Failed;
+    };
+    let mut sent = false;
+    for _ in 0..3 {
+        match reply {
+            // Only an answer with the password counts: a server may let anyone in here.
+            KeyboardInteractiveAuthResponse::Success if sent => return Login::WithPassword,
+            KeyboardInteractiveAuthResponse::Success => return Login::WithoutPassword,
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Login::Failed,
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let asked: Vec<(&str, bool)> = prompts
+                    .iter()
+                    .map(|p| (p.prompt.as_str(), p.echo))
+                    .collect();
+                let Some(answers) = interactive_answers(&asked, sent, password) else {
+                    // A question the stored password does not answer (a one-time code, a new
+                    // password): give up, the UI asks for the password.
+                    return Login::Failed;
+                };
+                sent |= !answers.is_empty();
+                match h.authenticate_keyboard_interactive_respond(answers).await {
+                    Ok(r) => reply = r,
+                    Err(_) => return Login::Failed,
+                }
+            }
+        }
+    }
+    Login::Failed
+}
+
+/// A hidden prompt asking for the login password ("Password:", "root's Password:",
+/// "Hasło:"), not for a new or repeated one or a one-time code. An empty prompt counts:
+/// some servers send no text.
+fn asks_for_password(prompt: &str) -> bool {
+    // Whole words, without user@host or host names ("Password for root@old.example:").
+    let lower = prompt.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .filter(|t| !t.contains('@') && !t.contains('.'))
+        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let password = words.is_empty()
+        || words.iter().any(|w| {
+            [
+                "password",
+                "passwort",
+                "hasło",
+                "haslo",
+                "contraseña",
+                "senha",
+            ]
+            .contains(w)
+        })
+        || lower.contains("mot de passe");
+    let other = words.iter().any(|w| {
+        [
+            "new",
+            "again",
+            "retype",
+            "re",
+            "confirm",
+            "old",
+            "current",
+            "nowe",
+            "ponownie",
+            "powtórz",
+            "stare",
+            "code",
+            "kod",
+            "token",
+            "otp",
+            "pin",
+            "passcode",
+            "verification",
+            "weryfikacyjny",
+        ]
+        .contains(w)
+    });
+    password && !other
+}
+
+/// Answers to one keyboard-interactive round: no prompts (a message), nothing to answer;
+/// exactly one hidden password prompt, the password (only once per login). Anything else:
+/// `None`, the stored password answers no other question.
+fn interactive_answers(
+    prompts: &[(&str, bool)],
+    sent: bool,
+    password: &Zeroizing<String>,
+) -> Option<Vec<String>> {
+    match prompts {
+        [] => Some(Vec::new()),
+        // shortcut: russh 0.65 keeps keyboard-interactive answers in plain `Vec<String>` it never
+        // wipes (client/encrypted.rs, `AuthInfoResponse`), so this copy stays in freed memory;
+        // upgrade when russh takes zeroizing answers.
+        [(text, false)] if !sent && asks_for_password(text) => Some(vec![password.to_string()]),
+        _ => None,
+    }
+}
+
+async fn agent_login(h: &mut client::Handle<Client>, user: &str) -> bool {
+    #[cfg(unix)]
+    if let Ok(agent) = AgentClient::connect_env().await {
+        return try_agent_keys(h, user, agent).await;
+    }
+    #[cfg(windows)]
+    if let Ok(agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+        return try_agent_keys(h, user, agent).await;
+    }
+    false
+}
+
+async fn try_agent_keys<R>(
+    h: &mut client::Handle<Client>,
+    user: &str,
+    mut agent: AgentClient<R>,
+) -> bool
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    for identity in identities {
+        let AgentIdentity::PublicKey { key, .. } = identity else {
+            continue;
+        };
+        let hash = rsa_hash(h, &key).await;
+        if h.authenticate_publickey_with(user, key, hash, &mut agent)
+            .await
+            .is_ok_and(|r| r.success())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn rsa_hash(h: &client::Handle<Client>, key: &PublicKey) -> Option<HashAlg> {
+    if !key.algorithm().is_rsa() {
+        return None;
+    }
+    h.best_supported_rsa_hash().await.ok().flatten().flatten()
+}
+
+/// A running shell. Split it to read and write from different tasks.
+pub struct Session {
+    /// Per hop (bastions first): the server accepted the stored password. `false` when a key
+    /// or the agent logged in, even if a password was given (it was never checked).
+    pub password_used: Vec<bool>,
+    pub output: Output,
+    pub input: Input,
+}
+
+pub struct Output {
+    read: ChannelReadHalf,
+    /// The server ended the shell (exit status, EOF or close): not a dropped connection.
+    ended: bool,
+}
+
+impl Output {
+    /// Next chunk of terminal output (stdout and stderr), or `None` once the shell is gone.
+    pub async fn next(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match self.read.wait().await? {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    return Some(data.to_vec());
+                }
+                ChannelMsg::Close => {
+                    self.ended = true;
+                    return None;
+                }
+                ChannelMsg::Eof | ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
+                    self.ended = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// After `next` gave `None`: the connection went away without the shell ending (network,
+    /// keepalive), rather than the user logging out.
+    pub fn dropped(&self) -> bool {
+        !self.ended
+    }
+}
+
+pub struct Input {
+    handle: client::Handle<Client>,
+    /// Kept alive for the tunnel; disconnected after the target.
+    bastions: Vec<client::Handle<Client>>,
+    write: ChannelWriteHalf<client::Msg>,
+}
+
+impl Input {
+    pub async fn send(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.write.data(bytes).await.map_err(protocol)
+    }
+
+    pub async fn resize(&self, cols: u32, rows: u32) -> Result<(), Error> {
+        self.write
+            .window_change(cols, rows, 0, 0)
+            .await
+            .map_err(protocol)
+    }
+
+    /// A second channel on this connection with the SFTP subsystem (file transfers), through
+    /// the same bastions. It ends with the connection.
+    pub async fn sftp(&self) -> Result<Stream, Error> {
+        let open = async {
+            let channel = self.handle.channel_open_session().await?;
+            channel.request_subsystem(false, "sftp").await?;
+            Ok::<_, russh::Error>(channel.into_stream())
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, open)
+            .await
+            .map_err(|_| Error::Network("the server did not open SFTP in time".into()))?
+            .map_err(|_| Error::Network("the server refused SFTP".into()))
+    }
+
+    pub async fn close(&self) {
+        let _ = self.write.close().await;
+        let _ = self
+            .handle
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+        for b in self.bastions.iter().rev() {
+            let _ = b.disconnect(Disconnect::ByApplication, "", "en").await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_types_as_ssh_keygen_names_them() {
+        let rsa = Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha512),
+        };
+        let p256 = Algorithm::Ecdsa {
+            curve: russh::keys::EcdsaCurve::NistP256,
+        };
+        assert_eq!(key_type(&rsa), "RSA");
+        assert_eq!(key_type(&p256), "ECDSA");
+        assert_eq!(key_type(&Algorithm::Ed25519), "ED25519");
+        assert_eq!(key_type(&Algorithm::new("x-evil@example").unwrap()), "inny");
+    }
+
+    #[test]
+    fn sha1_rsa_host_keys_only_in_legacy_mode() {
+        let sha1 = Algorithm::Rsa { hash: None };
+        assert!(!safe_preferred().key.contains(&sha1));
+        assert!(
+            safe_preferred()
+                .key
+                .iter()
+                .any(|a| matches!(a, Algorithm::Rsa { hash: Some(_) }))
+        );
+        assert!(legacy_preferred().key.contains(&sha1));
+    }
+
+    #[test]
+    fn the_password_answers_only_one_password_question_once() {
+        let pw = Zeroizing::new("tajne".to_string());
+        let once = |p: &[(&str, bool)]| interactive_answers(p, false, &pw);
+        for ok in [
+            "Password: ",
+            "root's Password:",
+            "Hasło:",
+            "",
+            "Passwort:",
+            "Password for root@codeserver.old.example:",
+            "(admin@10.0.0.5) Password:",
+        ] {
+            assert_eq!(once(&[(ok, false)]), Some(vec!["tajne".into()]), "{ok:?}");
+        }
+        for no in [
+            "New password:",
+            "Retype new password:",
+            "Verification code:",
+            "OTP:",
+            "Enter PASSCODE:",
+            "Nowe hasło:",
+            "Re-enter password:",
+        ] {
+            assert_eq!(once(&[(no, false)]), None, "{no:?}");
+        }
+        assert_eq!(
+            once(&[("Password:", true)]),
+            None,
+            "a visible prompt is no password prompt"
+        );
+        assert_eq!(
+            once(&[("Password:", false), ("Password:", false)]),
+            None,
+            "two at once"
+        );
+        assert_eq!(once(&[]), Some(vec![]), "a message only");
+        assert_eq!(
+            interactive_answers(&[("Password:", false)], true, &pw),
+            None,
+            "asked again after the password: wrong, or something else"
+        );
+    }
+}

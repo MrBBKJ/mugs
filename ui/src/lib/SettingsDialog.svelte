@@ -1,0 +1,156 @@
+<script lang="ts" module>
+  export type SettingsTab = 'wyglad' | 'program' | 'hosty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery';
+</script>
+
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Tabs from './Tabs.svelte';
+  import HostForm from './HostForm.svelte';
+  import KeymapPanel from './KeymapPanel.svelte';
+  import FilePanel from './FilePanel.svelte';
+  import KeysPanel from './KeysPanel.svelte';
+  import SnippetsPanel from './SnippetsPanel.svelte';
+  import ProgramPanel from './ProgramPanel.svelte';
+  import ThemePanel from './ThemePanel.svelte';
+  import { DEFAULT_TABS, type DefaultsView } from './hostSections';
+
+  let { start = 'hosty', hosts, targets, onclose, onswitched }: {
+    start?: SettingsTab;
+    /** Candidates for the bastion field of the defaults. */
+    hosts: { id: string; name: string }[];
+    /** Hosts and folders a saved command can be limited to. */
+    targets: { id: string; name: string; folder: boolean }[];
+    /** `changed`: defaults or key maps were saved (open sessions and the tree refresh). */
+    onclose: (changed: boolean) => void;
+    /** Another vault file was opened: the app is locked now. */
+    onswitched: () => void;
+  } = $props();
+
+  let dialog: HTMLDialogElement;
+  // svelte-ignore state_referenced_locally
+  let tab = $state<string>(start);
+  let changed = false;
+  let keymapDirty = $state(false);
+  let terminalDirty = $state(false);
+  let rdpDirty = $state(false);
+  const defaultsDirty = $derived(terminalDirty || rdpDirty);
+  /** The tab of "Hosty: domyślnie": Terminal and SSH are one form, RDP another. */
+  let view = $state<DefaultsView>('terminal');
+  /** Closing was asked while a key map has unsaved changes. */
+  let askClose = $state(false);
+  /** Section list as a scrolling row above the panel (a narrow window). */
+  let stacked = $state(false);
+  let innerWidth = $state(1280);
+  /** Key maps need the width: below the wide dialog the section list shrinks to icons. */
+  const compact = $derived(tab === 'klawisze' && innerWidth < 1232);
+
+  const TABS = [
+    { id: 'wyglad', label: 'Wygląd', icon: 'palette' as const },
+    { id: 'program', label: 'Program i skróty', icon: 'settings' as const },
+    { id: 'hosty', label: 'Hosty: domyślnie', icon: 'sliders' as const },
+    { id: 'klawisze', label: 'Mapy klawiszy', icon: 'keyboard' as const },
+    { id: 'polecenia', label: 'Polecenia', icon: 'terminal' as const },
+    { id: 'plik', label: 'Plik i bezpieczeństwo', icon: 'shield' as const },
+    { id: 'serwery', label: 'Klucze serwerów', icon: 'key' as const },
+  ];
+  const tabs = $derived(TABS.map((t) => ({ ...t, mark: (t.id === 'klawisze' && keymapDirty) || (t.id === 'hosty' && defaultsDirty) })));
+
+  onMount(() => dialog.showModal());
+
+  function close() {
+    if ((keymapDirty || defaultsDirty) && !askClose) {
+      askClose = true;
+      tab = defaultsDirty ? 'hosty' : 'klawisze';
+      return;
+    }
+    onclose(changed);
+  }
+</script>
+
+<svelte:window bind:innerWidth />
+
+<dialog bind:this={dialog} class:wide={tab === 'klawisze'} aria-labelledby="settings-title" oncancel={(e) => { e.preventDefault(); close(); }}>
+  <header>
+    <h2 id="settings-title">Ustawienia</h2>
+    <button type="button" class="x" aria-label="Zamknij ustawienia" title="Zamknij (Esc)" onclick={close}>×</button>
+  </header>
+  <div class="layout" class:stacked class:compact data-tabs-host>
+  <nav class="side"><Tabs {tabs} bind:active={tab} prefix="settings" label="Ustawienia" vertical below={700} bind:stacked {compact} /></nav>
+
+  <!-- All panels stay mounted, so switching tabs keeps unsaved input. -->
+  <div class="panel" role="tabpanel" id="settings-panel-wyglad" aria-labelledby="settings-tab-wyglad" hidden={tab !== 'wyglad'}>
+    <ThemePanel />
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-program" aria-labelledby="settings-tab-program" hidden={tab !== 'program'}>
+    {#if tab === 'program'}<ProgramPanel />{/if}
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-hosty" aria-labelledby="settings-tab-hosty" hidden={tab !== 'hosty'}>
+    <div class="defaults">
+      <Tabs tabs={DEFAULT_TABS.map((t) => ({ ...t, mark: (t.id === 'rdp' ? rdpDirty : terminalDirty) }))} bind:active={() => view, (v) => (view = v as DefaultsView)}
+        prefix="defaults" label="Hosty: domyślnie" />
+      <div role="tabpanel" id="defaults-panel-{view}" aria-labelledby="defaults-tab-{view}">
+        <!-- Both forms stay mounted, so switching tabs keeps unsaved input. -->
+        <div hidden={view === 'rdp'}>
+          <HostForm mode={{ kind: 'defaults' }} group="terminal" bind:view {hosts} stay heading={false} bind:dirty={terminalDirty} ondone={(c) => (changed ||= c)} />
+        </div>
+        <div hidden={view !== 'rdp'}>
+          <HostForm mode={{ kind: 'defaults' }} group="rdp" bind:view {hosts} stay heading={false} bind:dirty={rdpDirty} ondone={(c) => (changed ||= c)} />
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-klawisze" aria-labelledby="settings-tab-klawisze" hidden={tab !== 'klawisze'}>
+    <KeymapPanel bind:dirty={keymapDirty} onchanged={() => { changed = true; askClose = false; }} />
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-polecenia" aria-labelledby="settings-tab-polecenia" hidden={tab !== 'polecenia'}>
+    <SnippetsPanel {targets} onchanged={() => (changed = true)} />
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-plik" aria-labelledby="settings-tab-plik" hidden={tab !== 'plik'}>
+    <FilePanel {onswitched} />
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
+    {#if tab === 'serwery'}<KeysPanel />{/if}
+  </div>
+  </div>
+
+  {#if askClose && (keymapDirty || defaultsDirty)}
+    <div class="ask" role="alert">
+      {defaultsDirty && keymapDirty ? 'Ustawienia domyślne i mapa klawiszy mają' : defaultsDirty ? 'Ustawienia domyślne mają' : 'Mapa klawiszy ma'} niezapisane zmiany.
+      <span class="spacer"></span>
+      <button type="button" onclick={() => (askClose = false)}>Wróć</button>
+      <button type="button" class="danger" onclick={() => onclose(changed)}>Zamknij bez zapisywania</button>
+    </div>
+  {/if}
+</dialog>
+
+<style>
+  dialog {
+    width: min(960px, calc(100vw - 32px)); height: min(860px, calc(100vh - 32px)); padding: 0; color: var(--fg);
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-modal);
+  }
+  /* The key map list (two selects a row) uses the room; its keyboard pictures open in their own window. */
+  dialog.wide { width: min(1180px, calc(100vw - 32px)); }
+  dialog[open] { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; padding: 12px 16px 12px 24px; }
+  h2 { margin: 0; font-size: var(--text-lg); }
+  .x { margin-left: auto; width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }
+  .x:hover { color: var(--fg); background: var(--muted); }
+  .defaults { padding: var(--space-4) var(--space-5) var(--space-6); }
+  .defaults [hidden] { display: none; }
+  .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 240px minmax(0, 1fr); border-top: 1px solid var(--line); }
+  .layout.compact:not(.stacked) { grid-template-columns: 64px minmax(0, 1fr); }
+  .compact:not(.stacked) .side { padding-inline: 8px; }
+  .side { padding: 16px 12px; border-right: 1px solid var(--line); overflow: auto; }
+  .layout.stacked { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .stacked .side { padding: 4px 12px 0; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
+  .stacked .side :global(.tabs) { border-bottom: 0; }
+  .panel { flex: 1; min-height: 0; overflow: auto; }
+  /* Settings read as one column, not as a stretched form; the key maps keep the whole width for the keyboard. */
+  .panel:not(#settings-panel-klawisze) > :global(*) { max-width: 720px; }
+  .panel[hidden] { display: none; }
+  .ask {
+    display: flex; gap: var(--space-2); align-items: center; padding: 12px 20px;
+    background: var(--warn-bg); color: var(--warn-fg); border-top: 1px solid var(--border);
+  }
+</style>

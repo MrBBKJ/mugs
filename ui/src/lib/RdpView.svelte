@@ -1,0 +1,348 @@
+<script lang="ts">
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { api, type Opened, type RdpInput } from './api';
+  import { Connection, type TabStatus } from './connection.svelte';
+  import { Acks } from './acks';
+  import { SCANCODES } from './scancodes';
+  import SessionOverlay from './SessionOverlay.svelte';
+  import RdpFilesBar from './RdpFilesBar.svelte';
+
+  let { host, active, keyboard = active, onstatus, onopened, ongiveup }: {
+    host: string;
+    /** Shown (alone or in a split pane). */
+    active: boolean;
+    /** Has the keyboard (in a split, only one of the shown panes). */
+    keyboard?: boolean;
+    onstatus: (s: TabStatus) => void;
+    /** Cancel in a connect question: the parent closes the tab. */
+    ongiveup?: () => void;
+    onopened: (o: Opened) => void;
+  } = $props();
+
+  let box: HTMLDivElement;
+  let canvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D;
+  let id: number | null = null;
+  // The session may have just ended: a refused ack is fine.
+  const acks = new Acks((id, n) => api.ack(id, n).catch(() => {}));
+  /** CSS size of the canvas; the canvas itself has physical pixels (HiDPI-sharp). */
+  let size = $state({ width: 0, height: 0 });
+  let cursor = $state('default');
+  /** mstsc runs the session in its own window; the tab only shows a note. */
+  let external = $state(false);
+  /** This computer's drives are visible on the server (Windows' own client): said all the time. */
+  let drives = $state(false);
+  /** Windows' own client draws the desktop in a native window over this tab (its handle). */
+  let embed = $state<number | null>(null);
+  /** The host's key map: physical key `from` acts as key `to` (e.g. Caps Lock as Ctrl). */
+  let remap = new Map<string, string>();
+  const dpr = () => window.devicePixelRatio || 1;
+  const physical = () => ({ w: Math.round(box.clientWidth * dpr()), h: Math.round(box.clientHeight * dpr()) });
+  /** Windows scales its UI by this (100..500 %) instead of drawing tiny text. */
+  const scale = () => Math.max(100, Math.min(500, Math.round(dpr() * 100)));
+
+  const conn = new Connection((s) => onstatus(s), async () => {
+    const o = await api.openSession(
+      host,
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, attempt: conn.attemptId, cols: physical().w, rows: physical().h, scale: scale() },
+      draw,
+      (reason) => {
+        release();
+        id = null;
+        acks.stop();
+        external = false;
+        embed = null;
+        conn.closed(reason);
+      },
+    );
+    conn.passwordUsed = o.passwordUsed;
+    if (conn.destroyed) {
+      api.closeSession(o.id);
+      return;
+    }
+    id = o.id;
+    drives = !!o.drives;
+    remap = new Map(o.keys.rdp.map((r) => [r.from, r.to]));
+    if (o.external) {
+      external = true;
+      onopened(o);
+      return;
+    }
+    if (o.embed !== null) {
+      embed = o.embed;
+      onopened(o);
+      placeEmbed(true);
+      return;
+    }
+    acks.start(id);
+    resizeCanvas(o.width ?? 800, o.height ?? 600);
+    onopened(o);
+    await tick();
+    canvas.focus();
+  });
+
+  function resizeCanvas(width: number, height: number) {
+    size = { width: width / dpr(), height: height / dpr() };
+    canvas.width = width;
+    canvas.height = height;
+  }
+
+  /** CSS cursor from the server's pointer image (RGBA), shown at its intended size on HiDPI. */
+  function setPointer(rgba: Uint8ClampedArray<ArrayBuffer>, w: number, h: number, hx: number, hy: number) {
+    const img = document.createElement('canvas');
+    [img.width, img.height] = [w, h];
+    img.getContext('2d')!.putImageData(new ImageData(rgba, w, h), 0, 0);
+    const r = dpr();
+    const out = document.createElement('canvas');
+    [out.width, out.height] = [Math.max(1, Math.round(w / r)), Math.max(1, Math.round(h / r))];
+    out.getContext('2d')!.drawImage(img, 0, 0, out.width, out.height);
+    cursor = `url(${out.toDataURL()}) ${Math.round(hx / r)} ${Math.round(hy / r)}, default`;
+  }
+
+  /** Files the server copied to its clipboard (names, sizes); shown in a bar until saved. */
+  let remoteFiles = $state<{ name: string; size: number }[] | null>(null);
+  let filesNote = $state('');
+  let saving = $state(false);
+  async function saveFiles() {
+    if (id === null) return;
+    saving = true;
+    filesNote = 'Zapisywanie…';
+    try {
+      const r = await api.rdpSaveFiles(id);
+      filesNote = r ? `Zapisano plików: ${r.count} w ${r.folder}.` : '';
+    } catch (e) {
+      filesNote = String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  /** Message from the RDP process: 12-byte header (kind, x, y, w, h) + RGBA. */
+  function draw(bytes: Uint8Array) {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const [x, y, w, h] = [4, 6, 8, 10].map((o) => v.getUint16(o, true));
+    const pixels = () => new Uint8ClampedArray(bytes.buffer as ArrayBuffer, bytes.byteOffset + 12, w * h * 4);
+    const complete = w && h && bytes.byteLength >= 12 + w * h * 4;
+    switch (bytes[0]) {
+      case 0: if (complete) ctx.putImageData(new ImageData(pixels(), w, h), x, y); break;
+      case 1: resizeCanvas(w, h); break;
+      case 2: if (complete) setPointer(pixels(), w, h, x, y); break;
+      case 3: cursor = 'default'; break;
+      case 4: cursor = 'none'; break;
+      case 5: {
+        // The server copied files: their list (JSON). Nothing is saved until asked.
+        try {
+          const list = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as { name: string; size: number }[];
+          remoteFiles = list.length ? list : null;
+          filesNote = '';
+        } catch {
+          remoteFiles = null;
+        }
+        break;
+      }
+    }
+    // Ack once drawn: this is the flow control.
+    acks.add(bytes.length);
+  }
+
+  // Input is batched for ~16 ms; consecutive mouse moves collapse into one. A timer, not
+  // requestAnimationFrame: that one pauses in a hidden or occluded window and input would stall.
+  // Keys go out at once: system keys captured on Windows (Win, Alt+Tab) take a direct path in
+  // the backend, so an Alt waiting in the batch could otherwise arrive after its Tab.
+  let pending: RdpInput[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function flush() {
+    clearTimeout(timer);
+    timer = undefined;
+    const batch = pending;
+    pending = [];
+    if (id !== null && batch.length) api.rdpInput(id, batch);
+  }
+  function queue(i: RdpInput) {
+    const last = pending.at(-1);
+    if (typeof i === 'object' && 'MouseMove' in i && typeof last === 'object' && last && 'MouseMove' in last) {
+      pending[pending.length - 1] = i;
+    } else pending.push(i);
+    if (typeof i === 'object' && 'Key' in i) flush();
+    else timer ??= setTimeout(flush, 16);
+  }
+
+  // This view holds the Windows system-key grab. Tracked here, not via `blur`: a canvas in a
+  // tab that gets hidden loses focus without a blur event.
+  let grabbing = false;
+  function focused() {
+    // An mstsc tab has no desktop here: nothing to send keys or the clipboard to.
+    if (id === null || external || embed !== null) return;
+    api.rdpClipboardSync(id);
+    api.rdpKeygrab(id);
+    grabbing = true;
+  }
+
+  function release() {
+    if (!grabbing) return;
+    grabbing = false;
+    api.rdpKeygrab(null);
+  }
+
+  function blurred() {
+    queue('ReleaseAll');
+    release();
+  }
+
+  function pos(e: MouseEvent) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.round(((e.clientX - r.left) * canvas.width) / r.width);
+    const y = Math.round(((e.clientY - r.top) * canvas.height) / r.height);
+    return { x: Math.max(0, Math.min(canvas.width - 1, x)), y: Math.max(0, Math.min(canvas.height - 1, y)) };
+  }
+
+  function key(e: KeyboardEvent, down: boolean) {
+    const scancode = SCANCODES[remap.get(e.code) ?? e.code];
+    if (scancode === undefined) return;
+    e.preventDefault();
+    queue({ Key: { scancode, down } });
+  }
+
+  function wheel(e: WheelEvent) {
+    e.preventDefault();
+    // One notch = 120 units; positive = away from the user / to the right.
+    if (e.deltaY) queue({ Wheel: { units: -Math.sign(e.deltaY) * 120, horizontal: false } });
+    if (e.deltaX) queue({ Wheel: { units: Math.sign(e.deltaX) * 120, horizontal: true } });
+  }
+
+  // Follow the window size; the server resizes live (or the process reconnects).
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  onMount(() => {
+    ctx = canvas.getContext('2d')!;
+    const observer = new ResizeObserver(() => {
+      placeEmbed();
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const { w, h } = physical();
+        if (embed !== null) placeEmbed(false, true);
+        else if (active && id !== null && w > 200 && h > 200 && (w !== canvas.width || h !== canvas.height)) {
+          api.resize(id, w, h, scale());
+        }
+      }, 400);
+    });
+    observer.observe(box);
+    // The native desktop covers the page: hide it while a menu or dialog is open (the
+    // page cannot draw over it) and follow the window when it moves between screens.
+    let frame = 0;
+    const overlays = new MutationObserver(() => {
+      if (embed !== null && !frame) frame = requestAnimationFrame(() => { frame = 0; placeEmbed(); });
+    });
+    overlays.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'role'] });
+    const moved = () => placeEmbed();
+    window.addEventListener('resize', moved);
+    conn.connect();
+    return () => {
+      observer.disconnect();
+      overlays.disconnect();
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', moved);
+    };
+  });
+
+  /** Puts Windows' own client over the tab's area, or hides it (tab hidden, menu or dialog
+   *  open). Sends a call only when something changed; `size` also asks the server for it. */
+  let placed = '';
+  function placeEmbed(focus = false, size = false) {
+    if (embed === null) return;
+    const r = box.getBoundingClientRect();
+    const k = dpr();
+    const covered = document.querySelector('dialog[open], [role="menu"]') !== null;
+    const rect = active && !covered && r.width > 0 && r.height > 0
+      ? [Math.round(r.left * k), Math.round(r.top * k), Math.round(r.width * k), Math.round(r.height * k)]
+      : null;
+    const desktop = size && rect ? [rect[2], rect[3], scale()] : null;
+    const key = JSON.stringify(rect);
+    if (key === placed && !desktop && !focus) return;
+    placed = key;
+    api.rdpEmbedPlace(embed, rect, desktop, focus && keyboard).catch(() => {});
+  }
+
+  onDestroy(() => {
+    acks.stop();
+    // A focused canvas going away fires no blur: stop capturing system keys explicitly.
+    release();
+    clearTimeout(resizeTimer);
+    clearTimeout(timer);
+    if (id !== null) api.closeSession(id);
+    conn.wipe();
+  });
+
+  $effect(() => {
+    if (!active && grabbing) blurred();
+  });
+
+  $effect(() => {
+    // Shown, hidden, or given the keyboard (split panes).
+    void active;
+    if (embed !== null) placeEmbed(keyboard);
+  });
+
+  $effect(() => {
+    if (active && keyboard && canvas && id !== null && !external && embed === null) {
+      tick().then(() => {
+        canvas.focus();
+        // An engine that kept the hidden canvas focused fires no focus event: take the grab
+        // (and offer the clipboard) ourselves.
+        if (document.activeElement === canvas && !grabbing) focused();
+      });
+    }
+  });
+</script>
+
+<div class="session" class:hidden={!active}>
+  {#if drives}
+    <div class="drives" role="status">Dyski tego komputera są widoczne na tym serwerze: może czytać i zmieniać twoje pliki.</div>
+  {/if}
+  <div class="screen" bind:this={box}>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <canvas
+      bind:this={canvas}
+      tabindex={external || embed !== null ? -1 : 0}
+      aria-label="Pulpit zdalny"
+      style:width="{size.width}px"
+      style:height="{size.height}px"
+      style:cursor={cursor}
+      onmousemove={(e) => queue({ MouseMove: pos(e) })}
+      onmousedown={(e) => { canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
+      onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
+      oncontextmenu={(e) => e.preventDefault()}
+      onwheel={wheel}
+      onkeydown={(e) => key(e, true)}
+      onkeyup={(e) => key(e, false)}
+      onblur={blurred}
+      onfocus={focused}
+    ></canvas>
+    {#if external}
+      <div class="external" role="status">
+        <p><strong>Pulpit zdalny jest otwarty w osobnym oknie</strong> systemowego klienta Windows.</p>
+        <p>Certyfikat serwera sprawdza tamto okno. Zamknięcie tej karty zamyka je.</p>
+      </div>
+    {/if}
+  </div>
+  {#if remoteFiles || filesNote}
+    {#key remoteFiles}
+      <RdpFilesBar files={remoteFiles} note={filesNote} {saving} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
+    {/key}
+  {/if}
+  <SessionOverlay {conn} keyWord="certyfikat serwera" {ongiveup} />
+</div>
+
+<style>
+  .session { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term-bg); }
+  .hidden { visibility: hidden; }
+  .screen { position: relative; flex: 1; min-height: 0; overflow: auto; }
+  canvas { display: block; outline: none; cursor: default; }
+  .external { position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px;
+    background: var(--bg); color: var(--fg); text-align: center; }
+  .external p { margin: 0; max-width: 46ch; }
+  .drives {
+    flex: none; padding: 5px 12px; font-size: var(--text-sm);
+    color: var(--warn-fg); background: var(--warn-bg); border-bottom: 1px solid var(--warn);
+  }
+  canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+</style>

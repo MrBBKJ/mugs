@@ -1,0 +1,32 @@
+[package]
+name = "ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Same versions as russh uses (hashed known_hosts names).
+data-encoding = "2.11.1"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+# Since 0.66 every algorithm family is a feature: these are the ones 0.65 always had, plus the
+# old ones (DH, SHA-1, CBC, 3DES, DSA) the legacy mode for old servers needs. No ML-DSA keys or
+# sntrup KEX (0.65 had neither).
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring", "flate2",
+    "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "cipher-3des",
+    "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp",
+    "key-rsa", "key-ecdsa", "key-dsa", "key-encryption",
+    "hash-sha1",
+] }
+tokio = { version = "1.54.1", features = ["time", "net", "macros", "rt"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+russh-sftp = { version = "4.0.0", features = ["raw-string"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }

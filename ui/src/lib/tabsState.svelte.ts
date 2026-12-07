@@ -1,0 +1,377 @@
+import { remember } from './recent';
+import { PROTOCOLS, type TreeNode } from './api';
+import type { TabStatus } from './connection.svelte';
+import {
+  balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, swap,
+  type Layout, type Rect, type Side as Edge,
+} from './layout';
+
+export interface Tab {
+  key: number; host: string; title: string; address: string; protocol: string; rdp: boolean;
+  status: TabStatus; warning: string; color: string | null;
+  /** Bastions on the way (after connecting), for the pane header. */
+  via: string[];
+  /** Raised to connect again: the view is made anew. */
+  gen: number;
+  /** Saving the terminal output to a file (set by the terminal view once connected). */
+  log?: { on: boolean; toggle: () => void };
+  /** Writes to this session as if typed (set by the terminal view once connected). */
+  write?: (data: string, paste?: boolean) => void;
+  /** Something happened while the user looked elsewhere (cleared when the tab is looked at). */
+  activity?: 'output' | 'bell' | 'quiet';
+  /** Tell the user once the output stops for a while (a long command finished). */
+  watchQuiet?: boolean;
+  /** SSH: the file panel (set by the terminal view once connected). */
+  files?: { open: boolean; toggle: () => void };
+  /** Terminals: the type the server was told and columns × rows, for the pane header. */
+  termType?: string;
+  size?: string;
+  /** Takes part in typing to several panes: only when chosen (all panes on screen when it is
+   *  turned on; a pane added later stays out until its "Pisz razem" is ticked). */
+  listen?: boolean;
+}
+
+export type Side = Edge | 'center';
+/** Where a dragged tab would land: a pane (in `shown` order) and its edge or middle. */
+export interface Zone { pane: number; side: Side }
+
+/** What a new tab shows of its host before connecting. */
+export type HostInfo = { name: string; address: string | null; protocol: TreeNode['protocol'] } | undefined;
+
+/** An entry of the tab bar: a session alone, or a split (several sessions, one entry). */
+export type BarItem = { tab: Tab } | { group: number; layout: Layout; tabs: Tab[] };
+
+/**
+ * The session tabs and how they share the screen. Each split (tmux-like, up to 4 × 4) is one
+ * entry of the tab bar: choosing another tab shows that tab and leaves the split as it was.
+ */
+export class TabsState {
+  list = $state<Tab[]>([]);
+  /** The tab with the keyboard (in a split: the focused pane's tab). */
+  active = $state<number | null>(null);
+  /** What is typed in a chosen terminal pane on screen also goes to the other chosen ones. */
+  broadcast = $state(false);
+  /** The splits; a tab is in one at most. */
+  groups = $state<Layout[]>([]);
+  /** The split on screen (`null`: the active tab alone). */
+  view = $state<number | null>(null);
+  /** The split on screen; setting it changes that split (`null` ends it), or makes a new one. */
+  get layout(): Layout | null {
+    return this.view === null ? null : (this.groups[this.view] ?? null);
+  }
+  set layout(l: Layout | null) {
+    const one = !l || 'tab' in l;
+    if (this.view === null) {
+      if (one) return;
+      this.groups.push(l);
+      this.view = this.groups.length - 1;
+    } else if (one) {
+      this.groups.splice(this.view, 1);
+      this.view = null;
+    } else {
+      this.groups[this.view] = l;
+    }
+    this.tidy();
+  }
+  geo = $derived(geometry(this.layout));
+  /** Tabs on screen, in pane order (without a split: the active tab). */
+  shown = $derived(this.layout ? leaves(this.layout) : this.active !== null ? [this.active] : []);
+  /** The tab bar: tabs in their order, each split once, where its first tab is. */
+  bar = $derived.by((): BarItem[] => {
+    const seen = new Set<number>();
+    const out: BarItem[] = [];
+    for (const t of this.list) {
+      const g = this.groupOf(t.key);
+      if (g < 0) out.push({ tab: t });
+      else if (!seen.has(g)) {
+        seen.add(g);
+        out.push({ group: g, layout: this.groups[g], tabs: leaves(this.groups[g]).map((k) => this.find(k)!).filter(Boolean) });
+      }
+    }
+    return out;
+  });
+
+  groupOf = (key: number) => this.groups.findIndex((l) => leaves(l).includes(key));
+
+  /** A tab is in one split at most (the one on screen keeps it); a split of one is no split. */
+  private tidy() {
+    const keep = this.layout ? leaves(this.layout) : [];
+    for (let g = this.groups.length - 1; g >= 0; g--) {
+      if (g === this.view) continue;
+      let l: Layout | null = this.groups[g];
+      for (const k of keep) if (l && leaves(l).includes(k)) l = removeLeaf(l, k);
+      if (!l || 'tab' in l) {
+        this.groups.splice(g, 1);
+        if (this.view !== null && this.view > g) this.view--;
+      } else if (l !== this.groups[g]) this.groups[g] = balance(l)!;
+    }
+  }
+
+  /** Takes the tab out of its split: it is then shown alone, in a tab of its own. */
+  detach(key: number) {
+    const g = this.groupOf(key);
+    if (g < 0) return;
+    const rest = removeLeaf(this.groups[g], key);
+    if (!rest || 'tab' in rest) this.ungroup(g);
+    else this.groups[g] = balance(rest)!;
+    this.select(key);
+  }
+
+  /** Ends split `g`: its sessions stay, each a tab of its own. */
+  ungroup(g: number) {
+    if (g === this.view) this.view = null;
+    this.groups.splice(g, 1);
+    if (this.view !== null && this.view > g) this.view--;
+  }
+  /** Tabs most recently used first (the second pane of a new split). */
+  private recent: number[] = [];
+  private next = 1;
+
+  /** Made while a component starts (it keeps `recent` up to date). */
+  constructor(private readonly info: (host: string) => HostInfo) {
+    $effect(() => {
+      const k = this.active;
+      if (k !== null) this.recent = [k, ...this.recent.filter((r) => r !== k)].slice(0, 32);
+    });
+  }
+
+  find = (key: number) => this.list.find((t) => t.key === key);
+
+  /** A new tab connecting to `host`, not placed on screen yet. */
+  add(host: string): number {
+    const key = this.next++;
+    remember(host);
+    const n = this.info(host);
+    this.list.push({
+      key, host, title: n?.name ?? '?', address: n?.address ?? '', protocol: PROTOCOLS[n?.protocol ?? 'ssh'].label,
+      rdp: n?.protocol === 'rdp', status: 'connecting', warning: '', color: null, via: [], gen: 0,
+    });
+    return key;
+  }
+
+  /** A new session in a tab of its own (a split on screen stays as it is, under its tab). */
+  connect(host: string): number {
+    const key = this.add(host);
+    this.view = null;
+    this.active = key;
+    return key;
+  }
+
+  /** The same tab connects again (a new view; the old session is closed). */
+  reconnect(key: number) {
+    const t = this.find(key);
+    if (!t) return;
+    t.gen++;
+    t.status = 'connecting';
+    this.active = key;
+  }
+
+  /** New tabs for `hosts` (up to 16) in an even grid; returns how many were opened. */
+  openGrid(hosts: string[]): number {
+    const keys = hosts.slice(0, MAX_PANES).map((h) => this.add(h));
+    if (keys.length) this.active = keys[0];
+    this.view = null;
+    this.setLayout(grid(keys));
+    return keys.length;
+  }
+
+  /** A new session to `host` next to the focused pane. */
+  connectBeside(host: string) {
+    if (this.active === null) {
+      this.connect(host);
+      return;
+    }
+    const key = this.add(host);
+    this.layout = balance(splitLeaf(this.layout ?? { tab: this.active }, this.active, key, 'right'));
+    this.active = key;
+  }
+
+  /** A second session to the same host: a new tab, or (`beside`) a split next to this one. */
+  duplicate(key: number, beside: boolean) {
+    const t = this.find(key);
+    if (!t) return;
+    const copy = this.add(t.host);
+    // Beside: in the split the tab is in (or a new one with it); else a tab of its own.
+    const g = this.groupOf(key);
+    this.view = beside && g >= 0 ? g : null;
+    if (beside && (g < 0 || leaves(this.groups[g]).length < MAX_PANES)) {
+      this.layout = balance(splitLeaf(this.layout ?? { tab: key }, key, copy, 'right'));
+    }
+    this.active = copy;
+  }
+
+  /** Sets the panes; a layout with one pane left is no split. */
+  setLayout(l: Layout | null) {
+    this.layout = l && !('tab' in l) ? l : null;
+    if (l && 'tab' in l) this.active = l.tab;
+  }
+
+  close(key: number) {
+    const i = this.list.findIndex((t) => t.key === key);
+    this.list.splice(i, 1);
+    const g = this.groupOf(key);
+    if (g >= 0) {
+      // Its neighbour takes the space.
+      const rest = removeLeaf(this.groups[g], key);
+      if (g === this.view) {
+        if (this.active === key) this.active = rest ? leaves(rest)[0] : null;
+        this.setLayout(balance(rest));
+      } else if (!rest || 'tab' in rest) this.ungroup(g);
+      else this.groups[g] = balance(rest)!;
+      return;
+    }
+    if (this.active === key) {
+      const next = this.list[Math.min(i, this.list.length - 1)]?.key;
+      if (next === undefined) this.active = null;
+      else this.select(next);
+    }
+  }
+
+  /** A tab chosen: its split comes on screen with it focused, or it alone (splits stay as they are). */
+  select(key: number) {
+    const g = this.groupOf(key);
+    this.view = g >= 0 ? g : null;
+    this.active = key;
+  }
+
+  /** A split's entry chosen: it comes on screen, focused where it was used last. */
+  selectGroup(g: number) {
+    const keys = leaves(this.groups[g]);
+    this.select(this.recent.find((k) => keys.includes(k)) ?? keys[0]);
+  }
+
+  /** The next (`1`) or previous (`-1`) entry of the tab bar, round. */
+  go(by: 1 | -1) {
+    const bar = this.bar;
+    if (!bar.length) return;
+    const i = bar.findIndex((b) => ('tab' in b ? this.view === null && b.tab.key === this.active : b.group === this.view));
+    const next = bar[(i + by + bar.length) % bar.length];
+    if ('tab' in next) this.select(next.tab.key);
+    else this.selectGroup(next.group);
+  }
+
+  /** A tab not on screen and in no split (those stay as they are), used last first
+   *  (`undefined`: none). */
+  private hidden = () => {
+    const free = (k: number) => !this.shown.includes(k) && this.groupOf(k) < 0 && this.list.some((t) => t.key === k);
+    return this.recent.find(free) ?? this.list.find((t) => free(t.key))?.key;
+  };
+
+  /**
+   * Splits the focused pane: the new half (right or below) shows the tab used last that is not
+   * on screen and in no split, or a second session to the same host when there is none.
+   */
+  split(dir: 'row' | 'column') {
+    if (this.active === null || this.shown.length >= MAX_PANES) return;
+    const first = this.active;
+    const base = this.layout ?? { tab: first };
+    let other = this.hidden();
+    if (other === undefined) {
+      const key = this.next++;
+      const host = this.find(first)!;
+      this.list.push({ ...host, key, status: 'connecting', warning: '', color: null, via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined });
+      other = key;
+    }
+    this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));
+  }
+
+  /**
+   * Open tabs in an even grid (2 × 2, 3 × 3, 4 × 4), in the tab bar's order. With more than 16,
+   * the ones on screen and used last are picked.
+   */
+  grid() {
+    const pos = (k: number) => this.list.findIndex((t) => t.key === k);
+    const picked = [...new Set([...this.shown, ...this.recent, ...this.list.map((t) => t.key)])].filter((k) => pos(k) >= 0);
+    this.setLayout(grid(picked.slice(0, MAX_PANES).sort((x, y) => pos(x) - pos(y))));
+  }
+
+  /** The visible panes as fractions of the session area. */
+  private paneRects = (): Rect[] => (this.layout ? this.geo.panes.map((p) => p.rect) : [[0, 0, 1, 1]]);
+
+  /** The pane under the point (`x`, `y`: fractions of the session area) and its part: an edge
+   *  (outer quarter) splits, the middle replaces. */
+  zoneAt(x: number, y: number): Zone {
+    const rects = this.paneRects();
+    const pane = Math.max(0, rects.findIndex(([l, t, rr, b]) => x >= l && x <= rr && y >= t && y <= b));
+    const [l, t, rr, b] = rects[pane];
+    const fx = (x - l) / (rr - l);
+    const fy = (y - t) / (b - t);
+    const edges: [Edge, number][] = [['left', fx], ['right', 1 - fx], ['top', fy], ['bottom', 1 - fy]];
+    const [side, d] = edges.reduce((m, c) => (c[1] < m[1] ? c : m));
+    // A full grid cannot split further: the tab replaces the pane.
+    return { pane, side: d < 0.25 && this.shown.length < MAX_PANES ? side : 'center' };
+  }
+
+  /** CSS inset of the drop marker: the half that the tab would take, or the whole pane. */
+  zoneInset(z: Zone): string {
+    let [l, t, r, b] = this.paneRects()[z.pane];
+    if (z.side === 'left') r = (l + r) / 2;
+    if (z.side === 'right') l = (l + r) / 2;
+    if (z.side === 'top') b = (t + b) / 2;
+    if (z.side === 'bottom') t = (t + b) / 2;
+    const pc = (v: number) => `${v * 100}%`;
+    return `${pc(t)} ${pc(1 - r)} ${pc(1 - b)} ${pc(l)}`;
+  }
+
+  /**
+   * A tab dropped on the session area. The middle of a pane shows it there (two panes swap when
+   * it is already on screen); an edge splits that pane: the tab takes that half and the pane's
+   * session the other half (a tab already on screen leaves its old pane).
+   */
+  drop(key: number, z: Zone) {
+    const target = this.shown[z.pane];
+    if (target === undefined) return;
+    if (z.side === 'center') {
+      if (this.layout && key !== target) {
+        this.layout = this.shown.includes(key) ? swap(this.layout, key, target) : replaceLeaf(this.layout, target, { tab: key });
+      }
+      this.active = key;
+      return;
+    }
+    let base: Layout | null = this.layout ?? { tab: target };
+    let onto = target;
+    if (key === target) {
+      // Its own pane's edge: alone on screen, it splits with the tab used last; in a split, nothing to do.
+      const other = this.hidden();
+      if (this.layout || other === undefined) return;
+      base = { tab: other };
+      onto = other;
+    } else if (this.shown.includes(key)) {
+      base = removeLeaf(base, key);
+    }
+    if (!base) return;
+    // Equal shares again: four drops on the right edge give four equal columns.
+    this.layout = balance(splitLeaf(base, onto, key, z.side));
+    this.active = key;
+  }
+
+  /** A host from the tree dropped on the session area: a new session placed like a dropped tab. */
+  openAt(host: string, z: Zone) {
+    if (!this.shown.length) {
+      this.connect(host);
+      return;
+    }
+    this.drop(this.add(host), z);
+  }
+
+  /** Reorders the tab bar: split `g` (its tabs, in their order) goes before `before` (`-1`: at
+   *  the end). */
+  moveGroup(g: number, before: number) {
+    const keys = this.groups[g] ? leaves(this.groups[g]) : [];
+    if (!keys.length || keys.includes(before)) return;
+    const moved = this.list.filter((t) => keys.includes(t.key));
+    const rest = this.list.filter((t) => !keys.includes(t.key));
+    const at = rest.findIndex((t) => t.key === before);
+    rest.splice(at < 0 ? rest.length : at, 0, ...moved);
+    this.list.splice(0, this.list.length, ...rest);
+  }
+
+  /** Reorders the tab bar: `key` goes before `before` (`-1`: at the end). */
+  move(key: number, before: number) {
+    const from = this.list.findIndex((t) => t.key === key);
+    if (from < 0 || key === before) return;
+    const [t] = this.list.splice(from, 1);
+    const at = this.list.findIndex((x) => x.key === before);
+    this.list.splice(at < 0 ? this.list.length : at, 0, t);
+  }
+}

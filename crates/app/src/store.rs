@@ -1,0 +1,1813 @@
+//! The open vault file and the Tauri commands that read and edit it.
+//!
+//! Passwords travel one way only: the UI can set or clear one, but never gets one back
+//! (it sees `hasPassword` / the source of an inherited password).
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use model::{
+    Document, Effective, Group, Inherited, KeyMap, Kind, Node, Protocol, RdpBackend, Screen,
+    Secret, Settings, Source, TreeError,
+};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub(crate) const MIN_PASSWORD_CHARS: usize = 8;
+
+/// A new master password (decision of the user, 2026-12-05): at least 8 characters, among them
+/// an upper-case letter and a special character (anything not a letter, digit or space). The
+/// file's slow key derivation (Argon2id) carries the rest. Opening a file never checks this:
+/// older files may have other passwords.
+pub(crate) fn check_master_password(password: &str) -> Res<()> {
+    let ok = password.chars().count() >= MIN_PASSWORD_CHARS
+        && password.chars().any(char::is_uppercase)
+        && password
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hasło główne musi mieć co najmniej {MIN_PASSWORD_CHARS} znaków, w tym wielką literę i znak specjalny (np. ! ? # % -)."
+        ))
+    }
+}
+use model::MAX_USERNAME_CHARS;
+pub(crate) const MAX_HOST_PASSWORD_CHARS: usize = model::MAX_PASSWORD_CHARS;
+
+type Res<T> = Result<T, String>;
+
+/// Tests: runs between sealing an edit and writing it (to hang the write like a dead share).
+#[cfg(test)]
+pub(crate) static WRITE_HOOK: Mutex<fn()> = Mutex::new(|| {});
+
+pub struct Store {
+    /// This device's app data directory: config, backups, the last seen version, conflicts.
+    pub(crate) data: PathBuf,
+    /// The vault file (in `data`, or in a sync folder). Lock order: `open`, then `path`.
+    path: Mutex<PathBuf>,
+    open: Mutex<Option<Open>>,
+    pub(crate) file: crate::file::FileState,
+    /// One edit writes at a time; held while writing the file, which happens without `open`
+    /// locked, so a hung network share cannot hold up locking. Lock order: `writing`, `open`.
+    writing: Mutex<()>,
+}
+
+/// Field order matters: on drop the key is wiped first, then the documents.
+pub(crate) struct Open {
+    pub(crate) key: vault::Key,
+    pub(crate) doc: Document,
+    /// What this device last read from or wrote to the vault file.
+    pub(crate) disk: crate::file::Disk,
+    /// Another version that does not continue ours: edits wait until the user picks one.
+    pub(crate) conflict: Option<crate::file::Conflict>,
+    /// The edited document while its file is being written (outside the lock); taken in when
+    /// the write is done. Here, not with the writer, so locking drops it with the key.
+    pub(crate) pending: Option<Document>,
+}
+
+impl Store {
+    pub fn new(data: PathBuf) -> Self {
+        let config = crate::file::Config::load(&data);
+        let path = config
+            .vault
+            .clone()
+            .unwrap_or_else(|| crate::file::default_path(&data));
+        Store {
+            path: Mutex::new(path),
+            open: Mutex::new(None),
+            file: crate::file::FileState::new(&config),
+            writing: Mutex::new(()),
+            data,
+        }
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
+        self.path
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_path(&self, path: PathBuf) {
+        *self.path.lock().unwrap_or_else(PoisonError::into_inner) = path;
+    }
+
+    /// Waits for an edit being written ([`Store::change_with`] writes without `open`
+    /// locked) and keeps new ones out: every other save takes this first, so a late write
+    /// cannot land after it (e.g. a version sealed with the old key after a password change).
+    pub(crate) fn writer(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A poisoned mutex is still used: locking must always be able to wipe the key.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Option<Open>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For what only the user asks for (settings of this computer, files, clipboard, logs):
+    /// refused under the lock screen, where nobody without the password may act. Never for what
+    /// running sessions need themselves (output, acks, resizing).
+    pub(crate) fn require_unlocked(&self) -> Res<()> {
+        if self.lock().is_some() {
+            Ok(())
+        } else {
+            Err("Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.".into())
+        }
+    }
+
+    pub(crate) fn with_open<T>(&self, f: impl FnOnce(&mut Open) -> Res<T>) -> Res<T> {
+        f(self
+            .lock()
+            .as_mut()
+            .ok_or("Plik z hostami jest zablokowany.")?)
+    }
+
+    /// Applies `edit` to a copy of the document and saves it; memory and disk change together.
+    /// A newer version from another device is taken first, so the edit lands on top of it;
+    /// a conflicting one stops the edit until the user has picked a version.
+    pub(crate) fn change<T>(
+        &self,
+        edit: impl FnOnce(&mut Document) -> Result<T, TreeError>,
+    ) -> Res<T> {
+        self.change_with(|doc| edit(doc).map_err(tree_error))
+    }
+
+    /// [`Store::change`] for edits with their own error messages.
+    pub(crate) fn change_with<T>(&self, edit: impl FnOnce(&mut Document) -> Res<T>) -> Res<T> {
+        // Read before taking the lock: a slow share must not hold up locking.
+        let seen = crate::file::look(&self.path());
+        let _writing = self.writer();
+        let (out, write) = self.with_open(|open| {
+            self.refresh(open, seen)?;
+            if open.conflict.is_some() {
+                return Err(crate::file::CONFLICT_PENDING.into());
+            }
+            let mut next = open.doc.clone();
+            let out = edit(&mut next)?;
+            let write = self.seal(open, &mut next, None)?;
+            open.pending = Some(next);
+            Ok((out, write))
+        })?;
+        // The disk work without the lock: locking meanwhile drops the key and `pending`.
+        #[cfg(test)]
+        (WRITE_HOOK.lock().unwrap_or_else(PoisonError::into_inner))();
+        let written = self.write_out(&write);
+        let mut guard = self.lock();
+        let open = guard.as_mut();
+        let pending = open
+            .as_ref()
+            .and_then(|o| o.pending.is_some().then_some(()));
+        match (written, open, pending) {
+            (Ok(()), Some(open), Some(())) => {
+                open.doc = open.pending.take().expect("checked");
+                open.disk = crate::file::Disk::of(&write.path, &write.bytes);
+                Ok(out)
+            }
+            (Err(e), Some(open), _) => {
+                open.pending = None;
+                Err(e)
+            }
+            (Err(e), None, _) => Err(e),
+            // Locked (and maybe opened again) while writing: the change is on disk, but this
+            // session of the file never sees it in memory.
+            (Ok(()), _, _) => Err("Plik z hostami został zablokowany w trakcie zapisu.".into()),
+        }
+    }
+}
+
+pub(crate) fn vault_error(e: vault::Error) -> String {
+    match e {
+        vault::Error::WrongPasswordOrCorrupt => "Nieprawidłowe hasło albo uszkodzony plik.".into(),
+        vault::Error::TooLarge => "Plik jest za duży.".into(),
+        vault::Error::NotAVaultFile => "To nie jest plik Menedżera sesji.".into(),
+        vault::Error::UnsupportedVersion(_) => "Plik pochodzi z nowszej wersji programu.".into(),
+        vault::Error::KdfOutOfRange => "Plik ma niedozwolone parametry szyfrowania.".into(),
+        vault::Error::OtherKey => "Plik jest zaszyfrowany innym hasłem.".into(),
+        vault::Error::Io(e) => format!("Błąd odczytu/zapisu: {e}"),
+        vault::Error::Crypto => "Błąd szyfrowania.".into(),
+    }
+}
+
+pub(crate) fn tree_error(e: TreeError) -> String {
+    match e {
+        TreeError::NotFound => "Element nie istnieje.",
+        TreeError::ParentNotFolder => "Elementy można umieszczać tylko w folderach.",
+        TreeError::IntoItself => "Folderu nie można przenieść do niego samego.",
+        TreeError::TooDeep => "Za dużo zagnieżdżonych folderów.",
+        TreeError::BadName => "Nazwa jest pusta albo za długa.",
+        TreeError::BadAddress => "Adres jest pusty, za długi albo zawiera spacje.",
+        TreeError::BadJump => {
+            "Bastion nie istnieje, nie jest hostem albo łańcuch bastionów się zapętla (lub jest dłuższy niż 5)."
+        }
+    }
+    .into()
+}
+
+/// Parses decrypted file contents; serde errors can quote file content, so none is passed on.
+pub(crate) fn parse(plain: &[u8]) -> Res<Document> {
+    // It decrypted with the key, so it is not damage: another program version wrote it.
+    const OTHER: &str = "Plik z hostami zapisała inna (nowsza) wersja programu. Zaktualizuj program na tym komputerze.";
+    let doc = Document::from_json(plain).map_err(|_| OTHER)?;
+    if doc.schema != Document::SCHEMA {
+        return Err(OTHER.into());
+    }
+    Ok(doc)
+}
+
+// ---- vault ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    path: String,
+    exists: bool,
+    /// `.bak` copies exist (relevant when the main file is missing).
+    backups: bool,
+    unlocked: bool,
+    /** The file is (or will be made) in the app's own folder, not one the user picked. */
+    in_app_folder: bool,
+    /// Copying the previous version's data failed at this start (shown on the unlock screen).
+    migration_error: Option<String>,
+}
+
+#[tauri::command]
+pub fn vault_status(store: State<'_, Store>) -> Res<Status> {
+    let path = store.path();
+    Ok(Status {
+        path: path.display().to_string(),
+        exists: path.exists(),
+        backups: vault::has_backups(&store.backups(&path)),
+        unlocked: store.lock().is_some(),
+        in_app_folder: path.parent() == Some(store.data.as_path()),
+        migration_error: crate::migrate::failure(),
+    })
+}
+
+/// A new, unlocked vault (what `vault_create` does), for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn create_for_test(store: &Store, password: &str) {
+    let mut open = Open {
+        key: vault::Key::new(password.as_bytes()).unwrap(),
+        doc: Document::new(),
+        disk: Default::default(),
+        conflict: None,
+        pending: None,
+    };
+    store.save(&mut open, Document::new(), None).unwrap();
+    *store.lock() = Some(open);
+}
+
+#[tauri::command]
+pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> {
+    let password = Zeroizing::new(password);
+    check_master_password(&password)?;
+    let path = store.path();
+    if path.exists() {
+        return Err("Plik z hostami już istnieje.".into());
+    }
+    // A new file would rotate the old backups out after three edits.
+    if vault::has_backups(&store.backups(&path)) {
+        return Err(
+            "Są kopie zapasowe (.bak1–.bak3) poprzedniego pliku. Przywróć jedną z nich jako plik główny albo przenieś je w inne miejsce, zanim utworzysz nowy plik."
+                .into(),
+        );
+    }
+    let key = tauri::async_runtime::spawn_blocking(move || vault::Key::new(password.as_bytes()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(vault_error)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+    }
+    let mut open = Open {
+        key,
+        doc: Document::new(),
+        disk: Default::default(),
+        conflict: None,
+        pending: None,
+    };
+    store.save(&mut open, Document::new(), None)?;
+    store.file.touch();
+    *store.lock() = Some(open);
+    Ok(())
+}
+
+#[tauri::command]
+/// `accept_old`: open even a file sealed with a password this device knows was replaced
+/// (the user confirmed after [`crate::file::OLD_PASSWORD`]).
+pub async fn vault_unlock(
+    store: State<'_, Store>,
+    password: String,
+    accept_old: Option<bool>,
+) -> Res<()> {
+    let password = Zeroizing::new(password);
+    let typed = password.clone();
+    let path = store.path();
+    let bytes = vault::read(&path).map_err(vault_error)?;
+    let disk_bytes = bytes.clone();
+    let (key, plain) =
+        tauri::async_runtime::spawn_blocking(move || vault::open(&bytes, password.as_bytes()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(vault_error)?;
+    let doc = parse(&plain)?;
+    let is_old = || store.is_retired_password(typed.as_bytes());
+    let open = store.unlocked(key, doc, &disk_bytes, accept_old.unwrap_or(false), is_old)?;
+    *store.lock() = Some(open);
+    store.scan_copies(Some(crate::file::MAX_COPIES));
+    Ok(())
+}
+
+// Off the main thread: it waits for the store lock, which a slow save may hold a moment.
+#[tauri::command(async)]
+pub fn vault_lock(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+) -> Res<()> {
+    crate::file::lock_now(&store, &sessions);
+    Ok(())
+}
+
+/// One machine on the way to a host (bastions first, the host last).
+/// Holds the password; never sent to the UI.
+pub struct Hop {
+    pub name: String,
+    pub protocol: Protocol,
+    pub address: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub password: Option<Zeroizing<String>>,
+    pub legacy_ssh: bool,
+    /// Also trust the keys in the user's `~/.ssh/known_hosts`.
+    pub user_known_hosts: bool,
+    /// Private key file for SSH (path on this computer).
+    pub ssh_key: Option<String>,
+}
+
+pub struct Connection {
+    /// Ids parallel to `hops`, for one-time passwords the UI supplies per host.
+    pub ids: Vec<Uuid>,
+    pub hops: Vec<Hop>,
+    pub encoding: crate::codec::Charset,
+    /// The host's key map, template and own bindings merged.
+    pub keys: model::Resolved,
+    pub look: LookValues,
+    pub udk: bool,
+    pub nrcs: Option<model::Nrcs>,
+    pub answerback: Option<String>,
+    pub rdp_backend: RdpBackend,
+    /// RDP: share the clipboard with the server (off: no channel, the local one is not read).
+    pub rdp_clipboard: bool,
+    /// Keepalive every this many seconds; 0: off.
+    pub keepalive: u32,
+    pub auto_reconnect: bool,
+    pub connect_timeout: u32,
+    pub ssh_compression: bool,
+    pub login_commands: Option<String>,
+    pub bell: model::Bell,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+    pub auto_log: bool,
+    pub rdp_sound: model::RdpSound,
+    pub rdp_drives: bool,
+    pub rdp_printers: bool,
+    pub rdp_colors: u8,
+    pub rdp_speed: model::RdpSpeed,
+    /// Checked again here: the file may come from another device. `None`: protocol default.
+    pub terminal_type: Option<String>,
+    pub screen: Screen,
+    pub column_switch: bool,
+}
+
+impl Store {
+    pub fn connection(&self, id: Uuid) -> Res<Connection> {
+        self.with_open(|o| {
+            let doc = &o.doc;
+            let mut ids = doc.jump_chain(id).map_err(tree_error)?;
+            ids.push(id);
+            let hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
+            let e = doc.effective(Some(id), false).ok_or("Host nie istnieje.")?;
+            Ok(Connection {
+                ids,
+                hops,
+                encoding: crate::codec::Charset::for_label(e.encoding.value)
+                    .unwrap_or(crate::codec::Charset::UTF8),
+                keys: doc.resolve_keymap(e.keymap.value),
+                look: LookValues::from(&e.look),
+                udk: e.udk.value,
+                nrcs: e.nrcs.map(|n| n.value),
+                answerback: e.answerback.map(|a| a.value.to_string()),
+                rdp_backend: e.rdp_backend.value,
+                rdp_clipboard: e.rdp_clipboard.value,
+                keepalive: e.keepalive.value,
+                auto_reconnect: e.auto_reconnect.value,
+                connect_timeout: e.connect_timeout.value,
+                ssh_compression: e.ssh_compression.value,
+                login_commands: e.login_commands.map(|c| c.value.to_string()),
+                bell: e.bell.value,
+                copy_on_select: e.copy_on_select.value,
+                right_click_paste: e.right_click_paste.value,
+                auto_log: e.auto_log.value,
+                rdp_sound: e.rdp_sound.value,
+                rdp_drives: e.rdp_drives.value,
+                rdp_printers: e.rdp_printers.value,
+                rdp_colors: e.rdp_colors.value,
+                rdp_speed: e.rdp_speed.value,
+                terminal_type: e
+                    .terminal_type
+                    .map(|t| t.value)
+                    .filter(|t| model::check_terminal_type(t))
+                    .map(str::to_string),
+                screen: e.screen.value.clamped(),
+                column_switch: e.column_switch.value,
+            })
+        })
+    }
+}
+
+fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
+    let node = doc.find(id).ok_or("Host nie istnieje.")?;
+    let Kind::Host { address } = &node.kind else {
+        return Err("Połączyć można się tylko z hostem.".into());
+    };
+    let e = doc.effective(Some(id), false).ok_or("Host nie istnieje.")?;
+    Ok(Hop {
+        name: node.name.clone(),
+        protocol: e.protocol.value,
+        address: address.clone(),
+        port: e.port.value,
+        user: e.username.map(|u| u.value.to_string()),
+        password: e
+            .password
+            .map(|p| Zeroizing::new(p.value.expose().to_string())),
+        legacy_ssh: e.legacy_ssh.value,
+        user_known_hosts: e.user_known_hosts.value,
+        ssh_key: e.ssh_key.map(|k| k.value.to_string()),
+    })
+}
+
+// ---- tree ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeNode {
+    id: Uuid,
+    name: String,
+    folder: bool,
+    address: Option<String>,
+    /// Effective protocol (hosts only).
+    protocol: Option<Protocol>,
+    /// The host's colour (own, else the defaults'); `None`: no colour.
+    tab_color: Option<model::TabColor>,
+    /// SSH host with old algorithms on (own, else the defaults'): the weak-crypto mark.
+    legacy_ssh: bool,
+    has_notes: bool,
+    children: Vec<TreeNode>,
+}
+
+/// The tree in the document's own order: the user's (moved by hand or sorted on request).
+fn tree_nodes(nodes: &[Node], doc: &Document) -> Vec<TreeNode> {
+    nodes
+        .iter()
+        .map(|n| match &n.kind {
+            Kind::Folder { children } => TreeNode {
+                id: n.id,
+                name: n.name.clone(),
+                folder: true,
+                address: None,
+                protocol: None,
+                tab_color: None,
+                legacy_ssh: false,
+                has_notes: !n.notes.is_empty(),
+                children: tree_nodes(children, doc),
+            },
+            Kind::Host { address } => {
+                let protocol = n.settings.protocol.unwrap_or(Protocol::Ssh);
+                let tab_color = n
+                    .settings
+                    .appearance
+                    .tab_color
+                    .or(doc.defaults_of(protocol.group()).appearance.tab_color)
+                    .filter(|c| *c != model::TabColor::None);
+                let legacy_ssh = protocol == Protocol::Ssh
+                    && n.settings
+                        .legacy_ssh
+                        .or(doc.defaults_of(protocol.group()).legacy_ssh)
+                        .unwrap_or(false);
+                TreeNode {
+                    id: n.id,
+                    name: n.name.clone(),
+                    folder: false,
+                    address: Some(address.clone()),
+                    protocol: Some(protocol),
+                    tab_color,
+                    legacy_ssh,
+                    has_notes: !n.notes.is_empty(),
+                    children: vec![],
+                }
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn tree(store: State<'_, Store>) -> Res<Vec<TreeNode>> {
+    store.with_open(|o| Ok(tree_nodes(&o.doc.nodes, &o.doc)))
+}
+
+/// An inherited value. Only two origins matter to the editor, and they are separate fields of
+/// `EffectiveView` (`port_builtin`, `password_inherited`).
+#[derive(Serialize)]
+pub struct Val<T> {
+    value: T,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveView {
+    protocol: Val<Protocol>,
+    port: Val<u16>,
+    /// The port is the protocol's own (22, 23, 3389), not set anywhere.
+    port_builtin: bool,
+    username: Option<Val<String>>,
+    /// A password is inherited (never the password itself).
+    password_inherited: bool,
+    encoding: Val<String>,
+    keymap: Val<KeyMap>,
+    legacy_ssh: Val<bool>,
+    user_known_hosts: Val<bool>,
+    ssh_key: Option<Val<String>>,
+    jump: Option<Val<JumpView>>,
+    rdp_backend: Val<RdpBackend>,
+    rdp_clipboard: Val<bool>,
+    keepalive: Val<u32>,
+    auto_reconnect: Val<bool>,
+    connect_timeout: Val<u32>,
+    ssh_compression: Val<bool>,
+    login_commands: Option<Val<String>>,
+    bell: Val<model::Bell>,
+    copy_on_select: Val<bool>,
+    right_click_paste: Val<bool>,
+    auto_log: Val<bool>,
+    rdp_sound: Val<model::RdpSound>,
+    rdp_drives: Val<bool>,
+    rdp_printers: Val<bool>,
+    rdp_colors: Val<u8>,
+    rdp_speed: Val<model::RdpSpeed>,
+    /// `None`: the protocol's default (SSH xterm-256color, Telnet XTERM).
+    terminal_type: Option<Val<String>>,
+    screen: Val<Screen>,
+    column_switch: Val<bool>,
+    look: LookView,
+    udk: Val<bool>,
+    nrcs: Option<Val<model::Nrcs>>,
+    answerback: Option<Val<String>>,
+}
+
+/// Effective appearance for the editor: each value and where it comes from.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookView {
+    font_family: Option<Val<String>>,
+    font_size: Val<u8>,
+    colors: Val<model::Colors>,
+    cursor_style: Val<model::CursorStyle>,
+    cursor_blink: Val<bool>,
+    scrollback: Val<u32>,
+    line_height: Val<u8>,
+    bold_bright: Val<bool>,
+    tab_color: Option<Val<model::TabColor>>,
+}
+
+/// Effective appearance for a session (values only).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LookValues {
+    pub font_family: Option<String>,
+    pub font_size: u8,
+    pub colors: model::Colors,
+    pub cursor_style: model::CursorStyle,
+    pub cursor_blink: bool,
+    pub scrollback: u32,
+    pub line_height: u8,
+    pub bold_bright: bool,
+    pub tab_color: Option<model::TabColor>,
+}
+
+impl std::convert::From<&model::Look<'_>> for LookValues {
+    fn from(l: &model::Look<'_>) -> Self {
+        LookValues {
+            font_family: l.font_family.as_ref().map(|f| f.value.to_string()),
+            font_size: l.font_size.value,
+            colors: l.colors.value.clone(),
+            cursor_style: l.cursor_style.value,
+            cursor_blink: l.cursor_blink.value,
+            scrollback: l.scrollback.value,
+            line_height: l.line_height.value,
+            bold_bright: l.bold_bright.value,
+            // "No colour" set on its own (over a colour in the defaults) is just none.
+            tab_color: l
+                .tab_color
+                .as_ref()
+                .map(|t| t.value)
+                .filter(|t| *t != model::TabColor::None),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct JumpView {
+    id: Uuid,
+    name: String,
+}
+
+fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
+    fn val<T>(i: Inherited<T>) -> Val<T> {
+        Val { value: i.value }
+    }
+    EffectiveView {
+        protocol: val(e.protocol),
+        port_builtin: matches!(e.port.from, Source::BuiltIn),
+        port: val(e.port),
+        username: e.username.map(|u| Val {
+            value: u.value.to_string(),
+        }),
+        password_inherited: e.password.is_some(),
+        encoding: Val {
+            value: e.encoding.value.to_string(),
+        },
+        keymap: val(e.keymap),
+        legacy_ssh: val(e.legacy_ssh),
+        user_known_hosts: val(e.user_known_hosts),
+        ssh_key: e.ssh_key.map(|k| Val {
+            value: k.value.to_string(),
+        }),
+        rdp_backend: val(e.rdp_backend),
+        rdp_clipboard: val(e.rdp_clipboard),
+        keepalive: val(e.keepalive),
+        auto_reconnect: val(e.auto_reconnect),
+        connect_timeout: val(e.connect_timeout),
+        ssh_compression: val(e.ssh_compression),
+        login_commands: e.login_commands.map(|c| Val {
+            value: c.value.to_string(),
+        }),
+        bell: val(e.bell),
+        copy_on_select: val(e.copy_on_select),
+        right_click_paste: val(e.right_click_paste),
+        auto_log: val(e.auto_log),
+        rdp_sound: val(e.rdp_sound),
+        rdp_drives: val(e.rdp_drives),
+        rdp_printers: val(e.rdp_printers),
+        rdp_colors: val(e.rdp_colors),
+        rdp_speed: val(e.rdp_speed),
+        terminal_type: e.terminal_type.map(|t| Val {
+            value: t.value.to_string(),
+        }),
+        screen: val(e.screen),
+        column_switch: val(e.column_switch),
+        look: LookView {
+            font_family: e.look.font_family.map(|f| Val {
+                value: f.value.to_string(),
+            }),
+            font_size: val(e.look.font_size),
+            colors: Val {
+                value: e.look.colors.value.clone(),
+            },
+            cursor_style: val(e.look.cursor_style),
+            cursor_blink: val(e.look.cursor_blink),
+            scrollback: val(e.look.scrollback),
+            line_height: val(e.look.line_height),
+            bold_bright: val(e.look.bold_bright),
+            tab_color: e.look.tab_color.map(val),
+        },
+        udk: val(e.udk),
+        nrcs: e.nrcs.map(val),
+        answerback: e.answerback.map(|a| Val {
+            value: a.value.to_string(),
+        }),
+        jump: e.jump.map(|j| Val {
+            value: JumpView {
+                id: j.value,
+                name: doc
+                    .find(j.value)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default(),
+            },
+        }),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnSettings {
+    protocol: Option<Protocol>,
+    port: Option<u16>,
+    username: Option<String>,
+    has_password: bool,
+    encoding: Option<String>,
+    keymap: Option<KeyMap>,
+    legacy_ssh: Option<bool>,
+    user_known_hosts: Option<bool>,
+    ssh_key: Option<String>,
+    jump: Option<Uuid>,
+    rdp_backend: Option<RdpBackend>,
+    rdp_clipboard: Option<bool>,
+    keepalive: Option<u32>,
+    auto_reconnect: Option<bool>,
+    connect_timeout: Option<u32>,
+    ssh_compression: Option<bool>,
+    login_commands: Option<String>,
+    bell: Option<model::Bell>,
+    copy_on_select: Option<bool>,
+    right_click_paste: Option<bool>,
+    auto_log: Option<bool>,
+    rdp_sound: Option<model::RdpSound>,
+    rdp_drives: Option<bool>,
+    rdp_printers: Option<bool>,
+    rdp_colors: Option<u8>,
+    rdp_speed: Option<model::RdpSpeed>,
+    terminal_type: Option<String>,
+    screen: Option<Screen>,
+    column_switch: Option<bool>,
+    appearance: model::Appearance,
+    udk: Option<bool>,
+    nrcs: Option<model::Nrcs>,
+    answerback: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    name: String,
+    folder: bool,
+    address: Option<String>,
+    notes: String,
+    own: OwnSettings,
+    #[serde(flatten)]
+    inherited: Inherits,
+}
+
+/// What applies when a field is left empty, for each protocol group (the editor switches
+/// between them with the protocol).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inherits {
+    inherited_terminal: EffectiveView,
+    inherited_rdp: EffectiveView,
+}
+
+/// A host's (or a new host's) inherited values, or with `builtin_only` the built-in values
+/// under the defaults themselves.
+fn inherits(doc: &Document, builtin_only: bool) -> Inherits {
+    Inherits {
+        inherited_terminal: view(doc, doc.effective_defaults(Group::Terminal, builtin_only)),
+        inherited_rdp: view(doc, doc.effective_defaults(Group::Rdp, builtin_only)),
+    }
+}
+
+#[tauri::command]
+pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
+    store.with_open(|o| {
+        let doc = &o.doc;
+        let n = doc.find(id).ok_or("Element nie istnieje.")?;
+        let address = match &n.kind {
+            Kind::Host { address } => Some(address.clone()),
+            Kind::Folder { .. } => None,
+        };
+        Ok(Details {
+            name: n.name.clone(),
+            folder: address.is_none(),
+            address,
+            notes: n.notes.clone(),
+            own: own_settings(&n.settings),
+            inherited: inherits(doc, false),
+        })
+    })
+}
+
+/// One group's defaults (`own`) and the built-in values under them.
+#[tauri::command]
+pub fn defaults_get(store: State<'_, Store>, group: Group) -> Res<Details> {
+    store.with_open(|o| {
+        Ok(Details {
+            name: String::new(),
+            folder: true,
+            address: None,
+            notes: String::new(),
+            own: own_settings(o.doc.defaults_of(group)),
+            inherited: inherits(&o.doc, true),
+        })
+    })
+}
+
+fn own_settings(settings: &Settings) -> OwnSettings {
+    OwnSettings {
+        protocol: settings.protocol,
+        port: settings.port,
+        username: settings.username.clone(),
+        has_password: settings.password.is_some(),
+        encoding: settings.encoding.clone(),
+        keymap: settings.keymap,
+        legacy_ssh: settings.legacy_ssh,
+        user_known_hosts: settings.user_known_hosts,
+        ssh_key: settings.ssh_key.clone(),
+        jump: settings.jump,
+        rdp_backend: settings.rdp_backend,
+        rdp_clipboard: settings.rdp_clipboard,
+        keepalive: settings.keepalive,
+        auto_reconnect: settings.auto_reconnect,
+        connect_timeout: settings.connect_timeout,
+        ssh_compression: settings.ssh_compression,
+        login_commands: settings.login_commands.clone(),
+        bell: settings.bell,
+        copy_on_select: settings.copy_on_select,
+        right_click_paste: settings.right_click_paste,
+        auto_log: settings.auto_log,
+        rdp_sound: settings.rdp_sound,
+        rdp_drives: settings.rdp_drives,
+        rdp_printers: settings.rdp_printers,
+        rdp_colors: settings.rdp_colors,
+        rdp_speed: settings.rdp_speed,
+        terminal_type: settings.terminal_type.clone(),
+        screen: settings.screen,
+        column_switch: settings.column_switch,
+        appearance: settings.appearance.clone(),
+        udk: settings.udk,
+        nrcs: settings.nrcs,
+        answerback: settings.answerback.clone(),
+    }
+}
+
+/// What a new node created in `parent` would inherit (folders carry no settings: the
+/// defaults of the protocol picked).
+#[tauri::command]
+pub fn inherited_for_new(store: State<'_, Store>, parent: Option<Uuid>) -> Res<Inherits> {
+    store.with_open(|o| {
+        if parent.is_some_and(|p| o.doc.find(p).is_none()) {
+            return Err("Folder nie istnieje.".into());
+        }
+        Ok(inherits(&o.doc, false))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", content = "value", rename_all = "lowercase")]
+pub enum PasswordChange {
+    Keep,
+    Set(Secret),
+    Clear,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsInput {
+    protocol: Option<Protocol>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: PasswordChange,
+    encoding: Option<String>,
+    keymap: Option<KeyMap>,
+    legacy_ssh: Option<bool>,
+    #[serde(default)]
+    user_known_hosts: Option<bool>,
+    /// Key file path; empty or `None` inherits.
+    #[serde(default)]
+    ssh_key: Option<String>,
+    /// A host, or [`model::NO_JUMP`] for "directly, whatever the defaults say".
+    jump: Option<Uuid>,
+    rdp_backend: Option<RdpBackend>,
+    #[serde(default)]
+    rdp_clipboard: Option<bool>,
+    /// Seconds between keepalives, 0: off; `None` inherits.
+    #[serde(default)]
+    keepalive: Option<u32>,
+    #[serde(default)]
+    auto_reconnect: Option<bool>,
+    #[serde(default)]
+    connect_timeout: Option<u32>,
+    #[serde(default)]
+    ssh_compression: Option<bool>,
+    #[serde(default)]
+    login_commands: Option<String>,
+    #[serde(default)]
+    bell: Option<model::Bell>,
+    #[serde(default)]
+    copy_on_select: Option<bool>,
+    #[serde(default)]
+    right_click_paste: Option<bool>,
+    #[serde(default)]
+    auto_log: Option<bool>,
+    #[serde(default)]
+    rdp_sound: Option<model::RdpSound>,
+    #[serde(default)]
+    rdp_drives: Option<bool>,
+    #[serde(default)]
+    rdp_printers: Option<bool>,
+    #[serde(default)]
+    rdp_colors: Option<u8>,
+    #[serde(default)]
+    rdp_speed: Option<model::RdpSpeed>,
+    terminal_type: Option<String>,
+    screen: Option<Screen>,
+    column_switch: Option<bool>,
+    #[serde(default)]
+    appearance: model::Appearance,
+    udk: Option<bool>,
+    nrcs: Option<model::Nrcs>,
+    answerback: Option<String>,
+}
+
+/// Terminal type as stored: trimmed, lower case, `None` when empty.
+fn terminal_type(input: Option<&str>) -> Option<String> {
+    input
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+}
+
+/// Canonical name of an encoding a terminal can use (not UTF-16 or "replacement").
+fn terminal_encoding(label: &str) -> Option<&'static str> {
+    crate::codec::Charset::for_label(label).map(crate::codec::Charset::name)
+}
+
+/// The bastion must be an existing host other than the node itself (or "no bastion").
+fn check_jump(doc: &Document, node: Option<Uuid>, input: &SettingsInput) -> Result<(), TreeError> {
+    match input.jump {
+        Some(model::NO_JUMP) => Ok(()),
+        Some(j) if Some(j) == node => Err(TreeError::BadJump),
+        Some(j) if !matches!(doc.find(j).map(|n| &n.kind), Some(Kind::Host { .. })) => {
+            Err(TreeError::BadJump)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A save that failed and, when it is about one form field, that field's id (the editor puts
+/// the cursor there; no guessing from the wording of the message).
+#[derive(Serialize, Debug, PartialEq)]
+pub struct SaveError {
+    message: String,
+    field: Option<&'static str>,
+}
+
+impl SaveError {
+    fn at(field: &'static str, message: impl Into<String>) -> Self {
+        SaveError {
+            message: message.into(),
+            field: Some(field),
+        }
+    }
+}
+
+impl std::convert::From<String> for SaveError {
+    fn from(message: String) -> Self {
+        SaveError {
+            message,
+            field: None,
+        }
+    }
+}
+
+fn check_login(username: Option<&str>, password: &PasswordChange) -> Result<(), SaveError> {
+    if username.is_some_and(|u| u.chars().count() > MAX_USERNAME_CHARS) {
+        return Err(SaveError::at(
+            "f-user",
+            format!("Nazwa użytkownika może mieć najwyżej {MAX_USERNAME_CHARS} znaków."),
+        ));
+    }
+    if username.is_some_and(|u| u.chars().any(char::is_control)) {
+        return Err(SaveError::at(
+            "f-user",
+            "Nazwa użytkownika nie może zawierać znaków sterujących.",
+        ));
+    }
+    if let PasswordChange::Set(p) = password
+        && p.expose().chars().count() > MAX_HOST_PASSWORD_CHARS
+    {
+        return Err(SaveError::at(
+            "f-password",
+            format!("Hasło może mieć najwyżej {MAX_HOST_PASSWORD_CHARS} znaków."),
+        ));
+    }
+    Ok(())
+}
+
+/// Length limits, so a pasted blob cannot make the file too large to open again.
+fn check(input: &SettingsInput) -> Result<(), SaveError> {
+    if input
+        .connect_timeout
+        .is_some_and(|t| !model::check_connect_timeout(t))
+    {
+        return Err(SaveError::at(
+            "f-connect-timeout",
+            "Czas oczekiwania na połączenie: od 5 do 300 sekund.",
+        ));
+    }
+    if input
+        .login_commands
+        .as_deref()
+        .is_some_and(|c| !model::check_login_commands(&model::clean_text(c)))
+    {
+        return Err(SaveError::at(
+            "f-login-commands",
+            format!(
+                "Polecenia po zalogowaniu: najwyżej {} bajtów, bez znaków sterujących.",
+                model::MAX_LOGIN_COMMANDS
+            ),
+        ));
+    }
+    if input
+        .rdp_colors
+        .is_some_and(|c| !model::check_rdp_colors(c))
+    {
+        return Err(SaveError::at(
+            "f-rdp-colors",
+            "Głębia kolorów: 16, 24 albo 32 bity.",
+        ));
+    }
+    if input.keepalive.is_some_and(|k| !model::check_keepalive(k)) {
+        return Err(SaveError::at(
+            "f-keepalive",
+            "Podtrzymanie połączenia: 0 (wyłączone) albo od 5 do 3600 sekund.",
+        ));
+    }
+    check_login(input.username.as_deref(), &input.password)?;
+    if let Some(label) = &input.encoding
+        && terminal_encoding(label).is_none()
+    {
+        return Err(SaveError::at(
+            "f-encoding",
+            format!("Nieznane albo nieobsługiwane kodowanie: {label}"),
+        ));
+    }
+    if let Some(k) = input.ssh_key.as_deref().map(str::trim)
+        && !k.is_empty()
+        && !model::check_ssh_key_path(k)
+    {
+        return Err(SaveError::at(
+            "f-ssh-key",
+            format!(
+                "Ścieżka do klucza SSH: najwyżej {} znaków, bez znaków sterujących.",
+                model::MAX_SSH_KEY_PATH
+            ),
+        ));
+    }
+    if let Some(t) = terminal_type(input.terminal_type.as_deref())
+        && !model::check_terminal_type(&t)
+    {
+        return Err(SaveError::at(
+            "f-term-type",
+            format!(
+                "Typ terminala może mieć najwyżej {} znaków: litery a–z, cyfry i - + . _",
+                model::MAX_TERMINAL_TYPE
+            ),
+        ));
+    }
+    if let Err(e) = input.appearance.check() {
+        return Err(match e {
+            model::LookError::FontFamily => SaveError::at(
+                "f-font",
+                "Nazwa czcionki: litery, cyfry, spacje i -, najwyżej 64 znaki.",
+            ),
+            model::LookError::FontSize => SaveError::at(
+                "f-font-size",
+                format!(
+                    "Rozmiar czcionki: {}–{}.",
+                    model::FONT_SIZES.start(),
+                    model::FONT_SIZES.end()
+                ),
+            ),
+            model::LookError::Colors => {
+                SaveError::at("f-scheme", "Kolory w postaci #rrggbb, 16 kolorów ANSI.")
+            }
+            model::LookError::Scrollback => SaveError::at(
+                "f-scrollback",
+                format!("Historia: najwyżej {} wierszy.", model::MAX_SCROLLBACK),
+            ),
+            model::LookError::LineHeight => SaveError::at(
+                "f-line-height",
+                format!(
+                    "Wysokość wiersza: {}–{}%.",
+                    model::LINE_HEIGHTS.start(),
+                    model::LINE_HEIGHTS.end()
+                ),
+            ),
+        });
+    }
+    if input
+        .answerback
+        .as_deref()
+        .is_some_and(|a| !model::check_answerback(a))
+    {
+        return Err(SaveError::at(
+            "f-answerback",
+            format!(
+                "Answerback: najwyżej {} znaków ASCII, bez znaków sterujących.",
+                model::MAX_ANSWERBACK
+            ),
+        ));
+    }
+    if input.screen.is_some_and(|s| !s.is_valid()) {
+        return Err(SaveError::at(
+            "f-cols",
+            format!(
+                "Rozmiar ekranu: kolumny {}–{}, wiersze {}–{}.",
+                model::SCREEN_COLS.start(),
+                model::SCREEN_COLS.end(),
+                model::SCREEN_ROWS.start(),
+                model::SCREEN_ROWS.end()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn apply(s: &mut Settings, input: SettingsInput) {
+    s.protocol = input.protocol;
+    s.port = input.port.filter(|p| *p != 0);
+    s.username = input
+        .username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    match input.password {
+        PasswordChange::Keep => {}
+        PasswordChange::Set(p) => s.password = Some(p),
+        PasswordChange::Clear => s.password = None,
+    }
+    s.encoding = input
+        .encoding
+        .as_deref()
+        .and_then(terminal_encoding)
+        .map(str::to_string);
+    s.keymap = input.keymap;
+    s.legacy_ssh = input.legacy_ssh;
+    s.user_known_hosts = input.user_known_hosts;
+    s.ssh_key = input
+        .ssh_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    s.jump = input.jump;
+    s.rdp_backend = input.rdp_backend;
+    s.rdp_clipboard = input.rdp_clipboard;
+    s.keepalive = input.keepalive;
+    s.auto_reconnect = input.auto_reconnect;
+    s.connect_timeout = input.connect_timeout;
+    s.ssh_compression = input.ssh_compression;
+    s.login_commands = input
+        .login_commands
+        .map(|t| model::clean_text(&t))
+        .filter(|t| !t.trim().is_empty());
+    s.bell = input.bell;
+    s.copy_on_select = input.copy_on_select;
+    s.right_click_paste = input.right_click_paste;
+    s.auto_log = input.auto_log;
+    s.rdp_sound = input.rdp_sound;
+    s.rdp_drives = input.rdp_drives;
+    s.rdp_printers = input.rdp_printers;
+    s.rdp_colors = input.rdp_colors;
+    s.rdp_speed = input.rdp_speed;
+    s.terminal_type = terminal_type(input.terminal_type.as_deref());
+    s.screen = input.screen;
+    s.column_switch = input.column_switch;
+    let mut look = input.appearance;
+    look.font_family = look
+        .font_family
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty());
+    s.appearance = look;
+    s.udk = input.udk;
+    s.nrcs = input.nrcs;
+    s.answerback = input.answerback.filter(|a| !a.is_empty());
+}
+
+/// An own key map chosen for a node must exist.
+fn check_keymap(doc: &Document, input: &SettingsInput) -> Res<()> {
+    match input.keymap {
+        Some(KeyMap::Custom(id)) if !doc.keymaps.iter().any(|m| m.id == id) => {
+            Err("Wybrana mapa klawiszy już nie istnieje.".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---- key maps ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateView {
+    template: model::Template,
+    bindings: Vec<model::Binding>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeymapsView {
+    maps: Vec<model::KeyMapDef>,
+    templates: Vec<TemplateView>,
+    vt_keys: &'static [&'static str],
+}
+
+#[tauri::command]
+pub fn keymaps_get(store: State<'_, Store>) -> Res<KeymapsView> {
+    store.with_open(|o| {
+        Ok(KeymapsView {
+            maps: o.doc.keymaps.clone(),
+            templates: model::Template::ALL
+                .into_iter()
+                .map(|template| TemplateView {
+                    template,
+                    bindings: model::template_bindings(template),
+                })
+                .collect(),
+            vt_keys: model::VT_KEYS,
+        })
+    })
+}
+
+#[derive(Deserialize)]
+pub struct KeymapInput {
+    /// `None` creates a new map.
+    id: Option<Uuid>,
+    name: String,
+    template: model::Template,
+    #[serde(default)]
+    bindings: Vec<model::Binding>,
+    #[serde(default)]
+    buttons: Vec<model::Button>,
+    #[serde(default)]
+    rdp: Vec<model::RdpRemap>,
+}
+
+fn keymap_error(e: model::KeyMapError) -> String {
+    use model::KeyMapError as E;
+    match e {
+        E::TooMany => format!("Można mieć najwyżej {} map klawiszy.", model::MAX_KEYMAPS),
+        E::BadName => format!(
+            "Nazwa mapy jest pusta albo dłuższa niż {} znaków.",
+            model::MAX_KEYMAP_NAME
+        ),
+        E::TooManyBindings => format!("Najwyżej {} przypisań w mapie.", model::MAX_BINDINGS),
+        E::BadKey(k) => format!("Nieznany klawisz: {k}"),
+        E::UnknownTerminalKey(k) => format!("Nieznany klawisz terminala: {k}"),
+        E::TextTooLong => format!("Ciąg może mieć najwyżej {} bajtów.", model::MAX_SEND_BYTES),
+        E::TooManyButtons => format!("Najwyżej {} przycisków.", model::MAX_BUTTONS),
+        E::BadLabel => format!(
+            "Etykieta przycisku jest pusta albo dłuższa niż {} znaków.",
+            model::MAX_BUTTON_LABEL
+        ),
+        E::TooManyRemaps => format!("Najwyżej {} zamian klawiszy RDP.", model::MAX_RDP_REMAPS),
+        E::Duplicate(k) => {
+            format!("Klawisz {k} (z tymi samymi modyfikatorami) jest przypisany dwa razy.")
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
+    let def = model::KeyMapDef {
+        id: map.id.unwrap_or_else(Uuid::new_v4),
+        name: map.name.trim().to_string(),
+        template: map.template,
+        bindings: map.bindings,
+        buttons: map.buttons,
+        rdp: map.rdp,
+    };
+    def.check().map_err(keymap_error)?;
+    let id = def.id;
+    store.change_with(|doc| {
+        if map.id.is_some() && !doc.keymaps.iter().any(|m| m.id == id) {
+            return Err("Ta mapa klawiszy już nie istnieje.".into());
+        }
+        doc.save_keymap(def).map_err(keymap_error)
+    })?;
+    Ok(id)
+}
+
+/// Removes an own key map; hosts that used it inherit again.
+#[tauri::command(async)]
+pub fn keymap_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
+    store.change_with(|doc| {
+        doc.remove_keymap(id)
+            .then_some(())
+            .ok_or_else(|| "Ta mapa klawiszy już nie istnieje.".into())
+    })
+}
+
+// ---- saved commands ----
+
+#[tauri::command]
+pub fn snippets_get(store: State<'_, Store>) -> Res<Vec<model::Snippet>> {
+    store.with_open(|o| Ok(o.doc.snippets.clone()))
+}
+
+#[derive(Deserialize)]
+pub struct SnippetInput {
+    /// `None` adds a new one.
+    id: Option<Uuid>,
+    name: String,
+    text: String,
+    enter: bool,
+    target: Option<Uuid>,
+}
+
+#[tauri::command(async)]
+pub fn snippet_save(store: State<'_, Store>, snippet: SnippetInput) -> Res<Uuid> {
+    let s = model::Snippet {
+        id: snippet.id.unwrap_or_else(Uuid::new_v4),
+        name: snippet.name.trim().to_string(),
+        text: snippet.text.replace("\r\n", "\n"),
+        enter: snippet.enter,
+        target: snippet.target,
+    };
+    s.check().map_err(|e| match e {
+        model::SnippetError::Name => format!(
+            "Nazwa: 1–{} znaków, bez znaków niewidocznych.",
+            model::MAX_SNIPPET_NAME
+        ),
+        model::SnippetError::Text => format!(
+            "Polecenie: 1–{} bajtów, bez znaków sterujących (poza nową linią i tabulatorem).",
+            model::MAX_SNIPPET_TEXT
+        ),
+    })?;
+    let id = s.id;
+    store.change_with(|doc| {
+        if s.target.is_some_and(|t| doc.find(t).is_none()) {
+            return Err("Wybrany host albo folder już nie istnieje.".into());
+        }
+        let count = doc.snippets.len();
+        match doc.snippets.iter_mut().find(|x| x.id == id) {
+            Some(old) => *old = s,
+            None if snippet.id.is_some() => return Err("To polecenie już nie istnieje.".into()),
+            None if count >= model::MAX_SNIPPETS => {
+                return Err(format!("Najwyżej {} poleceń.", model::MAX_SNIPPETS));
+            }
+            None => doc.snippets.push(s),
+        }
+        Ok(())
+    })?;
+    Ok(id)
+}
+
+#[tauri::command(async)]
+pub fn snippet_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
+    store.change_with(|doc| {
+        let before = doc.snippets.len();
+        doc.snippets.retain(|s| s.id != id);
+        (doc.snippets.len() < before)
+            .then_some(())
+            .ok_or_else(|| "To polecenie już nie istnieje.".into())
+    })
+}
+
+/// Current appearance of a host, for open sessions after its settings change.
+#[tauri::command]
+pub fn session_look(store: State<'_, Store>, host: Uuid) -> Res<LookValues> {
+    store.with_open(|o| {
+        let e = o
+            .doc
+            .effective(Some(host), false)
+            .ok_or("Host nie istnieje.")?;
+        Ok(LookValues::from(&e.look))
+    })
+}
+
+#[derive(Deserialize)]
+pub struct NodeInput {
+    /// `None` creates a new node.
+    id: Option<Uuid>,
+    /// Folder for a new node (`None` = top level). Ignored when editing.
+    parent: Option<Uuid>,
+    folder: bool,
+    name: String,
+    address: Option<String>,
+    /// Missing from older callers: keeps nothing (empty notes).
+    #[serde(default)]
+    notes: String,
+    settings: SettingsInput,
+}
+
+// Saving commands are async so encryption and fsync run off the UI thread.
+#[tauri::command(async)]
+pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, SaveError> {
+    let name = model::check_name(&input.name)
+        .map_err(|e| SaveError::at("f-name", tree_error(e)))?
+        .to_string();
+    let address = match input.folder {
+        true => None,
+        false => Some(
+            model::check_address(input.address.as_deref().unwrap_or(""))
+                .map_err(|e| SaveError::at("f-address", tree_error(e)))?
+                .to_string(),
+        ),
+    };
+    let notes = model::clean_text(&input.notes);
+    if notes.len() > model::MAX_NOTES {
+        return Err(SaveError::at(
+            "f-notes",
+            format!(
+                "Notatki są za długie (najwyżej {} KB).",
+                model::MAX_NOTES / 1024
+            ),
+        ));
+    }
+    check(&input.settings)?;
+    check_refs(&store, input.id, &input.settings)?;
+    Ok(store.change(|doc| {
+        // Again under the lock: the tree may have changed since.
+        check_jump(doc, input.id, &input.settings)?;
+        let id = match input.id {
+            None => {
+                let mut node = match &address {
+                    None => Node::folder(&name),
+                    Some(a) => Node::host(&name, a),
+                };
+                node.notes = notes;
+                if input.folder {
+                    // Folders only group hosts; they carry no settings.
+                    node.settings = Settings::default();
+                } else {
+                    apply(&mut node.settings, input.settings);
+                    node.settings.protocol.get_or_insert(Protocol::Ssh);
+                }
+                let id = node.id;
+                doc.add(input.parent, node)?;
+                id
+            }
+            Some(id) => {
+                let node = doc.node_mut(id)?;
+                node.name = name;
+                node.notes = notes;
+                if let (Kind::Host { address: a }, Some(new)) = (&mut node.kind, address) {
+                    *a = new;
+                }
+                if matches!(node.kind, Kind::Folder { .. }) {
+                    node.settings = Settings::default();
+                } else {
+                    apply(&mut node.settings, input.settings);
+                    // Every host has its protocol (schema 7); a new one is SSH.
+                    node.settings.protocol.get_or_insert(Protocol::Ssh);
+                }
+                id
+            }
+        };
+        Ok(id)
+    })?)
+}
+
+/// The key map and the bastion a node points at exist (checked again when saving).
+fn check_refs(store: &Store, node: Option<Uuid>, input: &SettingsInput) -> Result<(), SaveError> {
+    let (keymap, jump) =
+        store.with_open(|o| Ok((check_keymap(&o.doc, input), check_jump(&o.doc, node, input))))?;
+    keymap.map_err(|m| SaveError::at("f-keymap", m))?;
+    jump.map_err(|e| SaveError::at("f-jump", tree_error(e)))
+}
+
+/// Only a host has a protocol, port, user name and password (schema 7): the defaults refuse
+/// them instead of dropping what the user typed.
+fn check_defaults(input: &SettingsInput) -> Result<(), SaveError> {
+    let set = [
+        ("f-protocol", input.protocol.is_some()),
+        ("f-port", input.port.is_some_and(|p| p != 0)),
+        (
+            "f-user",
+            input
+                .username
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty()),
+        ),
+        (
+            "f-password",
+            matches!(input.password, PasswordChange::Set(_)),
+        ),
+    ];
+    match set.into_iter().find(|(_, set)| *set) {
+        Some((field, _)) => Err(SaveError::at(
+            field,
+            "Protokół, port, użytkownika i hasło ustawia się przy hoście, nie w ustawieniach domyślnych.",
+        )),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
+pub fn defaults_save(
+    store: State<'_, Store>,
+    group: Group,
+    settings: SettingsInput,
+) -> Result<(), SaveError> {
+    check(&settings)?;
+    check_defaults(&settings)?;
+    check_refs(&store, None, &settings)?;
+    Ok(store.change(|doc| {
+        check_jump(doc, None, &settings)?;
+        apply(doc.defaults_of_mut(group), settings);
+        Ok(())
+    })?)
+}
+
+/// "Zapisz w hoście" after a login that worked: the user name and/or password typed for this
+/// host, nothing else; `{ "action": "set", "value": … }` sets the password (no "clear"
+/// here). Nothing comes back.
+#[tauri::command(async)]
+pub fn node_save_login(
+    store: State<'_, Store>,
+    id: Uuid,
+    username: Option<String>,
+    password: Option<PasswordChange>,
+) -> Result<(), SaveError> {
+    let username = username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+    let password = password.unwrap_or(PasswordChange::Keep);
+    if matches!(password, PasswordChange::Clear) {
+        return Err(SaveError::at(
+            "f-password",
+            "Tu hasło można tylko zapisać, nie usunąć.",
+        ));
+    }
+    // The same limits as a host's form.
+    check_login(username.as_deref(), &password)?;
+    Ok(store.change_with(|doc| {
+        let node = doc.node_mut(id).map_err(tree_error)?;
+        if !matches!(node.kind, Kind::Host { .. }) {
+            return Err("Dane logowania zapisuje się tylko w hoście.".into());
+        }
+        if username.is_some() {
+            node.settings.username = username;
+        }
+        if let PasswordChange::Set(p) = password {
+            node.settings.password = Some(p);
+        }
+        Ok(())
+    })?)
+}
+
+#[tauri::command(async)]
+pub fn node_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
+    store.change(|doc| doc.remove(id).map(drop))
+}
+
+#[tauri::command(async)]
+pub fn node_move(
+    store: State<'_, Store>,
+    id: Uuid,
+    parent: Option<Uuid>,
+    before: Option<Uuid>,
+) -> Res<()> {
+    store.change(|doc| doc.move_node(id, parent, before))
+}
+
+/// Copies a host or a folder (with everything in it) right after the original; returns the
+/// copy's id. Passwords are copied inside the document and never pass through the UI.
+#[tauri::command(async)]
+pub fn node_duplicate(store: State<'_, Store>, id: Uuid) -> Res<Uuid> {
+    store.change(|doc| doc.duplicate(id))
+}
+
+/// Sorts a folder's contents (`parent: None` = the whole top level), with subfolders when `recursive`.
+#[tauri::command(async)]
+pub fn node_sort(
+    store: State<'_, Store>,
+    parent: Option<Uuid>,
+    by: model::SortBy,
+    recursive: bool,
+) -> Res<()> {
+    store.change(|doc| doc.sort(parent, by, recursive))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_name_with_control_characters_is_refused() {
+        let err = super::check_login(Some("root\nx"), &PasswordChange::Keep).unwrap_err();
+        assert_eq!(err.field, Some("f-user"));
+        assert!(super::check_login(Some("root"), &PasswordChange::Keep).is_ok());
+    }
+
+    const PW: &[u8] = b"master password 123";
+
+    fn on_disk(path: &std::path::Path) -> Document {
+        let (_, plain) = vault::open(&vault::read(path).unwrap(), PW).unwrap();
+        Document::from_json(&plain).unwrap()
+    }
+
+    #[test]
+    fn edits_are_saved_and_failed_edits_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let path = store.path();
+        *store.lock() = Some(Open {
+            key: vault::Key::new(PW).unwrap(),
+            doc: Document::new(),
+            disk: Default::default(),
+            conflict: None,
+            pending: None,
+        });
+
+        store.change(|d| d.add(None, Node::folder("A"))).unwrap();
+        assert_eq!(on_disk(&path).nodes.len(), 1);
+
+        let failed = store.change(|d| {
+            d.add(None, Node::folder("B"))?;
+            Err::<(), _>(TreeError::NotFound)
+        });
+        assert!(failed.is_err());
+        assert_eq!(on_disk(&path).nodes.len(), 1);
+        store
+            .with_open(|o| Ok(o.doc.nodes.len()))
+            .map(|n| assert_eq!(n, 1))
+            .unwrap();
+
+        vault_lock_inner(&store);
+        assert!(
+            store.with_open(|_| Ok(())).is_err(),
+            "locked store must refuse access"
+        );
+    }
+
+    #[test]
+    fn oversized_inputs_are_refused() {
+        let input = |username: String, password| SettingsInput {
+            protocol: None,
+            port: None,
+            username: Some(username),
+            password,
+            encoding: None,
+            keymap: None,
+            legacy_ssh: None,
+            user_known_hosts: None,
+            jump: None,
+            rdp_backend: None,
+            rdp_clipboard: None,
+            keepalive: None,
+            auto_reconnect: None,
+            connect_timeout: None,
+            ssh_compression: None,
+            login_commands: None,
+            bell: None,
+            copy_on_select: None,
+            right_click_paste: None,
+            auto_log: None,
+            rdp_sound: None,
+            rdp_drives: None,
+            rdp_printers: None,
+            rdp_colors: None,
+            rdp_speed: None,
+            terminal_type: None,
+            ssh_key: None,
+            screen: None,
+            column_switch: None,
+            appearance: Default::default(),
+            udk: None,
+            nrcs: None,
+            answerback: None,
+        };
+        assert!(check(&input("u".repeat(257), PasswordChange::Keep)).is_err());
+        assert!(
+            check(&input(
+                "u".into(),
+                PasswordChange::Set(Secret::new("p".repeat(1025)))
+            ))
+            .is_err()
+        );
+        assert!(
+            check(&input(
+                "u".repeat(256),
+                PasswordChange::Set(Secret::new("p".repeat(1024)))
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn password_changes_keep_set_clear() {
+        let input = |password| SettingsInput {
+            protocol: None,
+            port: Some(0),
+            username: Some("  ".into()),
+            password,
+            encoding: None,
+            keymap: None,
+            legacy_ssh: None,
+            user_known_hosts: None,
+            jump: None,
+            rdp_backend: None,
+            rdp_clipboard: None,
+            keepalive: None,
+            auto_reconnect: None,
+            connect_timeout: None,
+            ssh_compression: None,
+            login_commands: None,
+            bell: None,
+            copy_on_select: None,
+            right_click_paste: None,
+            auto_log: None,
+            rdp_sound: None,
+            rdp_drives: None,
+            rdp_printers: None,
+            rdp_colors: None,
+            rdp_speed: None,
+            terminal_type: None,
+            ssh_key: None,
+            screen: None,
+            column_switch: None,
+            appearance: Default::default(),
+            udk: None,
+            nrcs: None,
+            answerback: None,
+        };
+        let mut s = Settings::default();
+        apply(&mut s, input(PasswordChange::Set(Secret::new("pw".into()))));
+        assert_eq!(s.password.as_ref().map(Secret::expose), Some("pw"));
+        assert_eq!(
+            (s.port, s.username.as_deref()),
+            (None, None),
+            "0 and blank mean inherit"
+        );
+        apply(&mut s, input(PasswordChange::Keep));
+        assert!(s.password.is_some());
+        apply(&mut s, input(PasswordChange::Clear));
+        assert!(s.password.is_none());
+    }
+
+    /// A file from before schema 7 (one set of defaults with protocol, port, user, password and
+    /// a bastion): every host, the bastion too, connects as it did.
+    #[test]
+    fn a_schema_6_file_connects_every_host_as_before() {
+        let mut doc = Document::new();
+        let mut bastion = Node::host("bastion", "b.example");
+        bastion.settings.protocol = Some(Protocol::Ssh);
+        let aix = Node::host("aix", "10.0.0.1");
+        let mut win = Node::host("win", "10.0.0.2");
+        win.settings.protocol = Some(Protocol::Rdp);
+        win.settings.username = Some("CORP\\admin".into());
+        let ids = [bastion.id, aix.id, win.id];
+        for n in [bastion, aix, win] {
+            doc.add(None, n).unwrap();
+        }
+        let d = &mut doc.defaults;
+        d.protocol = Some(Protocol::Telnet);
+        d.port = Some(2323);
+        d.username = Some("root".into());
+        d.password = Some(Secret::new("pw-defaults".into()));
+        d.jump = Some(ids[0]);
+        d.encoding = Some("ISO-8859-2".into());
+        d.rdp_colors = Some(16);
+        doc.schema = 6;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        *store.lock() = Some(Open {
+            key: vault::Key::new(PW).unwrap(),
+            doc: parse(&doc.to_json()).unwrap(),
+            disk: Default::default(),
+            conflict: None,
+            pending: None,
+        });
+        let hops = |id: Uuid| {
+            let c = store.connection(id).unwrap();
+            let hops = c
+                .hops
+                .iter()
+                .map(|h| {
+                    let pw = h.password.as_ref().map(|p| p.to_string());
+                    (h.name.clone(), h.protocol, h.port, h.user.clone(), pw)
+                })
+                .collect::<Vec<_>>();
+            (hops, c.encoding.name(), c.rdp_colors)
+        };
+        let hop = |name: &str, protocol, user: &str| {
+            let pw = Some("pw-defaults".to_string());
+            (name.to_string(), protocol, 2323, Some(user.to_string()), pw)
+        };
+        let bastion = hop("bastion", Protocol::Ssh, "root");
+        assert_eq!(hops(ids[0]), (vec![bastion.clone()], "ISO-8859-2", 16));
+        assert_eq!(
+            hops(ids[1]),
+            (
+                vec![bastion.clone(), hop("aix", Protocol::Telnet, "root")],
+                "ISO-8859-2",
+                16
+            )
+        );
+        assert_eq!(
+            hops(ids[2]),
+            (
+                vec![bastion, hop("win", Protocol::Rdp, "CORP\\admin")],
+                "ISO-8859-2",
+                16
+            )
+        );
+    }
+
+    fn vault_lock_inner(store: &Store) {
+        drop(store.lock().take());
+    }
+}

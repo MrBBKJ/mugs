@@ -1,0 +1,192 @@
+/* Colours: one set of variables per theme; components use only these. Checked for contrast:
+   text 4.5:1 or more, borders of fields 3:1 or more, in every theme. */
+:root {
+  color-scheme: light dark;
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --muted: #e7ecf1;
+  --fg: #111a24;
+  --fg-muted: #4a5868;
+  --border: #7b8898;
+  /* Lines between parts of the window (not around fields: those use --border). */
+  --line: #d6dde5;
+  --accent: #0f766e;
+  --on-accent: #ffffff;
+  --ring: #111a24;
+  --selection: rgb(15 118 110 / 0.14);
+  --term-bg: #0b1016;
+  --term-fg: #d7dee6;
+  --danger: #b42318;
+  /* Waiting for the user and unencrypted connections (amber); text on it is dark. */
+  --warn: #b45309;
+  --warn-bg: #fdf0d2;
+  --warn-fg: #6b4500;
+  --font-ui: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', 'Noto Sans', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'DejaVu Sans Mono', ui-monospace, monospace;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  /* Type scale: 12 meta and keys, 13 help, 14 body, 16 titles, 26 the start screen. */
+  --text-sm: 12px;
+  --text-help: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 26px;
+  /* Radii: tags, keys and chips 6; controls and rows 8; cards 12; windows 16. */
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  /* Depth: a hairline plus a soft neutral shadow for what floats. */
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.08);
+  --shadow-modal: 0 16px 48px rgb(0 0 0 / 0.14);
+  --scrim: rgb(6 10 14 / 0.6);
+  --scrim-strong: rgb(6 10 14 / 0.72);
+  /* Motion: one curve; short for feedback, a little longer for what enters. */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-pop: 180ms;
+  --dur-enter: 300ms;
+}
+/* Themes (Settings → Wygląd programu): `data-theme` on <html>. Light is the base above;
+   "Jak w systemie" (no attribute or `system`) follows the system; `custom` sets the
+   variables itself (theme.svelte.ts). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]), :root[data-theme='system'] {
+    --bg: #0f151c;
+    --surface: #131a22;
+    --muted: #1e2a37;
+    --fg: #e4e9ef;
+    --fg-muted: #9aa8b8;
+    --border: #5d6b7d;
+    --line: #253141;
+    --accent: #3cc8b4;
+    --on-accent: #0b1a18;
+    --ring: #e4e9ef;
+    --selection: rgb(60 200 180 / 0.2);
+    --term-bg: #0b1016;
+    --term-fg: #d7dee6;
+    --danger: #f0706a;
+    --warn: #f2b84b;
+    --warn-bg: #3a2a0c;
+    --warn-fg: #f6d58e;
+    --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
+    --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+    color-scheme: dark;
+  }
+}
+:root[data-theme='dark'] {
+  --bg: #0f151c;
+  --surface: #131a22;
+  --muted: #1e2a37;
+  --fg: #e4e9ef;
+  --fg-muted: #9aa8b8;
+  --border: #5d6b7d;
+  --line: #253141;
+  --accent: #3cc8b4;
+  --on-accent: #0b1a18;
+  --ring: #e4e9ef;
+  --selection: rgb(60 200 180 / 0.2);
+  --term-bg: #0b1016;
+  --term-fg: #d7dee6;
+  --danger: #f0706a;
+  --warn: #f2b84b;
+  --warn-bg: #3a2a0c;
+  --warn-fg: #f6d58e;
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  color-scheme: dark;
+}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dracula'] {
+  --bg: #282a36;
+  --surface: #343746;
+  --muted: #44475a;
+  --fg: #f8f8f2;
+  --fg-muted: #b4b9d6;
+  --border: #7b8bbd;
+  --line: #44475a;
+  --accent: #bd93f9;
+  --on-accent: #282a36;
+  --ring: #f8f8f2;
+  --selection: rgb(189 147 249 / 0.25);
+  --term-bg: #282a36;
+  --term-fg: #f8f8f2;
+  --danger: #ff7f7f;
+  --warn: #f1fa8c;
+  --warn-bg: #4a4030;
+  --warn-fg: #f1fa8c;
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: var(--text-md)/1.4 var(--font-ui); }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button {
+  height: 30px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); cursor: pointer; font-weight: 500;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+button:active:not(:disabled) { transform: scale(0.98); }
+button:hover:not(:disabled) { background: var(--muted); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 500; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+button.danger { color: var(--danger); }
+/* Row actions in long lists: no frame until hover or focus (still a 28 px target). */
+button.quiet { min-width: 28px; height: 28px; border-color: transparent; background: none; color: var(--fg-muted); font-weight: 400; }
+button.quiet:hover:not(:disabled), button.quiet:focus-visible { border-color: var(--border); background: var(--muted); color: var(--fg); }
+button.quiet.danger:hover:not(:disabled), button.quiet.danger:focus-visible { color: var(--danger); }
+button.icon { width: 30px; padding: 0; display: grid; place-items: center; border-color: transparent; background: none; color: var(--fg-muted); }
+button.icon:hover:not(:disabled) { color: var(--fg); }
+input, select {
+  height: 30px; min-width: 0; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg);
+}
+textarea {
+  min-width: 0; padding: 6px var(--space-2); border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg); resize: vertical; line-height: 1.45;
+}
+input, select, textarea { transition: border-color var(--dur-fast) var(--ease); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+/* Keyboard focus always has the ring, not only the accent border (the accent can be a pale tint on a custom theme). */
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+input::placeholder, textarea::placeholder { color: var(--fg-muted); opacity: 0.8; }
+label { font-weight: 500; }
+.hint { font-size: var(--text-help); color: var(--fg-muted); }
+.error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
+.spacer { flex: 1; }
+dialog::backdrop { background: var(--scrim); }
+/* A turning "busy" icon (connecting); still when the system asks for less motion. */
+.spin { display: grid; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+/* Windows and menus fade in and rise a few pixels. Only opacity and transform move. */
+dialog[open] { animation: enter var(--dur-pop) var(--ease); }
+dialog[open]::backdrop { animation: fade var(--dur-pop) var(--ease); }
+@keyframes enter { from { opacity: 0; transform: translateY(4px); } }
+@keyframes fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+  dialog[open], dialog[open]::backdrop, .menu { animation: none !important; }
+  button:active:not(:disabled) { transform: none; }
+}
+
+/* Settings panels (Ustawienia): cards made of rows, the name on the left, the control on the right. */
+:root { --control-h: 32px; }
+.cards { display: grid; gap: var(--space-4); padding: var(--space-4) var(--space-5) var(--space-6); align-content: start; max-width: 720px; }
+.set { border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--bg) 55%, var(--surface)); }
+.set > h3 { margin: 0; padding: var(--space-3) var(--space-4) var(--space-1); font-size: var(--text-md); font-weight: 500; }
+.set-row { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: var(--space-2) var(--space-4); }
+.set-row + .set-row { border-top: 1px solid var(--line); }
+.set-row .name { flex: 1; min-width: 0; font-weight: 500; }
+.set-row .value { min-width: 0; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.set :is(button, select, input:not([type='checkbox'], [type='radio'])) { height: var(--control-h); }
+.set-row .sub { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; overflow-wrap: anywhere; }
