@@ -124,7 +124,13 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
     let mut child = Command::new(exe()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // Debug builds (`tauri dev`) show the sidecar's notes, e.g. a skipped clipboard PDU, in the
+        // terminal; release builds keep it silent.
+        .stderr(if cfg!(debug_assertions) {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         // TLS key logging (SSLKEYLOGFILE) must never apply to RDP sessions.
         .env_remove("SSLKEYLOGFILE")
         .kill_on_drop(true)
@@ -184,77 +190,6 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
             Some(_) => continue,
         });
     }
-}
-
-/// A local port that carries the RDP process's connections through an SSH bastion.
-/// Held for the whole session (so no other program can take it over, and a reconnect after a
-/// resize works). Each connection must first send `token`; only then is a tunnel opened.
-/// Dropping this closes the port and every tunnel.
-pub struct Forward {
-    pub port: u16,
-    pub token: [u8; 16],
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Forward {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Connections still waiting for their token; more are closed at once (a local program
-/// flooding the port gets nowhere, and costs at most this many tasks and sockets).
-const MAX_WAITING: usize = 32;
-
-/// Starts forwarding; `open` makes a new stream to the RDP server (lazily: only awaited
-/// after the token checked out).
-pub async fn forward<S, F, Fut>(open: F) -> std::io::Result<Forward>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = std::io::Result<S>> + Send + 'static,
-{
-    use tokio::io::AsyncReadExt as _;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let token = *uuid::Uuid::new_v4().as_bytes();
-    let task = tokio::spawn(async move {
-        // Aborting this task drops the set, which aborts every running tunnel.
-        let mut tunnels = tokio::task::JoinSet::new();
-        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        loop {
-            // A failed accept (e.g. too many open files from a flood of strangers) must not
-            // end the loop: the listener, and so the port, stays ours for the whole session.
-            let Ok((mut local, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            };
-            while tunnels.try_join_next().is_some() {}
-            use std::sync::atomic::Ordering::SeqCst;
-            if waiting.fetch_add(1, SeqCst) >= MAX_WAITING {
-                waiting.fetch_sub(1, SeqCst);
-                drop(local);
-                continue;
-            }
-            let remote = open();
-            let waiting = waiting.clone();
-            tunnels.spawn(async move {
-                let mut got = [0u8; 16];
-                let read =
-                    tokio::time::timeout(Duration::from_secs(5), local.read_exact(&mut got)).await;
-                waiting.fetch_sub(1, SeqCst);
-                // Constant time: no early exit on the first wrong byte.
-                let same = got.iter().zip(&token).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-                if !matches!(read, Ok(Ok(_))) || !same {
-                    return;
-                }
-                if let Ok(mut remote) = remote.await {
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-                }
-            });
-        }
-    });
-    Ok(Forward { port, token, task })
 }
 
 /// How long mstsc may need the stored password (it reads it when connecting, which can
@@ -480,76 +415,6 @@ mod tests {
         assert!(
             k.lookup("win", 3389).is_err(),
             "an unreadable file must not mean 'unknown'"
-        );
-    }
-
-    #[tokio::test]
-    async fn forward_serves_only_connections_with_the_token() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (tx, mut far_ends) = tokio::sync::mpsc::unbounded_channel();
-        let count = opened.clone();
-        // Like the real opener: all work inside the future, which runs only after the token.
-        let fwd = forward(move || {
-            let (count, tx) = (count.clone(), tx.clone());
-            async move {
-                let (far, near) = tokio::io::duplex(64);
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = tx.send(far);
-                Ok(near)
-            }
-        })
-        .await
-        .unwrap();
-        let connect = || tokio::net::TcpStream::connect(("127.0.0.1", fwd.port));
-
-        // A stranger without the token gets nothing and no tunnel is opened.
-        let mut stranger = connect().await.unwrap();
-        stranger.write_all(&[0; 16]).await.unwrap();
-        let mut buf = [0u8; 4];
-        assert_eq!(stranger.read(&mut buf).await.unwrap(), 0, "closed on it");
-        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // Twice with the token (first connection, then a reconnect): both piped.
-        for _ in 0..2 {
-            let mut a = connect().await.unwrap();
-            a.write_all(&fwd.token).await.unwrap();
-            a.write_all(b"ping").await.unwrap();
-            let mut far = far_ends.recv().await.unwrap();
-            far.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"ping");
-            far.write_all(b"pong").await.unwrap();
-            a.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"pong");
-        }
-
-        // A flood of silent strangers: beyond the limit they are closed at once.
-        let mut silent = Vec::new();
-        for _ in 0..MAX_WAITING {
-            silent.push(connect().await.unwrap());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut extra = connect().await.unwrap();
-        let closed = tokio::time::timeout(Duration::from_secs(1), extra.read(&mut buf)).await;
-        assert!(
-            matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
-            "over the limit: closed at once"
-        );
-        drop(silent);
-        assert_eq!(
-            opened.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "no tunnel for them"
-        );
-
-        let port = fwd.port;
-        drop(fwd);
-        tokio::task::yield_now().await;
-        assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err(),
-            "port closed with the session"
         );
     }
 

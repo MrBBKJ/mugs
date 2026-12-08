@@ -7,9 +7,11 @@
 
   /** One entry of the tab bar: a session, or a split (its sessions as one entry). Dragging and
    *  menus belong to the bar (`Main`), which passes them in. */
-  let { item, tabs, about, dragged, dropBefore, ondragstart, ondragend, oncontextmenu, onover, ondrop }: {
+  let { item, tabs, focusedTab, about, dragged, dropBefore, ondragstart, ondragend, oncontextmenu, onover, ondrop }: {
     item: BarItem;
     tabs: TabsState;
+    /** The tab whose session has the keyboard. */
+    focusedTab: number | null;
     /** What a screen reader says of a session's tab. */
     about: (t: Tab) => string;
     dragged: boolean;
@@ -29,7 +31,7 @@
   {@const tab = item.tab}
   {@const on = tabs.view === null && tab.key === tabs.active}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="tab" class:active={on} style:--tab-color={tab.color} class:colored={!!tab.color}
+  <div class="tab" class:active={on} class:session-focus={tab.key === focusedTab} style:--tab-color={tab.color} class:colored={!!tab.color}
     class:drop-before={dropBefore} class:dragged
     draggable="true" title="Przeciągnij na obszar sesji, aby podzielić widok"
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
@@ -40,10 +42,11 @@
       <SessionState status={tab.status} rdp={tab.rdp} />
       {#if tab.color === red}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}
       <span class="name">{tab.title}</span>
+      <!-- Watching for quiet outranks "new data": that data is what is being waited out. -->
       {#if tab.activity === 'bell'}<span class="act" aria-hidden="true"><Icon name="bell" size={13} /></span>
       {:else if tab.activity === 'quiet'}<span class="act" aria-hidden="true"><Icon name="check" size={13} /></span>
-      {:else if tab.activity === 'output'}<span class="act-dot" aria-hidden="true"></span>
-      {:else if tab.watchQuiet}<span class="act watching" aria-hidden="true" title="Powiadom, gdy skończy"><Icon name="coffee" size={13} /></span>{/if}
+      {:else if tab.watchQuiet}<span class="act watching" aria-hidden="true" title="Powiadom, gdy skończy"><Icon name="coffee" size={13} /></span>
+      {:else if tab.activity === 'output'}<span class="act-dot" aria-hidden="true"></span>{/if}
       {#if tab.warning}<span class="tab-warn" title={tab.warning} aria-label={tab.warning}><Icon name="alert" size={14} /></span>{/if}
     </button>
     <button class="tab-close" aria-label="Zamknij {tab.title}" title="Zamknij" onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
@@ -53,7 +56,7 @@
   {@const names = item.tabs.map((t) => t.title).join(', ')}
   {@const waitingIn = item.tabs.filter((t) => t.status === 'waiting').length}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="tab group" class:active={on} class:dragged class:drop-before={dropBefore}
+  <div class="tab group" class:active={on} class:session-focus={item.tabs.some((t) => t.key === focusedTab)} class:dragged class:drop-before={dropBefore}
     draggable="true" title="Przeciągnij, aby przesunąć podział na pasku kart"
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}>
     <button role="tab" aria-selected={on} class="tab-title"
@@ -89,6 +92,10 @@
   /* The host's colour along the top of its tab. */
   .tab.colored::before {
     content: ''; position: absolute; left: 10px; right: 10px; top: -1px; height: 2px; border-radius: 2px; background: var(--tab-color);
+  }
+  /* The keyboard is inside this session (or one of the split's). */
+  .tab.session-focus::after {
+    content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; border-radius: 2px; background: var(--tab-color, var(--accent));
   }
   .tab[draggable='true'] { cursor: grab; }
   .tab.dragged { opacity: 0.5; }

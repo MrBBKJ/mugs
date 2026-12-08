@@ -1,7 +1,7 @@
 // Run with `npm run test:ui`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { balance, geometry, grid, insetOf, leaves, MAX_PANES, removeLeaf, setRatio, splitLeaf, swap, type Layout } from './layout.ts';
+import { balance, geometry, grid, insetOf, leaves, MAX_PANES, removeLeaf, setRatio, splitLeaf, step, swap, type Layout } from './layout.ts';
 
 const rectOf = (l: Layout, key: number) => geometry(l).panes.find((p) => p.key === key)!.rect;
 
@@ -77,4 +77,12 @@ test('balance: four drops on the right edge give four equal columns, 2 × 2 by d
     assert.ok(Math.abs(x1 - x0 - 0.25) < 1e-9 && Math.abs(y1 - y0 - 0.25) < 1e-9);
   }
   assert.equal(balance(null), null);
+});
+
+test('step: next and previous pane, round; none with one pane or an unknown active', () => {
+  assert.equal(step([3, 5, 7], 5, 1), 7);
+  assert.equal(step([3, 5, 7], 7, 1), 3);
+  assert.equal(step([3, 5, 7], 3, -1), 7);
+  assert.equal(step([3], 3, 1), null);
+  assert.equal(step([3, 5], null, 1), null);
 });

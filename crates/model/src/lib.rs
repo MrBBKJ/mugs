@@ -1167,8 +1167,12 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         ssh_key: pick(chain, |s| {
             s.ssh_key.as_deref().filter(|k| check_ssh_key_path(k))
         }),
-        // "No bastion" ends the search like a bastion would, then means none.
-        jump: pick(chain, |s| s.jump).filter(|j| j.value != NO_JUMP),
+        // "No bastion" ends the search like a bastion would, then means none. RDP never goes
+        // through a bastion: a value saved for one (or in the RDP defaults) is ignored.
+        jump: match group {
+            Group::Terminal => pick(chain, |s| s.jump).filter(|j| j.value != NO_JUMP),
+            Group::Rdp => None,
+        },
         rdp_backend: pick(chain, |s| s.rdp_backend).unwrap_or(builtin(RdpBackend::Builtin)),
         rdp_clipboard: pick(chain, |s| s.rdp_clipboard).unwrap_or(builtin(true)),
         keepalive: pick(chain, |s| s.keepalive.filter(|k| check_keepalive(*k)))
@@ -1637,6 +1641,24 @@ mod tests {
         assert_eq!(e.look.tab_color.map(|t| t.value), Some(TabColor::Red));
         // The bastion itself, inheriting itself from the defaults, still goes directly.
         assert_eq!(back.jump_chain(b).unwrap(), Vec::<Uuid>::new());
+    }
+
+    #[test]
+    fn rdp_hosts_never_go_through_a_bastion() {
+        let mut doc = Document::new();
+        let bastion = Node::host("bastion", "b.example");
+        let mut win = Node::host("win", "10.0.0.5");
+        win.settings.protocol = Some(Protocol::Rdp);
+        let (b, w) = (bastion.id, win.id);
+        for n in [bastion, win] {
+            doc.add(None, n).unwrap();
+        }
+        // Saved on the host itself (an older version allowed it) and in the RDP defaults.
+        doc.settings_mut(Some(w)).unwrap().jump = Some(b);
+        doc.rdp_defaults.jump = Some(b);
+        assert!(doc.effective(Some(w), false).unwrap().jump.is_none());
+        assert!(doc.effective_defaults(Group::Rdp, false).jump.is_none());
+        assert_eq!(doc.jump_chain(w).unwrap(), Vec::<Uuid>::new());
     }
 
     #[test]
@@ -2120,6 +2142,7 @@ mod tests {
         let file = doc.to_json();
 
         // How schema 6 saw it: own values (folders flattened), then the one set of defaults.
+        // Except the bastion: RDP no longer goes through one.
         let mut old: Document = serde_json::from_slice(&file).unwrap();
         old.flatten_folder_settings();
         let before: Vec<_> = ids
@@ -2127,7 +2150,11 @@ mod tests {
             .map(|&id| {
                 let own = &old.find(id).unwrap().settings;
                 let chain = [(Source::Own, own), (Source::Defaults, &old.defaults)];
-                values(&resolve(&chain, Group::Terminal))
+                let mut e = resolve(&chain, Group::Terminal);
+                if own.protocol == Some(Protocol::Rdp) {
+                    e.jump = None;
+                }
+                values(&e)
             })
             .collect();
 

@@ -27,6 +27,8 @@ fn families(names: impl Iterator<Item = String>) -> Vec<String> {
         .filter(|n| model::check_font_family(n))
         // Colour emoji fonts claim a fixed pitch but are no terminal font.
         .filter(|n| !n.contains("Emoji"))
+        // Hidden system families (".SF NS Mono") cannot be used by name; symbol fonts have no letters.
+        .filter(|n| !n.starts_with('.') && !n.contains("Symbols Nerd Font"))
         .collect();
     let mut list: Vec<String> = unique.into_iter().collect();
     list.sort_by_key(|n| {
@@ -54,6 +56,8 @@ mod tests {
             "Evil\"; font",
             "  Hack  ",
             "Noto Color Emoji",
+            ".SF NS Mono",
+            "Symbols Nerd Font Mono",
             "",
         ]
         .map(String::from);

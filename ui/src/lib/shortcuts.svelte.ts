@@ -1,13 +1,13 @@
 // The program's keyboard shortcuts: what each does, its keys (changeable in Settings, kept on
-// this computer like the theme, never in the hosts file). They work outside a session only:
-// in a terminal or a remote desktop every key goes to the server.
-import { comboOf, shown, usable, type Combo } from './combo';
+// this computer like the theme, never in the hosts file). Most work outside a session only (in a
+// terminal or a remote desktop every key goes to the server); `EVERYWHERE` ones work in a session too.
+import { MAC, comboOf, shown, usable, type Combo } from './combo';
 
-export { comboOf, shown, usable, type Combo };
+export { MAC, comboOf, shown, usable, type Combo };
 
 export type ActionId =
   | 'search' | 'newHost' | 'settings' | 'lock' | 'closeTab' | 'duplicate' | 'nextTab' | 'prevTab'
-  | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'broadcast' | 'sidebar';
+  | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'nextPane' | 'prevPane' | 'broadcast' | 'sidebar';
 
 
 export const ACTIONS: { id: ActionId; label: string; keys: Combo[] }[] = [
@@ -23,38 +23,67 @@ export const ACTIONS: { id: ActionId; label: string; keys: Combo[] }[] = [
   { id: 'layoutRow', label: 'Układ: podziel obok siebie', keys: ['Ctrl+Alt+Digit2'] },
   { id: 'layoutColumn', label: 'Układ: podziel jedna pod drugą', keys: ['Ctrl+Alt+Digit3'] },
   { id: 'layoutGrid', label: 'Układ: siatka ze wszystkich kart', keys: ['Ctrl+Alt+Digit4'] },
+  // Not Ctrl+Alt+Arrow: GNOME switches workspaces with it, Windows graphics drivers rotate the screen.
+  { id: 'nextPane', label: 'Następny panel', keys: ['Ctrl+Alt+BracketRight'] },
+  { id: 'prevPane', label: 'Poprzedni panel', keys: ['Ctrl+Alt+BracketLeft'] },
   { id: 'broadcast', label: 'Pisz do wielu paneli (włącz / wyłącz)', keys: [] },
   { id: 'sidebar', label: 'Pokaż / zwiń drzewo hostów', keys: [] },
 ];
 
-/** Keys that work in their own places, listed for reference (not changed here). */
-export const FIXED: { where: string; items: [string, string][] }[] = [
-  {
-    where: 'W terminalu',
-    items: [
-      ['Ctrl Shift C / Ctrl Shift V', 'Kopiuj / wklej (inne klawisze: Ustawienia → Mapy klawiszy)'],
-      ['Ctrl + / Ctrl − / Ctrl 0', 'Powiększ / pomniejsz / zwykły rozmiar czcionki'],
-      ['Ctrl + kółko myszy', 'Powiększ / pomniejsz czcionkę'],
-    ],
-  },
-  {
-    where: 'W drzewie hostów',
-    items: [
-      ['Enter, dwuklik', 'Połącz (folder: rozwiń)'],
-      ['F2', 'Edytuj (folder: zmień nazwę)'],
-      ['Delete', 'Usuń (z pytaniem)'],
-      ['Alt ↑ / Alt ↓', 'Przesuń w górę / w dół'],
-      ['Shift F10, klawisz menu', 'Menu'],
-    ],
-  },
-  {
-    where: 'Na pasku kart',
-    items: [
-      ['← / →, Home, End', 'Przejdź między kartami'],
-      ['Środkowy przycisk myszy', 'Zamknij kartę'],
-    ],
-  },
-];
+/** Moving between tabs and panes, duplicating and closing: these work in a session too, before the
+ *  server and the key map get the key (the user's decision, 2026-12-08). */
+export const EVERYWHERE: ReadonlySet<ActionId> = new Set(['nextPane', 'prevPane', 'nextTab', 'prevTab', 'duplicate', 'closeTab']);
+
+/** Keys that work in their own places, listed for reference (not changed here); written for the
+ *  system the program runs on (a Mac has ⌘, Fn and no menu key). */
+export function fixedKeys(mac = MAC): { where: string; items: [string, string][] }[] {
+  return [
+    {
+      where: 'W terminalu',
+      items: mac
+        ? [
+            ['⌘C / ⌘V, ⌃⇧C / ⌃⇧V', 'Kopiuj / wklej (inne klawisze: Ustawienia → Mapy klawiszy)'],
+            ['⌘+ / ⌘− / ⌘0', 'Powiększ / pomniejsz / zwykły rozmiar czcionki'],
+            ['⌘ + kółko myszy', 'Powiększ / pomniejsz czcionkę'],
+          ]
+        : [
+            ['Ctrl Shift C / Ctrl Shift V', 'Kopiuj / wklej (inne klawisze: Ustawienia → Mapy klawiszy)'],
+            ['Ctrl Insert / Shift Insert', 'Kopiuj / wklej'],
+            ['Ctrl + / Ctrl − / Ctrl 0', 'Powiększ / pomniejsz / zwykły rozmiar czcionki'],
+            ['Ctrl + kółko myszy', 'Powiększ / pomniejsz czcionkę'],
+          ],
+    },
+    {
+      where: 'W drzewie hostów',
+      items: mac
+        ? [
+            ['↩, dwuklik', 'Połącz (folder: rozwiń)'],
+            ['Fn F2', 'Edytuj (folder: zmień nazwę)'],
+            ['⌘⌫', 'Usuń (z pytaniem)'],
+            ['⌥↑ / ⌥↓', 'Przesuń w górę / w dół'],
+            ['⌃ + klik, ⇧ Fn F10', 'Menu'],
+          ]
+        : [
+            ['Enter, dwuklik', 'Połącz (folder: rozwiń)'],
+            ['F2', 'Edytuj (folder: zmień nazwę)'],
+            ['Delete', 'Usuń (z pytaniem)'],
+            ['Alt ↑ / Alt ↓', 'Przesuń w górę / w dół'],
+            ['Shift F10, klawisz menu', 'Menu'],
+          ],
+    },
+    {
+      where: 'Na pasku kart',
+      items: [
+        ['Środkowy przycisk myszy', 'Zamknij kartę'],
+      ],
+    },
+  ];
+}
+
+export const FIXED = fixedKeys();
+
+/** The tree's own keys, as shown in its menu: rename/edit and delete. */
+export const TREE_KEYS = MAC ? { edit: 'Fn F2', remove: '⌘⌫' } : { edit: 'F2', remove: 'Delete' };
 
 const STORE = 'shortcuts';
 
@@ -82,6 +111,12 @@ class Shortcuts {
   match(e: KeyboardEvent): ActionId | null {
     const c = comboOf(e);
     return c ? this.usedBy(c) : null;
+  }
+
+  /** A key press that is a shortcut working in a session too: the session leaves it alone. */
+  everywhere(e: KeyboardEvent): boolean {
+    const id = this.match(e);
+    return id !== null && EVERYWHERE.has(id);
   }
 
   /** Which action has `c` already. */

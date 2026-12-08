@@ -2,18 +2,22 @@
 // in the hosts file). Terminals with the "Jak motyw programu" colours follow it.
 import { appScheme, SCHEMES, type Palette } from './vt';
 
-export type ThemeName = 'system' | 'dark' | 'light' | 'dracula' | 'custom';
+export type ThemeName = 'system' | 'dark' | 'light' | 'dracula' | 'graphite' | 'custom';
 export interface CustomTheme { bg: string; surface: string; fg: string; accent: string }
 
-export const THEMES: { id: ThemeName; label: string; swatch: string[] }[] = [
-  { id: 'system', label: 'Jak w systemie', swatch: ['#f5f7fa', '#0f151c', '#3cc8b4'] },
-  { id: 'dark', label: 'Ciemny', swatch: ['#0f151c', '#131a22', '#3cc8b4'] },
-  { id: 'light', label: 'Jasny', swatch: ['#f5f7fa', '#ffffff', '#0f766e'] },
-  { id: 'dracula', label: 'Dracula', swatch: ['#282a36', '#343746', '#bd93f9'] },
-  { id: 'custom', label: 'Własny', swatch: [] },
+/** The tiles are drawn from each theme's CSS variables (app.css), so nothing here can drift. */
+export const THEMES: { id: ThemeName; label: string }[] = [
+  { id: 'system', label: 'Jak w systemie' },
+  { id: 'dark', label: 'Ciemny' },
+  { id: 'light', label: 'Jasny' },
+  { id: 'dracula', label: 'Dracula' },
+  { id: 'graphite', label: 'Grafit' },
+  { id: 'custom', label: 'Własny' },
 ];
 
 const DEFAULT_CUSTOM: CustomTheme = { bg: '#1e1e2e', surface: '#27273a', fg: '#e4e4ef', accent: '#7aa2f7' };
+/** Grafit's four colours (its page colours are in app.css, worked out as for an own theme). */
+const GRAPHITE: CustomTheme = { bg: '#212121', surface: '#191919', fg: '#e4e4ef', accent: '#e49c19' };
 const HEX = /^#[0-9a-f]{6}$/i;
 
 export const theme = $state({
@@ -45,17 +49,22 @@ function mix(a: string, b: string, t: number): string {
 /** The theme actually shown ("Jak w systemie" resolved). */
 const shown = () => (theme.name === 'system' ? (theme.systemDark ? 'dark' : 'light') : theme.name);
 
+/** Terminal colours worked out from a theme's four colours. */
+function paletteOf(c: CustomTheme): Palette {
+  const dark = luminance(c.bg) < 0.4;
+  return { background: c.bg, foreground: c.fg, cursor: c.accent, selection: mix(c.bg, c.accent, 0.35), ansi: SCHEMES[dark ? 'dark' : 'light'].ansi };
+}
+
 /** Terminal colours for "Jak motyw programu". */
 appScheme.palette = (): Palette => {
   const t = shown();
-  if (t !== 'custom') return SCHEMES[t];
-  const c = theme.custom;
-  const dark = luminance(c.bg) < 0.4;
-  return { background: c.bg, foreground: c.fg, cursor: c.accent, selection: mix(c.bg, c.accent, 0.35), ansi: SCHEMES[dark ? 'dark' : 'light'].ansi };
+  if (t === 'custom') return paletteOf(theme.custom);
+  if (t === 'graphite') return paletteOf(GRAPHITE);
+  return SCHEMES[t];
 };
 
 /** CSS variables of an own theme, everything else worked out from its four colours. */
-function customVars(c: CustomTheme): Record<string, string> {
+export function customVars(c: CustomTheme): Record<string, string> {
   const dark = luminance(c.bg) < 0.4;
   return {
     '--bg': c.bg, '--surface': c.surface, '--fg': c.fg, '--accent': c.accent,
@@ -63,6 +72,8 @@ function customVars(c: CustomTheme): Record<string, string> {
     '--ring': c.fg, '--selection': mix(c.surface, c.accent, 0.25), '--term-bg': c.bg, '--term-fg': c.fg,
     '--on-accent': luminance(c.accent) > 0.35 ? '#0b0b0b' : '#ffffff',
     '--danger': dark ? '#f87171' : '#b91c1c', '--warn': dark ? '#f2b84b' : '#b45309', '--warn-bg': dark ? '#422006' : '#fef3c7', '--warn-fg': dark ? '#fde68a' : '#78350f',
+    '--shadow-pop': dark ? '0 8px 24px rgb(0 0 0 / 0.35)' : '0 8px 24px rgb(0 0 0 / 0.08)',
+    '--shadow-modal': dark ? '0 24px 64px rgb(0 0 0 / 0.4)' : '0 16px 48px rgb(0 0 0 / 0.14)',
     'color-scheme': dark ? 'dark' : 'light',
   };
 }

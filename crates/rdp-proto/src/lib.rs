@@ -87,9 +87,6 @@ pub struct Connect {
     pub known_cert: Option<String>,
     /// Fingerprint the user accepted for an unknown certificate.
     pub trust_cert: Option<String>,
-    /// Through a bastion: sent first on every connection to the local forwarding port, so
-    /// that port serves only this process.
-    pub tunnel_token: Option<[u8; 16]>,
     /// Share the clipboard (text); `false`: the clipboard channel is not even offered.
     pub clipboard: bool,
     /// TCP keepalive on the connection, in seconds; 0: off.
@@ -406,7 +403,6 @@ mod tests {
             scale: 100,
             known_cert: None,
             trust_cert: Some("SHA256:x".into()),
-            tunnel_token: Some([7; 16]),
             clipboard: false,
             keepalive: 0,
             connect_timeout: 20,
@@ -528,7 +524,6 @@ mod tests {
             scale: 100,
             known_cert: None,
             trust_cert: None,
-            tunnel_token: None,
             clipboard: true,
             keepalive: 30,
             connect_timeout: 20,

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { barSummary, bytes, MAX_FILE } from './fmt.ts';
+import { barSummary, bytes } from './fmt.ts';
+
+const MAX_FILE = 4 * 2 ** 30;
 
 test('sizes use Polish decimals', () => {
   assert.equal(bytes(512), '512 B');
@@ -22,4 +24,11 @@ test('a file or a total over the limit is too big to save', () => {
   const big = { name: 'y', size: MAX_FILE };
   assert.equal(barSummary([big, big, big, big, big]).tooBig, true);
   assert.equal(barSummary([big]).tooBig, false);
+});
+
+test('the limits are the user\'s', () => {
+  const two = { name: 'z', size: 2 * 2 ** 30 + 1 };
+  assert.equal(barSummary([two]).tooBig, false);
+  assert.equal(barSummary([two], { fileGb: 2, totalGb: 16 }).tooBig, true);
+  assert.equal(barSummary([two, two], { fileGb: 8, totalGb: 4 }).total, 'ponad 4 GB');
 });

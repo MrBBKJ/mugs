@@ -157,10 +157,12 @@ export function bytesPreview(text: string): string {
   return [...new TextEncoder().encode(text)].map((b) => b.toString(16).padStart(2, '0')).join(' ');
 }
 
-/** "Ctrl+Shift+F1", "Num 7", "A". */
-export function keyLabel(b: Pick<Binding, 'key' | 'ctrl' | 'alt' | 'shift' | 'meta'>): string {
+/** "Ctrl+Shift+F1", "Num 7", "A"; on a Mac "⌃⇧F1" (here Ctrl is the real Control key, ⌘ is Meta). */
+export function keyLabel(b: Pick<Binding, 'key' | 'ctrl' | 'alt' | 'shift' | 'meta'>, mac = false): string {
   const key = b.key.replace(/^Key(.)$/, '$1').replace(/^Digit(.)$/, '$1').replace(/^Numpad/, 'Num ');
-  return [b.ctrl && 'Ctrl', b.alt && 'Alt', b.shift && 'Shift', b.meta && 'Meta', key].filter(Boolean).join('+');
+  if (!mac) return [b.ctrl && 'Ctrl', b.alt && 'Alt', b.shift && 'Shift', b.meta && 'Meta', key].filter(Boolean).join('+');
+  const mods = [b.ctrl && '⌃', b.alt && '⌥', b.shift && '⇧', b.meta && '⌘'].filter(Boolean).join('');
+  return mods && key.length > 1 ? `${mods} ${key}` : mods + key;
 }
 
 export function matches(b: Binding, e: KeyboardEvent): boolean {

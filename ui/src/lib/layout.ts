@@ -19,6 +19,12 @@ export function leaves(l: Layout | null): number[] {
   return 'tab' in l ? [l.tab] : [...leaves(l.a), ...leaves(l.b)];
 }
 
+/** The pane `by` steps from `active` among `keys` (round); `null` with fewer than two panes. */
+export function step(keys: number[], active: number | null, by: 1 | -1): number | null {
+  const i = keys.indexOf(active ?? -1);
+  return keys.length < 2 || i < 0 ? null : keys[(i + by + keys.length) % keys.length];
+}
+
 /** Where each pane and each divider is. `path` names a split: 'a'/'b' steps from the root. */
 export function geometry(l: Layout | null) {
   const panes: { key: number; rect: Rect }[] = [];

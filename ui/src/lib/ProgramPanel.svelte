@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { ACTIONS, FIXED, comboOf, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
+  import { ACTIONS, EVERYWHERE, FIXED, comboOf, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
   import { api, type FileSettings } from './api';
 
   /** Settings of this computer only (config.json, never in the hosts file). */
@@ -117,7 +117,7 @@
       <tbody>
         {#each ACTIONS as a (a.id)}
           <tr class:recording={recording === a.id}>
-            <th scope="row">{a.label}</th>
+            <th scope="row">{a.label}{#if EVERYWHERE.has(a.id)}<span class="also">działa też w sesji</span>{/if}</th>
             <td>
               {#if recording === a.id}<span class="wait">Naciśnij skrót…</span>
               {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">albo</span>{/if}<kbd>{shown(c)}</kbd>{/each}
@@ -167,4 +167,5 @@
   .status { margin: 0; padding: 0 var(--space-4); min-height: 1.4em; font-size: var(--text-help); }
   .foot { padding: var(--space-2) var(--space-4) var(--space-4); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .also { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; }
 </style>

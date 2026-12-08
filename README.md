@@ -28,7 +28,7 @@ files) is treated as untrusted and size-limited.
 
 ## Status
 
-Version 0.5.0. Linux is the main platform. Windows packages are built, but get less testing on
+Version 0.5.1-rc.1. Linux is the main platform. Windows packages are built, but get less testing on
 real Windows; macOS builds come from CI only and are experimental.
 
 ## Building

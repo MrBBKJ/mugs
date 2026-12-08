@@ -400,12 +400,7 @@ enum Conn {
     Ssh(ssh::Input),
     /// The bastions (if any) carry the tunnel and must live as long as the session.
     Telnet(telnet::Input, #[allow(dead_code)] Option<ssh::Bastions>),
-    /// The forwarding port (if any) carries the tunnels to the RDP server.
-    Rdp(
-        tokio::process::ChildStdin,
-        tokio::process::Child,
-        #[allow(dead_code)] Option<rdp::Forward>,
-    ),
+    Rdp(tokio::process::ChildStdin, tokio::process::Child),
     /// Windows' own client (mstsc window or the control in the tab); sending (or
     /// dropping) ends it.
     External(Option<oneshot::Sender<()>>),
@@ -461,7 +456,7 @@ impl Conn {
         match self {
             Conn::Ssh(i) => i.close().await,
             Conn::Telnet(i, _) => i.close().await,
-            Conn::Rdp(stdin, child, _) => rdp::close(stdin, child).await,
+            Conn::Rdp(stdin, child) => rdp::close(stdin, child).await,
             Conn::External(kill) => {
                 kill.take().map(|k| k.send(()));
             }
@@ -888,14 +883,7 @@ async fn open(
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
-            open_mstsc(
-                &target,
-                password,
-                &chain,
-                (cols, rows),
-                conn.rdp_clipboard,
-                extras,
-            )?
+            open_mstsc(&target, password, (cols, rows), conn.rdp_clipboard, extras)?
         }
         Protocol::Rdp if embedded => {
             let password = passwords.remove(&host).or(target.password.take());
@@ -904,7 +892,6 @@ async fn open(
                 window,
                 &target,
                 password,
-                &chain,
                 size,
                 conn.rdp_clipboard,
                 (conn.keepalive, extras),
@@ -926,14 +913,10 @@ async fn open(
                 colors: conn.rdp_colors,
                 speed: conn.rdp_speed,
             };
-            let (conn_w, out, size, bastions_used) = open_rdp(
-                sessions, target, rdp, &chain, &opts, &hop_error, &output, &rdp_files,
-            )
-            .await?;
+            let (conn_w, out, size) = open_rdp(sessions, target, rdp, &output, &rdp_files).await?;
             desktop = Some(size);
             // NLA (always on): the server checked the password before the desktop came.
-            used = bastions_used;
-            used.push(true);
+            used = vec![true];
             (conn_w, out)
         }
         Protocol::Ssh => {
@@ -1122,7 +1105,6 @@ fn desktop_side(pixels: u32) -> u16 {
 fn open_mstsc(
     target: &Hop,
     password: Option<Zeroizing<String>>,
-    chain: &[ssh::Hop],
     (cols, rows): (u32, u32),
     clipboard: bool,
     extras: mstsc::Extras,
@@ -1131,11 +1113,6 @@ fn open_mstsc(
         return Err(failed(
             "Systemowy klient RDP (mstsc) jest dostępny tylko na Windows. \
              Wybierz w ustawieniach hosta klienta wbudowanego.",
-        ));
-    }
-    if !chain.is_empty() {
-        return Err(failed(
-            "Systemowy klient RDP nie łączy się przez bastion. Użyj klienta wbudowanego.",
         ));
     }
     let user = target.user.clone().unwrap_or_default();
@@ -1160,16 +1137,10 @@ async fn open_embedded(
     window: &crate::embed::Host,
     target: &Hop,
     password: Option<Zeroizing<String>>,
-    chain: &[ssh::Hop],
     (width, height, scale): (u32, u32, u32),
     clipboard: bool,
     (keepalive, extras): (u32, mstsc::Extras),
 ) -> Result<(u64, Conn, Out), OpenError> {
-    if !chain.is_empty() {
-        return Err(failed(
-            "Klient RDP Windows nie łączy się przez bastion. Użyj klienta wbudowanego.",
-        ));
-    }
     let user = target.user.clone().unwrap_or_default();
     let (domain, username) = split_domain(&user);
     let settings = mstsc::embed::Settings {
@@ -1193,7 +1164,7 @@ async fn open_embedded(
     ))
 }
 
-/// What the built-in RDP client needs besides the host and the bastions.
+/// What the built-in RDP client needs besides the host.
 struct Rdp {
     host: Uuid,
     password: Option<Zeroizing<String>>,
@@ -1207,18 +1178,15 @@ struct Rdp {
     speed: model::RdpSpeed,
 }
 
-/// The built-in RDP client, through bastions if any; also returns the desktop size.
-#[allow(clippy::too_many_arguments)]
+/// The built-in RDP client (always directly: RDP never goes through a bastion); also returns
+/// the desktop size.
 async fn open_rdp(
     sessions: &Sessions,
     target: Hop,
     rdp: Rdp,
-    chain: &[ssh::Hop],
-    opts: &ssh::Options,
-    hop_error: &(dyn Fn(ssh::HopError) -> OpenError + Sync),
     output: &Channel<InvokeResponseBody>,
     rdp_files: &Arc<crate::rdp_files::RdpFiles>,
-) -> Result<(Conn, Out, (u16, u16), Vec<bool>), OpenError> {
+) -> Result<(Conn, Out, (u16, u16)), OpenError> {
     let (host, (cols, rows, scale)) = (rdp.host, rdp.size);
     let target_name = target.name.clone();
     let user = target
@@ -1235,43 +1203,13 @@ async fn open_rdp(
     let (domain, username) = split_domain(&user);
     let (domain, username) = (domain.map(str::to_string), username.to_string());
     let trusted = rdp.trust;
-    // Through bastions: a token-guarded local port, each connection an SSH tunnel.
-    let mut bastions_used = Vec::new();
-    let (address, port, forward) = if chain.is_empty() {
-        (target.address.clone(), target.port, None)
-    } else {
-        // The first tunnel also checks that the bastion reaches the server.
-        let (first, keep) = ssh::tunnel(chain, &target.address, target.port, opts)
-            .await
-            .map_err(hop_error)?;
-        bastions_used.clone_from(&keep.password_used);
-        let first = Arc::new(Mutex::new(Some(first)));
-        let keep = Arc::new(keep);
-        let (to_host, to_port) = (target.address.clone(), target.port);
-        let forward = rdp::forward(move || {
-            let (first, keep, to_host) = (first.clone(), keep.clone(), to_host.clone());
-            async move {
-                let ready = first.lock().unwrap_or_else(PoisonError::into_inner).take();
-                match ready {
-                    Some(stream) => Ok(stream),
-                    None => keep
-                        .open(&to_host, to_port)
-                        .await
-                        .map_err(|e| std::io::Error::other(e.to_string())),
-                }
-            }
-        })
-        .await
-        .map_err(|e| failed(format!("Nie udało się otworzyć lokalnego tunelu: {e}")))?;
-        ("127.0.0.1".to_string(), forward.port, Some(forward))
-    };
     let known = sessions
         .rdp_certs
         .lookup(&target.address, target.port)
         .map_err(|e| failed(format!("Nie można odczytać zapamiętanych kluczy RDP: {e}")))?;
     let connect = rdp_proto::Connect {
-        host: address,
-        port,
+        host: target.address.clone(),
+        port: target.port,
         server_name: target.address.clone(),
         username,
         password: password.to_string(),
@@ -1281,7 +1219,6 @@ async fn open_rdp(
         scale: scale.unwrap_or(100).clamp(100, 500),
         known_cert: known.as_ref().map(|k| k.1.clone()),
         trust_cert: trusted.clone(),
-        tunnel_token: forward.as_ref().map(|f| f.token),
         clipboard: rdp.clipboard,
         keepalive: rdp.keepalive,
         connect_timeout: rdp.timeout,
@@ -1319,10 +1256,9 @@ async fn open_rdp(
                 &[],
             )));
             Ok((
-                Conn::Rdp(proc.stdin, proc.child, forward),
+                Conn::Rdp(proc.stdin, proc.child),
                 Out::Rdp(proc.stdout, Arc::clone(rdp_files), None),
                 (width, height),
-                bastions_used,
             ))
         }
         Outcome::UnknownCert(fingerprint) => Err(OpenError::UnknownHostKey {
@@ -1330,7 +1266,6 @@ async fn open_rdp(
             host_id: host,
             fingerprint,
             key_type: "Certyfikat".into(),
-            // The server's own address, not the local tunnel port.
             address: address_port(&target.address, target.port),
         }),
         Outcome::ChangedCert(fingerprint) => Err(OpenError::HostKeyChanged {
@@ -1852,6 +1787,21 @@ pub fn session_write(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
     sessions.send(id, Command::Text(data))
 }
 
+/// The OS clipboard text for pasting into a session (WKWebView refuses `navigator.clipboard.readText`).
+#[tauri::command(async)]
+pub fn clipboard_text(store: State<'_, Store>) -> Result<String, String> {
+    store.with_open(|_| Ok(()))?;
+    crate::os_clipboard::text().ok_or_else(|| "Schowek nie zawiera tekstu.".into())
+}
+
+/// Copy from a terminal: `navigator.clipboard.writeText` needs a fresh gesture in WKWebView (copy on select has none).
+#[tauri::command(async)]
+pub fn clipboard_set(store: State<'_, Store>, text: String) -> Result<(), String> {
+    store.with_open(|_| Ok(()))?;
+    crate::os_clipboard::set_text(text);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn session_resize(
     sessions: State<'_, Sessions>,
@@ -1997,14 +1947,18 @@ pub struct SavedFiles {
     folder: String,
 }
 
-/// Saves the files the server copied into a folder the user picks (`None`: cancelled).
-#[tauri::command]
-pub async fn rdp_save_files<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    sessions: State<'_, Sessions>,
-    store: State<'_, crate::store::Store>,
+/// A session's server files, the list of them and the user's size limits.
+type RemoteFiles = (
+    Arc<crate::rdp_files::RdpFiles>,
+    Vec<(u32, rdp_proto::ClipFile)>,
+    crate::rdp_files::Limits,
+);
+
+fn remote_files(
+    sessions: &Sessions,
+    store: &crate::store::Store,
     id: u64,
-) -> Result<Option<SavedFiles>, String> {
+) -> Result<RemoteFiles, String> {
     store.require_unlocked()?;
     // Not the session itself (`Live` holds its only command sender): closing the tab or
     // locking must still end it while a save runs.
@@ -2021,34 +1975,160 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
     if list.is_empty() {
         return Err("Serwer nie ma teraz plików w schowku.".into());
     }
+    let limits = crate::file::Config::load(&store.data).rdp_limits();
+    Ok((files, list, limits))
+}
+
+/// Saves the files the server copied into a folder the user picks (`None`: cancelled).
+#[tauri::command]
+pub async fn rdp_save_files<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+) -> Result<Option<SavedFiles>, String> {
+    let (files, list, limits) = remote_files(&sessions, &store, id)?;
     let Some(dir) = crate::file::download_folder(&app, &store).await else {
         return Ok(None);
     };
     // Never among the program's own files: a server could add one a missing file is taken
     // for (e.g. `known_hosts` with its own keys).
     crate::rdp_files::check_save_folder(&store, &dir)?;
-    let (tx, mut pieces) = mpsc::channel(2);
-    {
-        let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_some() {
-            return Err("Zapisywanie plików już trwa.".into());
-        }
-        *slot = Some(tx);
+    let claim = claim_download(&files)?;
+    let made =
+        download(&files, &list, &dir, limits, claim)
+            .await
+            .map_err(|(e, saved)| match saved {
+                0 => e,
+                _ => format!("{e} Zapisano wcześniej plików: {saved}."),
+            })?;
+    Ok(Some(SavedFiles {
+        count: made.len(),
+        folder: dir.display().to_string(),
+    }))
+}
+
+/// A download's own end of the pieces slot: a weak sender (the slot holds the only strong
+/// one, so taking it out of the slot ends the download) and the receiver.
+type Claim = (
+    mpsc::WeakSender<crate::rdp_files::Piece>,
+    mpsc::Receiver<crate::rdp_files::Piece>,
+);
+
+/// Takes the pieces slot: one download at a time.
+fn claim_download(files: &crate::rdp_files::RdpFiles) -> Result<Claim, String> {
+    let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_some() {
+        return Err("Zapisywanie plików już trwa.".into());
     }
+    let (tx, rx) = mpsc::channel(2);
+    let weak = tx.downgrade();
+    *slot = Some(tx);
+    Ok((weak, rx))
+}
+
+/// Gives the slot back (only if it still holds this download's sender: a new list from the
+/// server took it out, and another download may hold it now).
+fn release_download(
+    files: &crate::rdp_files::RdpFiles,
+    own: &mpsc::WeakSender<crate::rdp_files::Piece>,
+) {
+    let Some(own) = own.upgrade() else {
+        return;
+    };
+    let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.as_ref().is_some_and(|s| s.same_channel(&own)) {
+        *slot = None;
+    }
+}
+
+/// Downloads the server's files into `dir`.
+async fn download(
+    files: &crate::rdp_files::RdpFiles,
+    list: &[(u32, rdp_proto::ClipFile)],
+    dir: &std::path::Path,
+    limits: crate::rdp_files::Limits,
+    (own, mut pieces): Claim,
+) -> Result<Vec<std::path::PathBuf>, (String, usize)> {
     let ask = |index, position| {
         files
             .requests
             .send(rdp_proto::Request::FileChunkWanted { index, position })
             .is_ok()
     };
-    let result = crate::rdp_files::save_all(&dir, &list, ask, &mut pieces).await;
-    *files.pieces.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    result.map(|count| {
-        Some(SavedFiles {
-            count,
-            folder: dir.display().to_string(),
-        })
-    })
+    let result = crate::rdp_files::save_all(dir, list, ask, &mut pieces, limits).await;
+    release_download(files, &own);
+    result
+}
+
+/// Where files headed for the clipboard wait (emptied at the start and at exit).
+pub(crate) fn staging_root<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<std::path::PathBuf> {
+    Some(
+        tauri::Manager::path(app)
+            .app_cache_dir()
+            .ok()?
+            .join("schowek-rdp"),
+    )
+}
+
+/// Downloads the server's files into a staging folder and puts them on this computer's
+/// clipboard, with no question asked. Returns how many.
+#[tauri::command]
+pub async fn rdp_clip_files<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+) -> Result<usize, String> {
+    // Only the focused session replaces what the user copied here.
+    if *sessions
+        .grab_target
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        != Some(id)
+    {
+        return Err("Sesja nie ma fokusu, użyj Zapisz…".into());
+    }
+    let (files, list, limits) = remote_files(&sessions, &store, id)?;
+    if !crate::rdp_files::auto_ok(&list) {
+        return Err("Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…".into());
+    }
+    let shown: Vec<_> = list.iter().map(|(_, f)| f.clone()).collect();
+    let (text, held) = (crate::os_clipboard::text(), crate::os_clipboard::files());
+    if let Some(n) = crate::rdp_files::already_on_clipboard(&shown, &held) {
+        return Ok(n);
+    }
+    let root = staging_root(&app).ok_or("Brak folderu na pliki tymczasowe.")?;
+    // The slot first: a refused second download must not leave a folder behind.
+    let claim = claim_download(&files)?;
+    let dir = match crate::rdp_files::fresh_staging(&root) {
+        Ok(d) => d,
+        Err(e) => {
+            release_download(&files, &claim.0);
+            return Err(format!("Nie można utworzyć folderu tymczasowego: {e}"));
+        }
+    };
+    let made = match download(&files, &list, &dir, limits, claim).await {
+        // The user copied something here meanwhile: theirs stays.
+        Ok(_) if (crate::os_clipboard::text(), crate::os_clipboard::files()) != (text, held) => {
+            Err("Schowek zmienił się w trakcie, użyj Zapisz…".to_string())
+        }
+        Ok(made) => crate::os_clipboard::set_files(&made).map(|()| made),
+        Err((e, _)) => Err(e),
+    };
+    match made {
+        Ok(made) => {
+            let n = made.len();
+            crate::rdp_files::staging_on_clipboard(dir, shown, made);
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

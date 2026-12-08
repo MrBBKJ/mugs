@@ -28,7 +28,7 @@ use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, fast_path};
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, split_tokio_framed};
 use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Request};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -226,7 +226,7 @@ async fn run(
             }
             Err(e) => {
                 c.password.zeroize();
-                return format!("Sesja przerwana: {e}");
+                return format!("Sesja przerwana: {}", error_chain(&e));
             }
         }
     }
@@ -322,8 +322,7 @@ async fn connect(
     .map_err(|_| "przekroczono czas łączenia".to_string())?
     .map_err(|e| format!("nie można połączyć: {e}"))?;
     // The OS probes an idle connection: firewalls and NAT keep it, and a server gone without
-    // a word ends the session within minutes. (Through a bastion this is the local forward;
-    // the SSH keepalive covers the way out.)
+    // a word ends the session within minutes.
     if c.keepalive > 0 {
         let every = Duration::from_secs(c.keepalive.into());
         let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
@@ -331,13 +330,6 @@ async fn connect(
                 .with_time(every)
                 .with_interval(every.min(Duration::from_secs(15))),
         );
-    }
-    let mut stream = stream;
-    if let Some(token) = &c.tunnel_token {
-        stream
-            .write_all(token)
-            .await
-            .map_err(|e| format!("tunel: {e}"))?;
     }
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
@@ -347,8 +339,9 @@ async fn connect(
         ClientConnector::new(config(c, size)?, client_addr).with_static_channel(drdynvc);
     // Clipboard off for this host: no CLIPRDR channel, so the server can neither read nor set it.
     if c.clipboard {
-        connector =
-            connector.with_static_channel(ironrdp_cliprdr::CliprdrClient::new(Box::new(clipboard)));
+        connector = connector.with_static_channel(SafeCliprdr(
+            ironrdp_cliprdr::CliprdrClient::new(Box::new(clipboard)),
+        ));
     }
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -636,15 +629,60 @@ fn pointer(p: &ironrdp_graphics::pointer::DecodedPointer) -> rdp_proto::Pointer 
     }
 }
 
+/// "top: cause: root" for an error and its sources (the top level alone says only "PDU error").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        out.push_str(&format!(": {s}"));
+        src = s.source();
+    }
+    out
+}
+
+/// CLIPRDR that drops a PDU it cannot process instead of failing the whole session.
+#[derive(Debug)]
+struct SafeCliprdr(ironrdp_cliprdr::CliprdrClient);
+
+impl ironrdp_core::AsAny for SafeCliprdr {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl ironrdp_svc::SvcProcessor for SafeCliprdr {
+    fn channel_name(&self) -> ironrdp_pdu::gcc::ChannelName {
+        self.0.channel_name()
+    }
+    fn compression_condition(&self) -> ironrdp_svc::CompressionCondition {
+        self.0.compression_condition()
+    }
+    fn start(&mut self) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        self.0.start()
+    }
+    fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
+        self.0.process(payload).or_else(|e| {
+            eprintln!("cliprdr: skipped a PDU: {}", error_chain(&e));
+            Ok(Vec::new())
+        })
+    }
+}
+
+impl ironrdp_svc::SvcClientProcessor for SafeCliprdr {}
+
 /// Runs a clipboard backend request on the CLIPRDR channel.
 fn cliprdr(
     stage: &mut ironrdp_session::ActiveStage,
     message: ironrdp_cliprdr::backend::ClipboardMessage,
 ) -> ironrdp_session::SessionResult<Vec<ActiveStageOutput>> {
     use ironrdp_cliprdr::backend::ClipboardMessage as M;
-    let Some(c) = stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() else {
+    let Some(c) = stage.get_svc_processor_mut::<SafeCliprdr>() else {
         return Ok(Vec::new());
     };
+    let c = &mut c.0;
     let messages = match message {
         M::SendInitiateCopy(formats) => c.initiate_copy(&formats),
         M::SendFormatData(response) => c.submit_format_data(response),
@@ -659,7 +697,9 @@ fn cliprdr(
         Ok(m) => m,
         Err(_) => return Ok(Vec::new()),
     };
-    let frame = stage.process_svc_processor_messages(messages)?;
+    let frame = stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
+        SafeCliprdr,
+    >::new(messages.into()))?;
     Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
 }
 
@@ -1115,6 +1155,26 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_svc::SvcProcessor as _;
+
+    #[test]
+    fn malformed_cliprdr_pdu_is_skipped() {
+        let mut c = super::SafeCliprdr(ironrdp_cliprdr::CliprdrClient::new(Box::new(
+            crate::clipboard::TextClipboard {
+                notes: mpsc::unbounded_channel().0,
+                local: Default::default(),
+                pending: None,
+            },
+        )));
+        // Unknown message type, then a truncated header: both must not error.
+        assert!(
+            c.process(&[0xff, 0xff, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(c.process(&[1]).unwrap().is_empty());
+    }
+
     use super::*;
 
     #[test]

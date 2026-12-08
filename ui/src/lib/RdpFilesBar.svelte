@@ -1,13 +1,13 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { barSummary, sizeText, type ClipFile } from './fmt';
+  import { barSummary, sizeText, type ClipFile, type Limits } from './fmt';
 
   /** Files the server copied to its clipboard: names and sizes first, nothing is saved until asked. */
-  let { files, note, saving, onsave, onhide }: {
-    files: ClipFile[] | null; note: string; saving: boolean; onsave: () => void; onhide: () => void;
+  let { files, note, saving, limits, auto, onsave, onhide }: {
+    files: ClipFile[] | null; note: string; saving: boolean; limits: Limits; /** Copied to the clipboard by itself: no save button (until that fails). */ auto: boolean; onsave: () => void; onhide: () => void;
   } = $props();
 
-  const sum = $derived(files ? barSummary(files) : null);
+  const sum = $derived(files ? barSummary(files, limits) : null);
   // Several files: the whole list is open from the start (the server picks the names, not the user).
   let shown = $state(true);
 </script>
@@ -17,8 +17,8 @@
   {#if sum && files}
     <span class="what" class:wrap={files.length === 1}><span class="first" title={files.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
     {#if sum.tooBig}
-      <span class="muted big">Za duże do zapisu: najwyżej 4 GB na plik i 16 GB razem.</span>
-    {:else}
+      <span class="muted big">Za duże do zapisu: najwyżej {limits.fileGb} GB na plik i {limits.totalGb} GB razem.</span>
+    {:else if !auto}
       <button type="button" class="primary save" disabled={saving} onclick={onsave}>Zapisz…</button>
     {/if}
     {#if files.length > 1}
@@ -31,7 +31,7 @@
 </div>
 {#if files && files.length > 1 && shown}
   <ul id="clip-files" aria-label="Pliki w schowku">
-    {#each files as f, i (i)}<li><span class="nm">{f.name}</span><span class="muted">{sizeText(f.size)}</span></li>{/each}
+    {#each files as f, i (i)}<li><span class="nm">{f.name}</span><span class="muted">{sizeText(f.size, limits)}</span></li>{/each}
   </ul>
 {/if}
 

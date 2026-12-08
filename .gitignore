@@ -1,9 +1,48 @@
+# Build output (also crates/rdp/target) and dependencies.
 target/
 node_modules/
 /ui/dist/
-*.mrmv
-*.mrmv.*
 crates/app/binaries/
 # Collected release packages (packaging/wydanie.sh).
 wydanie/
+# Windows cross-build from macOS (scripts/windows-env.sh): the MSVC CRT/SDK cache of xwin.
+.xwin-cache/
+
+# Hosts files and their copies: encrypted, but never in the repository.
+*.mrmv
+*.mrmv.*
+# Session logs.
 crates/app/sesja.log
+*.log
+npm-debug.log*
+
+# Secrets and local environment (the test certificates in crates/rdp/tests/fixtures stay).
+.env
+.env.*
+
+# OS and editor files.
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+
+# Python caches (skill scripts in .claude/skills, scripts/gen-charsets.py).
+__pycache__/
+*.pyc
+.venv/
+
+# Claude Code: personal settings and worktrees; the shared skills and agents stay.
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+
+# Output of the agent tools: graphify's code graph (rebuilt on demand), unslop's page copies
+# and story videos, ui-ux-pro-max design-system exports.
+/graphify-out/
+/unslop/
+/unslop-story/
+/design-system/

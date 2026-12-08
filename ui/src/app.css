@@ -1,6 +1,6 @@
 /* Colours: one set of variables per theme; components use only these. Checked for contrast:
    text 4.5:1 or more, borders of fields 3:1 or more, in every theme. */
-:root {
+:root, [data-theme='light'] {
   color-scheme: light dark;
   --bg: #f5f7fa;
   --surface: #ffffff;
@@ -53,7 +53,8 @@
 }
 /* Themes (Settings → Wygląd programu): `data-theme` on <html>. Light is the base above;
    "Jak w systemie" (no attribute or `system`) follows the system; `custom` sets the
-   variables itself (theme.svelte.ts). */
+   variables itself (theme.svelte.ts). The blocks match any element with `data-theme`, not
+   only <html>, so the theme tiles preview each theme from these same variables. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]), :root[data-theme='system'] {
     --bg: #0f151c;
@@ -78,7 +79,7 @@
     color-scheme: dark;
   }
 }
-:root[data-theme='dark'] {
+[data-theme='dark'] {
   --bg: #0f151c;
   --surface: #131a22;
   --muted: #1e2a37;
@@ -100,8 +101,8 @@
   --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
   color-scheme: dark;
 }
-:root[data-theme='light'] { color-scheme: light; }
-:root[data-theme='dracula'] {
+[data-theme='light'] { color-scheme: light; }
+[data-theme='dracula'] {
   --bg: #282a36;
   --surface: #343746;
   --muted: #44475a;
@@ -119,6 +120,28 @@
   --warn: #f1fa8c;
   --warn-bg: #4a4030;
   --warn-fg: #f1fa8c;
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  color-scheme: dark;
+}
+[data-theme='graphite'] {
+  --bg: #212121;
+  --surface: #191919;
+  --muted: #2d2d2e;
+  --fg: #e4e4ef;
+  --fg-muted: #a0a0a7;
+  --border: #6f6f73;
+  --line: #3e3e40;
+  --accent: #e49c19;
+  --on-accent: #0b0b0b;
+  --ring: #e4e4ef;
+  --selection: #4c3a19;
+  --term-bg: #212121;
+  --term-fg: #e4e4ef;
+  --danger: #f87171;
+  --warn: #f2b84b;
+  --warn-bg: #422006;
+  --warn-fg: #fde68a;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
   --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
   color-scheme: dark;

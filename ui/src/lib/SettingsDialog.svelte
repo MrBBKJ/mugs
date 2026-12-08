@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type SettingsTab = 'wyglad' | 'program' | 'hosty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery';
+  export type SettingsTab = 'wyglad' | 'program' | 'hosty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery' | 'oprogramie';
 </script>
 
 <script lang="ts">
@@ -12,6 +12,7 @@
   import SnippetsPanel from './SnippetsPanel.svelte';
   import ProgramPanel from './ProgramPanel.svelte';
   import ThemePanel from './ThemePanel.svelte';
+  import AboutPanel from './AboutPanel.svelte';
   import { DEFAULT_TABS, type DefaultsView } from './hostSections';
 
   let { start = 'hosty', hosts, targets, onclose, onswitched }: {
@@ -33,7 +34,9 @@
   let keymapDirty = $state(false);
   let terminalDirty = $state(false);
   let rdpDirty = $state(false);
-  const defaultsDirty = $derived(terminalDirty || rdpDirty);
+  /** The terminal look in Wygląd (the same defaults, its own Zapisz). */
+  let lookDirty = $state(false);
+  const defaultsDirty = $derived(terminalDirty || rdpDirty || lookDirty);
   /** The tab of "Hosty: domyślnie": Terminal and SSH are one form, RDP another. */
   let view = $state<DefaultsView>('terminal');
   /** Closing was asked while a key map has unsaved changes. */
@@ -52,15 +55,16 @@
     { id: 'polecenia', label: 'Polecenia', icon: 'terminal' as const },
     { id: 'plik', label: 'Plik i bezpieczeństwo', icon: 'shield' as const },
     { id: 'serwery', label: 'Klucze serwerów', icon: 'key' as const },
+    { id: 'oprogramie', label: 'O programie', icon: 'logo' as const },
   ];
-  const tabs = $derived(TABS.map((t) => ({ ...t, mark: (t.id === 'klawisze' && keymapDirty) || (t.id === 'hosty' && defaultsDirty) })));
+  const tabs = $derived(TABS.map((t) => ({ ...t, mark: (t.id === 'klawisze' && keymapDirty) || (t.id === 'hosty' && (terminalDirty || rdpDirty)) || (t.id === 'wyglad' && lookDirty) })));
 
   onMount(() => dialog.showModal());
 
   function close() {
     if ((keymapDirty || defaultsDirty) && !askClose) {
       askClose = true;
-      tab = defaultsDirty ? 'hosty' : 'klawisze';
+      tab = terminalDirty || rdpDirty ? 'hosty' : lookDirty ? 'wyglad' : 'klawisze';
       return;
     }
     onclose(changed);
@@ -79,7 +83,7 @@
 
   <!-- All panels stay mounted, so switching tabs keeps unsaved input. -->
   <div class="panel" role="tabpanel" id="settings-panel-wyglad" aria-labelledby="settings-tab-wyglad" hidden={tab !== 'wyglad'}>
-    <ThemePanel />
+    <ThemePanel bind:dirty={lookDirty} onsaved={() => (changed = true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-program" aria-labelledby="settings-tab-program" hidden={tab !== 'program'}>
     {#if tab === 'program'}<ProgramPanel />{/if}
@@ -111,6 +115,9 @@
   <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
     {#if tab === 'serwery'}<KeysPanel />{/if}
   </div>
+  <div class="panel" role="tabpanel" id="settings-panel-oprogramie" aria-labelledby="settings-tab-oprogramie" hidden={tab !== 'oprogramie'}>
+    {#if tab === 'oprogramie'}<AboutPanel />{/if}
+  </div>
   </div>
 
   {#if askClose && (keymapDirty || defaultsDirty)}
@@ -136,7 +143,7 @@
   h2 { margin: 0; font-size: var(--text-lg); }
   .x { margin-left: auto; width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }
   .x:hover { color: var(--fg); background: var(--muted); }
-  .defaults { padding: var(--space-4) var(--space-5) var(--space-6); }
+  .defaults { padding: var(--space-4) var(--space-5) 0; }
   .defaults [hidden] { display: none; }
   .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 240px minmax(0, 1fr); border-top: 1px solid var(--line); }
   .layout.compact:not(.stacked) { grid-template-columns: 64px minmax(0, 1fr); }

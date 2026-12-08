@@ -79,6 +79,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sessions::pick_ssh_key,
             sessions::session_open,
             sessions::session_write,
+            sessions::clipboard_text,
+            sessions::clipboard_set,
             sessions::session_resize,
             sessions::session_ack,
             sessions::session_close,
@@ -110,6 +112,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sessions::rdp_input,
             sessions::rdp_clipboard_sync,
             sessions::rdp_save_files,
+            sessions::rdp_clip_files,
             sessions::rdp_keygrab,
             embed::rdp_embed_place,
             file::vault_events,
@@ -120,6 +123,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             file::settings_auto_lock,
             file::settings_folder,
             file::settings_confirm_quit,
+            file::settings_rdp_files,
             file::app_quit,
             sessions::session_log_auto,
             file::vault_move,
@@ -137,6 +141,9 @@ fn main() {
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            if let Some(root) = sessions::staging_root(app.handle()) {
+                rdp_files::clear_staging(&root);
+            }
             // Before anything opens the data folder (the window's web view does): the data of
             // the program's earlier name. A failure leaves the new folder empty, never broken.
             for dir in [app.path().app_data_dir(), app.path().app_local_data_dir()]
@@ -198,9 +205,12 @@ fn main() {
         .build(context())
         .expect("failed to start the Tauri application")
         // The process exits right after this event: session tasks never get to clean up.
-        .run(|_, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 mstsc::forget_all();
+                if let Some(root) = sessions::staging_root(app) {
+                    rdp_files::clear_staging(&root);
+                }
             }
         });
 }

@@ -27,6 +27,15 @@ pub fn files() -> Vec<std::path::PathBuf> {
         .unwrap_or_default()
 }
 
+/// Puts files on the local clipboard, to paste in the file manager.
+pub fn set_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    let mut guard = clipboard().lock().unwrap_or_else(PoisonError::into_inner);
+    let c = guard.as_mut().ok_or("Brak schowka systemowego.")?;
+    c.set()
+        .file_list(paths)
+        .map_err(|e| format!("Nie można ustawić schowka: {e}"))
+}
+
 /// The local clipboard image as RGBA, if there is one within the clipboard image limits.
 pub fn image() -> Option<rdp_proto::image::Rgba> {
     let mut guard = clipboard().lock().unwrap_or_else(PoisonError::into_inner);

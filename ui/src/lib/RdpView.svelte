@@ -6,6 +6,8 @@
   import { SCANCODES } from './scancodes';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
+  import { DEFAULT_LIMITS, barSummary } from './fmt';
+  import { shortcuts } from './shortcuts.svelte';
 
   let { host, active, keyboard = active, onstatus, onopened, ongiveup }: {
     host: string;
@@ -103,6 +105,31 @@
   let remoteFiles = $state<{ name: string; size: number }[] | null>(null);
   let filesNote = $state('');
   let saving = $state(false);
+  let limits = $state(DEFAULT_LIMITS);
+  /** Mode "straight to the clipboard": waits for this tab to be the one in view, falls back to the button on an error. */
+  let auto = $state(false);
+  /** Counts announcements: a late settings answer must not act on an older list. */
+  let announced = 0;
+  let clipPending = $state(false);
+  const mac = navigator.platform.startsWith('Mac');
+  async function clipFiles() {
+    if (id === null) return;
+    clipPending = false;
+    saving = true;
+    filesNote = 'Kopiuję pliki do schowka…';
+    const mine = announced;
+    try {
+      const n = await api.rdpClipFiles(id);
+      if (mine === announced) filesNote = `Pliki w schowku: ${n}. Wklej je ${mac ? 'w Finderze (⌘V)' : 'w menedżerze plików (Ctrl V)'}.`;
+    } catch (e) {
+      if (mine === announced) { filesNote = String(e); auto = false; }
+    } finally {
+      saving = false;
+    }
+  }
+  $effect(() => {
+    if (active && clipPending) void clipFiles();
+  });
   async function saveFiles() {
     if (id === null) return;
     saving = true;
@@ -135,6 +162,17 @@
           const list = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as { name: string; size: number }[];
           remoteFiles = list.length ? list : null;
           filesNote = '';
+          auto = false;
+          clipPending = false;
+          const n = ++announced;
+          if (list.length) void api.fileSettings().then((c) => {
+            limits = { fileGb: c.rdpMaxFileGb, totalGb: c.rdpMaxTotalGb };
+            // Too big: the bar says so and nothing is downloaded.
+            if (c.rdpFilesClipboard && announced === n && !barSummary(list, limits).tooBig) {
+              auto = true;
+              clipPending = true;
+            }
+          }).catch(() => {});
         } catch {
           remoteFiles = null;
         }
@@ -196,7 +234,11 @@
     return { x: Math.max(0, Math.min(canvas.width - 1, x)), y: Math.max(0, Math.min(canvas.height - 1, y)) };
   }
 
+  /** Keys kept from the server (shortcuts that work in a session too): their release is not sent. */
+  const kept = new Set<string>();
   function key(e: KeyboardEvent, down: boolean) {
+    if (down && shortcuts.everywhere(e)) { kept.add(e.code); return; }
+    if (!down && kept.delete(e.code)) return;
     const scancode = SCANCODES[remap.get(e.code) ?? e.code];
     if (scancode === undefined) return;
     e.preventDefault();
@@ -326,7 +368,7 @@
   </div>
   {#if remoteFiles || filesNote}
     {#key remoteFiles}
-      <RdpFilesBar files={remoteFiles} note={filesNote} {saving} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
+      <RdpFilesBar files={remoteFiles} note={filesNote} {saving} {limits} {auto} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
     {/key}
   {/if}
   <SessionOverlay {conn} keyWord="certyfikat serwera" {ongiveup} />
@@ -344,5 +386,4 @@
     flex: none; padding: 5px 12px; font-size: var(--text-sm);
     color: var(--warn-fg); background: var(--warn-bg); border-bottom: 1px solid var(--warn);
   }
-  canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 </style>

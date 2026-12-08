@@ -167,7 +167,7 @@
     <footer>
       <label for="imp-parent">Do folderu</label>
       <select id="imp-parent" bind:value={parent}>
-        <option value="">Nowy folder: {folder.trim() || '…'}</option>
+        <option value="">Nowy folder</option>
         {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
       {#if !parent}<input id="imp-folder" aria-label="Nazwa nowego folderu" placeholder="Nowy folder" bind:value={folder} required maxlength="200" />{/if}
@@ -184,17 +184,17 @@
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; flex-direction: column; }
-  /* Fits its content until a preview is loaded; then a fixed height for the table. */
-  dialog.loaded { height: min(640px, calc(100vh - 32px)); }
-  header { display: flex; align-items: center; padding: var(--space-4) var(--space-6); border-bottom: 1px solid var(--line); }
+  /* Fits its content; the table scrolls inside once it is taller than the window. */
+  header { display: flex; align-items: center; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6); border-bottom: 1px solid var(--line); }
   header h2 { margin: 0; flex: 1; font-size: var(--text-lg); font-weight: 600; }
   .x { width: var(--control-h); height: var(--control-h); }
-  .body { flex: 1; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
+  /* flex-basis auto: with basis 0 WebKit (the macOS app) squeezes the body to nothing in an auto-height dialog. */
+  .body { flex: 1 1 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
   .hint { margin: 0; }
   .pad { padding: var(--space-2) var(--space-3); }
-  .sources { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+  .sources { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
   .src {
-    height: auto; min-height: 52px; padding: var(--space-2) var(--space-4); display: grid; gap: 2px; text-align: left; border-radius: var(--radius);
+    height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .src small { font-size: var(--text-sm); font-weight: 400; color: var(--fg-muted); }
   .src[aria-checked='true'] { border-color: var(--accent); background: var(--selection); }
@@ -204,7 +204,7 @@
   .warn { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: var(--text-help); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; }
   .chk input, td input[type='checkbox'], th input[type='checkbox'] { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
-  .table { flex: 1; min-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); }
+  .table { flex: 0 1 auto; min-height: 96px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); }
   table { border-collapse: collapse; width: 100%; font-size: var(--text-help); }
   th, td { text-align: left; padding: 0 var(--space-2); height: var(--control-h); border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--fg-muted); font-weight: 500; }
@@ -215,8 +215,9 @@
   .mono { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--fg-muted); }
   .nm { display: inline-flex; align-items: center; gap: var(--space-2); }
   .muted { color: var(--fg-muted); display: inline-grid; }
-  footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-6); border-top: 1px solid var(--line); }
-  footer input, footer select { width: 220px; max-width: 100%; font-size: var(--text-md); }
+  footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--line); }
+  footer input, footer select { width: 200px; max-width: 100%; font-size: var(--text-md); }
+  footer label { margin-right: var(--space-1); }
   footer select { height: var(--control-h); }
   footer label { font-weight: 400; white-space: nowrap; }
   footer button { white-space: nowrap; }

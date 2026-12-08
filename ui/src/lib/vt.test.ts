@@ -82,6 +82,8 @@ test('bindings match the physical key and exactly these modifiers', () => {
   assert.ok(!matches(b, ev({ shiftKey: true, ctrlKey: true })));
   assert.equal(keyLabel({ key: 'KeyQ', ctrl: true, alt: true }), 'Ctrl+Alt+Q');
   assert.equal(keyLabel({ key: 'Numpad7' }), 'Num 7');
+  assert.equal(keyLabel({ key: 'KeyQ', ctrl: true, alt: true }, true), '⌃⌥Q');
+  assert.equal(keyLabel({ key: 'F1', shift: true, meta: true }, true), '⇧⌘ F1');
 });
 
 test('DECUDK: keys are programmed within the limit, then locked', () => {

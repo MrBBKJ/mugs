@@ -2,7 +2,7 @@ import { remember } from './recent';
 import { PROTOCOLS, type TreeNode } from './api';
 import type { TabStatus } from './connection.svelte';
 import {
-  balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, swap,
+  balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
   type Layout, type Rect, type Side as Edge,
 } from './layout';
 
@@ -29,6 +29,8 @@ export interface Tab {
   /** Takes part in typing to several panes: only when chosen (all panes on screen when it is
    *  turned on; a pane added later stays out until its "Pisz razem" is ticked). */
   listen?: boolean;
+  /** RDP in Windows' own client: its window takes the keyboard, the page cannot see where it is. */
+  embedded?: boolean;
 }
 
 export type Side = Edge | 'center';
@@ -238,6 +240,12 @@ export class TabsState {
   selectGroup(g: number) {
     const keys = leaves(this.groups[g]);
     this.select(this.recent.find((k) => keys.includes(k)) ?? keys[0]);
+  }
+
+  /** The next (`1`) or previous (`-1`) pane of the split on screen gets the keyboard. */
+  pane(by: 1 | -1) {
+    const k = step(this.shown, this.active, by);
+    if (k !== null) this.active = k;
   }
 
   /** The next (`1`) or previous (`-1`) entry of the tab bar, round. */

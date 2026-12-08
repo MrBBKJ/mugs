@@ -14,11 +14,38 @@ use std::time::{Duration, Instant};
 use rdp_proto::{ClipFile, FILE_CHUNK, MAX_CLIPBOARD_FILES, Request};
 use tokio::sync::mpsc;
 
-/// Largest single file saved from a server.
-pub const MAX_FILE: u64 = 4 << 30;
-/// Most bytes saved from one copy.
-pub const MAX_TOTAL: u64 = 16 << 30;
-const TOO_BIG: &str = "Za duże do zapisu: najwyżej 4 GB na plik i 16 GB razem.";
+const GB: u64 = 1 << 30;
+
+/// Size limits of one copy from a server (the user's, in whole GB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub file: u64,
+    pub total: u64,
+}
+
+impl Limits {
+    pub const DEFAULT_GB: (u32, u32) = (4, 16);
+
+    /// The limits for these whole-GB values: 1..=64 per file, 1..=256 in total, total >= file.
+    pub fn from_gb(file: u32, total: u32) -> Result<Limits, String> {
+        if !(1..=64).contains(&file) || !(1..=256).contains(&total) || total < file {
+            return Err("Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.".into());
+        }
+        Ok(Limits {
+            file: u64::from(file) * GB,
+            total: u64::from(total) * GB,
+        })
+    }
+
+    fn too_big(self) -> String {
+        format!(
+            "Za duże do zapisu: najwyżej {} GB na plik i {} GB razem.",
+            self.file / GB,
+            self.total / GB
+        )
+    }
+}
+
 /// How long one piece may take to arrive.
 const PIECE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -102,6 +129,8 @@ impl RdpFiles {
             .collect();
         let shown = safe.iter().map(|(_, f)| f.clone()).collect();
         *lock(&self.remote) = safe;
+        // A download under way is of the old list: dropping its sender ends it with an error.
+        lock(&self.pieces).take();
         shown
     }
 
@@ -251,16 +280,17 @@ pub fn in_hidden_folder(dir: &Path) -> bool {
     dotted
 }
 
-/// Refuses a folder for files from a server: the program's own folders (data, the hosts file's
-/// folder: a server could add a file the program would take for its own) and hidden folders.
+/// Refuses a folder for files from a server: the program's own folders (a server could add a
+/// file the program would take for its own) and hidden folders. The data folder counts with
+/// everything in it (the program reads its subfolders too); the hosts file's folder only
+/// itself, since only its own files are read (sync conflict copies). A hosts file kept in the
+/// home folder must not rule out every folder under it.
 pub(crate) fn check_save_folder(store: &crate::store::Store, dir: &Path) -> Result<(), String> {
-    let own = |d: &Path| {
-        let (Ok(d), Ok(target)) = (d.canonicalize(), dir.canonicalize()) else {
-            return false;
-        };
-        target.starts_with(d)
-    };
-    if own(&store.data) || store.path().parent().is_some_and(own) {
+    let target = dir.canonicalize().ok();
+    let canonical = |d: &Path| d.canonicalize().ok().zip(target.as_deref());
+    let inside = |d: &Path| canonical(d).is_some_and(|(d, t)| t.starts_with(d));
+    let same = |d: &Path| canonical(d).is_some_and(|(d, t)| t == d);
+    if inside(&store.data) || store.path().parent().is_some_and(same) {
         return Err("Wybierz inny folder: tu są pliki programu (dane albo plik z hostami).".into());
     }
     if in_hidden_folder(dir) {
@@ -318,24 +348,27 @@ pub(crate) fn create_unique_own(
 
 /// Saves the server's files into `dir`. `ask(index, position)` requests the next piece; pieces
 /// come on `pieces`. Stops on a short or empty piece, at the size the server gave, or at the
-/// limits; a file that did not finish is removed. Returns how many files were saved.
+/// limits; a file that did not finish is removed. Returns the paths of the saved files, or
+/// the error and how many files were saved before it.
 pub async fn save_all(
     dir: &Path,
     files: &[(u32, ClipFile)],
     ask: impl Fn(u32, u64) -> bool,
     pieces: &mut mpsc::Receiver<Piece>,
-) -> Result<usize, String> {
+    limits: Limits,
+) -> Result<Vec<PathBuf>, (String, usize)> {
     // Sizes the server gave already over the limits: nothing is downloaded.
     let given = files
         .iter()
         .fold(0u64, |a, (_, f)| a.saturating_add(f.size));
-    if given > MAX_TOTAL || files.iter().any(|(_, f)| f.size > MAX_FILE) {
-        return Err(TOO_BIG.into());
+    if given > limits.total || files.iter().any(|(_, f)| f.size > limits.file) {
+        return Err((limits.too_big(), 0));
     }
     let mut total = 0u64;
+    let mut made = Vec::new();
     for (saved, (index, f)) in files.iter().enumerate() {
         let (path, mut out) = create_unique(dir, &f.name)
-            .map_err(|e| format!("Nie można utworzyć pliku „{}”: {e}", f.name))?;
+            .map_err(|e| (format!("Nie można utworzyć pliku „{}”: {e}", f.name), saved))?;
         let result = async {
             let mut position = 0u64;
             loop {
@@ -345,7 +378,7 @@ pub async fn save_all(
                 let (got, data) = tokio::time::timeout(PIECE_TIMEOUT, pieces.recv())
                     .await
                     .map_err(|_| "Serwer nie przysłał danych na czas.".to_string())?
-                    .ok_or("Sesja została zamknięta.")?;
+                    .ok_or("Serwer skopiował coś nowego albo sesja została zamknięta.")?;
                 if got != *index {
                     return Err("Serwer przysłał nie ten plik.".into());
                 }
@@ -359,8 +392,8 @@ pub async fn save_all(
                 data.truncate(usize::try_from(room).unwrap_or(usize::MAX));
                 position += data.len() as u64;
                 total += data.len() as u64;
-                if position > MAX_FILE || total > MAX_TOTAL {
-                    return Err(format!("Plik „{}”: {TOO_BIG}", f.name));
+                if position > limits.file || total > limits.total {
+                    return Err(format!("Plik „{}”: {}", f.name, limits.too_big()));
                 }
                 out.write_all(&data)
                     .map_err(|e| format!("Zapis „{}”: {e}", f.name))?;
@@ -376,19 +409,85 @@ pub async fn save_all(
         if let Err(e) = result {
             drop(out);
             let _ = std::fs::remove_file(&path);
-            return Err(if saved > 0 {
-                format!("{e} Zapisano wcześniej plików: {saved}.")
-            } else {
-                e
-            });
+            return Err((e, saved));
         }
+        made.push(path);
     }
-    Ok(files.len())
+    Ok(made)
+}
+
+/// Makes a new private subfolder in the staging folder. Never removes anything: another
+/// download's folder (or the one on the clipboard) may be in use.
+pub(crate) fn fresh_staging(root: &Path) -> std::io::Result<PathBuf> {
+    let dir = root.join(uuid::Uuid::new_v4().to_string());
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&dir)?;
+    Ok(dir)
+}
+
+/// What a copy from the server put on the clipboard: its staging folder, the server's list
+/// and the paths. Only this folder is kept between downloads.
+struct Staged {
+    dir: PathBuf,
+    list: Vec<ClipFile>,
+    paths: Vec<PathBuf>,
+}
+
+static ON_CLIPBOARD: Mutex<Option<Staged>> = Mutex::new(None);
+
+/// `paths` in `dir` are now on the clipboard: the previous staging folder is no longer needed.
+pub(crate) fn staging_on_clipboard(dir: PathBuf, list: Vec<ClipFile>, paths: Vec<PathBuf>) {
+    let new = Staged { dir, list, paths };
+    if let Some(old) = lock(&ON_CLIPBOARD).replace(new) {
+        let _ = std::fs::remove_dir_all(old.dir);
+    }
+}
+
+/// How many files, if `list` is what the clipboard (`current` paths) already holds from us.
+pub(crate) fn already_on_clipboard(list: &[ClipFile], current: &[PathBuf]) -> Option<usize> {
+    let on = lock(&ON_CLIPBOARD);
+    let s = on.as_ref()?;
+    (s.list == list && s.paths == current).then_some(s.paths.len())
+}
+
+/// Automatic download (no question asked) only for lists of known sizes up to this much.
+const AUTO_MAX: u64 = 2 * GB;
+
+/// Whether `list` may be downloaded without asking: every size given, the total small.
+pub(crate) fn auto_ok(list: &[(u32, ClipFile)]) -> bool {
+    list.iter().all(|(_, f)| f.size > 0)
+        && list.iter().fold(0u64, |a, (_, f)| a.saturating_add(f.size)) <= AUTO_MAX
+}
+
+/// Removes everything in `root` (at start and exit only); `remove_dir_all` and `remove_file`
+/// act on a link itself. A `root` that is not a real folder (a link) is left alone.
+pub(crate) fn clear_staging(root: &Path) {
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let _ = match e.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST: Limits = Limits {
+        file: 4 * GB,
+        total: 16 * GB,
+    };
 
     #[test]
     fn names_from_a_server_become_plain_file_names() {
@@ -484,6 +583,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hosts_file_in_the_home_folder_leaves_the_folders_under_it_free() {
+        let exe = std::env::current_exe().unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("dom")
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap();
+        let data = home.path().join("dane");
+        let downloads = home.path().join("Pobrane");
+        std::fs::create_dir_all(data.join("conflicts")).unwrap();
+        std::fs::create_dir(&downloads).unwrap();
+        let store = crate::store::Store::new(data.clone());
+        store.set_path(home.path().join("hosts.mrmv"));
+
+        assert!(check_save_folder(&store, &downloads).is_ok());
+        let own = |d: &Path| {
+            check_save_folder(&store, d)
+                .unwrap_err()
+                .contains("pliki programu")
+        };
+        assert!(own(home.path()), "the hosts file's own folder");
+        assert!(own(&data));
+        assert!(
+            own(&data.join("conflicts")),
+            "the data folder with everything in it"
+        );
+    }
+
     #[tokio::test]
     async fn a_piece_larger_than_asked_for_is_cut() {
         let files = vec![(
@@ -494,7 +621,7 @@ mod tests {
             },
         )];
         let (dir, saved) = run(files, vec![vec![7; FILE_CHUNK as usize]], None).await;
-        assert_eq!(saved, Ok(1));
+        assert_eq!(saved.unwrap().len(), 1);
         assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), vec![7; 3]);
     }
 
@@ -606,7 +733,7 @@ mod tests {
         files: Vec<(u32, ClipFile)>,
         contents: Vec<Vec<u8>>,
         refuse: Option<u32>,
-    ) -> (tempfile::TempDir, Result<usize, String>) {
+    ) -> (tempfile::TempDir, Result<Vec<PathBuf>, String>) {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let ask = |index: u32, position: u64| {
@@ -616,8 +743,8 @@ mod tests {
             let data = (refuse != Some(index)).then(|| body[from..to].to_vec());
             tx.try_send((index, data)).is_ok()
         };
-        let r = save_all(dir.path(), &files, ask, &mut rx).await;
-        (dir, r)
+        let r = save_all(dir.path(), &files, ask, &mut rx, TEST).await;
+        (dir, r.map_err(|e| e.0))
     }
 
     #[tokio::test]
@@ -628,24 +755,98 @@ mod tests {
         };
         for files in [
             vec![(0, f(u64::MAX)), (1, f(u64::MAX))],
-            vec![(0, f(MAX_FILE + 1))],
+            vec![(0, f(TEST.file + 1))],
             vec![
-                (0, f(MAX_FILE)),
-                (1, f(MAX_FILE)),
-                (2, f(MAX_FILE)),
-                (3, f(MAX_FILE)),
+                (0, f(TEST.file)),
+                (1, f(TEST.file)),
+                (2, f(TEST.file)),
+                (3, f(TEST.file)),
                 (4, f(1)),
             ],
         ] {
             let n = files.len();
             let (dir, r) = run(files, vec![Vec::new(); n], None).await;
-            assert_eq!(r, Err(TOO_BIG.to_string()));
+            assert_eq!(r, Err(TEST.too_big()));
             assert_eq!(
                 std::fs::read_dir(dir.path()).unwrap().count(),
                 0,
                 "no file created"
             );
         }
+    }
+
+    #[test]
+    fn limits_outside_the_bounds_are_refused() {
+        assert!(Limits::from_gb(4, 16).is_ok());
+        for (f, t) in [(0, 16), (65, 100), (4, 0), (4, 257), (8, 4)] {
+            assert!(Limits::from_gb(f, t).is_err(), "{f} {t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lower_limit_is_honoured_and_named() {
+        let l = Limits::from_gb(1, 2).unwrap();
+        let big = ClipFile {
+            name: "a.bin".into(),
+            size: GB + 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, mut rx) = mpsc::channel(1);
+        let r = save_all(dir.path(), &[(0, big)], |_, _| true, &mut rx, l).await;
+        assert!(r.unwrap_err().0.contains("1 GB na plik i 2 GB razem"));
+    }
+
+    #[test]
+    fn staging_is_cleared_without_touching_what_a_link_points_to() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), b"x").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let old = fresh_staging(root.path()).unwrap();
+        std::fs::write(old.join("a.txt"), b"a").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), old.join("inner")).unwrap();
+        }
+        // A second download does not touch the first one's folder.
+        let new = fresh_staging(root.path()).unwrap();
+        assert!(old.join("a.txt").exists() && new.is_dir());
+        clear_staging(root.path());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        assert!(outside.path().join("keep.txt").exists());
+        // A root that is itself a link is not emptied.
+        #[cfg(unix)]
+        {
+            let link = root.path().join("root-link");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            clear_staging(&link);
+            assert!(outside.path().join("keep.txt").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_list_during_a_download_ends_it_and_leaves_no_file() {
+        let (req, _requests) = mpsc::unbounded_channel();
+        let files = Arc::new(RdpFiles::new(req));
+        let (tx, mut rx) = mpsc::channel(2);
+        *lock(&files.pieces) = Some(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let f = vec![(
+            0,
+            ClipFile {
+                name: "a.bin".into(),
+                size: 10,
+            },
+        )];
+        let f2 = Arc::clone(&files);
+        let ask = move |_: u32, _: u64| {
+            // The server's list changes while the first piece is awaited.
+            f2.set_remote(Vec::new());
+            true
+        };
+        let r = save_all(dir.path(), &f, ask, &mut rx, TEST).await;
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -668,7 +869,10 @@ mod tests {
             ),
         ];
         let (dir, r) = run(files.clone(), vec![b"abc".to_vec(), big.clone()], None).await;
-        assert_eq!(r, Ok(2));
+        assert_eq!(
+            r.unwrap(),
+            [dir.path().join("maly.txt"), dir.path().join("duzy.bin")]
+        );
         assert_eq!(std::fs::read(dir.path().join("maly.txt")).unwrap(), b"abc");
         assert_eq!(std::fs::read(dir.path().join("duzy.bin")).unwrap(), big);
 

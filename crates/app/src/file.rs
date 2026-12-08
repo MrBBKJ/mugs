@@ -57,6 +57,32 @@ pub struct Config {
     /// Ask before the program closes while sessions are open.
     #[serde(default = "yes")]
     pub confirm_quit: bool,
+    /// Files copied in an RDP session: ask where to save, or straight to this computer's clipboard.
+    #[serde(default)]
+    pub rdp_files_clipboard: bool,
+    /// Size limits of a copy from an RDP server, whole GB (invalid values mean the defaults).
+    #[serde(default = "default_max_file")]
+    pub rdp_max_file_gb: u32,
+    #[serde(default = "default_max_total")]
+    pub rdp_max_total_gb: u32,
+}
+
+fn default_max_file() -> u32 {
+    crate::rdp_files::Limits::DEFAULT_GB.0
+}
+
+fn default_max_total() -> u32 {
+    crate::rdp_files::Limits::DEFAULT_GB.1
+}
+
+impl Config {
+    pub fn rdp_limits(&self) -> crate::rdp_files::Limits {
+        let (f, t) = crate::rdp_files::Limits::DEFAULT_GB;
+        crate::rdp_files::Limits::from_gb(self.rdp_max_file_gb, self.rdp_max_total_gb)
+            .unwrap_or_else(|_| {
+                crate::rdp_files::Limits::from_gb(f, t).expect("defaults are valid")
+            })
+    }
 }
 
 fn default_auto_lock() -> u32 {
@@ -75,6 +101,9 @@ impl Default for Config {
             log_folder: None,
             download_folder: None,
             confirm_quit: true,
+            rdp_files_clipboard: false,
+            rdp_max_file_gb: default_max_file(),
+            rdp_max_total_gb: default_max_total(),
         }
     }
 }
@@ -1125,6 +1154,9 @@ pub struct SettingsView {
     log_folder: Option<String>,
     download_folder: Option<String>,
     confirm_quit: bool,
+    rdp_files_clipboard: bool,
+    rdp_max_file_gb: u32,
+    rdp_max_total_gb: u32,
     /// The previous version's data folder (copied at the first start of Mugs), while it is
     /// there: it still opens with the password it had then.
     old_folder: Option<String>,
@@ -1134,6 +1166,7 @@ pub struct SettingsView {
 pub fn settings_get(store: State<'_, Store>) -> SettingsView {
     let path = store.path();
     let config = Config::load(&store.data);
+    let limits = config.rdp_limits();
     SettingsView {
         local: path == default_path(&store.data),
         vault_path: path.display().to_string(),
@@ -1141,6 +1174,9 @@ pub fn settings_get(store: State<'_, Store>) -> SettingsView {
         log_folder: config.log_folder.map(|p| p.display().to_string()),
         download_folder: config.download_folder.map(|p| p.display().to_string()),
         confirm_quit: config.confirm_quit,
+        rdp_files_clipboard: config.rdp_files_clipboard,
+        rdp_max_file_gb: (limits.file >> 30) as u32,
+        rdp_max_total_gb: (limits.total >> 30) as u32,
         old_folder: crate::migrate::old_folder(&store.data).map(|p| p.display().to_string()),
     }
 }
@@ -1207,6 +1243,23 @@ pub fn settings_confirm_quit(store: State<'_, Store>, on: bool) -> Res<()> {
     store.require_unlocked()?;
     let mut config = Config::load(&store.data);
     config.confirm_quit = on;
+    config.save(&store.data)
+}
+
+/// Files copied in an RDP session: the mode and the size limits (whole GB), checked here.
+#[tauri::command]
+pub fn settings_rdp_files(
+    store: State<'_, Store>,
+    clipboard: bool,
+    max_file_gb: u32,
+    max_total_gb: u32,
+) -> Res<()> {
+    store.require_unlocked()?;
+    crate::rdp_files::Limits::from_gb(max_file_gb, max_total_gb)?;
+    let mut config = Config::load(&store.data);
+    config.rdp_files_clipboard = clipboard;
+    config.rdp_max_file_gb = max_file_gb;
+    config.rdp_max_total_gb = max_total_gb;
     config.save(&store.data)
 }
 

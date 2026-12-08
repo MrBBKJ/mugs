@@ -11,17 +11,18 @@
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
     RDP_BACKENDS, RESIZE_MODES, SCREEN_LIMITS, screenText, type ResizeMode, TERMINAL_GROUPS, TERMINAL_TYPE_PATTERN, TERMINAL_TYPES, TERMINAL_UNSUPPORTED,
     type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs, type Protocol,
-    type Bell, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
+    type Bell, type FileSettings, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
   } from './api';
   import { BASE_FONT, fontInstalled, fontStack, palette, SCHEME_NAMES, TAB_COLORS } from './vt';
   import { splitAddress } from './address';
+  import { MAC } from './combo';
   import { groupOf, keepSection, sectionsFor, type DefaultsView } from './hostSections';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
 
-  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), group = 'terminal', view = $bindable('terminal') }: {
+  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), group = 'terminal', view = $bindable('terminal'), part = 'all' }: {
     mode: EditorMode;
     /** Candidates for the bastion field. */
     hosts: { id: string; name: string }[];
@@ -39,6 +40,8 @@
     group?: Group;
     /** Defaults only: the tab shown (Terminal and SSH are the same form). */
     view?: DefaultsView;
+    /** Defaults only: `look` is the terminal's look alone (font, colours, cursor), shown in Settings → Wygląd. It saves just that. */
+    part?: 'all' | 'look';
   } = $props();
 
   const defaults = $derived(mode.kind === 'defaults');
@@ -118,6 +121,16 @@
   const p = $derived(palette(previewColors));
   const previewFont = $derived(fontFamily.trim() || inherited?.look.fontFamily?.value || '');
   const listed = (f: string) => !!systemFonts?.some((s) => s.toLowerCase() === f.toLowerCase());
+  const OTHER_FONT = '\u0000inna';
+  let fontOther = $state(false);
+  let fontInput: HTMLInputElement | undefined = $state();
+  /** What the font select shows: the installed font in use, "Inna…" for a name typed by hand (or not in the list), else the default. */
+  const fontChoice = $derived(fontOther || (fontFamily && !listed(fontFamily)) ? OTHER_FONT : fontFamily);
+  function pickFont(v: string) {
+    fontOther = v === OTHER_FONT;
+    if (fontOther) tick().then(() => fontInput?.focus());
+    else fontFamily = v;
+  }
   /** The chosen (or inherited) font is not installed on this computer. */
   const missingFont = $derived(previewFont && !listed(previewFont) && !fontInstalled(previewFont) ? previewFont : '');
   /** Installed (the system lists it) but not seen by this window yet: installed after the start. */
@@ -282,7 +295,36 @@
     seen = protocol;
   }
 
+  /** Files copied in RDP: this computer's settings (config.json), not the hosts file: a synced, untrusted file must not switch on automatic download. Defaults form only. */
+  let dev = $state<FileSettings | null>(null);
+  let devError = $state('');
+  /** Same words as the backend's, for what never reaches it. */
+  const LIMITS_TEXT = 'Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.';
+  async function setFiles(patch: Partial<Pick<FileSettings, 'rdpFilesClipboard' | 'rdpMaxFileGb' | 'rdpMaxTotalGb'>>) {
+    if (!dev) return false;
+    devError = '';
+    const next = { ...dev, ...patch };
+    try {
+      await api.setRdpFiles(next.rdpFilesClipboard, next.rdpMaxFileGb, next.rdpMaxTotalGb);
+      dev = next;
+      return true;
+    } catch (e) {
+      devError = String(e);
+      return false;
+    }
+  }
+  // Svelte does not set an input to the value it already holds, so a refused one is put back by hand.
+  async function filesMode(el: HTMLSelectElement) {
+    if (!(await setFiles({ rdpFilesClipboard: el.value === 'clip' }))) el.value = dev?.rdpFilesClipboard ? 'clip' : 'ask';
+  }
+  async function filesLimit(el: HTMLInputElement, key: 'rdpMaxFileGb' | 'rdpMaxTotalGb') {
+    const v = el.valueAsNumber;
+    const ok = Number.isInteger(v) ? await setFiles({ [key]: v }) : ((devError = LIMITS_TEXT), false);
+    if (!ok && dev) el.value = String(dev[key]);
+  }
+
   onMount(async () => {
+    if (mode.kind === 'defaults') api.fileSettings().then((c) => (dev = c)).catch((e) => (devError = String(e)));
     api.keymaps().then((k) => (maps = k.maps)).catch(() => {});
     api.systemFonts().then((f) => (systemFonts = f)).catch(() => (systemFonts = []));
     try {
@@ -375,7 +417,7 @@
     busy = true;
     try {
       let id = mode.kind === 'edit' ? mode.id : '';
-      if (defaults) await api.saveDefaults(group, settings);
+      if (defaults) await api.saveDefaults(group, await withFreshLook(settings));
       else
         id = await api.save({
           id: mode.kind === 'edit' ? mode.id : null,
@@ -405,6 +447,21 @@
     }
   }
 
+  /** The look is edited in two forms (Settings → Wygląd and "Hosty: domyślnie"), each loaded at its own time: before saving, take what the other form owns from the file, so neither overwrites the other with a stale copy. */
+  const LOOK_KEYS = ['fontFamily', 'fontSize', 'colors', 'cursorStyle', 'cursorBlink', 'scrollback', 'lineHeight', 'boldBright'] as const;
+  async function withFreshLook(mine: SettingsInput): Promise<SettingsInput> {
+    const { own } = await api.defaults(group);
+    const { hasPassword: _, ...stored } = own as typeof own & { hasPassword?: boolean };
+    const theirs = own.appearance ?? {};
+    if (part === 'look') {
+      // Only the look: the rest and the card colour stay as stored.
+      const look = Object.fromEntries(LOOK_KEYS.map((k) => [k, mine.appearance[k] ?? null]));
+      return { ...(stored as unknown as SettingsInput), password: { action: 'keep' }, appearance: { ...theirs, ...look } };
+    }
+    const keep = Object.fromEntries(LOOK_KEYS.map((k) => [k, theirs[k] ?? null]));
+    return { ...mine, appearance: { ...mine.appearance, ...keep } };
+  }
+
   /** What the form says now, as the backend takes it. The defaults have no protocol, port, user or password. */
   function input(): SettingsInput {
     return {
@@ -417,7 +474,8 @@
       keymap: keymapFrom(keymap),
       legacySsh: fromTri(legacy),
       sshKey: sshKey.trim() || null,
-      jump: jump || null,
+      // RDP never goes through a bastion: saving clears one left from an older version.
+      jump: grp === 'rdp' ? null : jump || null,
       rdpBackend: rdpBackend || null,
       rdpClipboard: fromTri(rdpClipboard),
       keepalive: num(keepalive),
@@ -650,7 +708,7 @@
 
   {@render pick('f-bell', 'Dzwonek', () => bell, (v) => (bell = v as '' | Bell), BELLS, inherited!.bell.value)}
   {@render yn('f-copy-select', 'Zaznaczenie myszą', () => copyOnSelect, (v) => (copyOnSelect = v), inherited!.copyOnSelect.value,
-    'od razu kopiuje', 'tylko zaznacza (kopiuj: Ctrl+Shift+C)')}
+    'od razu kopiuje', `tylko zaznacza (kopiuj: ${MAC ? '⌘C' : 'Ctrl Shift C'})`)}
   {@render yn('f-right-paste', 'Prawy przycisk myszy', () => rightClickPaste, (v) => (rightClickPaste = v), inherited!.rightClickPaste.value,
     'wkleja', 'nic nie robi w terminalu')}
   {@render yn('f-auto-log', 'Zapis sesji', () => autoLog, (v) => (autoLog = v), inherited!.autoLog.value,
@@ -659,11 +717,16 @@
 
 {#snippet lookFields()}
   <label for="f-font">Czcionka</label>
-  <input id="f-font" bind:value={fontFamily} list="fonts" maxlength="64" spellcheck="false"
-    pattern={FONT_PATTERN} title="Jedna nazwa czcionki: litery, cyfry, spacje i -"
-    placeholder={inherited?.look.fontFamily ? `${inherited.look.fontFamily.value}` : 'czcionka programu'} />
-  <!-- Only fonts installed here (monospace ones, read by the backend). -->
-  <datalist id="fonts">{#each systemFonts ?? [] as f (f)}<option value={f}></option>{/each}</datalist>
+  <!-- A select, not input + datalist: WKWebView (macOS) shows no datalist suggestions. -->
+  <select id="f-font" bind:value={() => fontChoice, pickFont}>
+    <option value="">{inherited?.look.fontFamily ? inh(`${inherited.look.fontFamily.value}`) : 'Czcionka programu'}</option>
+    {#each systemFonts ?? [] as f (f)}<option value={f} style:font-family={fontStack(f, 'var(--font-mono)')}>{f}</option>{/each}
+    <option value={OTHER_FONT}>Inna…</option>
+  </select>
+  {#if fontChoice === OTHER_FONT}
+    <input id="f-font-custom" class="other" bind:this={fontInput} bind:value={fontFamily} maxlength="64" spellcheck="false"
+      aria-label="Nazwa czcionki" pattern={FONT_PATTERN} title="Jedna nazwa czcionki: litery, cyfry, spacje i -" placeholder="nazwa zainstalowanej czcionki" />
+  {/if}
   {#if missingFont}
     <p class="warn wide" role="status">
       Czcionki „{missingFont}” nie ma na tym komputerze, więc terminal użyje zastępczej (bez ikonek).
@@ -759,7 +822,7 @@
 {#snippet rdpClient()}
   <label for="f-rdp-backend">Klient RDP</label>
   <select id="f-rdp-backend" bind:value={rdpBackend}
-    title="Klienty Windows same sprawdzają certyfikat i nie łączą się przez bastion. Systemowy (mstsc): hasło na chwilę trafia do Menedżera poświadczeń Windows.">
+    title="Klienty Windows same sprawdzają certyfikat. Systemowy (mstsc): hasło na chwilę trafia do Menedżera poświadczeń Windows.">
     <option value="">{inh(RDP_BACKENDS[inherited!.rdpBackend.value])}</option>
     {#each Object.entries(RDP_BACKENDS) as [value, label] (value)}{#if !twin(value, inherited!.rdpBackend.value)}<option {value}>{label}</option>{/if}{/each}
   </select>
@@ -773,6 +836,21 @@
 {#snippet resourceFields()}
   {@render yn('f-rdp-clipboard', 'Schowek', () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
     'wspólny z tym komputerem (tekst, pliki, obrazki)', 'wyłączony (serwer nie widzi schowka tego komputera)')}
+  {#if defaults && (fromTri(rdpClipboard) ?? inherited!.rdpClipboard.value)}
+    <label for="f-rdp-files">Pliki skopiowane na serwerze</label>
+    <select id="f-rdp-files" disabled={!dev} value={dev?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
+      <option value="ask">Pytaj, gdzie zapisać</option>
+      <option value="clip">Od razu do schowka tego komputera (wklejasz {MAC ? '⌘V' : 'Ctrl V'})</option>
+    </select>
+    <label for="f-rdp-max-file">Największy plik (GB)</label>
+    <input id="f-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!dev} value={dev?.rdpMaxFileGb ?? 4}
+      onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
+    <label for="f-rdp-max-total">Razem w jednym kopiowaniu (GB)</label>
+    <input id="f-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!dev} value={dev?.rdpMaxTotalGb ?? 16}
+      onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
+    <p class="hint wide">Dotyczy tego komputera, nie zapisuje się w pliku hostów. Zmiany działają od razu. Od 1 do 64 GB na plik i od 1 do 256 GB razem; automatycznie tylko do 2 GB, większe przez „Zapisz…”.</p>
+    {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
+  {/if}
   {@render pick('f-rdp-sound', 'Dźwięk', () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
   {@render yn('f-rdp-drives', 'Dyski tego komputera', () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, 'widoczne na serwerze', 'niewidoczne')}
   {@render yn('f-rdp-printers', 'Drukarki tego komputera', () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, 'dostępne na serwerze', 'niedostępne')}
@@ -794,18 +872,20 @@
         {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
     </div>
+  {:else if loaded && defaults && part === 'look'}
+    <section class="card"><h3>Terminal</h3><p class="hint">Domyślny wygląd terminala. Hosty go dziedziczą, a każdy może mieć własny. Wymaga zapisu</p><div class="grid">{@render lookFields()}</div></section>
   {:else if loaded && defaults}
     <!-- The tabs (Terminal | SSH | RDP) are the dialog's; this form holds one group's cards. -->
     {#if group === 'terminal'}
       <section class="card" {...card('terminal')}><h3>Połączenie</h3><div class="grid">{@render connection()}</div></section>
       <section class="card" {...card('terminal')}><h3>Ekran i klawiatura</h3><div class="grid">{@render terminalFields()}</div></section>
-      <section class="card" {...card('terminal')}><h3>Wygląd</h3><div class="grid">{@render lookFields()}{@render tabField()}</div></section>
+      <section class="card" {...card('terminal')}><h3>Wygląd karty</h3><div class="grid">{@render tabField()}</div></section>
       <section class="card" {...card('terminal')}><h3>Zaawansowane VT</h3><div class="grid">{@render vtFields()}</div></section>
       <section class="card" {...card('ssh')}><h3>Logowanie</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
       <section class="card" {...card('ssh')}><h3>Opcje SSH</h3><div class="grid">{@render sshOptions()}</div></section>
       <section class="card" {...card('ssh')}><h3>Po zalogowaniu</h3><div class="grid">{@render loginField()}</div></section>
     {:else}
-      <section class="card" {...card('rdp')}><h3>Połączenie</h3><div class="grid">{@render connection()}{@render jumpField()}{@render rdpClient()}</div></section>
+      <section class="card" {...card('rdp')}><h3>Połączenie</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
       <section class="card" {...card('rdp')}><h3>Pulpit</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}{@render tabField()}</div></section>
       <section class="card" {...card('rdp')}><h3>Zasoby lokalne</h3><div class="grid">{@render resourceFields()}</div></section>
     {/if}
@@ -850,8 +930,7 @@
             {/if}
           </div>
           {#if protocol === 'ssh'}{@render sshKeyField()}{/if}
-          {@render jumpField()}
-          {#if protocol === 'rdp'}{@render rdpClient()}{/if}
+          {#if protocol === 'rdp'}{@render rdpClient()}{:else}{@render jumpField()}{/if}
           <label for="f-parent">Folder</label>
           <select id="f-parent" bind:value={parent}>
             <option value={null}>(główny poziom)</option>
@@ -901,19 +980,23 @@
   {/if}
 
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if done && stay}<p class="done" role="status">{done}</p>{/if}
 
   <div class="actions">
     {#if mode.kind === 'edit'}
       <button type="button" class="danger" onclick={() => (askDelete = true)}>{folder ? 'Usuń folder…' : 'Usuń host…'}</button>
     {/if}
     <span class="spacer"></span>
+    {#if mode.kind !== 'new'}
+      <span class="state" role="status">
+        {#if changed}<span class="dot" aria-hidden="true"></span>Niezapisane zmiany{:else if done && stay}<span class="done">{done}</span>{/if}
+      </span>
+    {/if}
     {#if !stay}<button type="button" onclick={close}>Anuluj</button>{/if}
     {#if mode.kind === 'new'}
       <button type="submit" class={folder ? 'primary' : ''} disabled={!loaded || busy}>Dodaj</button>
       {#if !folder}<button type="submit" value="connect" class="primary" disabled={!loaded || busy}>Dodaj i połącz</button>{/if}
     {:else}
-      <button type="submit" class="primary" disabled={!loaded || busy}>Zapisz</button>
+      <button type="submit" class="primary" disabled={!loaded || busy || !changed}>Zapisz</button>
     {/if}
   </div>
 </form>
@@ -966,6 +1049,7 @@
   }
   .card { display: grid; gap: var(--space-3); }
   .card h3 { margin: 0; font-size: var(--text-md); font-weight: 500; }
+  .card > .hint { margin: calc(-1 * var(--space-2)) 0 0; font-size: var(--text-sm); }
   form.defaults { gap: var(--space-4); }
 
   /* Protocol switch. */
@@ -1006,6 +1090,8 @@
     .grid > label { padding-top: var(--space-2); }
   }
   .grid > select, .grid > input { min-width: 0; }
+  .grid > input.other { grid-column: 2; }
+  @container (max-width: 560px) { .grid > input.other { grid-column: 1; } }
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0; }
   .row select, .row input.grow { flex: 1; min-width: 0; }
   .row input:not(.grow, .port) { width: 5.5em; }
@@ -1030,9 +1116,18 @@
   .preview .colors span { width: 16px; height: 12px; }
   .wide { grid-column: 1 / -1; }
   .mono { font-family: var(--font-mono); }
-  .actions { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
-  form.side .actions { padding-top: var(--space-3); border-top: 1px solid var(--line); }
-  form.defaults .actions { padding-top: var(--space-3); }
+  /* The buttons stay at the bottom of whatever scrolls (the form, or the settings panel): content passes under them. */
+  .actions {
+    --bleed: var(--space-6);
+    display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center;
+    position: sticky; bottom: 0; z-index: 2; margin-inline: calc(-1 * var(--bleed)); padding: var(--space-3) var(--bleed);
+    background: var(--surface); border-top: 1px solid var(--line);
+  }
+  form.defaults .actions { --bleed: var(--space-5); }
+  form.side .actions { margin-bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  form:not(.side, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  .state { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--fg-muted); }
+  .state .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .done { margin: 0; color: var(--accent); }
   /* What a window resize does: choices as cards, two per row (one in a narrow window). */
   .label.wide { padding-top: var(--space-1); font-weight: 500; }

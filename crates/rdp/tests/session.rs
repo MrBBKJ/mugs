@@ -471,7 +471,6 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         scale: 100,
         known_cert: known,
         trust_cert: trust,
-        tunnel_token: None,
         clipboard: true,
         keepalive: 30,
         connect_timeout: 20,
@@ -619,26 +618,6 @@ async fn wrong_password_and_changed_certificate_are_refused() {
         panic!("a changed key must be refused")
     };
     assert_ne!(fingerprint, "SHA256:someone-else");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tunnel_token_comes_first_on_the_connection() {
-    use tokio::io::AsyncReadExt as _;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mut p = spawn();
-    let Request::Connect(mut c) = connect(port, "secret", None, None) else {
-        unreachable!()
-    };
-    c.tunnel_token = Some([0x5A; 16]);
-    p.send(Request::Connect(c)).await;
-    let (mut s, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut first = [0u8; 16];
-    s.read_exact(&mut first).await.unwrap();
-    assert_eq!(first, [0x5A; 16], "before any RDP byte");
 }
 
 /// The process limits its own data memory (Linux): a session stays far below the ceiling.

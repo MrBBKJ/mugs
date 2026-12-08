@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "keygrab"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "mstsc"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "windows",
  "windows-core",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "mugs"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -3596,7 +3596,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rdp-proto"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "png",
  "postcard",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "data-encoding",
  "hmac",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "model",
  "uuid",
@@ -4957,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "telnet"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "socket2",
  "tokio",
@@ -5373,7 +5373,7 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -6184,7 +6184,7 @@ dependencies = [
 
 [[package]]
 name = "yubikey"
-version = "0.5.0"
+version = "0.5.1-rc.1"
 dependencies = [
  "hidapi",
  "hmac",

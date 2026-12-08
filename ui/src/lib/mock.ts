@@ -33,7 +33,7 @@ const sftpFs: Record<string, FakeEntry[]> = {
   '/etc': [{ name: 'hosts', size: 220 }],
 };
 /** This computer's own settings (config.json). */
-const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true };
+const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16 };
 let sftpPicked: { name: string; size: number }[] = [];
 const VT_KEYS = [
   ...Array.from({ length: 20 }, (_, i) => `f${i + 1}`), 'help', 'do',
@@ -153,8 +153,9 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     const p = pick(k);
     return { value: p ? (p[1][k] as NonNullable<S[K]>) : d };
   };
-  // "No bastion" ends the search like a bastion would, then means none.
-  const jump = pick('jump')?.[1].jump === NO_JUMP ? undefined : pick('jump');
+  // "No bastion" ends the search like a bastion would, then means none. RDP never goes
+  // through a bastion (as `model::resolve`).
+  const jump = group === 'rdp' || pick('jump')?.[1].jump === NO_JUMP ? undefined : pick('jump');
   return {
     encoding: val('encoding', 'UTF-8') as { value: string },
     keymap: val('keymap', 'standard') as { value: KeyMap },
@@ -434,7 +435,26 @@ const externals = new Map<number, { onmessage: (r: string) => void }>();
 (window as any).__keygrab = [] as unknown[];
 (window as any).__mstscExit = (id: number) => externals.get(id)?.onmessage('Połączenie zakończone.');
 /** The server copies files: every RDP tab gets their list (kind 5, JSON). */
+let serverList: { name: string; size: number }[] = [];
+/** Counts the server's lists; a download of an older one ends (as `set_remote` does). */
+let serverGen = 0;
+let downloading = false;
+/** A download of the server's files: one at a time, ends with an error if the server copies something new. */
+function mockDownload<T>(result: T): Promise<T> {
+  if (downloading) return Promise.reject('Zapisywanie plików już trwa.');
+  downloading = true;
+  const gen = serverGen;
+  return new Promise((resolve, reject) =>
+    setTimeout(() => {
+      downloading = false;
+      if (gen !== serverGen) reject('Serwer skopiował coś nowego albo sesja została zamknięta.');
+      else if ((window as any).__clipFail) reject('Serwer nie przysłał danych na czas.');
+      else resolve(result);
+    }, 600));
+}
 (window as any).__serverFiles = (files = [{ name: 'raport.pdf', size: 2_400_000 }, { name: 'log.txt', size: 1200 }]) => {
+  serverList = files;
+  serverGen++;
   // Like the app: a hidden name from a server is not kept hidden (`incoming_name`).
   const shown = files.map((f) => ({ ...f, name: f.name.replace(/^\./, '_') }));
   for (const d of desks.values()) d.out(msg(5, 0, 0, 0, 0, new TextEncoder().encode(JSON.stringify(shown))));
@@ -509,7 +529,7 @@ function rdpInput(id: number, input: any[]) {
 export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.5.0-dev';
+    case 'app_version': return '0.5.1-rc.1-dev';
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
     case 'vault_create':
@@ -576,6 +596,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       });
     }
     case 'session_cancel': pendingOpens.get(a.attempt)?.(); pendingOpens.delete(a.attempt); return;
+    case 'clipboard_text': return (window as any).__clip ?? navigator.clipboard.readText();
+    case 'clipboard_set': (window as any).__clip = a.text; return;
     case 'session_write': shells.get(a.id)?.(a.data); return;
     case 'session_resize': {
       ((window as any).__sizes ??= []).push([a.cols, a.rows]);
@@ -586,7 +608,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
     case 'session_ack': return;
     case 'rdp_input': return rdpInput(a.id, a.input);
     case 'rdp_save_files':
-      return new Promise((resolve) => setTimeout(() => resolve({ count: 2, folder: '/home/test/Pobrane' }), 600));
+      if (!serverList.length) throw 'Serwer nie ma teraz plików w schowku.';
+      return mockDownload({ count: serverList.length, folder: '/home/test/Pobrane' });
     case 'rdp_clipboard_sync': (window as any).__clipboardSyncs = ((window as any).__clipboardSyncs ?? 0) + 1; return;
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
     // Nothing is shown while the file is locked (as the backend).
@@ -604,6 +627,17 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       if (a.kind === 'log') device.logFolder = a.clear ? null : '/home/ja/Zapisy';
       else device.downloadFolder = a.clear ? null : '/home/ja/Pobrane';
       return a.kind === 'log' ? device.logFolder : device.downloadFolder;
+    case 'settings_rdp_files':
+      if (![a.maxFileGb, a.maxTotalGb].every(Number.isInteger) || a.maxFileGb < 1 || a.maxFileGb > 64 || a.maxTotalGb < 1 || a.maxTotalGb > 256 || a.maxTotalGb < a.maxFileGb)
+        throw 'Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.';
+      Object.assign(device, { rdpFilesClipboard: a.clipboard, rdpMaxFileGb: a.maxFileGb, rdpMaxTotalGb: a.maxTotalGb });
+      return null;
+    case 'rdp_clip_files':
+      // Only the focused session; automatic only for known sizes up to 2 GB (as the backend).
+      if ((window as any).__keygrab.at(-1) !== a.id) throw 'Sesja nie ma fokusu, użyj Zapisz…';
+      if (!serverList.length) throw 'Serwer nie ma teraz plików w schowku.';
+      if (serverList.some((f) => !f.size) || serverList.reduce((t, f) => t + f.size, 0) > 2 * 2 ** 30) throw 'Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…';
+      return mockDownload(serverList.length);
     case 'settings_confirm_quit': device.confirmQuit = a.on; return null;
     case 'app_quit': (window as any).__quit = true; return null;
     case 'session_log_auto':

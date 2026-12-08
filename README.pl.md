@@ -31,7 +31,7 @@ synchronizowane pliki) są traktowane jako niezaufane i mają limity.
 
 ## Stan
 
-Wersja 0.5.0. Główna platforma to Linux. Paczki dla Windows są budowane, ale rzadziej testowane
+Wersja 0.5.1-rc.1. Główna platforma to Linux. Paczki dla Windows są budowane, ale rzadziej testowane
 na prawdziwym Windows; wersja dla macOS powstaje tylko w CI i jest próbna.
 
 ## Budowanie

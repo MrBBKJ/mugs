@@ -365,6 +365,8 @@ export interface FileSettings {
   vaultPath: string; local: boolean; autoLockMinutes: number;
   /** This computer: session logs, files from servers, asking before closing. */
   logFolder: string | null; downloadFolder: string | null; confirmQuit: boolean;
+  /** Files copied in RDP: straight to the clipboard (else asks where to save); size limits in whole GB. */
+  rdpFilesClipboard: boolean; rdpMaxFileGb: number; rdpMaxTotalGb: number;
   /** The previous version's data folder, while it is there (still opens with its old password). */
   oldFolder: string | null;
 }
@@ -452,6 +454,10 @@ export const api = {
   /** Abandons a connect in progress: its sockets close, `openSession` rejects with `cancelled`. */
   cancelOpen: (attempt: number) => call<void>('session_cancel', { attempt }),
   write: (id: number, data: string) => call<void>('session_write', { id, data }),
+  /** The OS clipboard text (WKWebView does not let the page read it); rejects when there is none. */
+  clipboardText: () => call<string>('clipboard_text'),
+  /** Puts text on the OS clipboard (the page's own write is refused in WKWebView without a fresh gesture). */
+  clipboardSet: (text: string) => call<void>('clipboard_set', { text }),
   /** Flashes the taskbar entry when the window is not in front (bell, quiet session). */
   attention: () => call<void>('window_attention'),
   resize: (id: number, cols: number, rows: number, scale?: number) =>
@@ -495,6 +501,9 @@ export const api = {
   rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }),
   /** Offer the local clipboard to the RDP server (on focus). */
   rdpClipboardSync: (id: number) => call<void>('rdp_clipboard_sync', { id }),
+  /** Downloads the files the server copied and puts them on this computer's clipboard; returns how many. */
+  rdpClipFiles: (id: number) => call<number>('rdp_clip_files', { id }),
+  setRdpFiles: (clipboard: boolean, maxFileGb: number, maxTotalGb: number) => call<void>('settings_rdp_files', { clipboard, maxFileGb, maxTotalGb }),
   /** Saves the files the server copied into a folder the user picks; `null`: cancelled. */
   rdpSaveFiles: (id: number) => call<{ count: number; folder: string } | null>('rdp_save_files', { id }),
   /** The RDP session with keyboard focus gets Win, Alt+Tab etc. (Windows); `null` = none. */

@@ -112,7 +112,7 @@
   button:hover:not(:disabled), button:focus-visible { background: var(--selection); outline: none; }
   button:disabled { color: var(--fg-muted); }
   .sep { height: 1px; margin: 4px 2px; background: var(--line); }
-  .heading { padding: 4px var(--space-3) 2px; color: var(--fg-muted); font-size: var(--text-sm); }
+  .heading { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
   .indent { padding-left: calc(var(--space-3) + 12px); }
   .rich { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 12px; white-space: normal; }
   .rich.checked { background: var(--selection); }

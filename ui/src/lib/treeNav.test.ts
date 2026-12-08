@@ -17,5 +17,5 @@ test('ancestors stops on a loop', () => {
 
 test('Ctrl+N is a usable shortcut and comes from the key code', () => {
   assert.equal(usable('Ctrl+KeyN'), null);
-  assert.equal(comboOf({ code: 'KeyN', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }), 'Ctrl+KeyN');
+  assert.equal(comboOf({ code: 'KeyN', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, false), 'Ctrl+KeyN');
 });

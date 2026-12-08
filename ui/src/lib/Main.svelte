@@ -23,7 +23,7 @@
   import { TabsState, type Tab, type Zone } from './tabsState.svelte';
   import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
   import { lastTabs, recentHosts, rememberTabs, when } from './recent';
-  import { shortcuts, type ActionId } from './shortcuts.svelte';
+  import { MAC, TREE_KEYS, shortcuts, type ActionId } from './shortcuts.svelte';
 
   let { onlock, onswitched = onlock, locked = false }: {
     onlock: () => void;
@@ -278,20 +278,20 @@
             { label: 'Nowy host tutaj', icon: 'plus', action: () => create(false, node.id) },
             { label: 'Nowy folder tutaj', icon: 'folderPlus', action: () => create(true, node.id) },
             'separator',
-            { ...fixed('Zmień nazwę', 'F2'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { ...fixed('Zmień nazwę', TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
             'separator',
-            { ...fixed('Usuń…', 'Delete'), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+            { ...fixed('Usuń…', TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ]
         : [
             { ...fixed('Połącz', 'Enter'), icon: 'plug', action: () => tabs.connect(node.id) },
             { label: 'Połącz obok', icon: 'columns', action: () => tabs.connectBeside(node.id), disabled: !tabs.list.length || tabs.shown.length >= MAX_PANES },
             'separator',
-            { ...fixed('Edytuj…', 'F2'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { ...fixed('Edytuj…', TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
             { label: 'Kopiuj adres', icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
             'separator',
-            { ...fixed('Usuń…', 'Delete'), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+            { ...fixed('Usuń…', TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ];
     }
     menu = { ...at, items, label: node ? `Menu: ${node.name}` : 'Menu drzewa', back };
@@ -356,16 +356,6 @@
     requestAnimationFrame(() => tabStrip?.querySelector('[role="tab"][aria-selected="true"]')?.closest('.tab')
       ?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
   });
-
-  function tabKeys(e: KeyboardEvent) {
-    const list = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role=tab]')];
-    const i = list.indexOf(e.target as HTMLElement);
-    if (i < 0) return;
-    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: list.length - 1 }[e.key];
-    if (to === undefined) return;
-    e.preventDefault();
-    list[(to + list.length) % list.length].focus();
-  }
 
   /** The menu of a split's entry in the tab bar. */
   function groupMenu(e: MouseEvent, g: number) {
@@ -751,11 +741,22 @@
     return keys ? `${label} (${keys})` : label;
   }
 
+  /** The tab whose terminal or remote desktop has the keyboard (`null`: the page's own parts). */
+  let sessionFocus = $state<number | null>(null);
+  function focusIn(e: FocusEvent) {
+    const el = e.target as Element;
+    const key = el.closest?.('.xterm, canvas') ? (el.closest('.slot') as HTMLElement | null)?.dataset.key : undefined;
+    sessionFocus = key === undefined ? null : Number(key);
+  }
+  // The embedded client has no DOM focus: the page loses it, so "active embed, window not focused" counts.
+  const focusedTab = $derived(sessionFocus ?? (!windowFocused && tabs.find(tabs.active ?? -1)?.embedded ? tabs.active : null));
+
   function onkeydown(e: KeyboardEvent) {
-    // The program's shortcuts work only outside a session: in a terminal or a remote desktop
-    // every key belongs to the server (decision of the user, 2026-12-04), so nothing overlaps
-    // (e.g. Ctrl+L clears the screen there). Click the tree or the tab bar to use them.
-    if ((e.target as Element | null)?.closest?.('.xterm, canvas')) return;
+    // Most shortcuts work only outside a session: in a terminal or a remote desktop every key
+    // belongs to the server (decision of the user, 2026-12-04), so nothing overlaps (e.g. Ctrl+L
+    // clears the screen there). Moving between tabs and panes, duplicating and closing work there
+    // too (`EVERYWHERE`, 2026-12-08): the session lets those keys through to here.
+    if ((e.target as Element | null)?.closest?.('.xterm, canvas') && !shortcuts.everywhere(e)) return;
     // Under the lock screen none (it is typed into the password field).
     if (locked) return;
     const id = shortcuts.match(e);
@@ -779,6 +780,8 @@
       layoutRow: () => !full && tabs.split('row'),
       layoutColumn: () => !full && tabs.split('column'),
       layoutGrid: () => tabs.list.length > 1 && tabs.grid(),
+      nextPane: () => tabs.pane(1),
+      prevPane: () => tabs.pane(-1),
       broadcast: () => (tabs.broadcast ? (tabs.broadcast = false) : terminalPanes().length >= 2 && startSharing()),
       sidebar: () => toggleSidebar(),
     };
@@ -786,10 +789,10 @@
     act[id]();
   }
 
-  /** "1 sesja", "3 sesje", "5 sesji". */
-  function sessionsText(n: number): string {
-    const few = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20);
-    return `${n} ${n === 1 ? 'sesja' : few ? 'sesje' : 'sesji'}`;
+  /** Polish plural: 1 → one, 2–4 (not 12–14) → few, else many. */
+  function plural(n: number, one: string, few: string, many: string): string {
+    const isFew = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20);
+    return `${n} ${n === 1 ? one : isFew ? few : many}`;
   }
 
   /** "Zapisano host …": shown a few seconds in the status bar after the editor closes. */
@@ -812,7 +815,7 @@
   }
 </script>
 
-<svelte:window {onkeydown} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
+<svelte:window {onkeydown} onfocusin={focusIn} onfocusout={() => (sessionFocus = null)} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
 
 <div class="shell" class:collapsed={!sidebarOpen} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
   <aside class="sidebar" id="sidebar" hidden={!sidebarOpen}>
@@ -853,7 +856,7 @@
           else tree.selected = null;
         }
         if (e.key === 'F2') edit();
-        if (e.key === 'Delete' && tree.selected) {
+        if ((e.key === 'Delete' || (MAC && e.metaKey && e.key === 'Backspace')) && tree.selected) {
           e.preventDefault();
           askRemove(tree.selected);
         }
@@ -895,7 +898,7 @@
     {/if}
     {#if error}<p class="error tree-error" role="alert">{error}</p>{/if}
     <div class="side-foot">
-      <button class="icon" title="Ustawienia (Ctrl+,)" aria-label="Ustawienia" onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
+      <button class="icon" title={withKeys('Ustawienia', 'settings')} aria-label="Ustawienia" onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
       <span class="spacer"></span>
       <button type="button" title={withKeys('Zablokuj plik z hostami', 'lock', 'poza sesją')} onclick={lock}><Icon name="lock" size={14} /> Zablokuj</button>
     </div>
@@ -907,19 +910,19 @@
       title={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'}
       aria-label={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="tabs" role="tablist" aria-label="Sesje" tabindex="-1" onkeydown={tabKeys} onwheel={tabWheel} bind:this={tabStrip}
+    <div class="tabs" role="tablist" aria-label="Sesje" tabindex="-1" onwheel={tabWheel} bind:this={tabStrip}
       ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore ??= -1; } }}
       ondragleave={(e) => { if (e.target === e.currentTarget) tabBefore = null; }}
       ondrop={(e) => barDrop(e, tabBefore ?? -1)}>
       {#each tabs.bar as item ('tab' in item ? item.tab.key : `g${item.tabs[0]?.key}`)}
         {#if 'tab' in item}
-          <TabEntry {item} {tabs} about={tabAbout} dragged={tabDrag === item.tab.key}
+          <TabEntry {item} {tabs} {focusedTab} about={tabAbout} dragged={tabDrag === item.tab.key}
             dropBefore={tabBefore === item.tab.key && tabDrag !== item.tab.key}
             ondragstart={(e) => startTabDrag(e, item.tab.key)} ondragend={endTabDrag}
             oncontextmenu={(e) => tabMenu(e, item.tab)}
             onover={(e) => barOver(e, item.tab.key)} ondrop={(e) => barDrop(e, item.tab.key)} />
         {:else}
-          <TabEntry {item} {tabs} about={tabAbout} dragged={groupDrag === item.group}
+          <TabEntry {item} {tabs} {focusedTab} about={tabAbout} dragged={groupDrag === item.group}
             dropBefore={tabBefore === item.tabs[0]?.key && groupDrag !== item.group}
             ondragstart={(e) => startGroupDrag(e, item.group)} ondragend={endTabDrag}
             oncontextmenu={(e) => groupMenu(e, item.group)}
@@ -959,7 +962,7 @@
         {@const pane = tabs.shown.indexOf(tab.key)}
         {@const rect = tabs.layout ? tabs.geo.panes[pane]?.rect : undefined}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="slot" class:off={pane < 0} class:focus={!!tabs.layout && pane >= 0 && tab.key === tabs.active} class:shared={tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active} style:--tab-color={tab.color}
+        <div class="slot" class:off={pane < 0} class:focus={!!tabs.layout && tab.key === focusedTab} data-key={tab.key} class:shared={tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active} style:--tab-color={tab.color}
           style:inset={rect ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
           onpointerdown={() => { if (pane >= 0) tabs.active = tab.key; }}>
           {#if tabs.layout && pane >= 0}
@@ -969,7 +972,7 @@
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => (tab.via = o.via)} />
+            <RdpView host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? 'Telnet: bez szyfrowania' : o.legacySsh ? 'Stare algorytmy SSH' : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
@@ -1025,8 +1028,11 @@
   </main>
 
   <footer class="status">
-    <span class="unlocked"><Icon name="lockOpen" size={12} /> Plik odblokowany</span>
-    {#if tabs.list.length}<span class="notice">{sessionsText(tabs.list.length)}{waiting ? `, ${waiting} czeka na Ciebie` : ''}</span>{/if}
+    {#if tabs.list.length}
+      <span class="mugs" title={plural(tabs.list.length, 'otwarta sesja', 'otwarte sesje', 'otwartych sesji')}>
+        <Icon name="logo" size={14} />{plural(tabs.list.length, 'kubek', 'kubki', 'kubków')} na stole{waiting ? `, ${waiting} czeka na Ciebie` : ''}
+      </span>
+    {/if}
     {#if !sidebarOpen && conflictPending && !showConflict}
       <span class="notice">Plik zmieniono też na innym komputerze.
         <button type="button" class="link" onclick={() => (showConflict = true)}>Wybierz wersję</button></span>
@@ -1102,7 +1108,9 @@
   .sizer::before { content: ''; position: absolute; inset: 0 3px; background: transparent; }
   .sizer:hover::before, .sizer:focus-visible::before { inset: 0 2px; background: var(--accent); }
   .sizer:focus-visible { outline: none; }
-  .brand { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 16px; }
+  .brand { display: flex; align-items: center; gap: 4px; padding: 12px 16px 8px; }
+  /* Boxes of the three buttons are 32 square and the last one ends on the same edge as the buttons below. */
+  .brand button.icon { width: var(--control-h); height: var(--control-h); flex: none; }
   .logo {
     flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius);
     background: var(--accent); color: var(--on-accent);
@@ -1156,6 +1164,7 @@
   }
   .slot.off { visibility: hidden; pointer-events: none; }
   /* The pane with the keyboard: framed in its host's colour (the accent when it has none). */
+  /* Only while the keyboard is inside this pane (the tab shows it too). */
   .slot.focus { outline: 1px solid var(--tab-color, var(--accent)); outline-offset: -1px; z-index: 1; }
   .btn-short { display: none; }
   .layout-button.pressed { border-color: var(--accent); }
@@ -1196,6 +1205,6 @@
   .status > * { white-space: nowrap; flex: none; }
   .status > .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .status .spacer { flex: 1 1 0; min-width: 0; }
-  .unlocked { display: flex; align-items: center; gap: 8px; }
-  .unlocked :global(svg) { color: var(--accent); }
+  .mugs { display: flex; align-items: center; gap: 6px; }
+  .mugs :global(svg) { color: var(--accent); }
 </style>

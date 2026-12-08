@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["crates/rdp"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

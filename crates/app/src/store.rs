@@ -1739,7 +1739,8 @@ mod tests {
     }
 
     /// A file from before schema 7 (one set of defaults with protocol, port, user, password and
-    /// a bastion): every host, the bastion too, connects as it did.
+    /// a bastion): every host, the bastion too, connects as it did; RDP now directly (it no
+    /// longer goes through a bastion).
     #[test]
     fn a_schema_6_file_connects_every_host_as_before() {
         let mut doc = Document::new();
@@ -1792,7 +1793,7 @@ mod tests {
         assert_eq!(
             hops(ids[1]),
             (
-                vec![bastion.clone(), hop("aix", Protocol::Telnet, "root")],
+                vec![bastion, hop("aix", Protocol::Telnet, "root")],
                 "ISO-8859-2",
                 16
             )
@@ -1800,7 +1801,7 @@ mod tests {
         assert_eq!(
             hops(ids[2]),
             (
-                vec![bastion, hop("win", Protocol::Rdp, "CORP\\admin")],
+                vec![hop("win", Protocol::Rdp, "CORP\\admin")],
                 "ISO-8859-2",
                 16
             )

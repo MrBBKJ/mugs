@@ -15,6 +15,7 @@
   import SessionOverlay from './SessionOverlay.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { pasteCheck, pastePreview, pasteQuestion } from './paste';
+  import { MAC, shortcuts } from './shortcuts.svelte';
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
 
@@ -198,14 +199,14 @@
       if (!opened?.copyOnSelect) return;
       clearTimeout(selecting);
       selecting = setTimeout(() => {
-        if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+        if (term.hasSelection()) api.clipboardSet(term.getSelection()).catch(() => {});
       }, 150);
     });
     // Right button pastes (when the host asks), through the same checks as every paste.
     box.addEventListener('contextmenu', (e) => {
       if (!opened?.rightClickPaste) return;
       e.preventDefault();
-      navigator.clipboard.readText().then(paste, () => (toolbarError = 'Nie udało się odczytać schowka.'));
+      api.clipboardText().then(paste, (err) => (toolbarError = String(err)));
     }, { capture: true });
     term.onResize(({ cols, rows }) => {
       onsize?.(cols, rows);
@@ -328,7 +329,8 @@
   }
 
   function wheelZoom(e: WheelEvent) {
-    if (!e.ctrlKey || !e.deltaY) return;
+    // ⌘ on a Mac (the shortcut list says so); Ctrl too, which is also a trackpad pinch.
+    if (!(e.ctrlKey || (MAC && e.metaKey)) || !e.deltaY) return;
     e.preventDefault();
     e.stopPropagation();
     setZoom(zoom - Math.sign(e.deltaY));
@@ -433,10 +435,10 @@
   function run(a: Action) {
     switch (a.kind) {
       case 'copy':
-        if (term.hasSelection()) navigator.clipboard.writeText(term.getSelection());
+        if (term.hasSelection()) api.clipboardSet(term.getSelection());
         return;
       case 'paste':
-        navigator.clipboard.readText().then(paste, () => (toolbarError = 'Nie udało się odczytać schowka.'));
+        api.clipboardText().then(paste, (err) => (toolbarError = String(err)));
         return;
       case 'nothing':
         return;
@@ -455,7 +457,7 @@
 
   /**
    * The key map first (a bound key never reaches xterm.js), then the app's own keys:
-   * Ctrl+Shift+C / V copy and paste; Ctrl+plus / minus / 0 zoom (xterm.js sends nothing
+   * Ctrl+Shift+C / V and Ctrl+Insert / Shift+Insert copy and paste; Ctrl+plus / minus / 0 zoom (xterm.js sends nothing
    * for those, while Ctrl+Shift+minus is ^_ and stays with the server).
    */
   function keys(e: KeyboardEvent): boolean {
@@ -464,6 +466,8 @@
       if (e.type === 'keyup') swallowed = null;
       return false;
     }
+    // A shortcut that works in a session too: not for the server, the window acts on it.
+    if (shortcuts.everywhere(e)) return false;
     const b = bindings.find((b) => matches(b, e));
     if (b) {
       // Like xterm.js for its own keys: nothing else on the page may act on it.
@@ -473,16 +477,25 @@
       run(b.action);
       return false;
     }
-    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
-    // Plus with or without Shift (it is Shift+= on many layouts); minus and 0 without.
+    if (e.code === 'Insert' && !e.altKey && !e.metaKey && e.ctrlKey !== e.shiftKey) {
+      if (e.shiftKey) run({ kind: 'paste' });
+      else if (term.hasSelection()) run({ kind: 'copy' });
+      else return true;
+      e.preventDefault();
+      return false;
+    }
+    // Plus with or without Shift (it is Shift+= on many layouts); minus and 0 without. On a Mac
+    // with ⌘ (as in other Mac programs) or Control.
+    const zoomKey = !e.altKey && (MAC ? e.ctrlKey !== e.metaKey : e.ctrlKey && !e.metaKey);
     const zoomBy: Record<string, number> = e.shiftKey
       ? { Equal: 1, NumpadAdd: 1 }
       : { Equal: 1, NumpadAdd: 1, Minus: -1, NumpadSubtract: -1, Digit0: 0, Numpad0: 0 };
-    if (e.code in zoomBy) {
+    if (zoomKey && e.code in zoomBy) {
       e.preventDefault();
       setZoom(zoomBy[e.code] === 0 ? 0 : zoom + zoomBy[e.code]);
       return false;
     }
+    if (!e.ctrlKey || e.altKey || e.metaKey) return true;
     if (!e.shiftKey) return true;
     if (e.code === 'KeyC' && term.hasSelection()) {
       run({ kind: 'copy' });

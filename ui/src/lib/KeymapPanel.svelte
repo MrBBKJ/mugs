@@ -2,7 +2,8 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, TEMPLATES, type Action, type Binding, type KeyMapDef, type Keymaps, type Template } from './api';
-  import { bytesPreview, formatSend, keyLabel, parseSend, vtKeyLabel } from './vt';
+  import { bytesPreview, formatSend, keyLabel as vtLabel, parseSend, vtKeyLabel } from './vt';
+  import { MAC } from './combo';
   import { changeCount, effective, KIND_LABELS, noLayer, same, type Layer } from './keymapView';
   import Icon from './Icon.svelte';
   import KeyboardView, { type CapInfo } from './KeyboardView.svelte';
@@ -46,7 +47,11 @@
   /** Bindings the map takes from its template: folded by default (about 60 rows). */
   let showInherited = $state(false);
   const TABS = [['keys', 'Klawisze'], ['buttons', 'Przyciski'], ['rdp', 'RDP']] as const;
-  const LAYERS = [['shift', 'Shift'], ['ctrl', 'Ctrl'], ['alt', 'Alt'], ['meta', 'Win']] as const;
+  // On a Mac the keys are Control, Option and Command (Meta), written as on its keyboard.
+  const LAYERS = MAC
+    ? ([['shift', '⇧ Shift'], ['ctrl', '⌃ Control'], ['alt', '⌥ Option'], ['meta', '⌘ Command']] as const)
+    : ([['shift', 'Shift'], ['ctrl', 'Ctrl'], ['alt', 'Alt'], ['meta', 'Win']] as const);
+  const keyLabel = (b: Pick<Binding, 'key' | 'ctrl' | 'alt' | 'shift' | 'meta'>) => vtLabel(b, MAC);
   const clearLayer = () => (layer = { ctrl: false, alt: false, shift: false, meta: false });
 
   let kbdWidth = $state(800);

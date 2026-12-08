@@ -84,6 +84,9 @@ mod imp {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use windows::Win32::Foundation::{E_NOTIMPL, HWND};
+    use windows::Win32::Graphics::Gdi::{
+        RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    };
     use windows::Win32::System::Com::{
         DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
         EXCEPINFO, IConnectionPoint, IConnectionPointContainer, IDispatch, IDispatch_Impl,
@@ -96,8 +99,10 @@ mod imp {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_TOP, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        CreateWindowExW, DestroyWindow, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetWindow,
+        GetWindowLongW, HWND_TOP, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, ShowWindow,
+        WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
     };
     use windows::core::{
         BOOL, BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Result as WinResult,
@@ -114,6 +119,54 @@ mod imp {
     const DISPID_DISCONNECTED: i32 = 4;
     /// `MsTscAxNotSafeForScripting`: the class a program (not a web page) hosts.
     const CONTROL: windows::core::PCWSTR = w!("{A41A4187-5A86-4E26-B40A-856F9035D9CB}");
+
+    /// Back on top of the page's WebView2 (it raises itself on resize and focus) and repainted
+    /// down to the control: a stale or covered desktop shows as a gray tab.
+    fn refresh(hwnd: HWND) {
+        // SAFETY: our own child window.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_FRAME,
+            );
+        }
+    }
+
+    /// WebView2's host window lacks WS_CLIPSIBLINGS and paints over sibling child windows
+    /// (our control), so the tab stays gray; add it to every child of `parent`. Idempotent.
+    fn clip_siblings(parent: HWND) {
+        // SAFETY: plain window-handle calls on the app's own windows.
+        unsafe {
+            let mut c = GetWindow(parent, GW_CHILD).ok();
+            while let Some(w) = c {
+                let style = GetWindowLongW(w, GWL_STYLE) as u32;
+                if style & WS_CLIPSIBLINGS.0 == 0 {
+                    SetWindowLongW(w, GWL_STYLE, (style | WS_CLIPSIBLINGS.0) as i32);
+                    let _ = SetWindowPos(
+                        w,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                c = GetWindow(w, GW_HWNDNEXT).ok();
+            }
+        }
+    }
 
     fn err(what: &str, e: windows::core::Error) -> String {
         format!("Klient RDP Windows ({what}): {}", e.message())
@@ -205,6 +258,7 @@ mod imp {
 
     /// The control and what its events need.
     struct Shared {
+        hwnd: HWND,
         client: IDispatch,
         logged_in: Cell<bool>,
         /// Size wanted while not logged in yet (applied at login).
@@ -296,6 +350,8 @@ mod imp {
                 DISPID_LOGIN_COMPLETE => {
                     self.0.logged_in.set(true);
                     self.0.apply_size();
+                    // The first desktop frame arrives now: make sure nothing hides it.
+                    refresh(self.0.hwnd);
                 }
                 DISPID_DISCONNECTED => {
                     // SAFETY: the control passes valid parameters for this event (one long).
@@ -361,9 +417,11 @@ mod imp {
                     WINDOW_EX_STYLE(0),
                     w!("AtlAxWin"),
                     CONTROL,
-                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                    0,
-                    0,
+                    // Visible but far outside the parent (clipped): a control created hidden is
+                    // never in-place activated and stays gray until a lucky resize.
+                    WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    -32000,
+                    -32000,
                     w as i32,
                     h as i32,
                     Some(HWND(parent as *mut _)),
@@ -373,6 +431,7 @@ mod imp {
                 )
             }
             .map_err(|e| err("okno", e))?;
+            clip_siblings(HWND(parent as *mut _));
             // From here the window is destroyed on every error (by `Desktop::drop`).
             let unknown = {
                 let mut raw = std::ptr::null_mut();
@@ -406,6 +465,7 @@ mod imp {
                 unsafe { IDispatch::from_raw(raw) }
             };
             let shared = Rc::new(Shared {
+                hwnd,
                 client,
                 logged_in: Cell::new(false),
                 want: Cell::new((w, h, s.scale.clamp(100, 500))),
@@ -512,6 +572,8 @@ mod imp {
                             r.height,
                             SWP_SHOWWINDOW | SWP_NOACTIVATE,
                         );
+                        // Even when the rectangle did not change: no WM_SIZE, no repaint.
+                        refresh(self.hwnd);
                     }
                     _ => {
                         let _ = ShowWindow(self.hwnd, SW_HIDE);

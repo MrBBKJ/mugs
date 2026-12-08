@@ -20,9 +20,6 @@
   const mark = $derived(tree.drop?.row === node.id ? tree.drop.at : null);
   const color = $derived(node.tabColor ? TAB_COLORS[node.tabColor] : null);
   const live = $derived(tree.live[node.id]);
-  /** Hosts in a folder, subfolders included (shown after its name). */
-  const count = (n: TreeNode): number => n.children.reduce((k, c) => k + (c.folder ? count(c) : 1), 0);
-  const hosts = $derived(node.folder ? count(node) : 0);
   /** Said in words too (not only by colour): the name, protocol, address, colour, session. */
   const about = $derived(node.folder ? node.name
     : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && `kolor: ${color.label.toLowerCase()}`, node.protocol === 'telnet' && 'bez szyfrowania', node.legacySsh && 'słabsze szyfrowanie', node.hasNotes && 'ma notatki',
@@ -100,8 +97,7 @@
       {#if node.legacySsh}<span class="warn-mark" role="img" title="Słabsze szyfrowanie (stare algorytmy SSH)" aria-label="Słabsze szyfrowanie (stare algorytmy SSH)"><Icon name="alert" size={13} /></span>{/if}
       {#if node.hasNotes}<span class="notes-mark" aria-hidden="true"><Icon name="notes" size={13} /></span>{/if}
       {#if live}<span class="meta"><SessionState status={live} word /></span>
-      {:else if !node.folder}<span class="meta">{PROTOCOLS[node.protocol!].label}</span>
-      {:else if hosts}<span class="meta" aria-hidden="true">{hosts}</span>{/if}
+      {:else if !node.folder}<span class="meta">{PROTOCOLS[node.protocol!].label}</span>{/if}
     </button>
   </div>
   {#if node.folder && expanded}
