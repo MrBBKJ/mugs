@@ -4,6 +4,7 @@
   import Icon from './Icon.svelte';
   import NewPassword from './NewPassword.svelte';
   import type { IconName } from './icons';
+  import { t } from './i18n';
 
   /** "Nie pamiętasz hasła?": three ways on. The YubiKey one unlocks the file, then sets a new
    *  master password without the old one (the same key is touched again), then offers to add
@@ -84,45 +85,47 @@
   }
 
   const options = $derived<{ icon: IconName; label: string; sub: string; run: () => void; show: boolean }[]>([
-    { icon: 'key', label: 'Odblokuj YubiKeyem', sub: 'Potem ustawisz nowe hasło', run: unlock, show: yubikey },
-    { icon: 'folder', label: 'Otwórz inny plik', sub: 'Np. starszy plik z innym hasłem', run: onother, show: true },
-    { icon: 'plus', label: 'Zacznij od nowa', sub: 'Pusty plik i nowe hasło; sesje zostaną zamknięte', run: onfresh, show: true },
+    { icon: 'key', label: t('vault.unlockYubikey'), sub: t('vault.forgot.yubikey.sub'), run: unlock, show: yubikey },
+    { icon: 'folder', label: t('vault.forgot.other'), sub: t('vault.forgot.other.sub'), run: onother, show: true },
+    { icon: 'plus', label: t('vault.forgot.fresh'), sub: t('vault.forgot.fresh.sub'), run: onfresh, show: true },
   ]);
+  /** The sentence around the file path (shown in its own span). */
+  const lost = $derived(t('vault.forgot.text').split('{path}'));
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="fg-title"
   oncancel={(e) => { e.preventDefault(); if (step === 'choose' && !busy) onback(); }}
   onclose={() => { if (dialog?.isConnected) dialog.showModal(); }}>
   {#if step === 'choose'}
-    <h2 id="fg-title">Nie pamiętasz hasła?</h2>
-    <p>Hasła głównego nie da się odzyskać. Plik <span class="path" title={path}>{path}</span> zostaje nietknięty.</p>
+    <h2 id="fg-title">{t('vault.forgot.title')}</h2>
+    <p>{lost[0]}<span class="path" title={path}>{path}</span>{lost[1]}</p>
     <div class="options">
       {#each options.filter((o) => o.show) as o (o.label)}
         <button type="button" class="opt" disabled={busy} onclick={o.run}>
           <Icon name={o.icon} />
-          <span>{touching && o.run === unlock ? 'Dotknij klucza YubiKey…' : o.label}<small>{o.sub}</small></span>
+          <span>{touching && o.run === unlock ? t('vault.touchKey') : o.label}<small>{o.sub}</small></span>
         </button>
       {/each}
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    <div class="row"><button type="button" disabled={busy} onclick={onback}>Wróć</button></div>
+    <div class="row"><button type="button" disabled={busy} onclick={onback}>{t('vault.back')}</button></div>
   {:else if step === 'newpw'}
-    <h2 id="fg-title">Nowe hasło główne</h2>
+    <h2 id="fg-title">{t('vault.newPassword')}</h2>
     <form onsubmit={setPassword}>
       <NewPassword idPrefix="fg" bind:password bind:confirm bind:ok bind:first />
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       <div class="row">
-        <button type="button" disabled={busy} onclick={finish}>Anuluj</button>
-        <button type="submit" class="primary" disabled={busy || !ok}>{touching ? 'Dotknij klucza YubiKey…' : 'Ustaw hasło'}</button>
+        <button type="button" disabled={busy} onclick={finish}>{t('vault.cancel')}</button>
+        <button type="submit" class="primary" disabled={busy || !ok}>{t(touching ? 'vault.touchKey' : 'vault.setPassword')}</button>
       </div>
     </form>
   {:else}
-    <h2 id="fg-title">Dodaj YubiKey ponownie</h2>
+    <h2 id="fg-title">{t('vault.readd.title')}</h2>
     {#if warning}<p class="warn" role="alert">{warning}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="row">
-      <button type="button" disabled={busy} onclick={finish}>Pomiń</button>
-      <button type="button" class="primary" disabled={busy} onclick={addAgain}>{touching ? 'Dotknij klucza YubiKey…' : 'Dodaj YubiKey'}</button>
+      <button type="button" disabled={busy} onclick={finish}>{t('vault.skip')}</button>
+      <button type="button" class="primary" disabled={busy} onclick={addAgain}>{t(touching ? 'vault.touchKey' : 'vault.addYubikey')}</button>
     </div>
   {/if}
 </dialog>

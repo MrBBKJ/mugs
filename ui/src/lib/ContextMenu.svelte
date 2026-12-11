@@ -32,6 +32,11 @@
   let menu: HTMLDivElement;
   let left = $state(0);
   let top = $state(0);
+  /** Measured and placed: only then is it shown (and does it grow). */
+  let placed = $state(false);
+  /** Where it grows from: the point it was opened at, inside the menu (a menu moved up or left
+   *  to stay on screen grows from its lower or right side). */
+  let origin = $state('0 0');
 
   onMount(async () => {
     left = x;
@@ -41,6 +46,9 @@
     const r = menu.getBoundingClientRect();
     left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4));
     top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4));
+    origin = `${Math.min(Math.max(x - left, 0), r.width)}px ${Math.min(Math.max(y - top, 0), r.height)}px`;
+    placed = true;
+    await tick();
     buttons()[0]?.focus();
   });
 
@@ -69,7 +77,7 @@
 
 <svelte:window onpointerdowncapture={(e) => { if (!menu.contains(e.target as Node)) onclose(); }} onblur={onclose} />
 
-<div class="menu" role="menu" aria-label={label} tabindex="-1" bind:this={menu} style:left="{left}px" style:top="{top}px" onkeydown={key}>
+<div class="menu" role="menu" aria-label={label} tabindex="-1" bind:this={menu} class:placed style:left="{left}px" style:top="{top}px" style:transform-origin={origin} onkeydown={key}>
   {#each items as item, i (i)}
     {#if item === 'separator'}
       <div class="sep" role="separator"></div>
@@ -101,8 +109,11 @@
     max-height: calc(100vh - 8px); overflow-y: auto; overscroll-behavior: contain;
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg);
     box-shadow: var(--shadow-pop);
-    animation: enter var(--dur-pop) var(--ease);
+    visibility: hidden;
   }
+  /* Grows out of the point it was opened at (the click, or its button). */
+  .menu.placed { visibility: visible; animation: grow var(--dur-pop) var(--ease); }
+  @keyframes grow { from { opacity: 0; transform: scale(0.94); } }
   .menu:focus { outline: none; }
   button {
     height: 32px; padding: 0 var(--space-3); border: 0; border-radius: var(--radius); background: none;

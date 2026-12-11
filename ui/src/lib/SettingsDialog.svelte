@@ -14,6 +14,7 @@
   import ThemePanel from './ThemePanel.svelte';
   import AboutPanel from './AboutPanel.svelte';
   import { DEFAULT_TABS, type DefaultsView } from './hostSections';
+  import { t } from './i18n';
 
   let { start = 'hosty', hosts, targets, onclose, onswitched }: {
     start?: SettingsTab;
@@ -48,16 +49,16 @@
   const compact = $derived(tab === 'klawisze' && innerWidth < 1232);
 
   const TABS = [
-    { id: 'wyglad', label: 'Wygląd', icon: 'palette' as const },
-    { id: 'program', label: 'Program i skróty', icon: 'settings' as const },
-    { id: 'hosty', label: 'Hosty: domyślnie', icon: 'sliders' as const },
-    { id: 'klawisze', label: 'Mapy klawiszy', icon: 'keyboard' as const },
-    { id: 'polecenia', label: 'Polecenia', icon: 'terminal' as const },
-    { id: 'plik', label: 'Plik i bezpieczeństwo', icon: 'shield' as const },
-    { id: 'serwery', label: 'Klucze serwerów', icon: 'key' as const },
-    { id: 'oprogramie', label: 'O programie', icon: 'logo' as const },
-  ];
-  const tabs = $derived(TABS.map((t) => ({ ...t, mark: (t.id === 'klawisze' && keymapDirty) || (t.id === 'hosty' && (terminalDirty || rdpDirty)) || (t.id === 'wyglad' && lookDirty) })));
+    { id: 'wyglad', icon: 'palette' },
+    { id: 'program', icon: 'settings' },
+    { id: 'hosty', icon: 'sliders' },
+    { id: 'klawisze', icon: 'keyboard' },
+    { id: 'polecenia', icon: 'terminal' },
+    { id: 'plik', icon: 'shield' },
+    { id: 'serwery', icon: 'key' },
+    { id: 'oprogramie', icon: 'logo' },
+  ] as const;
+  const tabs = $derived(TABS.map((x) => ({ ...x, label: t(`settings.tab.${x.id}`), mark: (x.id === 'klawisze' && keymapDirty) || (x.id === 'hosty' && (terminalDirty || rdpDirty)) || (x.id === 'wyglad' && lookDirty) })));
 
   onMount(() => dialog.showModal());
 
@@ -75,11 +76,11 @@
 
 <dialog bind:this={dialog} class:wide={tab === 'klawisze'} aria-labelledby="settings-title" oncancel={(e) => { e.preventDefault(); close(); }}>
   <header>
-    <h2 id="settings-title">Ustawienia</h2>
-    <button type="button" class="x" aria-label="Zamknij ustawienia" title="Zamknij (Esc)" onclick={close}>×</button>
+    <h2 id="settings-title">{t('settings.title')}</h2>
+    <button type="button" class="x" aria-label={t('settings.closeSettings')} title={t('settings.closeEsc')} onclick={close}>×</button>
   </header>
   <div class="layout" class:stacked class:compact data-tabs-host>
-  <nav class="side"><Tabs {tabs} bind:active={tab} prefix="settings" label="Ustawienia" vertical below={700} bind:stacked {compact} /></nav>
+  <nav class="side"><Tabs {tabs} bind:active={tab} prefix="settings" label={t('settings.title')} vertical below={700} bind:stacked {compact} /></nav>
 
   <!-- All panels stay mounted, so switching tabs keeps unsaved input. -->
   <div class="panel" role="tabpanel" id="settings-panel-wyglad" aria-labelledby="settings-tab-wyglad" hidden={tab !== 'wyglad'}>
@@ -91,7 +92,7 @@
   <div class="panel" role="tabpanel" id="settings-panel-hosty" aria-labelledby="settings-tab-hosty" hidden={tab !== 'hosty'}>
     <div class="defaults">
       <Tabs tabs={DEFAULT_TABS.map((t) => ({ ...t, mark: (t.id === 'rdp' ? rdpDirty : terminalDirty) }))} bind:active={() => view, (v) => (view = v as DefaultsView)}
-        prefix="defaults" label="Hosty: domyślnie" />
+        prefix="defaults" label={t('settings.tab.hosty')} />
       <div role="tabpanel" id="defaults-panel-{view}" aria-labelledby="defaults-tab-{view}">
         <!-- Both forms stay mounted, so switching tabs keeps unsaved input. -->
         <div hidden={view === 'rdp'}>
@@ -122,10 +123,10 @@
 
   {#if askClose && (keymapDirty || defaultsDirty)}
     <div class="ask" role="alert">
-      {defaultsDirty && keymapDirty ? 'Ustawienia domyślne i mapa klawiszy mają' : defaultsDirty ? 'Ustawienia domyślne mają' : 'Mapa klawiszy ma'} niezapisane zmiany.
+      {t(defaultsDirty && keymapDirty ? 'settings.unsaved.both' : defaultsDirty ? 'settings.unsaved.defaults' : 'settings.unsaved.keymap')}
       <span class="spacer"></span>
-      <button type="button" onclick={() => (askClose = false)}>Wróć</button>
-      <button type="button" class="danger" onclick={() => onclose(changed)}>Zamknij bez zapisywania</button>
+      <button type="button" onclick={() => (askClose = false)}>{t('settings.back')}</button>
+      <button type="button" class="danger" onclick={() => onclose(changed)}>{t('settings.closeUnsaved')}</button>
     </div>
   {/if}
 </dialog>

@@ -6,6 +6,7 @@
   import type { DropPlace, TreeState } from './treeState.svelte';
   import { highlight } from './treeFilter';
   import { TAB_COLORS } from './vt';
+  import { t } from './i18n';
 
   let { node, depth, parent, next, tree }: {
     node: TreeNode;
@@ -22,8 +23,8 @@
   const live = $derived(tree.live[node.id]);
   /** Said in words too (not only by colour): the name, protocol, address, colour, session. */
   const about = $derived(node.folder ? node.name
-    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && `kolor: ${color.label.toLowerCase()}`, node.protocol === 'telnet' && 'bez szyfrowania', node.legacySsh && 'słabsze szyfrowanie', node.hasNotes && 'ma notatki',
-      live === 'open' ? 'sesja otwarta' : live === 'connecting' ? 'łączy się' : live === 'waiting' ? 'czeka na Ciebie' : ''].filter(Boolean).join(', '));
+    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && t('main.colorOf', { color: color.label.toLowerCase() }), node.protocol === 'telnet' && t('main.tree.unencrypted'), node.legacySsh && t('main.tree.weaker'), node.hasNotes && t('main.tree.notes'),
+      live === 'open' ? t('main.tree.open') : live === 'connecting' ? t('main.about.connecting') : live === 'waiting' ? t('main.state.waiting') : ''].filter(Boolean).join(', '));
 
   /** Upper half: before this row; lower half: after it; the middle of a folder: into it. */
   function place(e: DragEvent): DropPlace {
@@ -64,7 +65,7 @@
 <li>
   <div class="row" style:padding-left="{4 + depth * 14}px" class:line-before={mark === 'before'} class:line-after={mark === 'after'}>
     {#if node.folder}
-      <button class="twisty" class:open={expanded} aria-label={expanded ? 'Zwiń' : 'Rozwiń'}
+      <button class="twisty" class:open={expanded} aria-label={t(expanded ? 'main.tree.collapse' : 'main.tree.expand')}
         aria-expanded={expanded} disabled={!!tree.filter} onclick={() => tree.toggle(node.id)}>
         <Icon name="chevron" size={14} />
       </button>
@@ -92,9 +93,9 @@
     >
       <Icon name={node.folder ? 'folder' : node.protocol === 'rdp' ? 'monitor' : 'terminal'} />
       <span class="name">{#each highlight(node.name, tree.filter) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
-      {#if node.tabColor === 'red'}<span class="danger-mark" role="img" title="Host oznaczony na czerwono" aria-label="Host oznaczony na czerwono"><Icon name="alert" size={13} /></span>{/if}
-      {#if node.protocol === 'telnet'}<span class="warn-mark" role="img" title="Telnet: bez szyfrowania" aria-label="Telnet: bez szyfrowania"><Icon name="lockOpen" size={13} /></span>{/if}
-      {#if node.legacySsh}<span class="warn-mark" role="img" title="Słabsze szyfrowanie (stare algorytmy SSH)" aria-label="Słabsze szyfrowanie (stare algorytmy SSH)"><Icon name="alert" size={13} /></span>{/if}
+      {#if node.tabColor === 'red'}<span class="danger-mark" role="img" title={t('main.tree.red')} aria-label={t('main.tree.red')}><Icon name="alert" size={13} /></span>{/if}
+      {#if node.protocol === 'telnet'}<span class="warn-mark" role="img" title={t('main.telnetPlain')} aria-label={t('main.telnetPlain')}><Icon name="lockOpen" size={13} /></span>{/if}
+      {#if node.legacySsh}<span class="warn-mark" role="img" title={t('main.tree.legacy')} aria-label={t('main.tree.legacy')}><Icon name="alert" size={13} /></span>{/if}
       {#if node.hasNotes}<span class="notes-mark" aria-hidden="true"><Icon name="notes" size={13} /></span>{/if}
       {#if live}<span class="meta"><SessionState status={live} word /></span>
       {:else if !node.folder}<span class="meta">{PROTOCOLS[node.protocol!].label}</span>{/if}

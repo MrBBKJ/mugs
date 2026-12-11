@@ -1,0 +1,39 @@
+# Build image for the Linux packages (scripts/build-linux.sh), Ubuntu 24.04 like CI.
+# The container runs natively (arm64 on an Apple silicon Mac). For another CPU (TARGET=amd64)
+# it cross-compiles: the target's libraries come in as a second dpkg architecture, so Rust
+# runs at full speed instead of under QEMU.
+FROM docker.io/library/ubuntu:24.04
+ARG TARGET=amd64
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Ubuntu keeps amd64 on archive.ubuntu.com and the other CPUs on ports.ubuntu.com.
+RUN set -eux; \
+  host=$(dpkg --print-architecture); \
+  if [ "$host" != "$TARGET" ]; then \
+    if [ "$TARGET" = amd64 ]; then url=http://archive.ubuntu.com/ubuntu sec=http://security.ubuntu.com/ubuntu; \
+    else url=http://ports.ubuntu.com/ubuntu-ports sec=$url; fi; \
+    sed -i "/^Types: deb$/a Architectures: $host" /etc/apt/sources.list.d/ubuntu.sources; \
+    printf 'Types: deb\nURIs: %s\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: %s\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\nTypes: deb\nURIs: %s\nSuites: noble-security\nComponents: main universe\nArchitectures: %s\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+      "$url" "$TARGET" "$sec" "$TARGET" > /etc/apt/sources.list.d/target.sources; \
+    dpkg --add-architecture "$TARGET"; \
+    case "$TARGET" in amd64) gnu=x86-64 ;; arm64) gnu=aarch64 ;; esac; \
+    cross="gcc-$gnu-linux-gnu g++-$gnu-linux-gnu"; \
+  fi; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends \
+    build-essential ca-certificates curl file git pkg-config rsync xz-utils xdg-utils ${cross:-} \
+    libwebkit2gtk-4.1-dev:$TARGET libayatana-appindicator3-dev:$TARGET \
+    librsvg2-dev:$TARGET libsoup-3.0-dev:$TARGET; \
+  rm -rf /var/lib/apt/lists/*
+
+# Node LTS and Rust stable, as in .github/workflows/package.yml.
+RUN set -eux; \
+  case $(uname -m) in aarch64) n=arm64 ;; x86_64) n=x64 ;; esac; \
+  v=$(curl -fsSL https://nodejs.org/dist/index.json | grep -v '"lts":false' | grep '"lts":"' | head -1 | sed 's/.*"version":"\(v[^"]*\)".*/\1/'); \
+  curl -fsSL "https://nodejs.org/dist/$v/node-$v-linux-$n.tar.xz" | tar -xJ -C /usr/local --strip-components=1; \
+  node -v
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+RUN set -eux; \
+  curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; \
+  case "$TARGET" in amd64) t=x86_64-unknown-linux-gnu ;; arm64) t=aarch64-unknown-linux-gnu ;; esac; \
+  rustup target add "$t"; rustc -V

@@ -2,6 +2,7 @@
 // this computer like the theme, never in the hosts file). Most work outside a session only (in a
 // terminal or a remote desktop every key goes to the server); `EVERYWHERE` ones work in a session too.
 import { MAC, comboOf, shown, usable, type Combo } from './combo';
+import { t } from './i18n';
 
 export { MAC, comboOf, shown, usable, type Combo };
 
@@ -10,25 +11,29 @@ export type ActionId =
   | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'nextPane' | 'prevPane' | 'broadcast' | 'sidebar';
 
 
-export const ACTIONS: { id: ActionId; label: string; keys: Combo[] }[] = [
-  { id: 'search', label: 'Szukaj hosta', keys: ['Ctrl+KeyK', 'Ctrl+KeyF'] },
-  { id: 'newHost', label: 'Nowy host', keys: ['Ctrl+KeyN'] },
-  { id: 'settings', label: 'Ustawienia', keys: ['Ctrl+Comma'] },
-  { id: 'lock', label: 'Zablokuj plik z hostami', keys: ['Ctrl+Shift+KeyL'] },
-  { id: 'closeTab', label: 'Zamknij kartę', keys: ['Ctrl+Shift+KeyW'] },
-  { id: 'duplicate', label: 'Powiel sesję', keys: ['Ctrl+Shift+KeyD'] },
-  { id: 'nextTab', label: 'Następna karta', keys: ['Ctrl+Shift+PageDown'] },
-  { id: 'prevTab', label: 'Poprzednia karta', keys: ['Ctrl+Shift+PageUp'] },
-  { id: 'layoutSingle', label: 'Układ: jedna sesja', keys: ['Ctrl+Alt+Digit1'] },
-  { id: 'layoutRow', label: 'Układ: podziel obok siebie', keys: ['Ctrl+Alt+Digit2'] },
-  { id: 'layoutColumn', label: 'Układ: podziel jedna pod drugą', keys: ['Ctrl+Alt+Digit3'] },
-  { id: 'layoutGrid', label: 'Układ: siatka ze wszystkich kart', keys: ['Ctrl+Alt+Digit4'] },
+/** The actions, in the order Settings lists them; their names come from `actionLabel`. */
+export const ACTIONS: { id: ActionId; keys: Combo[] }[] = [
+  { id: 'search', keys: ['Ctrl+KeyK', 'Ctrl+KeyF'] },
+  { id: 'newHost', keys: ['Ctrl+KeyN'] },
+  { id: 'settings', keys: ['Ctrl+Comma'] },
+  { id: 'lock', keys: ['Ctrl+Shift+KeyL'] },
+  { id: 'closeTab', keys: ['Ctrl+Shift+KeyW'] },
+  { id: 'duplicate', keys: ['Ctrl+Shift+KeyD'] },
+  { id: 'nextTab', keys: ['Ctrl+Shift+PageDown'] },
+  { id: 'prevTab', keys: ['Ctrl+Shift+PageUp'] },
+  { id: 'layoutSingle', keys: ['Ctrl+Alt+Digit1'] },
+  { id: 'layoutRow', keys: ['Ctrl+Alt+Digit2'] },
+  { id: 'layoutColumn', keys: ['Ctrl+Alt+Digit3'] },
+  { id: 'layoutGrid', keys: ['Ctrl+Alt+Digit4'] },
   // Not Ctrl+Alt+Arrow: GNOME switches workspaces with it, Windows graphics drivers rotate the screen.
-  { id: 'nextPane', label: 'Następny panel', keys: ['Ctrl+Alt+BracketRight'] },
-  { id: 'prevPane', label: 'Poprzedni panel', keys: ['Ctrl+Alt+BracketLeft'] },
-  { id: 'broadcast', label: 'Pisz do wielu paneli (włącz / wyłącz)', keys: [] },
-  { id: 'sidebar', label: 'Pokaż / zwiń drzewo hostów', keys: [] },
+  { id: 'nextPane', keys: ['Ctrl+Alt+BracketRight'] },
+  { id: 'prevPane', keys: ['Ctrl+Alt+BracketLeft'] },
+  { id: 'broadcast', keys: [] },
+  { id: 'sidebar', keys: [] },
 ];
+
+/** The action's name in the program's language. */
+export const actionLabel = (id: ActionId) => t(`settings.action.${id}`);
 
 /** Moving between tabs and panes, duplicating and closing: these work in a session too, before the
  *  server and the key map get the key (the user's decision, 2026-12-08). */
@@ -39,48 +44,36 @@ export const EVERYWHERE: ReadonlySet<ActionId> = new Set(['nextPane', 'prevPane'
 export function fixedKeys(mac = MAC): { where: string; items: [string, string][] }[] {
   return [
     {
-      where: 'W terminalu',
+      where: t('settings.fixed.terminal'),
       items: mac
         ? [
-            ['⌘C / ⌘V, ⌃⇧C / ⌃⇧V', 'Kopiuj / wklej (inne klawisze: Ustawienia → Mapy klawiszy)'],
-            ['⌘+ / ⌘− / ⌘0', 'Powiększ / pomniejsz / zwykły rozmiar czcionki'],
-            ['⌘ + kółko myszy', 'Powiększ / pomniejsz czcionkę'],
+            ['⌘C / ⌘V, ⌃⇧C / ⌃⇧V', t('settings.fixed.copyPasteMap')],
+            ['⌘+ / ⌘− / ⌘0', t('settings.fixed.zoomKeys')],
+            [t('settings.fixed.wheelMac'), t('settings.fixed.zoomWheel')],
           ]
         : [
-            ['Ctrl Shift C / Ctrl Shift V', 'Kopiuj / wklej (inne klawisze: Ustawienia → Mapy klawiszy)'],
-            ['Ctrl Insert / Shift Insert', 'Kopiuj / wklej'],
-            ['Ctrl + / Ctrl − / Ctrl 0', 'Powiększ / pomniejsz / zwykły rozmiar czcionki'],
-            ['Ctrl + kółko myszy', 'Powiększ / pomniejsz czcionkę'],
+            ['Ctrl Shift C / Ctrl Shift V', t('settings.fixed.copyPasteMap')],
+            ['Ctrl Insert / Shift Insert', t('settings.fixed.copyPaste')],
+            ['Ctrl + / Ctrl − / Ctrl 0', t('settings.fixed.zoomKeys')],
+            [t('settings.fixed.wheel'), t('settings.fixed.zoomWheel')],
           ],
     },
     {
-      where: 'W drzewie hostów',
-      items: mac
-        ? [
-            ['↩, dwuklik', 'Połącz (folder: rozwiń)'],
-            ['Fn F2', 'Edytuj (folder: zmień nazwę)'],
-            ['⌘⌫', 'Usuń (z pytaniem)'],
-            ['⌥↑ / ⌥↓', 'Przesuń w górę / w dół'],
-            ['⌃ + klik, ⇧ Fn F10', 'Menu'],
-          ]
-        : [
-            ['Enter, dwuklik', 'Połącz (folder: rozwiń)'],
-            ['F2', 'Edytuj (folder: zmień nazwę)'],
-            ['Delete', 'Usuń (z pytaniem)'],
-            ['Alt ↑ / Alt ↓', 'Przesuń w górę / w dół'],
-            ['Shift F10, klawisz menu', 'Menu'],
-          ],
-    },
-    {
-      where: 'Na pasku kart',
+      where: t('settings.fixed.tree'),
       items: [
-        ['Środkowy przycisk myszy', 'Zamknij kartę'],
+        [t(mac ? 'settings.fixed.connectKeysMac' : 'settings.fixed.connectKeys'), t('settings.fixed.connect')],
+        [mac ? 'Fn F2' : 'F2', t('settings.fixed.edit')],
+        [mac ? '⌘⌫' : 'Delete', t('settings.fixed.remove')],
+        [mac ? '⌥↑ / ⌥↓' : 'Alt ↑ / Alt ↓', t('settings.fixed.move')],
+        [t(mac ? 'settings.fixed.menuKeysMac' : 'settings.fixed.menuKeys'), t('settings.fixed.menu')],
       ],
+    },
+    {
+      where: t('settings.fixed.tabs'),
+      items: [[t('settings.fixed.middleClick'), t('settings.fixed.closeTab')]],
     },
   ];
 }
-
-export const FIXED = fixedKeys();
 
 /** The tree's own keys, as shown in its menu: rename/edit and delete. */
 export const TREE_KEYS = MAC ? { edit: 'Fn F2', remove: '⌘⌫' } : { edit: 'F2', remove: 'Delete' };

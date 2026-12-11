@@ -78,8 +78,14 @@ pub fn lookup(
         {
             continue;
         }
-        let key = parse_public_key_base64(base64)
-            .map_err(|e| format!("{}, wiersz {}: {e}", path.display(), i + 1))?;
+        let key = parse_public_key_base64(base64).map_err(|e| {
+            tr!(
+                "{}, wiersz {}: {e}",
+                "{}, line {}: {e}",
+                path.display(),
+                i + 1
+            )
+        })?;
         found.push(Recorded {
             line: i + 1,
             key,
@@ -147,7 +153,10 @@ pub fn learn(
     // about other hosts. Same characters as `model::check_address`.
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%');
     if host.is_empty() || host.len() > 255 || !host.chars().all(plain) {
-        return Err(fail(&"nieprawidłowy adres hosta"));
+        return Err(fail(&trs!(
+            "nieprawidłowy adres hosta",
+            "invalid host address"
+        )));
     }
     let _pin = PIN_FILES
         .lock()
@@ -198,10 +207,16 @@ pub fn learn(
 fn read(path: &Path) -> std::io::Result<String> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
-        return Err(std::io::Error::other("to nie jest zwykły plik"));
+        return Err(std::io::Error::other(trs!(
+            "to nie jest zwykły plik",
+            "not a regular file"
+        )));
     }
     if meta.len() > MAX_FILE {
-        return Err(std::io::Error::other("plik jest za duży"));
+        return Err(std::io::Error::other(trs!(
+            "plik jest za duży",
+            "the file is too large"
+        )));
     }
     let mut text = String::new();
     std::fs::File::open(path)?

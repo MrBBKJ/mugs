@@ -39,7 +39,11 @@ fn check(s: &Settings) -> Result<(), String> {
     let bad = |v: &str| v.chars().any(char::is_control);
     if s.host.is_empty() || bad(&s.host) || bad(&s.username) || s.domain.as_deref().is_some_and(bad)
     {
-        return Err("niedozwolone znaki w adresie albo nazwie użytkownika".into());
+        return Err(trs!(
+            "niedozwolone znaki w adresie albo nazwie użytkownika",
+            "the address or user name has characters that are not allowed"
+        )
+        .into());
     }
     Ok(())
 }
@@ -48,11 +52,18 @@ fn check(s: &Settings) -> Result<(), String> {
 /// `1`–`3`: ended by us, by the user on the server (log off) or by the server.
 pub fn ended_text(reason: i32, description: Option<&str>) -> String {
     match (reason, description) {
-        (1..=3, _) => "Połączenie zakończone.".into(),
+        (1..=3, _) => trs!("Połączenie zakończone.", "Connection ended.").into(),
         (_, Some(d)) if !d.trim().is_empty() => {
-            format!("Klient RDP Windows: {} (kod {reason})", d.trim())
+            tr!(
+                "Klient RDP Windows: {} (kod {reason})",
+                "Windows RDP client: {} (code {reason})",
+                d.trim()
+            )
         }
-        _ => format!("Klient RDP Windows zakończył połączenie (kod {reason})."),
+        _ => tr!(
+            "Klient RDP Windows zakończył połączenie (kod {reason}).",
+            "The Windows RDP client ended the connection (code {reason})."
+        ),
     }
 }
 
@@ -67,7 +78,11 @@ impl Desktop {
         _ended: Box<dyn FnOnce(String)>,
     ) -> Result<Desktop, String> {
         check(&settings)?;
-        Err("Klient RDP Windows w karcie działa tylko na Windows.".into())
+        Err(trs!(
+            "Klient RDP Windows w karcie działa tylko na Windows.",
+            "The Windows RDP client in a tab only works on Windows."
+        )
+        .into())
     }
     pub fn place(&self, _rect: Option<Rect>) {}
     pub fn resize(&self, _width: u32, _height: u32, _scale: u32) {}
@@ -169,7 +184,11 @@ mod imp {
     }
 
     fn err(what: &str, e: windows::core::Error) -> String {
-        format!("Klient RDP Windows ({what}): {}", e.message())
+        tr!(
+            "Klient RDP Windows ({what}): {}",
+            "Windows RDP client ({what}): {}",
+            e.message()
+        )
     }
 
     fn dispid(d: &IDispatch, name: &str) -> Result<i32, String> {
@@ -238,7 +257,10 @@ mod imp {
             if detail.is_empty() {
                 err(name, e)
             } else {
-                format!("Klient RDP Windows ({name}): {detail}")
+                tr!(
+                    "Klient RDP Windows ({name}): {detail}",
+                    "Windows RDP client ({name}): {detail}"
+                )
             }
         })?;
         Ok(result)
@@ -382,7 +404,13 @@ mod imp {
 
     fn atl() -> Result<GetControl, String> {
         type Init = unsafe extern "system" fn() -> BOOL;
-        let missing = || "Brak atl.dll w systemie (klient RDP Windows w karcie).".to_string();
+        let missing = || {
+            trs!(
+                "Brak atl.dll w systemie (klient RDP Windows w karcie).",
+                "atl.dll is missing from the system (Windows RDP client in a tab)."
+            )
+            .to_string()
+        };
         // SAFETY: loads a system DLL only from System32; the symbols have these signatures
         // (ATL 3.0 exports `AtlAxWinInit()` and `AtlAxGetControl(HWND, IUnknown**)`).
         unsafe {
@@ -443,7 +471,11 @@ mod imp {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
-                    return Err("Nie udało się utworzyć klienta RDP Windows (mstscax.dll).".into());
+                    return Err(trs!(
+                        "Nie udało się utworzyć klienta RDP Windows (mstscax.dll).",
+                        "Could not create the Windows RDP client (mstscax.dll)."
+                    )
+                    .into());
                 }
                 // SAFETY: a valid, owned IUnknown pointer.
                 unsafe { IUnknown::from_raw(raw) }
@@ -457,9 +489,11 @@ mod imp {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
                     }
-                    return Err(
-                        "Ten Windows ma za stary klient RDP (potrzebny Windows 8.1+).".into(),
-                    );
+                    return Err(trs!(
+                        "Ten Windows ma za stary klient RDP (potrzebny Windows 8.1+).",
+                        "This Windows has a too old RDP client (Windows 8.1+ is needed)."
+                    )
+                    .into());
                 }
                 // SAFETY: an owned IMsRdpClient9, used only through its IDispatch part.
                 unsafe { IDispatch::from_raw(raw) }

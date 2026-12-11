@@ -4,6 +4,9 @@
 //! Output is `Event`s. The process exits when the session ends or stdin closes.
 //! Nothing secret is ever written to stderr.
 
+#[macro_use]
+extern crate lang;
+
 mod clipboard;
 mod dib;
 mod tls;
@@ -60,6 +63,8 @@ fn limit_memory() {
 fn main() {
     // Before the runtime and its threads exist.
     limit_memory();
+    // The app passes its interface language (`pl` or `en`).
+    lang::set(&std::env::var("MUGS_LANG").unwrap_or_default());
     run_main();
 }
 
@@ -166,10 +171,14 @@ async fn run(
                     || result.desktop_size.height > MAX_SIDE =>
             {
                 // Before anything (the app, the webview canvas) sizes itself by it.
-                let message = "serwer podał zbyt duży rozmiar pulpitu".to_string();
+                let message = trs!(
+                    "serwer podał zbyt duży rozmiar pulpitu",
+                    "the server gave a desktop size that is too large"
+                )
+                .to_string();
                 let _ = events.send(Event::Error { message }).await;
                 c.password.zeroize();
-                return "Nie udało się połączyć.".into();
+                return trs!("Nie udało się połączyć.", "Could not connect.").into();
             }
             Ok(Connected::Ok(result, framed, fingerprint)) => {
                 let s = result.desktop_size;
@@ -194,12 +203,16 @@ async fn run(
             Ok(Connected::Rejected(event)) => {
                 let _ = events.send(event).await;
                 c.password.zeroize();
-                return "Połączenie przerwane przed logowaniem.".into();
+                return trs!(
+                    "Połączenie przerwane przed logowaniem.",
+                    "Connection stopped before login."
+                )
+                .into();
             }
             Err(message) => {
                 let _ = events.send(Event::Error { message }).await;
                 c.password.zeroize();
-                return "Nie udało się połączyć.".into();
+                return trs!("Nie udało się połączyć.", "Could not connect.").into();
             }
         };
         match session(
@@ -226,7 +239,11 @@ async fn run(
             }
             Err(e) => {
                 c.password.zeroize();
-                return format!("Sesja przerwana: {}", error_chain(&e));
+                return tr!(
+                    "Sesja przerwana: {}",
+                    "Session interrupted: {}",
+                    error_chain(&e)
+                );
             }
         }
     }
@@ -319,8 +336,8 @@ async fn connect(
         TcpStream::connect((c.host.as_str(), c.port)),
     )
     .await
-    .map_err(|_| "przekroczono czas łączenia".to_string())?
-    .map_err(|e| format!("nie można połączyć: {e}"))?;
+    .map_err(|_| trs!("przekroczono czas łączenia", "connection timed out").to_string())?
+    .map_err(|e| tr!("nie można połączyć: {e}", "cannot connect: {e}"))?;
     // The OS probes an idle connection: firewalls and NAT keep it, and a server gone without
     // a word ends the session within minutes.
     if c.keepalive > 0 {
@@ -356,10 +373,11 @@ async fn connect(
                 | ironrdp_pdu::nego::SecurityProtocol::HYBRID_EX,
         )
     {
-        return Err(
-            "serwer nie używa NLA (uwierzytelniania na poziomie sieci); połączenie odrzucone"
-                .into(),
-        );
+        return Err(trs!(
+            "serwer nie używa NLA (uwierzytelniania na poziomie sieci); połączenie odrzucone",
+            "the server does not use NLA (Network Level Authentication); connection refused"
+        )
+        .into());
     }
     let (initial, leftover) = framed.into_inner();
     // The certificate chain is not validated; the pinned key below is the check, and it
@@ -1018,7 +1036,11 @@ async fn session(
                     .map_err(|e| ironrdp_session::custom_err!("write", e))?,
                 ActiveStageOutput::GraphicsUpdate(region) => {
                     if !send_rect(&image, &region, events).await {
-                        break 'outer "Aplikacja zamknęła sesję.".to_string();
+                        break 'outer trs!(
+                            "Aplikacja zamknęła sesję.",
+                            "The app closed the session."
+                        )
+                        .to_string();
                     }
                 }
                 ActiveStageOutput::DeactivateAll => {
@@ -1131,7 +1153,10 @@ async fn session(
                     }
                 }
                 ActiveStageOutput::Terminate(reason) => {
-                    break 'outer format!("Serwer zakończył sesję ({reason}).",);
+                    break 'outer tr!(
+                        "Serwer zakończył sesję ({reason}).",
+                        "The server ended the session ({reason})."
+                    );
                 }
                 ActiveStageOutput::PointerDefault => {
                     let _ = events

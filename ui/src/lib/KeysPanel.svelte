@@ -3,6 +3,7 @@
   import { api, type KnownKey } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
+  import { t } from './i18n';
 
   /** `SHA256:k3Jx…9Qa`: enough to compare by eye; the whole one is in the tooltip and copied. */
   const short = (fp: string) => (fp.length > 24 ? `${fp.slice(0, 11)}…${fp.slice(-4)}` : fp);
@@ -10,9 +11,9 @@
     error = done = '';
     try {
       await navigator.clipboard.writeText(fp);
-      done = 'Skopiowano odcisk.';
+      done = t('settings.keys.copied');
     } catch {
-      error = 'Nie udało się skopiować do schowka.';
+      error = t('settings.keys.copyFailed');
     }
   }
 
@@ -40,7 +41,7 @@
     error = done = '';
     try {
       await api.removeKnownKey(k);
-      done = `Usunięto klucz ${k.host}.`;
+      done = t('settings.keys.deleted', { host: k.host });
     } catch (e) {
       error = String(e);
     }
@@ -49,27 +50,27 @@
 </script>
 
 <div class="cards">
-  <div class="search"><Icon name="search" size={16} /><input type="search" bind:value={query} placeholder="Szukaj serwera" aria-label="Szukaj serwera" /></div>
+  <div class="search"><Icon name="search" size={16} /><input type="search" bind:value={query} placeholder={t('settings.keys.search')} aria-label={t('settings.keys.search')} /></div>
   {#if keys && !keys.length}
-    <p class="hint">Brak zapamiętanych kluczy.</p>
+    <p class="hint">{t('settings.keys.none')}</p>
   {:else if keys && !shownKeys.length}
-    <p class="hint">Nic nie pasuje.</p>
+    <p class="hint">{t('settings.keys.noMatch')}</p>
   {:else if keys}
     <table>
-      <thead><tr><th>Serwer</th><th>Rodzaj</th><th>Odcisk</th><th><span class="sr-only">Akcje</span></th></tr></thead>
+      <thead><tr><th>{t('settings.keys.server')}</th><th>{t('settings.keys.kind')}</th><th>{t('settings.keys.fingerprint')}</th><th><span class="sr-only">{t('settings.keys.actions')}</span></th></tr></thead>
       <tbody>
         {#each shownKeys as k (`${k.kind}${k.line}`)}
           <tr>
             <td>{k.host}{#if k.name}<span class="name">({k.name})</span>{/if}</td>
-            <td>{k.kind.toUpperCase()}{k.revoked ? ', odwołany' : ''}</td>
+            <td>{k.kind.toUpperCase()}{k.revoked ? t('settings.keys.revoked') : ''}</td>
             <td class="fp" title={k.fingerprint ?? ''}>
               {#if k.fingerprint}
                 {short(k.fingerprint)}
-                <button type="button" class="icon" aria-label="Kopiuj pełny odcisk" title="Kopiuj pełny odcisk"
+                <button type="button" class="icon" aria-label={t('settings.keys.copy')} title={t('settings.keys.copy')}
                   onclick={() => copy(k.fingerprint!)}><Icon name="copy" size={14} /></button>
-              {:else}nieczytelny wpis{/if}
+              {:else}{t('settings.keys.unreadable')}{/if}
             </td>
-            <td class="act"><button type="button" class="danger" onclick={() => (ask = k)}>Usuń…</button></td>
+            <td class="act"><button type="button" class="danger" onclick={() => (ask = k)}>{t('settings.deleteAsk')}</button></td>
           </tr>
         {/each}
       </tbody>
@@ -80,8 +81,8 @@
 </div>
 
 {#if ask}
-  <ConfirmDialog title="Usunąć zapamiętany klucz?" ok="Usuń klucz" onanswer={remove}
-    text={`Serwer ${ask.host} (${ask.kind.toUpperCase()}).\nPrzy następnym połączeniu program zapyta, czy zaufać kluczowi, który pokaże serwer. Zrób to tylko wtedy, gdy wiesz, dlaczego klucz się zmienił: inaczej ktoś może podszywać się pod serwer.`} />
+  <ConfirmDialog title={t('settings.keys.ask')} ok={t('settings.keys.askOk')} onanswer={remove}
+    text={t('settings.keys.askText', { host: ask.host, kind: ask.kind.toUpperCase() })} />
 {/if}
 
 <style>

@@ -1,5 +1,6 @@
 // Hosts connected to lately and the tabs open last time, for the start screen. Kept on this computer only (window
 // storage, host ids and times, no names or addresses), never in the hosts file.
+import { locale, t } from './i18n.ts';
 
 export interface Recent { id: string; at: number }
 
@@ -34,10 +35,10 @@ export function when(at: number, now = Date.now()): string {
   const d = new Date(at);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(new Date(now)) - day(d)) / 86_400_000);
-  const time = d.toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' });
-  if (days === 0) return `dziś, ${time}`;
-  if (days === 1) return `wczoraj, ${time}`;
-  return d.toLocaleDateString('pl-PL', { day: 'numeric', month: 'long' });
+  const time = d.toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' });
+  if (days === 0) return t('main.today', { time });
+  if (days === 1) return t('main.yesterday', { time });
+  return d.toLocaleDateString(locale(), { day: 'numeric', month: 'long' });
 }
 
 const LAST = 'lastTabs';

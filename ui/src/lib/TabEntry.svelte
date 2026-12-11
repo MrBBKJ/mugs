@@ -3,6 +3,7 @@
   import SessionState from './SessionState.svelte';
   import { geometry } from './layout';
   import { TAB_COLORS } from './vt';
+  import { t } from './i18n';
   import type { BarItem, Tab, TabsState } from './tabsState.svelte';
 
   /** One entry of the tab bar: a session, or a split (its sessions as one entry). Dragging and
@@ -33,7 +34,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="tab" class:active={on} class:session-focus={tab.key === focusedTab} style:--tab-color={tab.color} class:colored={!!tab.color}
     class:drop-before={dropBefore} class:dragged
-    draggable="true" title="Przeciągnij na obszar sesji, aby podzielić widok"
+    draggable="true" title={t('main.tab.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
     onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
     onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); tabs.close(tab.key); } }}>
@@ -45,27 +46,27 @@
       <!-- Watching for quiet outranks "new data": that data is what is being waited out. -->
       {#if tab.activity === 'bell'}<span class="act" aria-hidden="true"><Icon name="bell" size={13} /></span>
       {:else if tab.activity === 'quiet'}<span class="act" aria-hidden="true"><Icon name="check" size={13} /></span>
-      {:else if tab.watchQuiet}<span class="act watching" aria-hidden="true" title="Powiadom, gdy skończy"><Icon name="coffee" size={13} /></span>
+      {:else if tab.watchQuiet}<span class="act watching" aria-hidden="true" title={t('main.watchQuiet')}><Icon name="coffee" size={13} /></span>
       {:else if tab.activity === 'output'}<span class="act-dot" aria-hidden="true"></span>{/if}
       {#if tab.warning}<span class="tab-warn" title={tab.warning} aria-label={tab.warning}><Icon name="alert" size={14} /></span>{/if}
     </button>
-    <button class="tab-close" aria-label="Zamknij {tab.title}" title="Zamknij" onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
+    <button class="tab-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.close')} onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
   </div>
 {:else}
   {@const on = tabs.view === item.group}
-  {@const names = item.tabs.map((t) => t.title).join(', ')}
-  {@const waitingIn = item.tabs.filter((t) => t.status === 'waiting').length}
+  {@const names = item.tabs.map((x) => x.title).join(', ')}
+  {@const waitingIn = item.tabs.filter((x) => x.status === 'waiting').length}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="tab group" class:active={on} class:session-focus={item.tabs.some((t) => t.key === focusedTab)} class:dragged class:drop-before={dropBefore}
-    draggable="true" title="Przeciągnij, aby przesunąć podział na pasku kart"
+    draggable="true" title={t('main.group.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}>
     <button role="tab" aria-selected={on} class="tab-title"
-      aria-label="Podział, {item.tabs.length} sesje: {names}{waitingIn ? `, ${waitingIn} czeka na Ciebie` : ''}"
-      title="Podział: {names}" onclick={() => tabs.selectGroup(item.group)}>
+      aria-label={t('main.group.about', { n: item.tabs.length, names }) + (waitingIn ? t('main.waitingSuffix', { n: waitingIn }) : '')}
+      title={t('main.group.title', { names })} onclick={() => tabs.selectGroup(item.group)}>
       <span class="mini" aria-hidden="true">
         {#each geometry(item.layout).panes as p (p.key)}
-          {@const [l, t, r, b] = p.rect}
-          <span style:left="{l * 100}%" style:top="{t * 100}%" style:width="{(r - l) * 100}%" style:height="{(b - t) * 100}%"></span>
+          {@const [l, top, r, b] = p.rect}
+          <span style:left="{l * 100}%" style:top="{top * 100}%" style:width="{(r - l) * 100}%" style:height="{(b - top) * 100}%"></span>
         {/each}
       </span>
       {#if item.tabs.some((t) => t.color === red)}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}
@@ -73,7 +74,7 @@
       {#if waitingIn}<SessionState status="waiting" />
       {:else if item.tabs.some((t) => t.activity)}<span class="act-dot" aria-hidden="true"></span>{/if}
     </button>
-    <button class="tab-close" aria-label="Rozdziel podział na osobne karty" title="Rozdziel na osobne karty (sesje zostają otwarte)"
+    <button class="tab-close" aria-label={t('main.group.ungroup')} title={t('main.ungroup')}
       onclick={() => tabs.ungroup(item.group)}><Icon name="ungroup" size={14} /></button>
   </div>
 {/if}

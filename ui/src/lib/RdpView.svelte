@@ -8,6 +8,7 @@
   import RdpFilesBar from './RdpFilesBar.svelte';
   import { DEFAULT_LIMITS, barSummary } from './fmt';
   import { shortcuts } from './shortcuts.svelte';
+  import { t } from './i18n';
 
   let { host, active, keyboard = active, onstatus, onopened, ongiveup }: {
     host: string;
@@ -116,11 +117,11 @@
     if (id === null) return;
     clipPending = false;
     saving = true;
-    filesNote = 'Kopiuję pliki do schowka…';
+    filesNote = t('session.rdp.copying');
     const mine = announced;
     try {
       const n = await api.rdpClipFiles(id);
-      if (mine === announced) filesNote = `Pliki w schowku: ${n}. Wklej je ${mac ? 'w Finderze (⌘V)' : 'w menedżerze plików (Ctrl V)'}.`;
+      if (mine === announced) filesNote = t(mac ? 'session.rdp.copiedMac' : 'session.rdp.copied', { n });
     } catch (e) {
       if (mine === announced) { filesNote = String(e); auto = false; }
     } finally {
@@ -133,10 +134,10 @@
   async function saveFiles() {
     if (id === null) return;
     saving = true;
-    filesNote = 'Zapisywanie…';
+    filesNote = t('session.rdp.saving');
     try {
       const r = await api.rdpSaveFiles(id);
-      filesNote = r ? `Zapisano plików: ${r.count} w ${r.folder}.` : '';
+      filesNote = r ? t('session.rdp.saved', { n: r.count, folder: r.folder }) : '';
     } catch (e) {
       filesNote = String(e);
     } finally {
@@ -338,14 +339,14 @@
 
 <div class="session" class:hidden={!active}>
   {#if drives}
-    <div class="drives" role="status">Dyski tego komputera są widoczne na tym serwerze: może czytać i zmieniać twoje pliki.</div>
+    <div class="drives" role="status">{t('session.rdp.drives')}</div>
   {/if}
   <div class="screen" bind:this={box}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <canvas
       bind:this={canvas}
       tabindex={external || embed !== null ? -1 : 0}
-      aria-label="Pulpit zdalny"
+      aria-label={t('session.rdp.desktop')}
       style:width="{size.width}px"
       style:height="{size.height}px"
       style:cursor={cursor}
@@ -361,8 +362,8 @@
     ></canvas>
     {#if external}
       <div class="external" role="status">
-        <p><strong>Pulpit zdalny jest otwarty w osobnym oknie</strong> systemowego klienta Windows.</p>
-        <p>Certyfikat serwera sprawdza tamto okno. Zamknięcie tej karty zamyka je.</p>
+        <p><strong>{t('session.rdp.external')}</strong> {t('session.rdp.externalOf')}</p>
+        <p>{t('session.rdp.externalCert')}</p>
       </div>
     {/if}
   </div>
@@ -371,7 +372,7 @@
       <RdpFilesBar files={remoteFiles} note={filesNote} {saving} {limits} {auto} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
     {/key}
   {/if}
-  <SessionOverlay {conn} keyWord="certyfikat serwera" {ongiveup} />
+  <SessionOverlay {conn} cert {ongiveup} />
 </div>
 
 <style>

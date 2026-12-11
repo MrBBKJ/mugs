@@ -1,4 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { labels, locale, rows, t } from './i18n';
 
 export type Protocol = 'ssh' | 'telnet' | 'rdp';
 /** Which defaults a host takes: the terminals' (SSH, Telnet) or RDP's. */
@@ -545,17 +546,24 @@ export const api = {
   /** A new password without the old one: the user touches a YubiKey added for the current
    *  password. Added YubiKeys are dropped (add them again). Resolves to a warning or null. */
   changePasswordYubikey: (next: string) => call<string | null>('vault_change_password_yubikey', { new: next }),
+  /** The language of the backend's messages (and of the RDP process started after this). */
+  setLanguage: (lang: 'pl' | 'en') => call<void>('set_language', { lang }),
 };
 
-/** Start of the backend's refusal to open a file sealed with a replaced password. */
-export const OLD_PASSWORD_ERROR = 'Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono';
-
-export const AUTO_LOCK_CHOICES: [number, string][] = [
-  [0, 'Wyłączona'], [5, 'Po 5 min'], [15, 'Po 15 min'], [30, 'Po 30 min'], [60, 'Po 60 min'],
+/** Starts of the backend's refusal to open a file sealed with a replaced password, in each language. */
+const OLD_PASSWORD_ERRORS = [
+  'Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono',
+  'This file is encrypted with a password that this computer has since replaced',
 ];
+/** The backend refused a file sealed with a replaced password (whatever the language). */
+export const isOldPassword = (error: string) => OLD_PASSWORD_ERRORS.some((p) => error.startsWith(p));
+
+export const AUTO_LOCK_CHOICES = rows<number, [number, string]>([
+  [0, 'common.autoLock.0'], [5, 'common.autoLock.5'], [15, 'common.autoLock.15'], [30, 'common.autoLock.30'], [60, 'common.autoLock.60'],
+]);
 
 export const when = (secs: number) =>
-  secs ? new Date(secs * 1000).toLocaleString('pl-PL', { dateStyle: 'short', timeStyle: 'short' }) : 'nieznana data';
+  secs ? new Date(secs * 1000).toLocaleString(locale(), { dateStyle: 'short', timeStyle: 'short' }) : t('common.unknownDate');
 
 export const PROTOCOLS: Record<Protocol, { label: string; port: number }> = {
   ssh: { label: 'SSH', port: 22 },
@@ -563,68 +571,70 @@ export const PROTOCOLS: Record<Protocol, { label: string; port: number }> = {
   rdp: { label: 'RDP', port: 3389 },
 };
 
-export const KEYMAPS: Record<BuiltInKeyMap, string> = {
-  standard: 'Standardowa (Backspace = DEL)',
-  'backspace-ctrl-h': 'Standardowa, Backspace = Ctrl+H (AIX, starsze Unix)',
-  vt100: 'VT100 (F1–F4 = PF1–PF4, klawiatura numeryczna VT)',
-  vt220: 'VT220 (Find, Select, F6–F20, PF1–PF4)',
-  vt320: 'VT320 (Find, Select, F6–F20, PF1–PF4)',
-  aixterm: 'AIX (F1–F12 według aixterm)',
-  sco: 'SCO ANSI',
-};
-export const TEMPLATES: Record<Template, string> = {
-  xterm: 'Standardowa (bez zmian)', vt100: 'VT100', vt220: 'VT220', vt320: 'VT320', aixterm: 'aixterm (AIX)', sco: 'SCO ANSI',
-};
+export const KEYMAPS = labels<BuiltInKeyMap>({
+  'standard': 'common.keymap.standard',
+  'backspace-ctrl-h': 'common.keymap.backspace-ctrl-h',
+  'vt100': 'common.keymap.vt100',
+  'vt220': 'common.keymap.vt220',
+  'vt320': 'common.keymap.vt320',
+  'aixterm': 'common.keymap.aixterm',
+  'sco': 'common.keymap.sco',
+});
+export const TEMPLATES = labels<Template>({
+  xterm: 'common.template.xterm', vt100: 'common.template.vt100', vt220: 'common.template.vt220',
+  vt320: 'common.template.vt320', aixterm: 'common.template.aixterm', sco: 'common.template.sco',
+});
 /** `<select>` value of a key map and back. */
 export const keymapValue = (k: KeyMap) => (typeof k === 'string' ? k : `custom:${k.custom}`);
 export const keymapFrom = (v: string): KeyMap | null =>
   !v ? null : v.startsWith('custom:') ? { custom: v.slice(7) } : (v as BuiltInKeyMap);
 export function keymapName(k: KeyMap, maps: KeyMapDef[]): string {
-  return typeof k === 'string' ? KEYMAPS[k] : (maps.find((m) => m.id === k.custom)?.name ?? '(usunięta mapa)');
+  return typeof k === 'string' ? KEYMAPS[k] : (maps.find((m) => m.id === k.custom)?.name ?? t('common.deletedMap'));
 }
-export const NRCS: Record<Nrcs, string> = {
-  british: 'brytyjski', dutch: 'holenderski', finnish: 'fiński', french: 'francuski', 'french-canadian': 'francuski (Kanada)',
-  german: 'niemiecki', italian: 'włoski', 'norwegian-danish': 'norweski/duński', spanish: 'hiszpański', swedish: 'szwedzki',
-  swiss: 'szwajcarski',
-};
-export const CURSOR_STYLES: Record<CursorStyle, string> = { block: 'Blok', underline: 'Podkreślenie', bar: 'Pionowa kreska' };
+export const NRCS = labels<Nrcs>({
+  'british': 'common.nrcs.british',
+  'dutch': 'common.nrcs.dutch',
+  'finnish': 'common.nrcs.finnish',
+  'french': 'common.nrcs.french',
+  'french-canadian': 'common.nrcs.french-canadian',
+  'german': 'common.nrcs.german',
+  'italian': 'common.nrcs.italian',
+  'norwegian-danish': 'common.nrcs.norwegian-danish',
+  'spanish': 'common.nrcs.spanish',
+  'swedish': 'common.nrcs.swedish',
+  'swiss': 'common.nrcs.swiss',
+});
+export const CURSOR_STYLES = labels<CursorStyle>({ block: 'common.cursor.block', underline: 'common.cursor.underline', bar: 'common.cursor.bar' });
 
 /**
  * Terminal types (TERM sent to the server), in families. The terminal itself covers the DEC VT
  * and ANSI families; the type tells the server which sequences to send.
  */
 export const TERMINAL_GROUPS: { group: string; items: [string, string][] }[] = [
-  { group: 'Zalecany', items: [['xterm-256color', 'xterm-256color (nowe systemy: Linux, BSD, macOS, nowy AIX)']] },
-  {
-    group: 'Terminale VT (DEC)',
-    items: [
-      ['vt100', 'VT100'],
-      ['vt102', 'VT102 (VT100 ze wstawianiem znaków; częsty na AIX)'],
-      ['vt220', 'VT220 (klawisze F6–F20, Find, Select)'],
-      ['vt320', 'VT320'],
-      ['vt420', 'VT420'],
-      ['vt520', 'VT520'],
-      ['vt525', 'VT525 (VT520 w kolorze)'],
-    ],
-  },
-  {
-    group: 'ANSI',
-    items: [
-      ['aixterm', 'AIX Term (IBM AIX)'],
-      ['scoansi', 'SCO-ANSI (SCO Unix, OpenServer)'],
-      ['at386', 'AT386 (UnixWare, SVR4)'],
-      ['ansi', 'BBS-ANSI / ANSI'],
-      ['linux', 'Linux (konsola tekstowa)'],
-    ],
-  },
-  {
-    group: 'Inne',
-    items: [
-      ['xterm', 'xterm, 8 kolorów (starsze systemy)'],
-      ['screen-256color', 'screen-256color (w programie screen)'],
-      ['tmux-256color', 'tmux-256color (w programie tmux)'],
-    ],
-  },
+  { get group() { return t('common.termGroup.recommended'); }, items: rows<string, [string, string]>([
+    ['xterm-256color', 'common.term.xterm-256color'],
+  ]) },
+  { get group() { return t('common.termGroup.vt'); }, items: rows<string, [string, string]>([
+    ['vt100', 'common.term.vt100'],
+    ['vt102', 'common.term.vt102'],
+    ['vt220', 'common.term.vt220'],
+    ['vt320', 'common.term.vt320'],
+    ['vt420', 'common.term.vt420'],
+    ['vt520', 'common.term.vt520'],
+    ['vt525', 'common.term.vt525'],
+  ]) },
+  { get group() { return t('common.termGroup.ansi'); }, items: rows<string, [string, string]>([
+    ['aixterm', 'common.term.aixterm'],
+    ['scoansi', 'common.term.scoansi'],
+    ['at386', 'common.term.at386'],
+    ['ansi', 'common.term.ansi'],
+    ['linux', 'common.term.linux'],
+  ]) },
+  { get group() { return t('common.termGroup.other'); }, items: rows<string, [string, string]>([
+    ['xterm', 'common.term.xterm'],
+    ['screen-256color', 'common.term.screen-256color'],
+    ['tmux-256color', 'common.term.tmux-256color'],
+  ]) },
 ];
 export const TERMINAL_TYPES: [string, string][] = TERMINAL_GROUPS.flatMap((g) => g.items);
 /**
@@ -632,7 +642,7 @@ export const TERMINAL_TYPES: [string, string][] = TERMINAL_GROUPS.flatMap((g) =>
  * and the IBM ones are block terminals (out of scope).
  */
 export const TERMINAL_UNSUPPORTED = [
-  'VT52', 'IBM 3270, IBM 5250 (terminale blokowe)', 'IBM 3151', 'Wyse 50, 50+, 60, 370',
+  'VT52', 'IBM 3270, IBM 5250', 'IBM 3151', 'Wyse 50, 50+, 60, 370',
   'Televideo TVI 910+, 920, 925, 950, 955', 'Data General D-412', 'ADDS VP A2', 'HZ 1500', 'Siemens 97801',
   'HP 700', 'Tandem 6530',
 ];
@@ -641,22 +651,22 @@ export const TERMINAL_TYPE_PATTERN = '[A-Za-z0-9.+_\\-]{1,32}';
 export const SCREEN_LIMITS = { cols: [20, 300], rows: [5, 200] } as const;
 
 /** The choices for a window resize: title and one line about it. */
-export const RESIZE_MODES: [ResizeMode, string, string][] = [
-  ['fit', 'Dopasuj do okna', 'Większe okno mieści więcej kolumn i wierszy, czcionka bez zmian. Dla nowych systemów.'],
-  ['fixed', 'Stała liczba kolumn, czcionka rośnie', 'Zawsze tyle kolumn i wierszy, ile ustawisz niżej; czcionka dopasowuje się do okna. Dla AIX i programów pod 80 × 24.'],
-  ['maximised', 'Stała liczba kolumn tylko na pełnym ekranie', 'W zwykłym oknie jak „Dopasuj do okna”, zmaksymalizowane jak „Stała liczba kolumn”.'],
-  ['locked', 'Stały rozmiar i czcionka', 'Zawsze tyle kolumn i wierszy i ta sama czcionka; za małe okno ucina tekst.'],
-];
+export const RESIZE_MODES = rows<ResizeMode, [ResizeMode, string, string]>([
+  ['fit', 'common.resize.fit', 'common.resize.fit.help'],
+  ['fixed', 'common.resize.fixed', 'common.resize.fixed.help'],
+  ['maximised', 'common.resize.maximised', 'common.resize.maximised.help'],
+  ['locked', 'common.resize.locked', 'common.resize.locked.help'],
+]);
 export const screenText = (s: Screen) => {
   const label = RESIZE_MODES.find(([m]) => m === s.mode)![1].toLowerCase();
   return s.mode === 'fit' ? label : `${label}, ${s.cols} × ${s.rows}`;
 };
 
-export const RDP_BACKENDS: Record<RdpBackend, string> = {
-  builtin: 'Wbudowany (w karcie programu)',
-  system: 'Systemowy klient Windows (osobne okno)',
-  embedded: 'Klient Windows w karcie (tylko Windows)',
-};
+export const RDP_BACKENDS = labels<RdpBackend>({
+  builtin: 'common.rdpBackend.builtin',
+  system: 'common.rdpBackend.system',
+  embedded: 'common.rdpBackend.embedded',
+});
 
 /**
  * Every encoding a terminal can use from the WHATWG set that `encoding_rs` implements (UTF-16
@@ -664,81 +674,81 @@ export const RDP_BACKENDS: Record<RdpBackend, string> = {
  * DOS/IBM code pages such as CP852, CP850 and CP437 are not in this set.
  */
 export const ENCODINGS: { group: string; items: [string, string][] }[] = [
-  { group: 'Unicode', items: [['UTF-8', 'UTF-8']] },
-  { group: 'Europa Środkowa', items: [
-    ['ISO-8859-2', 'ISO-8859-2 (Latin-2, polskie znaki na Unix/AIX)'],
-    ['windows-1250', 'windows-1250 (Windows, Europa Środkowa)'],
-    ['ISO-8859-16', 'ISO-8859-16 (Latin-10, Europa Płd.-Wsch.)'],
-  ] },
-  { group: 'Europa Zachodnia', items: [
-    ['windows-1252', 'windows-1252 (także ISO-8859-1, Latin-1)'],
-    ['ISO-8859-15', 'ISO-8859-15 (Latin-9, z €)'],
-    ['ISO-8859-3', 'ISO-8859-3 (Latin-3)'],
-    ['ISO-8859-14', 'ISO-8859-14 (celtyckie)'],
-    ['macintosh', 'Mac Roman'],
-  ] },
-  { group: 'Europa Północna i Bałtyk', items: [
-    ['ISO-8859-4', 'ISO-8859-4 (Latin-4)'],
-    ['ISO-8859-10', 'ISO-8859-10 (nordyckie)'],
-    ['ISO-8859-13', 'ISO-8859-13 (bałtyckie)'],
-    ['windows-1257', 'windows-1257 (bałtyckie)'],
-  ] },
-  { group: 'Cyrylica', items: [
-    ['KOI8-R', 'KOI8-R (rosyjski)'],
-    ['KOI8-U', 'KOI8-U (ukraiński)'],
-    ['windows-1251', 'windows-1251'],
-    ['ISO-8859-5', 'ISO-8859-5'],
-    ['IBM866', 'IBM866 (DOS)'],
-    ['x-mac-cyrillic', 'Mac Cyrillic'],
-  ] },
-  { group: 'Grecki i turecki', items: [
-    ['ISO-8859-7', 'ISO-8859-7 (grecki)'],
-    ['windows-1253', 'windows-1253 (grecki)'],
-    ['windows-1254', 'windows-1254 (turecki, także ISO-8859-9)'],
-  ] },
-  { group: 'Hebrajski i arabski', items: [
-    ['ISO-8859-8', 'ISO-8859-8 (hebrajski, wizualny)'],
-    ['ISO-8859-8-I', 'ISO-8859-8-I (hebrajski, logiczny)'],
-    ['windows-1255', 'windows-1255 (hebrajski)'],
-    ['ISO-8859-6', 'ISO-8859-6 (arabski)'],
-    ['windows-1256', 'windows-1256 (arabski)'],
-  ] },
-  { group: 'Azja Płd.-Wsch.', items: [
-    ['windows-874', 'windows-874 (tajski, także TIS-620)'],
-    ['windows-1258', 'windows-1258 (wietnamski)'],
-  ] },
-  { group: 'DOS (strony kodowe OEM)', items: [
-    ['IBM852', 'CP852: Europa Środkowa, polski'],
-    ['IBM437', 'CP437: USA (ramki i grafika DOS)'],
-    ['IBM850', 'CP850: Europa Zachodnia'],
-    ['IBM858', 'CP858: Europa Zachodnia z €'],
-    ['IBM775', 'CP775: bałtycki'],
-    ['IBM855', 'CP855: cyrylica'],
-    ['IBM1125', 'CP1125: ukraiński'],
-    ['IBM737', 'CP737: grecki'],
-    ['IBM869', 'CP869: grecki'],
-    ['IBM857', 'CP857: turecki'],
-    ['IBM860', 'CP860: portugalski'],
-    ['IBM861', 'CP861: islandzki'],
-    ['IBM862', 'CP862: hebrajski'],
-    ['IBM863', 'CP863: kanadyjski francuski'],
-    ['IBM865', 'CP865: nordycki'],
-  ] },
-  { group: 'Mac (dodatkowe)', items: [
-    ['x-mac-ce', 'Mac: Europa Środkowa'],
-    ['x-mac-croatian', 'Mac: chorwacki'],
-    ['x-mac-romanian', 'Mac: rumuński'],
-    ['x-mac-icelandic', 'Mac: islandzki'],
-    ['x-mac-greek', 'Mac: grecki'],
-    ['x-mac-turkish', 'Mac: turecki'],
-  ] },
-  { group: 'Inne', items: [
-    ['hp-roman8', 'HP Roman-8 (HP-UX)'],
-    ['KZ-1048', 'KZ-1048: kazachski'],
-    ['PTCP154', 'PT154: cyrylica azjatycka'],
-  ] },
-  { group: 'Japoński', items: [['Shift_JIS', 'Shift_JIS'], ['EUC-JP', 'EUC-JP'], ['ISO-2022-JP', 'ISO-2022-JP']] },
-  { group: 'Chiński', items: [['GBK', 'GBK (uproszczony)'], ['gb18030', 'GB18030 (uproszczony)'], ['Big5', 'Big5 (tradycyjny)']] },
-  { group: 'Koreański', items: [['EUC-KR', 'EUC-KR']] },
+  { get group() { return t('common.encGroup.1'); }, items: rows<string, [string, string]>([['UTF-8', 'common.enc.UTF-8']]) },
+  { get group() { return t('common.encGroup.2'); }, items: rows<string, [string, string]>([
+    ['ISO-8859-2', 'common.enc.ISO-8859-2'],
+    ['windows-1250', 'common.enc.windows-1250'],
+    ['ISO-8859-16', 'common.enc.ISO-8859-16'],
+  ]) },
+  { get group() { return t('common.encGroup.3'); }, items: rows<string, [string, string]>([
+    ['windows-1252', 'common.enc.windows-1252'],
+    ['ISO-8859-15', 'common.enc.ISO-8859-15'],
+    ['ISO-8859-3', 'common.enc.ISO-8859-3'],
+    ['ISO-8859-14', 'common.enc.ISO-8859-14'],
+    ['macintosh', 'common.enc.macintosh'],
+  ]) },
+  { get group() { return t('common.encGroup.4'); }, items: rows<string, [string, string]>([
+    ['ISO-8859-4', 'common.enc.ISO-8859-4'],
+    ['ISO-8859-10', 'common.enc.ISO-8859-10'],
+    ['ISO-8859-13', 'common.enc.ISO-8859-13'],
+    ['windows-1257', 'common.enc.windows-1257'],
+  ]) },
+  { get group() { return t('common.encGroup.5'); }, items: rows<string, [string, string]>([
+    ['KOI8-R', 'common.enc.KOI8-R'],
+    ['KOI8-U', 'common.enc.KOI8-U'],
+    ['windows-1251', 'common.enc.windows-1251'],
+    ['ISO-8859-5', 'common.enc.ISO-8859-5'],
+    ['IBM866', 'common.enc.IBM866'],
+    ['x-mac-cyrillic', 'common.enc.x-mac-cyrillic'],
+  ]) },
+  { get group() { return t('common.encGroup.6'); }, items: rows<string, [string, string]>([
+    ['ISO-8859-7', 'common.enc.ISO-8859-7'],
+    ['windows-1253', 'common.enc.windows-1253'],
+    ['windows-1254', 'common.enc.windows-1254'],
+  ]) },
+  { get group() { return t('common.encGroup.7'); }, items: rows<string, [string, string]>([
+    ['ISO-8859-8', 'common.enc.ISO-8859-8'],
+    ['ISO-8859-8-I', 'common.enc.ISO-8859-8-I'],
+    ['windows-1255', 'common.enc.windows-1255'],
+    ['ISO-8859-6', 'common.enc.ISO-8859-6'],
+    ['windows-1256', 'common.enc.windows-1256'],
+  ]) },
+  { get group() { return t('common.encGroup.8'); }, items: rows<string, [string, string]>([
+    ['windows-874', 'common.enc.windows-874'],
+    ['windows-1258', 'common.enc.windows-1258'],
+  ]) },
+  { get group() { return t('common.encGroup.9'); }, items: rows<string, [string, string]>([
+    ['IBM852', 'common.enc.IBM852'],
+    ['IBM437', 'common.enc.IBM437'],
+    ['IBM850', 'common.enc.IBM850'],
+    ['IBM858', 'common.enc.IBM858'],
+    ['IBM775', 'common.enc.IBM775'],
+    ['IBM855', 'common.enc.IBM855'],
+    ['IBM1125', 'common.enc.IBM1125'],
+    ['IBM737', 'common.enc.IBM737'],
+    ['IBM869', 'common.enc.IBM869'],
+    ['IBM857', 'common.enc.IBM857'],
+    ['IBM860', 'common.enc.IBM860'],
+    ['IBM861', 'common.enc.IBM861'],
+    ['IBM862', 'common.enc.IBM862'],
+    ['IBM863', 'common.enc.IBM863'],
+    ['IBM865', 'common.enc.IBM865'],
+  ]) },
+  { get group() { return t('common.encGroup.10'); }, items: rows<string, [string, string]>([
+    ['x-mac-ce', 'common.enc.x-mac-ce'],
+    ['x-mac-croatian', 'common.enc.x-mac-croatian'],
+    ['x-mac-romanian', 'common.enc.x-mac-romanian'],
+    ['x-mac-icelandic', 'common.enc.x-mac-icelandic'],
+    ['x-mac-greek', 'common.enc.x-mac-greek'],
+    ['x-mac-turkish', 'common.enc.x-mac-turkish'],
+  ]) },
+  { get group() { return t('common.encGroup.11'); }, items: rows<string, [string, string]>([
+    ['hp-roman8', 'common.enc.hp-roman8'],
+    ['KZ-1048', 'common.enc.KZ-1048'],
+    ['PTCP154', 'common.enc.PTCP154'],
+  ]) },
+  { get group() { return t('common.encGroup.12'); }, items: rows<string, [string, string]>([['Shift_JIS', 'common.enc.Shift_JIS'], ['EUC-JP', 'common.enc.EUC-JP'], ['ISO-2022-JP', 'common.enc.ISO-2022-JP']]) },
+  { get group() { return t('common.encGroup.13'); }, items: rows<string, [string, string]>([['GBK', 'common.enc.GBK'], ['gb18030', 'common.enc.gb18030'], ['Big5', 'common.enc.Big5']]) },
+  { get group() { return t('common.encGroup.14'); }, items: rows<string, [string, string]>([['EUC-KR', 'common.enc.EUC-KR']]) },
 ];
 

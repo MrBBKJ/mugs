@@ -37,7 +37,11 @@ fn read(path: &Path) -> Res<String> {
 }
 
 fn failed(path: &Path, e: std::io::Error) -> String {
-    format!("Nie można odczytać {}: {e}", path.display())
+    tr!(
+        "Nie można odczytać {}: {e}",
+        "Cannot read {}: {e}",
+        path.display()
+    )
 }
 
 /// The whole file as text, read like the SSH side reads it: a regular file (checked on the
@@ -51,7 +55,10 @@ fn open(path: &Path) -> std::io::Result<(std::fs::File, String)> {
         .take(ssh::known_hosts::MAX_FILE + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > ssh::known_hosts::MAX_FILE {
-        return Err(std::io::Error::other("plik jest za duży"));
+        return Err(std::io::Error::other(trs!(
+            "plik jest za duży",
+            "the file is too large"
+        )));
     }
     Ok((file, text))
 }
@@ -104,7 +111,7 @@ fn without(
         .find(|e| e.line == line)
         .filter(|e| e.host == host && e.fingerprint.as_deref() == fingerprint);
     if shown.is_none() {
-        return Err(CHANGED.into());
+        return Err(changed().into());
     }
     let mut out: String = text
         .lines()
@@ -154,7 +161,7 @@ pub fn known_keys_remove(
     let (kind, path) = match kind.as_str() {
         "ssh" => ("ssh", ssh_file),
         "rdp" => ("rdp", rdp_file),
-        _ => return Err("Nieznany rodzaj klucza.".into()),
+        _ => return Err(trs!("Nieznany rodzaj klucza.", "Unknown key type.").into()),
     };
     remove(kind, path, line, &host, fingerprint.as_deref())
 }
@@ -176,8 +183,12 @@ fn remove(
     #[cfg(test)]
     tests::MEANWHILE.with(|f| f.take().map(|f| f(path)));
     // Atomic, and created 0600 like the file it replaces.
-    vault::write_file(path, rest.as_bytes())
-        .map_err(|e| format!("Nie udało się zapisać pliku kluczy: {e}"))?;
+    vault::write_file(path, rest.as_bytes()).map_err(|e| {
+        tr!(
+            "Nie udało się zapisać pliku kluczy: {e}",
+            "Could not save the key file: {e}"
+        )
+    })?;
     // A key another running copy of the program appended to the file just replaced: carry
     // it over.
     // shortcut: such a copy writing after this read is still lost (a window of one small
@@ -189,12 +200,22 @@ fn remove(
     if !learned.is_empty() {
         vault::open_private(std::fs::OpenOptions::new().append(true), path)
             .and_then(|mut f| f.write_all(&learned))
-            .map_err(|e| format!("Klucz zapamiętany w międzyczasie nie został zachowany: {e}"))?;
+            .map_err(|e| {
+                tr!(
+                    "Klucz zapamiętany w międzyczasie nie został zachowany: {e}",
+                    "A key remembered in the meantime was not kept: {e}"
+                )
+            })?;
     }
     Ok(())
 }
 
-const CHANGED: &str = "Plik kluczy zmienił się w międzyczasie. Odśwież listę i spróbuj ponownie.";
+fn changed() -> &'static str {
+    trs!(
+        "Plik kluczy zmienił się w międzyczasie. Odśwież listę i spróbuj ponownie.",
+        "The key file changed in the meantime. Refresh the list and try again."
+    )
+}
 
 #[cfg(test)]
 mod tests {

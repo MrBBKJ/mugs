@@ -3,7 +3,8 @@
   import { api, type SftpListing, type SftpProgress } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
-  import { bytes } from './fmt';
+  import { bytes, others } from './fmt';
+  import { locale, t } from './i18n';
 
   /** The server's files beside an SSH terminal (SFTP over the same connection). */
   let { id, onclose }: { id: number; onclose: () => void } = $props();
@@ -33,7 +34,7 @@
   onMount(() => load(null));
 
   const date = (t: number | null) =>
-    t === null ? '' : new Date(t * 1000).toLocaleString('pl-PL', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    t === null ? '' : new Date(t * 1000).toLocaleString(locale(), { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
   function toggle(raw: string) {
     const next = new Set(picked);
@@ -51,7 +52,7 @@
     try {
       const r = await api.sftpDownload(id, listing.path, [...picked], show);
       if (r) {
-        done = `Pobrano plików: ${r.saved} do ${r.folder}.${r.skipped.length ? ` Foldery pominięte: ${r.skipped.join(', ')}.` : ''}`;
+        done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
         picked = new Set();
       }
     } catch (e) {
@@ -75,9 +76,9 @@
         replaceAsk = r.exists;
         return;
       }
-      done = `Wysłano plików: ${r.sent}.`;
+      done = t('session.sftp.uploaded', { n: r.sent });
       await load(listing.path);
-      done = `Wysłano plików: ${r.sent}.`;
+      done = t('session.sftp.uploaded', { n: r.sent });
     } catch (e) {
       error = String(e);
     } finally {
@@ -92,16 +93,16 @@
   }
 </script>
 
-<aside class="files" aria-label="Pliki na serwerze">
+<aside class="files" aria-label={t('session.sftp')}>
   <div class="bar">
-    <button type="button" class="icon" title="Folder wyżej" aria-label="Folder wyżej" disabled={busy || !listing?.parent}
+    <button type="button" class="icon" title={t('session.sftp.up')} aria-label={t('session.sftp.up')} disabled={busy || !listing?.parent}
       onclick={() => load(listing!.parent)}><Icon name="arrowUp" size={16} /></button>
     <code class="path" title={listing?.shown ?? ''}>{listing?.shown ?? ''}</code>
-    <button type="button" class="icon" title="Odśwież" aria-label="Odśwież" disabled={busy || !listing}
+    <button type="button" class="icon" title={t('session.sftp.refresh')} aria-label={t('session.sftp.refresh')} disabled={busy || !listing}
       onclick={() => load(listing!.path)}><Icon name="refresh" size={16} /></button>
-    <button type="button" class="icon" title="Wyślij pliki" aria-label="Wyślij pliki" disabled={busy || !listing}
+    <button type="button" class="icon" title={t('session.sftp.upload')} aria-label={t('session.sftp.upload')} disabled={busy || !listing}
       onclick={() => upload()}><Icon name="upload" size={16} /></button>
-    <button type="button" class="icon" title="Zamknij panel plików" aria-label="Zamknij panel plików" onclick={onclose}>
+    <button type="button" class="icon" title={t('session.sftp.close')} aria-label={t('session.sftp.close')} onclick={onclose}>
       <Icon name="x" size={16} /></button>
   </div>
 
@@ -110,16 +111,16 @@
       <div role="listitem">
         {#if e.dir}
           <button type="button" class="f" disabled={busy} onclick={() => load(listing!.path, e.raw)}
-            title="Otwórz folder {e.name}"><span class="ic dir"><Icon name="folder" size={16} /></span><span class="n">{e.name}</span></button>
+            title={t('session.sftp.open', { name: e.name })}><span class="ic dir"><Icon name="folder" size={16} /></span><span class="n">{e.name}</span></button>
         {:else}
           <button type="button" class="f" class:on={picked.has(e.raw)} aria-pressed={picked.has(e.raw)} onclick={() => toggle(e.raw)}
             title={date(e.modified)}><span class="ic"><Icon name={picked.has(e.raw) ? 'check' : 'file'} size={16} /></span><span class="n">{e.name}</span><span class="m">{e.size === null ? '' : bytes(e.size)}</span></button>
         {/if}
       </div>
     {:else}
-      {#if listing && !busy}<p class="hint">Pusty folder.</p>{/if}
+      {#if listing && !busy}<p class="hint">{t('session.sftp.empty')}</p>{/if}
     {/each}
-    {#if listing?.more}<p class="hint">Pokazane pierwsze 10 000 pozycji.</p>{/if}
+    {#if listing?.more}<p class="hint">{t('session.sftp.more')}</p>{/if}
   </div>
 
   {#if error}<p class="error msg" role="alert">{error}</p>{/if}
@@ -131,23 +132,23 @@
       <div class="line">
         <span class="n">{progress.count > 1 ? `${progress.index + 1}/${progress.count}: ` : ''}{progress.file}</span>
         {#if pct !== null}<span class="m">{pct}%</span>{/if}
-        <button type="button" class="icon" aria-label="Przerwij" title="Przerwij" onclick={() => api.sftpCancel(id)}><Icon name="x" size={16} /></button>
+        <button type="button" class="icon" aria-label={t('session.stop')} title={t('session.stop')} onclick={() => api.sftpCancel(id)}><Icon name="x" size={16} /></button>
       </div>
-      <progress max={progress.total ?? undefined} value={progress.total ? progress.done : undefined} aria-label="Postęp"></progress>
+      <progress max={progress.total ?? undefined} value={progress.total ? progress.done : undefined} aria-label={t('session.sftp.progress')}></progress>
     </div>
   {/if}
 
   {#if picked.size}
     <div class="pick">
-      <button type="button" class="primary" disabled={busy} onclick={download}><Icon name="download" size={16} />Pobierz ({picked.size})…</button>
+      <button type="button" class="primary" disabled={busy} onclick={download}><Icon name="download" size={16} />{t('session.sftp.download', { n: picked.size })}</button>
     </div>
   {/if}
 </aside>
 
 {#if replaceAsk}
-  <ConfirmDialog title="Zastąpić pliki na serwerze?"
-    text={`Na serwerze już są: ${replaceAsk.slice(0, 5).join(', ')}${replaceAsk.length > 5 ? ` i ${replaceAsk.length - 5} innych` : ''}. Ich obecna treść przepadnie.`}
-    ok="Zastąp" onanswer={answerReplace} />
+  <ConfirmDialog title={t('session.sftp.replace.title')}
+    text={t('session.sftp.replace.text', { names: replaceAsk.slice(0, 5).join(', ') + (replaceAsk.length > 5 ? ' ' + others(replaceAsk.length - 5) : '') })}
+    ok={t('session.sftp.replace.ok')} onanswer={answerReplace} />
 {/if}
 
 <style>

@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
   import { TAB_COLORS } from './vt';
+  import { t } from './i18n';
   import type { Tab } from './tabsState.svelte';
 
   /** A pane's header in a split: the host, how it is reached, the terminal, typing to several
@@ -25,23 +26,23 @@
   draggable="true" {ondragstart} {ondragend} {oncontextmenu}
   onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
   onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(); } }}
-  title="Przeciągnij, aby przenieść ten panel; prawy przycisk: menu; środkowy: zamknij">
-  {#if tab.color === TAB_COLORS.red.css}<span class="danger-mark" title="Kolor czerwony (np. produkcja)"><Icon name="alert" size={13} /></span>{/if}
+  title={t('main.pane.dragTip')}>
+  {#if tab.color === TAB_COLORS.red.css}<span class="danger-mark" title={t('main.pane.red')}><Icon name="alert" size={13} /></span>{/if}
   <SessionState status={tab.status} rdp={tab.rdp} />
   <strong title="{tab.title}, {tab.address}">{tab.title}</strong>
-  <span class="where">{tab.address}{tab.via.length ? `, przez ${tab.via.join(' i ')}` : ''}</span>
+  <span class="where">{tab.address}{tab.via.length ? t('main.pane.via', { hosts: tab.via.join(t('main.pane.and')) }) : ''}</span>
   <span class="proto">{tab.protocol}</span>
   <span class="spacer"></span>
   {#if tab.size}<span class="term-info">{tab.termType}, {tab.size}</span>{/if}
   {#if sharing && !tab.rdp}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <label class="join" class:on={tab.listen === true} title="Ten panel dostaje to, co piszesz w innych zaznaczonych"
+    <label class="join" class:on={tab.listen === true} title={t('main.pane.joinTip')}
       onclick={(e) => e.stopPropagation()} onpointerdown={(e) => e.stopPropagation()}>
-      <input type="checkbox" aria-label="Pisz razem: {tab.title}" checked={tab.listen === true} onchange={(e) => (tab.listen = e.currentTarget.checked)} />
-      <span class="join-text">Pisz razem</span>
+      <input type="checkbox" aria-label={t('main.pane.joinOf', { name: tab.title })} checked={tab.listen === true} onchange={(e) => (tab.listen = e.currentTarget.checked)} />
+      <span class="join-text">{t('main.pane.join')}</span>
     </label>
   {/if}
-  <button type="button" class="pane-close" aria-label="Zamknij {tab.title}" title="Zamknij sesję"
+  <button type="button" class="pane-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.pane.close')}
     onclick={(e) => { e.stopPropagation(); onclose(); }}>×</button>
 </div>
 

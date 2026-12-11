@@ -3,6 +3,7 @@
   import { api, MAX_SNIPPET_TEXT, type Snippet } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { maxBytes, validate } from './validate';
+  import { t } from './i18n';
 
   /** The library of saved commands (Ustawienia → Polecenia). */
   let { targets, onchanged }: {
@@ -29,9 +30,9 @@
   onMount(load);
 
   const where = (s: Snippet) => {
-    if (!s.target) return 'Wszystkie hosty';
-    const t = targets.find((x) => x.id === s.target);
-    return t ? `${t.folder ? 'Folder' : 'Host'} ${t.name}` : 'Host albo folder usunięty (nie pokazuje się)';
+    if (!s.target) return t('settings.snippets.all');
+    const x = targets.find((x) => x.id === s.target);
+    return x ? `${x.folder ? 'Folder' : 'Host'} ${x.name}` : t('settings.snippets.gone');
   };
 
   async function start(s: Snippet | null) {
@@ -47,7 +48,7 @@
     error = '';
     try {
       await api.snippetSave(edit);
-      done = `Zapisano polecenie „${edit.name.trim()}”.`;
+      done = t('settings.snippets.saved', { name: edit.name.trim() });
       edit = null;
       onchanged();
       await load();
@@ -62,7 +63,7 @@
     if (!yes || !s) return;
     try {
       await api.snippetDelete(s.id);
-      done = `Usunięto polecenie „${s.name}”.`;
+      done = t('settings.snippets.deleted', { name: s.name });
       onchanged();
       await load();
     } catch (err) {
@@ -74,26 +75,26 @@
 <div class="cards">
   {#if edit}
     <form class="edit" onsubmit={save}>
-      <label for="sn-name">Nazwa</label>
-      <input id="sn-name" bind:this={nameInput} bind:value={edit.name} required maxlength="64" placeholder="np. Błędy systemu" />
-      <label for="sn-text">Polecenie</label>
+      <label for="sn-name">{t('settings.name')}</label>
+      <input id="sn-name" bind:this={nameInput} bind:value={edit.name} required maxlength="64" placeholder={t('settings.snippets.namePh')} />
+      <label for="sn-text">{t('settings.snippets.text')}</label>
       <textarea id="sn-text" class="mono" bind:value={edit.text} required rows="3" maxlength={MAX_SNIPPET_TEXT} use:validate={maxBytes(MAX_SNIPPET_TEXT)}
-        spellcheck="false" placeholder="np. errpt | head -20"></textarea>
+        spellcheck="false" placeholder={t('settings.snippets.textPh')}></textarea>
       <span></span>
-      <label class="check"><input type="checkbox" bind:checked={edit.enter} /> Naciśnij Enter po poleceniu</label>
-      <label for="sn-target">Dla</label>
+      <label class="check"><input type="checkbox" bind:checked={edit.enter} /> {t('settings.snippets.enter')}</label>
+      <label for="sn-target">{t('settings.snippets.for')}</label>
       <select id="sn-target" bind:value={edit.target}>
-        <option value={null}>Wszystkie hosty</option>
-        {#each targets as t (t.id)}<option value={t.id}>{t.folder ? 'Folder' : 'Host'}: {t.name}</option>{/each}
+        <option value={null}>{t('settings.snippets.all')}</option>
+        {#each targets as x (x.id)}<option value={x.id}>{x.folder ? 'Folder' : 'Host'}: {x.name}</option>{/each}
       </select>
       <span></span>
       <div class="row">
-        <button type="submit" class="primary">Zapisz polecenie</button>
-        <button type="button" onclick={() => (edit = null)}>Anuluj</button>
+        <button type="submit" class="primary">{t('settings.snippets.save')}</button>
+        <button type="button" onclick={() => (edit = null)}>{t('settings.cancel')}</button>
       </div>
     </form>
   {:else}
-    <div><button type="button" class="primary" onclick={() => start(null)}>Nowe polecenie</button></div>
+    <div><button type="button" class="primary" onclick={() => start(null)}>{t('settings.snippets.new')}</button></div>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if done}<p class="done" role="status">{done}</p>{/if}
@@ -107,19 +108,19 @@
             <code>{s.text}{s.enter ? ' ⏎' : ''}</code>
             <span class="hint">{where(s)}</span>
           </div>
-          <button type="button" class="quiet" aria-label="Zmień polecenie: {s.name}" onclick={() => start(s)}>Zmień</button>
-          <button type="button" class="quiet danger" aria-label="Usuń polecenie: {s.name}" onclick={() => (askDelete = s)}>Usuń…</button>
+          <button type="button" class="quiet" aria-label={t('settings.snippets.editOf', { name: s.name })} onclick={() => start(s)}>{t('settings.shortcuts.change')}</button>
+          <button type="button" class="quiet danger" aria-label={t('settings.snippets.deleteOf', { name: s.name })} onclick={() => (askDelete = s)}>{t('settings.deleteAsk')}</button>
         </li>
       {/each}
     </ul>
   {:else if !edit}
-    <p class="hint">Nie masz jeszcze zapisanych poleceń.</p>
+    <p class="hint">{t('settings.snippets.none')}</p>
   {/if}
 </div>
 
 {#if askDelete}
-  <ConfirmDialog title="Usunąć polecenie?" text={`Polecenie „${askDelete.name}” zniknie na wszystkich komputerach, które używają tego pliku.`}
-    ok="Usuń" onanswer={remove} />
+  <ConfirmDialog title={t('settings.snippets.ask')} text={t('settings.snippets.askText', { name: askDelete.name })}
+    ok={t('settings.delete')} onanswer={remove} />
 {/if}
 
 <style>

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { ACTIONS, EVERYWHERE, FIXED, comboOf, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
+  import { ACTIONS, EVERYWHERE, actionLabel, comboOf, fixedKeys, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
+  import { t } from './i18n';
+  import { language, type LangPref } from './language.svelte';
   import { api, type FileSettings } from './api';
 
   /** Settings of this computer only (config.json, never in the hosts file). */
@@ -46,11 +48,11 @@
   /** The action waiting for its new keys (the next combination pressed). */
   let recording = $state<ActionId | null>(null);
   let note = $state('');
-  const name = (id: ActionId) => ACTIONS.find((a) => a.id === id)!.label;
+  const name = actionLabel;
 
   function record(id: ActionId) {
     recording = id;
-    note = 'Naciśnij nowy skrót (Esc: anuluj).';
+    note = t('settings.shortcuts.pressNew');
   }
 
   // Before anything else in the window (the program's own shortcuts, the dialog's Esc).
@@ -67,7 +69,7 @@
     if (!c) return;
     const bad = usable(c);
     if (bad) {
-      note = `${shown(c)}: ${bad} Naciśnij inny albo Esc.`;
+      note = t('settings.shortcuts.pressOther', { keys: shown(c), why: bad });
       return;
     }
     const id = recording;
@@ -79,8 +81,8 @@
     shortcuts.set(id, c);
     recording = null;
     note = other && other !== id
-      ? `„${name(id)}”: ${shown(c)}. Zabrano ten skrót akcji „${name(other)}”, która teraz go nie ma.`
-      : `„${name(id)}”: ${shown(c)}.`;
+      ? t('settings.shortcuts.taken', { action: name(id), keys: shown(c), other: name(other) })
+      : t('settings.shortcuts.set', { action: name(id), keys: shown(c) });
   }
   window.addEventListener('keydown', capture, true);
   onDestroy(() => window.removeEventListener('keydown', capture, true));
@@ -88,55 +90,63 @@
 
 <div class="cards">
   <section class="set">
-    <h3>Ten komputer</h3>
+    <h3>{t('settings.thisComputer')}</h3>
     <div class="set-row">
-      <label class="name" for="pp-quit">Zamykanie z otwartymi sesjami</label>
-      <select id="pp-quit" disabled={!settings} value={settings?.confirmQuit ?? true ? 'ask' : 'now'}
-        onchange={(e) => confirmQuit(e.currentTarget.value === 'ask')}>
-        <option value="ask">Zapytaj</option>
-        <option value="now">Zamknij od razu</option>
+      <label class="name" for="pp-lang">{t('settings.language')}</label>
+      <select id="pp-lang" value={language.pref} onchange={(e) => language.set(e.currentTarget.value as LangPref)}>
+        <option value="system">{t('settings.language.system')}</option>
+        <option value="pl" lang="pl">Polski</option>
+        <option value="en" lang="en">English</option>
       </select>
     </div>
     <div class="set-row">
-      <span class="name">Zapisy sesji<span class="sub">{settings?.logFolder ?? 'Nie ustawiony'}</span></span>
-      {#if settings?.logFolder}<button type="button" disabled={busy} onclick={() => folder('log', true)}>Wyczyść</button>{/if}
-      <button type="button" disabled={busy || !settings} onclick={() => folder('log', false)}>{settings?.logFolder ? 'Zmień…' : 'Wybierz…'}</button>
+      <label class="name" for="pp-quit">{t('settings.quit')}</label>
+      <select id="pp-quit" disabled={!settings} value={settings?.confirmQuit ?? true ? 'ask' : 'now'}
+        onchange={(e) => confirmQuit(e.currentTarget.value === 'ask')}>
+        <option value="ask">{t('settings.quit.ask')}</option>
+        <option value="now">{t('settings.quit.now')}</option>
+      </select>
     </div>
     <div class="set-row">
-      <span class="name">Pobrane pliki<span class="sub">{settings?.downloadFolder ?? 'Pytaj za każdym razem'}</span></span>
-      {#if settings?.downloadFolder}<button type="button" disabled={busy} onclick={() => folder('download', true)}>Wyczyść</button>{/if}
-      <button type="button" disabled={busy || !settings} onclick={() => folder('download', false)}>{settings?.downloadFolder ? 'Zmień…' : 'Wybierz…'}</button>
+      <span class="name">{t('settings.logs')}<span class="sub">{settings?.logFolder ?? t('settings.logs.none')}</span></span>
+      {#if settings?.logFolder}<button type="button" disabled={busy} onclick={() => folder('log', true)}>{t('settings.clear')}</button>{/if}
+      <button type="button" disabled={busy || !settings} onclick={() => folder('log', false)}>{t(settings?.logFolder ? 'settings.change' : 'settings.choose')}</button>
+    </div>
+    <div class="set-row">
+      <span class="name">{t('settings.downloads')}<span class="sub">{settings?.downloadFolder ?? t('settings.downloads.none')}</span></span>
+      {#if settings?.downloadFolder}<button type="button" disabled={busy} onclick={() => folder('download', true)}>{t('settings.clear')}</button>{/if}
+      <button type="button" disabled={busy || !settings} onclick={() => folder('download', false)}>{t(settings?.downloadFolder ? 'settings.change' : 'settings.choose')}</button>
     </div>
   </section>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
   <section class="set">
-    <h3>Skróty</h3>
+    <h3>{t('settings.shortcuts')}</h3>
     <table>
-      <thead><tr><th scope="col">Akcja</th><th scope="col">Skrót</th><th scope="col"><span class="sr-only">Zmiana</span></th></tr></thead>
+      <thead><tr><th scope="col">{t('settings.shortcuts.action')}</th><th scope="col">{t('settings.shortcuts.keys')}</th><th scope="col"><span class="sr-only">{t('settings.shortcuts.changeCol')}</span></th></tr></thead>
       <tbody>
         {#each ACTIONS as a (a.id)}
           <tr class:recording={recording === a.id}>
-            <th scope="row">{a.label}{#if EVERYWHERE.has(a.id)}<span class="also">działa też w sesji</span>{/if}</th>
+            <th scope="row">{name(a.id)}{#if EVERYWHERE.has(a.id)}<span class="also">{t('settings.shortcuts.inSession')}</span>{/if}</th>
             <td>
-              {#if recording === a.id}<span class="wait">Naciśnij skrót…</span>
-              {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">albo</span>{/if}<kbd>{shown(c)}</kbd>{/each}
-              {:else}<span class="none">brak</span>{/if}
+              {#if recording === a.id}<span class="wait">{t('settings.shortcuts.press')}</span>
+              {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">{t('settings.shortcuts.or')}</span>{/if}<kbd>{shown(c)}</kbd>{/each}
+              {:else}<span class="none">{t('settings.shortcuts.none')}</span>{/if}
             </td>
             <td class="actions"><div class="acts">
-              <button type="button" class="quiet" onclick={() => record(a.id)} aria-label="Zmień skrót: {a.label}">Zmień</button>
-              <button type="button" class="quiet" class:ghost={!shortcuts.keys[a.id].length} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = `„${a.label}”: bez skrótu.`; }} aria-label="Usuń skrót: {a.label}">Usuń</button>
-              <button type="button" class="quiet" class:ghost={shortcuts.isDefault(a.id)} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = `„${a.label}”: skrót domyślny.`; }} aria-label="Przywróć domyślny skrót: {a.label}">Domyślny</button>
+              <button type="button" class="quiet" onclick={() => record(a.id)} aria-label={t('settings.shortcuts.changeOf', { action: name(a.id) })}>{t('settings.shortcuts.change')}</button>
+              <button type="button" class="quiet" class:ghost={!shortcuts.keys[a.id].length} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = t('settings.shortcuts.cleared', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.removeOf', { action: name(a.id) })}>{t('settings.shortcuts.remove')}</button>
+              <button type="button" class="quiet" class:ghost={shortcuts.isDefault(a.id)} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = t('settings.shortcuts.restored', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.defaultOf', { action: name(a.id) })}>{t('settings.shortcuts.default')}</button>
             </div></td>
           </tr>
         {/each}
       </tbody>
     </table>
     <p class="status" role="status">{note}</p>
-    <div class="foot"><button type="button" onclick={() => { shortcuts.reset(); note = 'Przywrócono wszystkie skróty domyślne.'; }}>Przywróć wszystkie domyślne</button></div>
+    <div class="foot"><button type="button" onclick={() => { shortcuts.reset(); note = t('settings.shortcuts.resetAllDone'); }}>{t('settings.shortcuts.resetAll')}</button></div>
   </section>
 
-  {#each FIXED as g (g.where)}
+  {#each fixedKeys() as g (g.where)}
     <section class="set">
       <h3>{g.where}</h3>
       <table>

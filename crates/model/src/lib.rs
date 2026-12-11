@@ -964,10 +964,10 @@ impl Document {
         let parent = path.len().checked_sub(2).map(|i| path[i].id);
         let mut copy = (*path.last().expect("path ends at the node")).clone();
         renew(&mut copy);
-        const SUFFIX: &str = " (kopia)";
-        let keep = MAX_NAME_LEN - SUFFIX.chars().count();
+        let suffix = lang::trs!(" (kopia)", " (copy)");
+        let keep = MAX_NAME_LEN - suffix.chars().count();
         copy.name = format!(
-            "{}{SUFFIX}",
+            "{}{suffix}",
             copy.name.chars().take(keep).collect::<String>()
         );
         let new = copy.id;

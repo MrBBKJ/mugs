@@ -3,6 +3,7 @@
   import { api, AUTO_LOCK_CHOICES, type FileSettings, type YubiKeyView } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
+  import { t } from './i18n';
 
   let { onswitched }: {
     /** Another vault file was opened: the app is locked now. */
@@ -58,7 +59,7 @@
 
   async function changePassword([current, next]: string[]) {
     const warning = await api.changePassword(current, next);
-    done = 'Hasło główne zmienione.';
+    done = t('settings.file.passwordChanged');
     if (warning) error = warning;
     await load();
   }
@@ -66,47 +67,47 @@
   // The main password proves the owner is at the keyboard; the key itself is touched afterwards.
   async function addYubikey([password]: string[]) {
     await api.yubikeyAdd(password);
-    done = 'YubiKey dodany. Od teraz możesz nim odblokować plik na tym komputerze.';
+    done = t('settings.file.yubikeyAdded');
     await load();
   }
 </script>
 
 <div class="cards">
   <section class="set">
-    <h3>Plik z hostami</h3>
+    <h3>{t('settings.file.hosts')}</h3>
     <div class="set-row">
       <span class="name"><span class="value" title={settings?.vaultPath}>{settings?.vaultPath ?? '…'}</span></span>
     </div>
     <div class="set-row buttons">
-      <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(false), 'Plik przeniesiony.')}>Przenieś…</button>
+      <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(false), t('settings.file.moved'))}>{t('settings.file.move')}</button>
       {#if settings && !settings.local}
-        <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(true), 'Plik przeniesiony do folderu aplikacji.')}>Do folderu aplikacji</button>
+        <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(true), t('settings.file.movedLocal'))}>{t('settings.file.moveLocal')}</button>
       {/if}
-      <button type="button" disabled={busy} onclick={openOther}>Otwórz inny…</button>
+      <button type="button" disabled={busy} onclick={openOther}>{t('settings.file.openOther')}</button>
     </div>
   </section>
 
   <section class="set">
-    <h3>Zabezpieczenia</h3>
+    <h3>{t('settings.file.security')}</h3>
     <div class="set-row">
-      <label class="name" for="fs-autolock">Automatyczna blokada</label>
+      <label class="name" for="fs-autolock">{t('settings.file.autoLock')}</label>
       <select id="fs-autolock" disabled={busy || !settings} value={settings?.autoLockMinutes}
-        onchange={(e) => act(() => api.setAutoLock(Number(e.currentTarget.value)), 'Zapisano.')}>
+        onchange={(e) => act(() => api.setAutoLock(Number(e.currentTarget.value)), t('settings.file.saved'))}>
         {#each AUTO_LOCK_CHOICES as [minutes, label] (minutes)}<option value={minutes}>{label}</option>{/each}
       </select>
     </div>
     <div class="set-row">
-      <span class="name">Hasło główne</span>
-      <button type="button" disabled={busy} onclick={() => (asking = 'change')}>Zmień hasło…</button>
+      <span class="name">{t('settings.file.password')}</span>
+      <button type="button" disabled={busy} onclick={() => (asking = 'change')}>{t('settings.file.changePasswordAsk')}</button>
     </div>
   </section>
 
   {#if settings?.oldFolder}
     <section class="set">
-      <h3>Dane poprzedniej wersji</h3>
+      <h3>{t('settings.file.old')}</h3>
       <div class="set-row">
         <span class="name"><span class="value">{settings.oldFolder}</span></span>
-        <button type="button" class="danger" disabled={busy} onclick={() => (removingOld = true)}>Usuń…</button>
+        <button type="button" class="danger" disabled={busy} onclick={() => (removingOld = true)}>{t('settings.deleteAsk')}</button>
       </div>
     </section>
   {/if}
@@ -115,13 +116,13 @@
     <h3>YubiKey</h3>
     {#each keys as k (k.serial)}
       <div class="set-row">
-        <span class="name">YubiKey {k.serial}{#if !k.current}<span class="sub">Nieaktualny, dodaj ponownie</span>{/if}</span>
-        <button type="button" class="danger" disabled={busy} onclick={() => act(() => api.yubikeyRemove(k.serial), `Usunięto YubiKey ${k.serial}.`)}>Usuń</button>
+        <span class="name">YubiKey {k.serial}{#if !k.current}<span class="sub">{t('settings.file.yubikeyStale')}</span>{/if}</span>
+        <button type="button" class="danger" disabled={busy} onclick={() => act(() => api.yubikeyRemove(k.serial), t('settings.file.yubikeyRemoved', { serial: k.serial }))}>{t('settings.delete')}</button>
       </div>
     {/each}
     <div class="set-row">
-      <span class="name">{keys.length ? 'Kolejny klucz' : 'Brak dodanych kluczy'}</span>
-      <button type="button" disabled={busy || keys.length >= 4} onclick={() => (asking = 'yubikey')}>Dodaj…</button>
+      <span class="name">{t(keys.length ? 'settings.file.nextKey' : 'settings.file.noKeys')}</span>
+      <button type="button" disabled={busy || keys.length >= 4} onclick={() => (asking = 'yubikey')}>{t('settings.file.add')}</button>
     </div>
   </section>
 
@@ -130,19 +131,19 @@
 </div>
 
 {#if asking === 'change'}
-  <PasswordWindow title="Zmiana hasła głównego" ok="Zmień hasło" run={changePassword} newPassword onclose={() => (asking = null)}
+  <PasswordWindow title={t('settings.file.changeTitle')} ok={t('settings.file.changePassword')} run={changePassword} newPassword onclose={() => (asking = null)}
     fields={[
-      { label: 'Obecne hasło', autocomplete: 'current-password' },
+      { label: t('settings.file.current'), autocomplete: 'current-password' },
     ]} />
 {:else if asking === 'yubikey'}
-  <PasswordWindow title="Dodaj YubiKey" ok="Dalej" waiting="Dotknij klucza YubiKey…" run={addYubikey} onclose={() => (asking = null)}
-    fields={[{ label: 'Hasło główne', autocomplete: 'current-password' }]} />
+  <PasswordWindow title={t('settings.file.addYubikey')} ok={t('settings.file.next')} waiting={t('settings.file.touch')} run={addYubikey} onclose={() => (asking = null)}
+    fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />
 {/if}
 
 {#if removingOld}
-  <ConfirmDialog title="Usunąć folder poprzedniej wersji?" ok="Usuń folder"
-    text={`Folder ${settings?.oldFolder} zostanie usunięty na stałe, razem z plikiem z hostami, kopiami i kluczami, które poprzednia wersja tam trzymała. Mugs ma już ich kopię. Poprzednia wersja programu, jeśli jest jeszcze zainstalowana, zacznie od pustego pliku.`}
-    onanswer={(yes) => { removingOld = false; if (yes) act(() => api.removeOldFolder(), 'Folder poprzedniej wersji usunięty.'); }} />
+  <ConfirmDialog title={t('settings.file.oldAsk')} ok={t('settings.file.oldOk')}
+    text={t('settings.file.oldText', { folder: settings?.oldFolder ?? '' })}
+    onanswer={(yes) => { removingOld = false; if (yes) act(() => api.removeOldFolder(), t('settings.file.oldRemoved')); }} />
 {/if}
 
 <style>

@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { api, OLD_PASSWORD_ERROR, when, type CopyView, type Status } from './api';
+  import { api, isOldPassword, when, type CopyView, type Status } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
   import NewPassword from './NewPassword.svelte';
   import ForgotDialog from './ForgotDialog.svelte';
+  import { t } from './i18n';
 
   let { status, reason = '', onunlocked, onswitched }: {
     status: Status;
@@ -77,7 +78,7 @@
     try {
       const old = await api.startOver();
       password = confirm = '';
-      onswitched(`Nowy plik z hostami. Poprzedni został bez zmian: ${old}. Gdy przypomnisz sobie jego hasło, otworzysz go przez „Zmień” przy ścieżce pliku.`);
+      onswitched(t('vault.startOver.done', { path: old }));
     } catch (err) {
       error = String(err);
     }
@@ -129,7 +130,7 @@
       onunlocked();
     } catch (err) {
       error = String(err);
-      oldCopy = error.startsWith(OLD_PASSWORD_ERROR);
+      oldCopy = isOldPassword(error);
       copies = creating || oldCopy ? [] : await api.vaultCopies(password).catch(() => []);
       if (!oldCopy && !copies.length) first?.select();
     } finally {
@@ -141,52 +142,49 @@
 <main class="unlock">
   <div class="box">
     <span class="logo" aria-hidden="true"><Icon name="logo" size={30} stroke={1.75} /></span>
-    <h1>{creating ? 'Nowy plik z hostami' : 'Mugs'}</h1>
+    <h1>{creating ? t('vault.newFile') : 'Mugs'}</h1>
     {#if reason}<p class="notice" role="status">{reason}</p>{/if}
     {#if status.migrationError}<p class="error" role="alert">{status.migrationError}</p>{/if}
 
     <form onsubmit={submit}>
       {#if creating}
         <NewPassword idPrefix="new" bind:password bind:confirm bind:ok={strong} bind:first />
-        <p class="plain">Hasła nie da się odzyskać.</p>
-        <div class="seg" role="radiogroup" aria-label="Gdzie zapisać plik">
+        <p class="plain">{t('vault.noRecovery')}</p>
+        <div class="seg" role="radiogroup" aria-label={t('vault.where')}>
           <button type="button" role="radio" aria-checked={status.inAppFolder} class:on={status.inAppFolder} disabled={busy}
-            onclick={() => { if (!status.inAppFolder) newLocation(true); }}><Icon name="monitor" />Ten komputer</button>
+            onclick={() => { if (!status.inAppFolder) newLocation(true); }}><Icon name="monitor" />{t('vault.thisComputer')}</button>
           <button type="button" role="radio" aria-checked={!status.inAppFolder} class:on={!status.inAppFolder} disabled={busy}
-            onclick={() => newLocation(false)}><Icon name="folder" />Folder synchronizacji…</button>
+            onclick={() => newLocation(false)}><Icon name="folder" />{t('vault.syncFolder')}</button>
         </div>
         <p class="path" title={status.path}>{status.path}</p>
         {#if status.backups}
-          <p class="error" role="alert">
-            Brak pliku głównego, ale są jego kopie zapasowe (.bak1–.bak3) w tym samym katalogu.
-            Przywróć jedną z nich jako plik główny albo przenieś je, zanim utworzysz nowy plik.
-          </p>
+          <p class="error" role="alert">{t('vault.backups')}</p>
         {/if}
       {:else}
-        <PasswordField id="pw" label="Hasło główne" autocomplete="current-password" invalid={!!error} bind:value={password} bind:input={first} />
+        <PasswordField id="pw" label={t('vault.masterPassword')} autocomplete="current-password" invalid={!!error} bind:value={password} bind:input={first} />
       {/if}
 
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#if copies.length}
         <div class="copies" role="status">
-          <p>Plik z hostami nie otwiera się (może być uszkodzony), ale ten komputer ma jego kopie, które otwierają się tym hasłem:</p>
+          <p>{t('vault.copies')}</p>
           {#each copies as c (c.which)}
             <button type="button" disabled={busy} onclick={() => (restoring = c)}>
-              Przywróć kopię z {when(c.savedAt)} ({c.savedBy}, hostów: {c.hosts})
+              {t('vault.restoreCopy', { date: when(c.savedAt), by: c.savedBy, hosts: c.hosts })}
             </button>
           {/each}
         </div>
       {/if}
       {#if oldCopy}
-        <button type="button" class="big" disabled={busy} onclick={openAnyway}>Otwórz mimo to (przywrócono ją celowo)</button>
+        <button type="button" class="big" disabled={busy} onclick={openAnyway}>{t('vault.openAnyway')}</button>
       {/if}
 
       <button class="primary big" type="submit" disabled={busy || (creating && !strong)}>
-        {busy ? 'Chwileczkę…' : creating ? 'Utwórz plik' : 'Odblokuj'}
+        {t(busy ? 'vault.wait' : creating ? 'vault.create' : 'vault.unlock')}
       </button>
       {#if yubikey && !creating}
         <button type="button" class="big" disabled={busy} onclick={withYubikey}>
-          <Icon name="key" />{touching ? 'Dotknij klucza YubiKey…' : 'Odblokuj YubiKeyem'}
+          <Icon name="key" />{t(touching ? 'vault.touchKey' : 'vault.unlockYubikey')}
         </button>
       {/if}
     </form>
@@ -195,13 +193,13 @@
       <div class="file">
         <Icon name="folder" />
         <span class="path" title={status.path}>{status.path}</span>
-        <button type="button" class="link" onclick={openOther}>Zmień</button>
+        <button type="button" class="link" onclick={openOther}>{t('vault.change')}</button>
       </div>
-      <button type="button" class="link" onclick={() => (forgot = true)}>Nie pamiętam hasła</button>
+      <button type="button" class="link" onclick={() => (forgot = true)}>{t('vault.forgot')}</button>
     {:else}
-      <button type="button" class="link" onclick={openOther}>Mam już plik z hostami</button>
+      <button type="button" class="link" onclick={openOther}>{t('vault.haveFile')}</button>
       {#if status.backups}
-        <button type="button" class="link" onclick={() => (startingOver = true)}>Utwórz nowy plik pod inną nazwą…</button>
+        <button type="button" class="link" onclick={() => (startingOver = true)}>{t('vault.newUnderOtherName')}</button>
       {/if}
     {/if}
   </div>
@@ -213,13 +211,13 @@
 {/if}
 
 {#if startingOver}
-  <ConfirmDialog title={creating ? 'Utworzyć nowy plik?' : 'Zacząć od nowa?'} ok="Utwórz nowy plik" onanswer={startOver}
-    text={`Pusty plik w folderze programu. Plik ${status.path} i jego kopie zostają bez zmian.\nOtwarte sesje, jeśli są, zostaną zamknięte.`} />
+  <ConfirmDialog title={t(creating ? 'vault.startOver.createTitle' : 'vault.startOver.title')} ok={t('vault.startOver.ok')} onanswer={startOver}
+    text={t('vault.startOver.text', { path: status.path })} />
 {/if}
 
 {#if restoring}
-  <ConfirmDialog title="Przywrócić kopię?" ok="Przywróć kopię" onanswer={restore}
-    text={`Kopia z ${when(restoring.savedAt)} (zapisał: ${restoring.savedBy}) stanie się znowu plikiem z hostami. Zmiany zapisane po tej chwili przepadną.\nObecny, nieotwierający się plik zostanie odłożony do folderu „conflicts” w danych programu, nie usunięty.`} />
+  <ConfirmDialog title={t('vault.restore.title')} ok={t('vault.restore.ok')} onanswer={restore}
+    text={t('vault.restore.text', { date: when(restoring.savedAt), by: restoring.savedBy })} />
 {/if}
 
 <style>

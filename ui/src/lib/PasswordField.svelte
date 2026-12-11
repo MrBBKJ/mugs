@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { t } from './i18n';
 
   /** A 40 px password field with a lock and a "show" button (one-task screens). */
   let { value = $bindable(''), label, id, autocomplete, invalid = false, input = $bindable(), toggle = true, required = true, maxlength }: {
@@ -22,7 +23,7 @@
   <input {id} bind:this={input} bind:value type={shown ? 'text' : 'password'} placeholder={label} aria-label={label}
     {autocomplete} aria-invalid={invalid} spellcheck="false" autocapitalize="off" {required} {maxlength} />
   {#if toggle}
-    <button type="button" class="icon" aria-label={shown ? 'Ukryj hasło' : 'Pokaż hasło'} aria-pressed={shown} onclick={() => (shown = !shown)}>
+    <button type="button" class="icon" aria-label={t(shown ? 'vault.hidePassword' : 'vault.showPassword')} aria-pressed={shown} onclick={() => (shown = !shown)}>
       <Icon name={shown ? 'eyeOff' : 'eye'} />
     </button>
   {/if}

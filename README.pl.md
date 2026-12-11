@@ -6,7 +6,8 @@ w Rust, Tauri 2 i Svelte 5.
 
 Nazwa to skrót od „Menedżer Uniwersalny Graficzny Sesji”.
 
-[English](README.md)
+[English](README.md) · Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany
+w Ustawieniach.
 
 ## Co potrafi
 
@@ -31,8 +32,8 @@ synchronizowane pliki) są traktowane jako niezaufane i mają limity.
 
 ## Stan
 
-Wersja 0.5.1-rc.1. Główna platforma to Linux. Paczki dla Windows są budowane, ale rzadziej testowane
-na prawdziwym Windows; wersja dla macOS powstaje tylko w CI i jest próbna.
+Wersja 0.5.2. Główna platforma to Linux. Paczki dla Windows są budowane, ale rzadziej testowane
+na prawdziwym Windows; wersja dla macOS jest próbna.
 
 ## Budowanie
 
@@ -63,6 +64,18 @@ Na macOS najpierw aplikacja, potem obraz dysku przez
 ```bash
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
 ```
+
+Wszystkie paczki z jednego Maca (Apple Silicon), do `wydanie/<wersja>/{macos,windows,linux}/`:
+
+```bash
+scripts/build-all.sh
+```
+
+Albo po kolei: `scripts/build-mac.sh [arm64|x64|all]` (spakowany `Mugs.app` i `.dmg`, gdy jest
+dmgbuild), `scripts/build-windows.sh` (instalator NSIS i wersja przenośna w zipie, budowane
+krzyżowo; potrzebne `brew install llvm makensis` oraz MSVC CRT i SDK z
+`xwin --accept-license splat --output ~/.xwin`), `scripts/build-linux.sh [x64|arm64]` (`.deb`
+i `.AppImage` w kontenerze Podmana z `packaging/linux/Containerfile`).
 
 `.github/workflows/package.yml` buduje paczki dla Linuksa, Windows i macOS (Apple Silicon i Intel)
 ręcznie, a po tagu `v*` publikuje je też z sumami kontrolnymi jako wydanie na GitHubie.

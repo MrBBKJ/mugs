@@ -3,6 +3,7 @@
   import { api, when, type ConflictView, type VersionView } from './api';
   import Icon from './Icon.svelte';
   import { conflictRows } from './conflictRows';
+  import { labels, t } from './i18n';
 
   let { onclose }: {
     /** `resolved`: a version was picked (the tree must be reloaded). */
@@ -38,40 +39,36 @@
     }
   }
 
-  /** Polish plural: 1 host, 2–4 hosty (not 12–14), otherwise hostów. */
-  const hosts = (n: number) =>
-    n === 1 ? '1 host'
-    : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? `${n} hosty`
-    : `${n} hostów`;
+  const MARKS = labels({ nowy: 'vault.mark.new', zmieniony: 'vault.mark.changed', 'usunięty': 'vault.mark.gone' });
 </script>
 
 {#snippet version(title: string, icon: 'monitor' | 'folder', v: VersionView, rows: ReturnType<typeof conflictRows>, which: 'ours' | 'theirs', older: boolean)}
   <section class="ver" aria-label={title}>
-    <h2><Icon name={icon} size={16} />{title}{#if older}<span class="old" role="note"><Icon name="alert" size={12} />Starsza wersja</span>{/if}</h2>
-    <p class="m">{v.savedBy || 'nieznany komputer'} · {when(v.savedAt)} · {hosts(v.hosts)}</p>
+    <h2><Icon name={icon} size={16} />{title}{#if older}<span class="old" role="note"><Icon name="alert" size={12} />{t('vault.conflict.older')}</span>{/if}</h2>
+    <p class="m">{v.savedBy || t('vault.conflict.unknownPc')} · {when(v.savedAt)} · {t('vault.conflict.hosts', { n: v.hosts })}</p>
     <ul>
-      {#each rows as r, i (i)}<li><span class="tag {r.mark === 'nowy' ? 'new' : r.mark === 'usunięty' ? 'gone' : ''}">{r.mark}</span><span class="nm">{r.name}</span></li>{/each}
+      {#each rows as r, i (i)}<li><span class="tag {r.mark === 'nowy' ? 'new' : r.mark === 'usunięty' ? 'gone' : ''}">{MARKS[r.mark]}</span><span class="nm">{r.name}</span></li>{/each}
     </ul>
     <button type="button" class:primary={which === 'ours'} disabled={busy} onclick={() => keep(which)}
-      aria-label="Zachowaj wersję: {title}" title="Druga wersja zostanie w folderze aplikacji na tym komputerze">Zachowaj tę</button>
+      aria-label={t('vault.conflict.keepOf', { title })} title={t('vault.conflict.keepHint')}>{t('vault.conflict.keep')}</button>
   </section>
 {/snippet}
 
 <dialog bind:this={dialog} aria-labelledby="conflict-title"
   oncancel={(e) => { e.preventDefault(); onclose(false); }}>
   <div class="body">
-    <h1 id="conflict-title">{view?.older ? 'Starsza wersja w folderze' : 'Dwie wersje pliku z hostami'}</h1>
+    <h1 id="conflict-title">{t(view?.older ? 'vault.conflict.olderTitle' : 'vault.conflict.title')}</h1>
     {#if view}
       <div class="versions">
-        {@render version('Ten komputer', 'monitor', view.ours, conflictRows(view.onlyOurs, view.onlyTheirs, view.changed), 'ours', false)}
-        {@render version(view.copy ? 'Kopia konfliktu' : 'Folder synchronizacji', 'folder', view.theirs, conflictRows(view.onlyTheirs, view.onlyOurs, view.changed), 'theirs', view.older || view.olderDate)}
+        {@render version(t('vault.thisComputer'), 'monitor', view.ours, conflictRows(view.onlyOurs, view.onlyTheirs, view.changed), 'ours', false)}
+        {@render version(t(view.copy ? 'vault.conflict.copy' : 'vault.conflict.sync'), 'folder', view.theirs, conflictRows(view.onlyTheirs, view.onlyOurs, view.changed), 'theirs', view.older || view.olderDate)}
       </div>
-      {#if view.more}<p class="m">…i więcej różnic.</p>{/if}
+      {#if view.more}<p class="m">{t('vault.conflict.more')}</p>{/if}
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
   <div class="actions">
-    <button type="button" class="quiet later" onclick={() => onclose(false)} disabled={busy}>Później</button>
+    <button type="button" class="quiet later" onclick={() => onclose(false)} disabled={busy}>{t('vault.conflict.later')}</button>
   </div>
 </dialog>
 

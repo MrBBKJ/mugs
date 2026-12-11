@@ -3,6 +3,9 @@
 //! Host keys are checked against an app-owned `known_hosts` on every hop; login per hop by
 //! key file / agent / password / keyboard-interactive; one PTY shell on the last hop.
 
+#[macro_use]
+extern crate lang;
+
 pub mod known_hosts;
 
 use std::fmt;
@@ -211,8 +214,9 @@ impl client::Handler for Client {
             .collect();
         let same = |r: &known_hosts::Recorded| r.key.key_data() == key.key_data();
         if let Some((r, _)) = recorded.iter().find(|(r, _)| r.revoked && same(r)) {
-            self.reject(Error::Protocol(format!(
+            self.reject(Error::Protocol(tr!(
                 "klucz hosta jest odwołany (@revoked, wiersz {})",
+                "the host key is revoked (@revoked, line {})",
                 r.line
             )));
             return Ok(false);
@@ -639,11 +643,15 @@ pub fn load_key(k: &KeyFile) -> Result<PrivateKey, Error> {
     let shown = k.path.display();
     let meta = std::fs::metadata(&k.path).map_err(|e| Error::KeyFile(format!("{shown}: {e}")))?;
     if !meta.is_file() {
-        return Err(Error::KeyFile(format!("{shown}: to nie jest zwykły plik")));
+        return Err(Error::KeyFile(tr!(
+            "{shown}: to nie jest zwykły plik",
+            "{shown}: not a regular file"
+        )));
     }
     if meta.len() > MAX_KEY_FILE {
-        return Err(Error::KeyFile(format!(
-            "{shown}: plik jest za duży na klucz"
+        return Err(Error::KeyFile(tr!(
+            "{shown}: plik jest za duży na klucz",
+            "{shown}: the file is too large for a key"
         )));
     }
     let text = read_secret(&k.path).map_err(|e| Error::KeyFile(format!("{shown}: {e}")))?;
@@ -655,8 +663,9 @@ pub fn load_key(k: &KeyFile) -> Result<PrivateKey, Error> {
             Err(Error::KeyPassphrase { wrong: false })
         }
         Err(_) if pass.is_some() => Err(Error::KeyPassphrase { wrong: true }),
-        Err(e) => Err(Error::KeyFile(format!(
-            "{shown}: to nie jest obsługiwany klucz prywatny ({e})"
+        Err(e) => Err(Error::KeyFile(tr!(
+            "{shown}: to nie jest obsługiwany klucz prywatny ({e})",
+            "{shown}: not a supported private key ({e})"
         ))),
     }
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import type { TabStatus } from './connection.svelte';
+  import { labels } from './i18n';
 
   /** The one picture of a session's state: tab bar, pane header and tree show it the same way (the same icons,
    *  colours and words), never as a colour alone. `word` adds the word (tree); without it only the icon is shown and
@@ -8,9 +9,9 @@
    *  protocol's own icon when there is no word, and a dot with the word otherwise (the tree row has its icon already). */
   let { status, rdp = false, word = false }: { status: TabStatus; rdp?: boolean; word?: boolean } = $props();
 
-  const WORDS: Record<TabStatus, string> = {
-    connecting: 'łączy', waiting: 'czeka na Ciebie', open: 'otwarta', closed: 'zakończona', error: 'błąd',
-  };
+  const WORDS = labels<TabStatus>({
+    connecting: 'main.state.connecting', waiting: 'main.state.waiting', open: 'main.state.open', closed: 'main.state.closed', error: 'main.state.error',
+  });
   const text = $derived(WORDS[status]);
 </script>
 

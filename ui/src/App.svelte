@@ -4,6 +4,7 @@
   import Unlock from './lib/Unlock.svelte';
   import Main from './lib/Main.svelte';
   import ConfirmDialog from './lib/ConfirmDialog.svelte';
+  import { t } from './lib/i18n';
 
   let status = $state<Status | null>(null);
   let error = $state('');
@@ -51,19 +52,19 @@
         break;
       case 'reloaded':
         fileState.reloaded++;
-        fileState.notice = `Wczytano zmiany z komputera „${e.savedBy}”${e.savedAt ? ` (${when(e.savedAt)})` : ''}.`;
+        fileState.notice = t('main.file.reloaded', { computer: e.savedBy, at: e.savedAt ? ` (${when(e.savedAt)})` : '' });
         break;
       case 'foreign':
-        fileState.notice = 'Plik z hostami w folderze ma teraz inne hasło (zmienione na innym komputerze albo plik podmieniono). Zmiany są wstrzymane: zablokuj plik i odblokuj go aktualnym hasłem.';
+        fileState.notice = t('main.file.foreign');
         break;
       case 'otherVersion':
-        fileState.notice = 'Plik z hostami zapisała nowsza wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.';
+        fileState.notice = t('main.file.otherVersion');
         break;
       case 'quitAsked':
         quitAsk = e.sessions;
         break;
       case 'unreadable':
-        fileState.notice = 'Plik z hostami w folderze jest uszkodzony. Następna zmiana zapisze go od nowa (stary trafi do kopii zapasowych).';
+        fileState.notice = t('main.file.unreadable');
         break;
     }
   }).catch(() => {});
@@ -84,9 +85,9 @@
   onkeydowncapture={activity} onpointerdowncapture={activity} onwheelcapture={activity} />
 
 {#if quitAsk !== null}
-  <ConfirmDialog title="Zamknąć program?"
-    text={`Otwarte sesje (${quitAsk}) zostaną rozłączone. Pytanie wyłączysz w Ustawienia → Program.`}
-    ok="Zamknij program" onanswer={(yes) => { quitAsk = null; if (yes) api.appQuit(); }} />
+  <ConfirmDialog title={t('main.quit.title')}
+    text={t('main.quit.text', { n: quitAsk })}
+    ok={t('main.quit.ok')} onanswer={(yes) => { quitAsk = null; if (yes) api.appQuit(); }} />
 {/if}
 
 {#if error}
@@ -100,7 +101,7 @@
   {#if status && !status.unlocked}
     <!-- The lock screen over the sessions, which keep running behind it. Closed by the engine
          (Chromium lets a second Esc close it despite preventDefault): opened again at once. -->
-    <dialog class="lock-screen" bind:this={lockDialog} aria-label="Plik zablokowany" oncancel={(e) => e.preventDefault()}
+    <dialog class="lock-screen" bind:this={lockDialog} aria-label={t('main.locked')} oncancel={(e) => e.preventDefault()}
       onclose={() => { if (status && !status.unlocked) lockDialog?.showModal(); }}>
       <Unlock {status} reason={lockReason} onunlocked={() => { lockReason = ''; lastPing = 0; refresh(); }} onswitched={(note) => { lockReason = note ?? ''; switched(); }} />
     </dialog>

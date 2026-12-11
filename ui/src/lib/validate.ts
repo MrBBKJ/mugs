@@ -1,3 +1,5 @@
+import { t } from './i18n.ts';
+
 /** Svelte action: the field is invalid (blocks the form, shows the message) while `rule` returns
  *  a message for its value. For limits `maxlength`/`min`/`max` cannot say: the backend's. */
 export function validate(node: HTMLInputElement | HTMLTextAreaElement, rule: (value: string) => string) {
@@ -14,13 +16,13 @@ export function validate(node: HTMLInputElement | HTMLTextAreaElement, rule: (va
  *  letter takes two bytes. */
 export const maxBytes = (max: number) => (value: string) => {
   const n = new TextEncoder().encode(value).length;
-  return n > max ? `Za długie: ${n} z ${max} bajtów (litery z ogonkami liczą się podwójnie).` : '';
+  return n > max ? t('host.tooLong', { n, max }) : '';
 };
 
 /** Keepalive: empty (inherit), 0 (off) or 5–3600 seconds, as `model::check_keepalive`. */
 export const keepaliveRule = (value: string) =>
   value === '' || value === '0' || (Number(value) >= 5 && Number(value) <= 3600)
-    ? '' : 'Podtrzymanie połączenia: 0 (wyłączone) albo od 5 do 3600 sekund.';
+    ? '' : t('host.keepalive.rule');
 
 /** The rule of `store::check_master_password` (a new master password; opening a file never checks it):
  *  at least 8 characters, an upper-case letter and a special character (not a letter, digit or

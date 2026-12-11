@@ -529,8 +529,9 @@ function rdpInput(id: number, input: any[]) {
 export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.5.1-rc.1-dev';
+    case 'app_version': return '0.5.2-dev';
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
+    case 'set_language': return;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
     case 'vault_create':
       if (!strongEnough(a.password)) throw WEAK_PASSWORD;

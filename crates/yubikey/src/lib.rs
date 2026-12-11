@@ -5,6 +5,9 @@
 //! The slot is set up by the user (`ykman otp chalresp --touch --generate 2`); this crate
 //! only asks the key and reads its serial number. Answers are secrets: zeroized, never logged.
 
+#[macro_use]
+extern crate lang;
+
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -64,18 +67,27 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::NotFound => write!(f, "nie znaleziono YubiKeya (podłącz klucz)"),
-            Error::NoAccess(e) => write!(
-                f,
-                "brak dostępu do YubiKeya ({e}); na Linuksie potrzebna jest reguła udev dla urządzeń Yubico"
-            ),
-            Error::TouchTimeout => write!(f, "nie dotknięto klucza na czas"),
-            Error::Rejected => write!(
-                f,
-                "klucz odmówił: slot 2 nie jest ustawiony na challenge-response HMAC-SHA1 (ykman otp chalresp --touch --generate 2)"
-            ),
-            Error::Protocol(e) => write!(f, "błąd komunikacji z kluczem: {e}"),
-            Error::Io(e) => write!(f, "błąd urządzenia: {e}"),
+            Error::NotFound => f.write_str(trs!(
+                "nie znaleziono YubiKeya (podłącz klucz)",
+                "no YubiKey found (plug in the key)"
+            )),
+            Error::NoAccess(e) => f.write_str(&tr!(
+                "brak dostępu do YubiKeya ({e}); na Linuksie potrzebna jest reguła udev dla urządzeń Yubico",
+                "no access to the YubiKey ({e}); on Linux it needs a udev rule for Yubico devices"
+            )),
+            Error::TouchTimeout => f.write_str(trs!(
+                "nie dotknięto klucza na czas",
+                "the key was not touched in time"
+            )),
+            Error::Rejected => f.write_str(trs!(
+                "klucz odmówił: slot 2 nie jest ustawiony na challenge-response HMAC-SHA1 (ykman otp chalresp --touch --generate 2)",
+                "the key refused: slot 2 is not set up for HMAC-SHA1 challenge-response (ykman otp chalresp --touch --generate 2)"
+            )),
+            Error::Protocol(e) => f.write_str(&tr!(
+                "błąd komunikacji z kluczem: {e}",
+                "key communication error: {e}"
+            )),
+            Error::Io(e) => f.write_str(&tr!("błąd urządzenia: {e}", "device error: {e}")),
         }
     }
 }
@@ -122,13 +134,16 @@ pub fn challenge_response(
 /// The first `len` bytes of an answer whose CRC follows them.
 fn checked(answer: &[u8], len: usize) -> Result<&[u8], Error> {
     if answer.len() < len + 2 {
-        return Err(Error::Protocol(format!(
+        return Err(Error::Protocol(tr!(
             "krótka odpowiedź ({} B)",
+            "short answer ({} B)",
             answer.len()
         )));
     }
     if crc16(&answer[..len + 2]) != CRC_OK_RESIDUAL {
-        return Err(Error::Protocol("zła suma kontrolna odpowiedzi".into()));
+        return Err(Error::Protocol(
+            trs!("zła suma kontrolna odpowiedzi", "bad answer checksum").into(),
+        ));
     }
     Ok(&answer[..len])
 }
@@ -175,7 +190,9 @@ fn wait_writable(t: &mut impl Transport) -> Result<(), Error> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    Err(Error::Protocol("klucz nie przyjmuje danych".into()))
+    Err(Error::Protocol(
+        trs!("klucz nie przyjmuje danych", "the key does not accept data").into(),
+    ))
 }
 
 fn read_answer(
@@ -200,7 +217,9 @@ fn read_answer(
                 seq += 1;
                 if answer.len() > 64 {
                     reset(t);
-                    return Err(Error::Protocol("za długa odpowiedź".into()));
+                    return Err(Error::Protocol(
+                        trs!("za długa odpowiedź", "answer too long").into(),
+                    ));
                 }
             } else if status & SEQUENCE_MASK == 0 {
                 reset(t);
@@ -209,7 +228,9 @@ fn read_answer(
         } else if status == 0 {
             // A status report: no answer is coming.
             if !answer.is_empty() {
-                return Err(Error::Protocol("przerwana odpowiedź".into()));
+                return Err(Error::Protocol(
+                    trs!("przerwana odpowiedź", "answer cut short").into(),
+                ));
             }
             if waiting_for_touch {
                 return Err(Error::TouchTimeout);
@@ -269,7 +290,7 @@ impl Transport for Device {
         match n {
             9 => r.copy_from_slice(&buf[1..]),
             8 => r.copy_from_slice(&buf[..8]),
-            _ => return Err(Error::Protocol(format!("raport {n} B"))),
+            _ => return Err(Error::Protocol(tr!("raport {n} B", "report {n} B"))),
         }
         Ok(r)
     }

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import type { IconName } from './icons';
+  import { t } from './i18n';
   /**
    * A row of tabs (WAI-ARIA tabs pattern). The panels belong to the parent: give each
    * `id="{prefix}-panel-{tab}" role="tabpanel" aria-labelledby="{prefix}-tab-{tab}"` and
@@ -59,10 +60,10 @@
 
 <div class="tabs" class:vertical={column} class:compact={column && compact} role="tablist" aria-label={label} aria-orientation={column ? 'vertical' : 'horizontal'}
   bind:this={list} tabindex="-1" onkeydown={key}>
-  {#each tabs as t (t.id)}
-    <button type="button" role="tab" id="{prefix}-tab-{t.id}" aria-controls="{prefix}-panel-{t.id}"
-      title={column && compact ? t.label : undefined} aria-selected={active === t.id} tabindex={active === t.id ? 0 : -1} onclick={() => (active = t.id)}>
-      {#if t.icon && column}<Icon name={t.icon} size={16} />{/if}<span class="lbl">{t.label}</span>{#if t.note}<span class="note">{t.note}</span>{/if}{#if t.mark}<span class="mark" aria-label="(ma zmiany albo błąd)" title="Ta karta wymaga uwagi">•</span>{/if}
+  {#each tabs as tab (tab.id)}
+    <button type="button" role="tab" id="{prefix}-tab-{tab.id}" aria-controls="{prefix}-panel-{tab.id}"
+      title={column && compact ? tab.label : undefined} aria-selected={active === tab.id} tabindex={active === tab.id ? 0 : -1} onclick={() => (active = tab.id)}>
+      {#if tab.icon && column}<Icon name={tab.icon} size={16} />{/if}<span class="lbl">{tab.label}</span>{#if tab.note}<span class="note">{tab.note}</span>{/if}{#if tab.mark}<span class="mark" aria-label={t('main.tabs.mark')} title={t('main.tabs.markTip')}>•</span>{/if}
     </button>
   {/each}
 </div>

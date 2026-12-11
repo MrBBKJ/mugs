@@ -2434,10 +2434,14 @@ dependencies = [
 
 [[package]]
 name = "keygrab"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "lang"
+version = "0.5.2"
 
 [[package]]
 name = "libappindicator"
@@ -2638,8 +2642,9 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
+ "lang",
  "serde",
  "serde_json",
  "uuid",
@@ -2670,8 +2675,9 @@ dependencies = [
 
 [[package]]
 name = "mstsc"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
+ "lang",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -2703,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "mugs"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -2715,6 +2721,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "keygrab",
+ "lang",
  "md5",
  "model",
  "mstsc",
@@ -3596,7 +3603,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rdp-proto"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "png",
  "postcard",
@@ -4423,10 +4430,11 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "data-encoding",
  "hmac",
+ "lang",
  "russh",
  "russh-sftp",
  "sha1",
@@ -4579,8 +4587,9 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
+ "lang",
  "model",
  "uuid",
 ]
@@ -4957,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "telnet"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "socket2",
  "tokio",
@@ -5373,11 +5382,12 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "argon2",
  "chacha20poly1305",
  "getrandom 0.4.3",
+ "lang",
  "libc",
  "tempfile",
  "zeroize",
@@ -6184,10 +6194,11 @@ dependencies = [
 
 [[package]]
 name = "yubikey"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 dependencies = [
  "hidapi",
  "hmac",
+ "lang",
  "sha1",
  "zeroize",
 ]

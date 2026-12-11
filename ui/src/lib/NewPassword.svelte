@@ -2,6 +2,7 @@
   import PasswordField from './PasswordField.svelte';
   import Icon from './Icon.svelte';
   import { passwordChecks, passwordOk } from './validate';
+  import { t } from './i18n';
 
   /** A new master password: the field, the three requirements (as the backend counts them) and
    *  the repeat. `ok` is true when the password is strong enough and repeated the same. */
@@ -14,26 +15,26 @@
   } = $props();
   const checks = $derived(passwordChecks(password));
   const rules = $derived([
-    { met: checks.length, text: '8 znaków' },
-    { met: checks.upper, text: 'Wielka litera' },
-    { met: checks.special, text: 'Znak specjalny' },
+    { met: checks.length, text: t('vault.rule.length') },
+    { met: checks.upper, text: t('vault.rule.upper') },
+    { met: checks.special, text: t('vault.rule.special') },
   ]);
   $effect(() => { ok = passwordOk(password) && password === confirm; });
   /** The repeat differs from what it should be so far (not while it is still being typed). */
   const mismatch = $derived(confirm !== '' && !password.startsWith(confirm) || confirm.length > password.length);
 </script>
 
-<PasswordField id={`${idPrefix}-pw`} label="Nowe hasło główne" autocomplete="new-password" bind:value={password} bind:input={first} />
-<ul class="rules" aria-label="Wymagania hasła">
+<PasswordField id={`${idPrefix}-pw`} label={t('vault.newPassword')} autocomplete="new-password" bind:value={password} bind:input={first} />
+<ul class="rules" aria-label={t('vault.rules')}>
   {#each rules as r (r.text)}
     <li class:met={r.met}>
       {#if r.met}<Icon name="check" />{:else}<span class="dot"></span>{/if}
-      {r.text}<span class="sr">{r.met ? ': spełnione' : ': niespełnione'}</span>
+      {r.text}<span class="sr">{t(r.met ? 'vault.rule.met' : 'vault.rule.unmet')}</span>
     </li>
   {/each}
 </ul>
-<PasswordField id={`${idPrefix}-pw2`} label="Powtórz hasło" autocomplete="new-password" toggle={false} invalid={mismatch} bind:value={confirm} />
-{#if mismatch}<p class="mismatch" role="alert">Hasła nie są takie same.</p>{/if}
+<PasswordField id={`${idPrefix}-pw2`} label={t('vault.repeat')} autocomplete="new-password" toggle={false} invalid={mismatch} bind:value={confirm} />
+{#if mismatch}<p class="mismatch" role="alert">{t('vault.mismatch')}</p>{/if}
 
 <style>
   .rules { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); margin: 0; padding: 0 var(--space-1); list-style: none; }

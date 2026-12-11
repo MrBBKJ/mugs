@@ -136,7 +136,10 @@ pub(crate) fn clean_user(user: &str) -> Result<Option<String>, &'static str> {
         return Ok(None);
     }
     if user.chars().count() > model::MAX_USERNAME_CHARS || user.chars().any(char::is_control) {
-        return Err("nazwa użytkownika za długa albo ze znakami sterującymi");
+        return Err(trs!(
+            "nazwa użytkownika za długa albo ze znakami sterującymi",
+            "user name too long or with control characters"
+        ));
     }
     Ok(Some(user.to_string()))
 }
@@ -164,16 +167,31 @@ fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
         .map(|(_, p)| p);
     let path = match (picked, chosen, source) {
         (true, Some(p), _) => p,
-        (true, None, _) => return Err("Wybierz plik jeszcze raz.".into()),
+        (true, None, _) => {
+            return Err(trs!("Wybierz plik jeszcze raz.", "Choose the file again.").into());
+        }
         (false, _, Source::SshConfig) => std::env::home_dir()
-            .ok_or("Nie wiem, gdzie jest katalog domowy.")?
+            .ok_or(trs!(
+                "Nie wiem, gdzie jest katalog domowy.",
+                "The home folder is unknown."
+            ))?
             .join(".ssh")
             .join("config"),
-        (false, _, Source::Mremoteng) => return Err("Wybierz plik mRemoteNG.".into()),
+        (false, _, Source::Mremoteng) => {
+            return Err(trs!("Wybierz plik mRemoteNG.", "Choose an mRemoteNG file.").into());
+        }
     };
     let bytes = vault::read(&path).map_err(|e| match e {
-        vault::Error::TooLarge => "Plik jest za duży (najwyżej 32 MB).".to_string(),
-        e => format!("Nie udało się odczytać pliku {}: {e}", path.display()),
+        vault::Error::TooLarge => trs!(
+            "Plik jest za duży (najwyżej 32 MB).",
+            "The file is too large (at most 32 MB)."
+        )
+        .to_string(),
+        e => tr!(
+            "Nie udało się odczytać pliku {}: {e}",
+            "Could not read the file {}: {e}",
+            path.display()
+        ),
     })?;
     let hash = Sha256::digest(&bytes)
         .iter()
@@ -185,8 +203,9 @@ fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
 fn parse(source: Source, bytes: &[u8], password: Option<&str>) -> Res<Parsed> {
     match source {
         Source::SshConfig => {
-            let text =
-                std::str::from_utf8(bytes).map_err(|_| "Plik nie jest w UTF-8.".to_string())?;
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                trs!("Plik nie jest w UTF-8.", "The file is not in UTF-8.").to_string()
+            })?;
             Ok(ssh_config::parse(text))
         }
         Source::Mremoteng => mremoteng::parse(bytes, password),
@@ -256,7 +275,7 @@ fn rows(items: &[Item], depth: usize, out: &mut Vec<Row>, more: &mut bool) {
                 has_notes: !i.notes.is_empty(),
                 via: match &h.jump {
                     Some(Jump::Via(v)) => Some(v.clone()),
-                    Some(Jump::Direct) => Some("bezpośrednio".into()),
+                    Some(Jump::Direct) => Some(trs!("bezpośrednio", "direct").into()),
                     None => None,
                 },
             }),
@@ -408,12 +427,20 @@ fn select(nodes: Vec<Node>, keep: &[usize]) -> Res<Vec<Node>> {
     }
     let keep: HashSet<usize> = keep.iter().copied().collect();
     if keep.is_empty() {
-        return Err("Zaznacz co najmniej jeden host.".into());
+        return Err(trs!(
+            "Zaznacz co najmniej jeden host.",
+            "Select at least one host."
+        )
+        .into());
     }
     let mut kept = HashSet::new();
     let mut nodes = walk(nodes, &keep, &mut 0, &mut kept);
     if kept.len() != keep.len() {
-        return Err("Zaznaczenie nie pasuje do pliku. Wczytaj go jeszcze raz.".into());
+        return Err(trs!(
+            "Zaznaczenie nie pasuje do pliku. Wczytaj go jeszcze raz.",
+            "The selection does not match the file. Load it again."
+        )
+        .into());
     }
     unjump(&mut nodes, &kept);
     Ok(nodes)
@@ -438,15 +465,27 @@ pub fn import_apply(
 ) -> Res<Uuid> {
     let password = password.map(Zeroizing::new);
     if folder.is_some() == parent.is_some() {
-        return Err("Wybierz istniejący folder albo podaj nazwę nowego.".into());
+        return Err(trs!(
+            "Wybierz istniejący folder albo podaj nazwę nowego.",
+            "Choose an existing folder or give a name for a new one."
+        )
+        .into());
     }
     let (bytes, now) = read(source, picked)?;
     if now != hash {
-        return Err("Plik zmienił się od podglądu. Wczytaj go jeszcze raz.".into());
+        return Err(trs!(
+            "Plik zmienił się od podglądu. Wczytaj go jeszcze raz.",
+            "The file changed since the preview. Load it again."
+        )
+        .into());
     }
     let parsed = parse(source, &bytes, password.as_deref().map(String::as_str))?;
     if parsed.items.is_empty() {
-        return Err("W pliku nie ma niczego do zaimportowania.".into());
+        return Err(trs!(
+            "W pliku nie ma niczego do zaimportowania.",
+            "There is nothing to import in the file."
+        )
+        .into());
     }
     let mut nodes = to_nodes(parsed.items, with_passwords);
     if let Some(keep) = selected {
@@ -455,8 +494,10 @@ pub fn import_apply(
     let tree = crate::store::tree_error;
     match parent {
         None => {
-            let name = clean_name(folder.as_deref().unwrap_or(""))
-                .ok_or("Nazwa folderu jest pusta albo za długa.")?;
+            let name = clean_name(folder.as_deref().unwrap_or("")).ok_or(trs!(
+                "Nazwa folderu jest pusta albo za długa.",
+                "The folder name is empty or too long."
+            ))?;
             let mut top = Node::folder(&name);
             if let Kind::Folder { children } = &mut top.kind {
                 *children = nodes;
@@ -485,14 +526,20 @@ pub async fn import_pick<R: Runtime>(app: AppHandle<R>, source: Source) -> Optio
     dialog = match source {
         Source::SshConfig => {
             let dir = std::env::home_dir().map(|h| h.join(".ssh"));
-            let d = dialog.set_title("Plik konfiguracji OpenSSH");
+            let d = dialog.set_title(trs!(
+                "Plik konfiguracji OpenSSH",
+                "OpenSSH configuration file"
+            ));
             match dir.filter(|d| d.is_dir()) {
                 Some(d2) => d.set_directory(d2),
                 None => d,
             }
         }
         Source::Mremoteng => dialog
-            .set_title("Plik połączeń mRemoteNG (confCons.xml)")
+            .set_title(trs!(
+                "Plik połączeń mRemoteNG (confCons.xml)",
+                "mRemoteNG connections file (confCons.xml)"
+            ))
             .add_filter("mRemoteNG", &["xml"]),
     };
     dialog.pick_file(move |p| {

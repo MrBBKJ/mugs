@@ -3,6 +3,9 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+extern crate lang;
+
 mod charsets;
 mod codec;
 #[cfg(target_os = "linux")]
@@ -26,6 +29,12 @@ use tauri::Manager;
 #[tauri::command]
 fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// The UI's language ("pl" or "en") for the messages made here and in the RDP process.
+#[tauri::command]
+fn set_language(lang: String) {
+    lang::set(&lang);
 }
 
 /// A bell or a session gone quiet: flashes the taskbar entry, only when the window is not in front.
@@ -59,6 +68,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .plugin(guard)
         .invoke_handler(tauri::generate_handler![
             app_version,
+            set_language,
             window_attention,
             store::vault_status,
             store::vault_create,
@@ -159,13 +169,10 @@ fn main() {
             desktop_entry::integrate_appimage();
             // The window is made here, not from the config, to refuse `window.open` and
             // target=_blank: WebView2 would otherwise open its own browser window.
-            let window = app
-                .config()
-                .app
-                .windows
-                .first()
-                .cloned()
-                .ok_or("brak okna w tauri.conf.json")?;
+            let window = app.config().app.windows.first().cloned().ok_or(trs!(
+                "brak okna w tauri.conf.json",
+                "no window in tauri.conf.json"
+            ))?;
             let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 // WebView2 "Suggestions" would keep what is typed in fields (a password shown

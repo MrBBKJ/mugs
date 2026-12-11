@@ -21,6 +21,7 @@
   import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
+  import { labels, rows, t } from './i18n';
 
   let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), group = 'terminal', view = $bindable('terminal'), part = 'all' }: {
     mode: EditorMode;
@@ -66,10 +67,10 @@
     if (!r) return;
     address = r.address;
     const said: string[] = [];
-    if (r.user) said.push(`użytkownik ${(username = r.user)}`);
-    if (r.port) said.push(`port ${(port = r.port)}`);
-    if (r.protocol) said.push(`protokół ${PROTOCOLS[(protocol = r.protocol)].label}`);
-    if (said.length) split = `Rozdzielono adres: ${said.join(', ')}.`;
+    if (r.user) said.push(t('host.split.user', { v: (username = r.user) }));
+    if (r.port) said.push(t('host.split.port', { v: (port = r.port) }));
+    if (r.protocol) said.push(t('host.split.protocol', { v: PROTOCOLS[(protocol = r.protocol)].label }));
+    if (said.length) split = t('host.split', { parts: said.join(', ') });
   }
   /** A host always has its own protocol (a new one: SSH). */
   let protocol = $state<Protocol>('ssh');
@@ -99,6 +100,7 @@
     return { scheme: 'custom', background: p.background, foreground: p.foreground, cursor: p.cursor, selection: p.selection, ansi: [...p.ansi] };
   };
   let custom = $state(customFrom({ scheme: 'app' }));
+  const SWATCHES = ['background', 'foreground', 'cursor', 'selection'] as const;
   let cursorStyle = $state<CursorStyle | ''>('');
   let cursorBlink = $state<'' | 'true' | 'false'>('');
   let scrollback = $state<number | null>(null);
@@ -170,13 +172,10 @@
   let rdpPrinters = $state<Tri>('');
   let rdpColors = $state<'' | '16' | '24' | '32'>('');
   let rdpSpeed = $state<'' | RdpSpeed>('');
-  const BELLS: Record<Bell, string> = { none: 'tylko znacznik na karcie', visual: 'błysk terminala', sound: 'krótki dźwięk' };
-  const SOUNDS: Record<RdpSound, string> = { local: 'na tym komputerze', server: 'na serwerze', off: 'wyłączony' };
-  const SPEEDS: Record<RdpSpeed, string> = {
-    lan: 'sieć lokalna (wszystkie efekty)', broadband: 'szybkie łącze (bez tapety)',
-    modem: 'wolne łącze (bez tapety, animacji i motywów)',
-  };
-  const COLORS: Record<string, string> = { '32': '32 bity', '24': '24 bity', '16': '16 bitów (mniej danych)' };
+  const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
+  const SOUNDS = labels<RdpSound>({ local: 'host.sound.local', server: 'host.sound.server', off: 'host.sound.off' });
+  const SPEEDS = labels<RdpSpeed>({ lan: 'host.rdpSpeed.lan', broadband: 'host.rdpSpeed.broadband', modem: 'host.rdpSpeed.modem' });
+  const COLORS = labels<string>({ '32': 'host.rdpColors.32', '24': 'host.rdpColors.24', '16': 'host.rdpColors.16' });
   /** A number field: a number, or `null` to inherit. */
   const num = (v: number | null) => (typeof v === 'number' && !Number.isNaN(v) ? v : null);
   let userKnownHosts = $state<Tri>('');
@@ -196,13 +195,10 @@
   const B = $derived(defaults);
   const cap = (text: string) => text[0].toUpperCase() + text.slice(1);
   /** The first entry of a list: the value used when none is chosen here. */
-  const inh = (text: string) => (B ? cap(text) : `Domyślnie: ${text}`);
+  const inh = (text: string) => (B ? cap(text) : t('host.inherit', { v: text }));
   /** An explicit choice equal to the program's own value, while editing the defaults. */
   const twin = (value: string, builtin: unknown) => B && value === String(builtin);
-  const COLUMN_SWITCH: [string, string][] = [
-    ['true', 'Tak: czcionka maleje przy 132 kolumnach, potem wraca'],
-    ['false', 'Nie: rozmiar zostaje, szeroki tekst się zawija'],
-  ];
+  const COLUMN_SWITCH = rows<string, [string, string]>([['true', 'host.colSwitch.true'], ['false', 'host.colSwitch.false']]);
   const effLegacy = $derived(legacy ? legacy === 'true' : !!inherited?.legacySsh.value);
 
   /** Defaults saved with a value equal to the program's own show it as that first entry (its
@@ -254,9 +250,9 @@
 
   /** A host: its name and `user@address` as the header (a new one: "Nowy host"); live while typing. */
   const title = $derived(
-    defaults ? 'Ustawienia domyślne'
-    : mode.kind === 'new' ? (folder ? 'Nowy folder' : 'Nowy host')
-    : folder ? 'Edycja folderu' : name.trim() || address.trim() || 'Edycja hosta',
+    defaults ? t('host.title.defaults')
+    : mode.kind === 'new' ? t(folder ? 'host.newFolder' : 'host.title.newHost')
+    : folder ? t('host.title.editFolder') : name.trim() || address.trim() || t('host.title.editHost'),
   );
   const headSub = $derived(
     mode.kind === 'edit' && !folder && address.trim() ? `${username.trim() ? `${username.trim()}@` : ''}${address.trim()}` : '',
@@ -264,7 +260,7 @@
   const termHint = $derived(
     inherited?.terminalType
       ? `${inherited.terminalType.value}`
-      : `${protocol === 'telnet' ? 'XTERM' : 'xterm-256color'} (domyślny dla ${PROTOCOLS[protocol].label})`,
+      : t('host.term.defaultFor', { term: protocol === 'telnet' ? 'XTERM' : 'xterm-256color', proto: PROTOCOLS[protocol].label }),
   );
 
   /** A host's sections: one shown at a time, picked from the list on the left. */
@@ -298,8 +294,6 @@
   /** Files copied in RDP: this computer's settings (config.json), not the hosts file: a synced, untrusted file must not switch on automatic download. Defaults form only. */
   let dev = $state<FileSettings | null>(null);
   let devError = $state('');
-  /** Same words as the backend's, for what never reaches it. */
-  const LIMITS_TEXT = 'Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.';
   async function setFiles(patch: Partial<Pick<FileSettings, 'rdpFilesClipboard' | 'rdpMaxFileGb' | 'rdpMaxTotalGb'>>) {
     if (!dev) return false;
     devError = '';
@@ -319,7 +313,7 @@
   }
   async function filesLimit(el: HTMLInputElement, key: 'rdpMaxFileGb' | 'rdpMaxTotalGb') {
     const v = el.valueAsNumber;
-    const ok = Number.isInteger(v) ? await setFiles({ [key]: v }) : ((devError = LIMITS_TEXT), false);
+    const ok = Number.isInteger(v) ? await setFiles({ [key]: v }) : ((devError = t('host.files.limits')), false);
     if (!ok && dev) el.value = String(dev[key]);
   }
 
@@ -435,8 +429,8 @@
       clearPassword = false;
       name = shown;
       baseline = snapshot();
-      done = 'Zapisano.';
-      ondone(true, `Zapisano ${folder ? 'folder' : 'host'} „${shown}”.`, connect && !folder ? id : undefined);
+      done = t('host.saved');
+      ondone(true, t(folder ? 'host.saved.folder' : 'host.saved.host', { name: shown }), connect && !folder ? id : undefined);
     } catch (err) {
       // A refused value comes with the id of its field (`SaveError`); other errors are text.
       const e = err as { message?: string; field?: string | null };
@@ -542,7 +536,7 @@
     if (!yes || mode.kind !== 'edit') return;
     try {
       await api.remove(mode.id);
-      ondone(true, `Usunięto ${folder ? 'folder' : 'host'} „${name}”.`);
+      ondone(true, t(folder ? 'host.removed.folder' : 'host.removed.host', { name }));
     } catch (err) {
       error = String(err);
     }
@@ -564,63 +558,63 @@
   <label for={id}>{label}</label>
   <select {id} bind:value={get, set}>
     <option value="">{inh(list[builtin])}</option>
-    {#each Object.entries(list) as [v, t] (v)}{#if !twin(v, builtin)}<option value={v}>{cap(t)}</option>{/if}{/each}
+    {#each Object.entries(list) as [v, text] (v)}{#if !twin(v, builtin)}<option value={v}>{cap(text)}</option>{/if}{/each}
   </select>
 {/snippet}
 
 {#snippet connection()}
-  <label for="f-connect-timeout">Czas na połączenie</label>
+  <label for="f-connect-timeout">{t('host.connectTimeout')}</label>
   <input id="f-connect-timeout" type="number" min="5" max="300" step="1" bind:value={connectTimeout}
     placeholder={inh(`${inherited!.connectTimeout.value} s`)} />
-  {@render yn('f-reconnect', 'Po zerwaniu połączenia', () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
-    'łącz ponownie samo (do 5 prób)', 'nic nie rób')}
-  <label for="f-keepalive">Podtrzymanie połączenia</label>
+  {@render yn('f-reconnect', t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
+    t('host.reconnect.on'), t('host.reconnect.off'))}
+  <label for="f-keepalive">{t('host.keepalive')}</label>
   <input id="f-keepalive" type="number" min="0" max="3600" step="1" bind:value={keepalive} use:validate={keepaliveRule}
-    placeholder={inh(inherited!.keepalive.value ? `co ${inherited!.keepalive.value} s` : 'wyłączone')} />
+    placeholder={inh(inherited!.keepalive.value ? t('host.keepalive.every', { n: inherited!.keepalive.value }) : t('host.keepalive.off'))} />
 {/snippet}
 
 {#snippet jumpField()}
-  <label for="f-jump">Przez bastion</label>
+  <label for="f-jump">{t('host.jump')}</label>
   <select id="f-jump" bind:value={jump}>
-    <option value="">{inherited?.jump ? inh(inherited.jump.value.name) : B ? 'Bez bastionu' : 'Domyślnie: bez bastionu'}</option>
-    {#if !defaults}<option value={NO_JUMP}>Bez bastionu (bezpośrednio, mimo ustawień domyślnych)</option>{/if}
+    <option value="">{inh(inherited?.jump ? inherited.jump.value.name : t('host.jump.none'))}</option>
+    {#if !defaults}<option value={NO_JUMP}>{t('host.jump.direct')}</option>{/if}
     {#each hosts.filter((h) => h.id !== selfId) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
   </select>
 {/snippet}
 
 {#snippet sshKeyField()}
-  <label for="f-ssh-key">Klucz SSH</label>
+  <label for="f-ssh-key">{t('host.sshKey')}</label>
   <div class="row">
     <input id="f-ssh-key" class="grow" bind:value={sshKey} spellcheck="false" autocomplete="off" maxlength="1024"
-      placeholder={inherited?.sshKey ? `${inherited.sshKey.value}` : 'Domyślnie: agent SSH, potem hasło'} />
-    <button type="button" onclick={pickKey}>Wybierz…</button>
-    {#if sshKey}<button type="button" onclick={() => (sshKey = '')}>Wyczyść</button>{/if}
+      placeholder={inherited?.sshKey ? `${inherited.sshKey.value}` : t('host.sshKey.default')} />
+    <button type="button" onclick={pickKey}>{t('host.choose')}</button>
+    {#if sshKey}<button type="button" onclick={() => (sshKey = '')}>{t('host.clear')}</button>{/if}
   </div>
 {/snippet}
 
 {#snippet sshOptions()}
-  {@render yn('f-compression', 'Kompresja', () => sshCompression, (v) => (sshCompression = v), inherited!.sshCompression.value, 'włączona', 'wyłączona')}
-  {@render yn('f-user-kh', 'Klucze z ~/.ssh/known_hosts', () => userKnownHosts, (v) => (userKnownHosts = v), inherited!.userKnownHosts.value,
-    'ufaj też kluczom z ~/.ssh/known_hosts', 'nie czytaj (tylko klucze zapamiętane w programie)')}
-  {@render yn('f-legacy', 'Stare algorytmy SSH', () => legacy, (v) => (legacy = v), inherited!.legacySsh.value, 'tak (SHA-1, CBC, 3DES, DSA)', 'nie')}
+  {@render yn('f-compression', t('host.compression'), () => sshCompression, (v) => (sshCompression = v), inherited!.sshCompression.value, t('host.on'), t('host.off'))}
+  {@render yn('f-user-kh', t('host.knownHosts'), () => userKnownHosts, (v) => (userKnownHosts = v), inherited!.userKnownHosts.value,
+    t('host.knownHosts.on'), t('host.knownHosts.off'))}
+  {@render yn('f-legacy', t('host.legacy'), () => legacy, (v) => (legacy = v), inherited!.legacySsh.value, t('host.legacy.on'), t('host.no'))}
   {#if effLegacy}
-    <p class="warn wide" role="note"><span class="chip"><Icon name="lockOpen" size={13} />Słabsze szyfrowanie</span>Stare algorytmy SSH są słabsze kryptograficznie. Włączaj je tylko dla serwerów, które nie znają nowych.</p>
+    <p class="warn wide" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.legacy.chip')}</span>{t('host.legacy.warn')}</p>
   {/if}
 {/snippet}
 
 {#snippet loginField()}
-  <label for="f-login-commands">Polecenia po zalogowaniu</label>
+  <label for="f-login-commands">{t('host.loginCommands')}</label>
   <textarea id="f-login-commands" bind:value={loginCommands} rows="3" maxlength="1024" use:validate={maxBytes(1024)} spellcheck="false" class="mono"
-    placeholder={inherited!.loginCommands ? inh(inherited!.loginCommands.value.split('\n')[0]) : 'np. sudo -i'}></textarea>
+    placeholder={inherited!.loginCommands ? inh(inherited!.loginCommands.value.split('\n')[0]) : t('host.loginCommands.placeholder')}></textarea>
 {/snippet}
 
 <!-- RDP: only own maps that have RDP key swaps (the built-in terminal maps have none). -->
 {#snippet keymapField(rdp = false)}
   {@const own = rdp ? maps.filter((m) => m.rdp?.length) : maps}
-  <label for="f-keymap">{rdp ? 'Zamiany klawiszy RDP' : 'Mapa klawiszy'}</label>
+  <label for="f-keymap">{t(rdp ? 'host.keymap.rdp' : 'host.keymap')}</label>
   <select id="f-keymap" bind:value={keymap}>
     <option value="">{rdp
-      ? (typeof inherited!.keymap.value !== 'string' ? inh(keymapName(inherited!.keymap.value, maps)) : B ? 'Brak' : 'Domyślnie: brak')
+      ? (typeof inherited!.keymap.value !== 'string' ? inh(keymapName(inherited!.keymap.value, maps)) : inh(t('host.none')))
       : inh(keymapName(inherited!.keymap.value, maps))}</option>
     {#if rdp}
       <!-- A value kept from before (a terminal map on an RDP host) stays visible until changed. -->
@@ -629,7 +623,7 @@
       {#each Object.entries(KEYMAPS) as [value, label] (value)}{#if !twin(value, keymapValue(inherited!.keymap.value))}<option {value}>{label}</option>{/if}{/each}
     {/if}
     {#if own.length}
-      <optgroup label="Własne mapy">
+      <optgroup label={t('host.keymap.own')}>
         {#each own as m (m.id)}<option value={keymapValue({ custom: m.id })}>{m.name}</option>{/each}
       </optgroup>
     {/if}
@@ -638,7 +632,7 @@
 
 {#snippet terminalFields()}
   {@render keymapField()}
-  <label for="f-encoding">Kodowanie</label>
+  <label for="f-encoding">{t('host.encoding')}</label>
   <select id="f-encoding" bind:value={encoding}>
     <option value="">{inh(inherited!.encoding.value)}</option>
     {#each ENCODINGS as g (g.group)}
@@ -646,29 +640,29 @@
     {/each}
   </select>
 
-  <label for="f-term-choice">Typ terminala</label>
+  <label for="f-term-choice">{t('host.term')}</label>
   <div class="row">
     <select id="f-term-choice" class="grow" bind:value={termChoice}
       onchange={() => { if (termChoice !== 'custom') terminalType = termChoice; }}>
-      <option value="">{inh(defaults ? 'domyślny: SSH xterm-256color, Telnet XTERM' : termHint)}</option>
+      <option value="">{inh(defaults ? t('host.term.defaults') : termHint)}</option>
       {#each TERMINAL_GROUPS as g (g.group)}
         <optgroup label={g.group}>{#each g.items as [v, label] (v)}<option value={v}>{label}</option>{/each}</optgroup>
       {/each}
-      <optgroup label="Inna nazwa">
-        <option value="custom">Własna nazwa (TERM)…</option>
+      <optgroup label={t('host.term.otherGroup')}>
+        <option value="custom">{t('host.term.custom')}</option>
       </optgroup>
-      <optgroup label="Niedostępne (inny sposób rysowania ekranu)">
-        {#each TERMINAL_UNSUPPORTED as t (t)}<option disabled>{t}</option>{/each}
+      <optgroup label={t('host.term.unsupported')}>
+        {#each TERMINAL_UNSUPPORTED as u (u)}<option disabled>{u}</option>{/each}
       </optgroup>
     </select>
     {#if termChoice === 'custom'}
-      <input id="f-term-type" aria-label="Własna nazwa typu terminala" bind:value={terminalType} spellcheck="false"
-        autocomplete="off" maxlength="32" pattern={TERMINAL_TYPE_PATTERN} required placeholder="np. vt510"
-        title="Nazwa z terminfo: litery, cyfry i - + . _ (najwyżej 32 znaki)" />
+      <input id="f-term-type" aria-label={t('host.term.customName')} bind:value={terminalType} spellcheck="false"
+        autocomplete="off" maxlength="32" pattern={TERMINAL_TYPE_PATTERN} required placeholder={t('host.term.placeholder')}
+        title={t('host.term.title')} />
     {/if}
   </div>
 
-  <span class="label wide" id="resize-label">Gdy zmieniasz wielkość okna</span>
+  <span class="label wide" id="resize-label">{t('host.resize')}</span>
   <div class="modes" role="radiogroup" aria-labelledby="resize-label">
     {#if B}
       {@const [, title, about] = RESIZE_MODES.find(([m]) => m === inherited!.screen.value.mode)!}
@@ -684,12 +678,12 @@
   </div>
 
   {#if !sizeOff}
-    <label for="f-cols">Kolumny × wiersze</label>
+    <label for="f-cols">{t('host.size')}</label>
     <div class="row">
-      <input id="f-cols" type="number" bind:value={screenCols} required aria-label="Kolumny"
+      <input id="f-cols" type="number" bind:value={screenCols} required aria-label={t('host.cols')}
         min={SCREEN_LIMITS.cols[0]} max={SCREEN_LIMITS.cols[1]} />
       <span aria-hidden="true">×</span>
-      <input id="f-rows" type="number" bind:value={screenRows} required aria-label="Wiersze"
+      <input id="f-rows" type="number" bind:value={screenRows} required aria-label={t('host.rows')}
         min={SCREEN_LIMITS.rows[0]} max={SCREEN_LIMITS.rows[1]} />
       {#each [[80, 24], [80, 25], [132, 24]] as [c, r] (`${c}x${r}`)}
         <button type="button" class="small" aria-pressed={screenCols === c && screenRows === r}
@@ -698,201 +692,200 @@
     </div>
   {/if}
 
-  <label for="f-colswitch">Serwer zmienia szerokość (80 ↔ 132)</label>
+  <label for="f-colswitch">{t('host.colSwitch')}</label>
   <select id="f-colswitch" bind:value={columnSwitch}>
-    <option value="">{inh(inherited!.columnSwitch.value ? 'tak' : 'nie')}</option>
-    {#each COLUMN_SWITCH as [v, t] (v)}
-      {#if !twin(v, inherited!.columnSwitch.value)}<option value={v}>{t}</option>{/if}
+    <option value="">{inh(t(inherited!.columnSwitch.value ? 'host.yes' : 'host.no'))}</option>
+    {#each COLUMN_SWITCH as [v, text] (v)}
+      {#if !twin(v, inherited!.columnSwitch.value)}<option value={v}>{text}</option>{/if}
     {/each}
   </select>
 
-  {@render pick('f-bell', 'Dzwonek', () => bell, (v) => (bell = v as '' | Bell), BELLS, inherited!.bell.value)}
-  {@render yn('f-copy-select', 'Zaznaczenie myszą', () => copyOnSelect, (v) => (copyOnSelect = v), inherited!.copyOnSelect.value,
-    'od razu kopiuje', `tylko zaznacza (kopiuj: ${MAC ? '⌘C' : 'Ctrl Shift C'})`)}
-  {@render yn('f-right-paste', 'Prawy przycisk myszy', () => rightClickPaste, (v) => (rightClickPaste = v), inherited!.rightClickPaste.value,
-    'wkleja', 'nic nie robi w terminalu')}
-  {@render yn('f-auto-log', 'Zapis sesji', () => autoLog, (v) => (autoLog = v), inherited!.autoLog.value,
-    'zawsze, do folderu zapisów', 'tylko na żądanie (menu karty)')}
+  {@render pick('f-bell', t('host.bell'), () => bell, (v) => (bell = v as '' | Bell), BELLS, inherited!.bell.value)}
+  {@render yn('f-copy-select', t('host.copySelect'), () => copyOnSelect, (v) => (copyOnSelect = v), inherited!.copyOnSelect.value,
+    t('host.copySelect.on'), t('host.copySelect.off', { keys: MAC ? '⌘C' : 'Ctrl Shift C' }))}
+  {@render yn('f-right-paste', t('host.rightPaste'), () => rightClickPaste, (v) => (rightClickPaste = v), inherited!.rightClickPaste.value,
+    t('host.rightPaste.on'), t('host.rightPaste.off'))}
+  {@render yn('f-auto-log', t('host.autoLog'), () => autoLog, (v) => (autoLog = v), inherited!.autoLog.value,
+    t('host.autoLog.on'), t('host.autoLog.off'))}
 {/snippet}
 
 {#snippet lookFields()}
-  <label for="f-font">Czcionka</label>
+  <label for="f-font">{t('host.font')}</label>
   <!-- A select, not input + datalist: WKWebView (macOS) shows no datalist suggestions. -->
   <select id="f-font" bind:value={() => fontChoice, pickFont}>
-    <option value="">{inherited?.look.fontFamily ? inh(`${inherited.look.fontFamily.value}`) : 'Czcionka programu'}</option>
+    <option value="">{inherited?.look.fontFamily ? inh(`${inherited.look.fontFamily.value}`) : t('host.font.program')}</option>
     {#each systemFonts ?? [] as f (f)}<option value={f} style:font-family={fontStack(f, 'var(--font-mono)')}>{f}</option>{/each}
-    <option value={OTHER_FONT}>Inna…</option>
+    <option value={OTHER_FONT}>{t('host.font.other')}</option>
   </select>
   {#if fontChoice === OTHER_FONT}
     <input id="f-font-custom" class="other" bind:this={fontInput} bind:value={fontFamily} maxlength="64" spellcheck="false"
-      aria-label="Nazwa czcionki" pattern={FONT_PATTERN} title="Jedna nazwa czcionki: litery, cyfry, spacje i -" placeholder="nazwa zainstalowanej czcionki" />
+      aria-label={t('host.font.name')} pattern={FONT_PATTERN} title={t('host.font.title')} placeholder={t('host.font.placeholder')} />
   {/if}
   {#if missingFont}
     <p class="warn wide" role="status">
-      Czcionki „{missingFont}” nie ma na tym komputerze, więc terminal użyje zastępczej (bez ikonek).
+      {t('host.font.missing', { font: missingFont })}
     </p>
   {:else if fontNeedsRestart}
     <p class="warn wide" role="status">
-      Czcionka „{previewFont}” jest zainstalowana, ale program jej jeszcze nie widzi. Uruchom program ponownie.
+      {t('host.font.restart', { font: previewFont })}
     </p>
   {/if}
 
-  <label for="f-font-size">Rozmiar czcionki</label>
+  <label for="f-font-size">{t('host.fontSize')}</label>
   <input id="f-font-size" type="number" min="8" max="32" bind:value={fontSize} placeholder={`${inherited!.look.fontSize.value}`} />
 
-  <label for="f-scheme">Kolory</label>
+  <label for="f-scheme">{t('host.colors')}</label>
   <select id="f-scheme" bind:value={scheme}>
-    <option value="">{inh(inherited!.look.colors.value.scheme === 'custom' ? 'własne' : B ? SCHEME_NAMES[inherited!.look.colors.value.scheme] : SCHEME_NAMES[inherited!.look.colors.value.scheme].toLowerCase())}</option>
+    <option value="">{inh(inherited!.look.colors.value.scheme === 'custom' ? t('host.colors.inheritedCustom') : B ? SCHEME_NAMES[inherited!.look.colors.value.scheme] : SCHEME_NAMES[inherited!.look.colors.value.scheme].toLowerCase())}</option>
     {#each Object.entries(SCHEME_NAMES) as [k, v] (k)}{#if !twin(k, inherited!.look.colors.value.scheme)}<option value={k}>{v}</option>{/if}{/each}
-    <option value="custom">Własne…</option>
+    <option value="custom">{t('host.colors.custom…')}</option>
   </select>
   {#if scheme === 'custom'}
-    <span class="label">Własne kolory</span>
+    <span class="label">{t('host.colors.own')}</span>
     <div class="palette">
-      {#each [['background', 'Tło'], ['foreground', 'Tekst'], ['cursor', 'Kursor'], ['selection', 'Zaznaczenie']] as [k, label] (k)}
-        <label class="swatch">{label}<input type="color" bind:value={custom[k as 'background']} /></label>
+      {#each SWATCHES as k (k)}
+        <label class="swatch">{t(`host.colors.${k}`)}<input type="color" bind:value={custom[k]} /></label>
       {/each}
-      <span class="ansi" role="group" aria-label="16 kolorów ANSI">
+      <span class="ansi" role="group" aria-label={t('host.colors.ansi')}>
         {#each custom.ansi as _, i (i)}
-          <input type="color" aria-label="Kolor ANSI {i}" title="ANSI {i}" bind:value={custom.ansi[i]} />
+          <input type="color" aria-label={t('host.colors.ansiN', { i })} title="ANSI {i}" bind:value={custom.ansi[i]} />
         {/each}
       </span>
       <button type="button" class="small" onclick={() => (custom = customFrom($state.snapshot(inherited!.look.colors.value)))}>
-        Zacznij od domyślnych</button>
+        {t('host.colors.fromDefaults')}</button>
     </div>
   {/if}
 
-  <label for="f-cursor">Kursor</label>
+  <label for="f-cursor">{t('host.cursor')}</label>
   <div class="row">
     <select id="f-cursor" class="grow" bind:value={cursorStyle}>
       <option value="">{inh(CURSOR_STYLES[inherited!.look.cursorStyle.value])}</option>
       {#each Object.entries(CURSOR_STYLES) as [k, v] (k)}{#if !twin(k, inherited!.look.cursorStyle.value)}<option value={k}>{v}</option>{/if}{/each}
     </select>
-    <select class="grow" aria-label="Miganie kursora" bind:value={cursorBlink}>
-      <option value="">{B ? (inherited!.look.cursorBlink.value ? 'Miga' : 'Nie miga') : `Miganie: domyślnie (${inherited!.look.cursorBlink.value ? 'tak' : 'nie'})`}</option>
-      {#if !twin('true', inherited!.look.cursorBlink.value)}<option value="true">Miga</option>{/if}
-      {#if !twin('false', inherited!.look.cursorBlink.value)}<option value="false">Nie miga</option>{/if}
+    <select class="grow" aria-label={t('host.blink')} bind:value={cursorBlink}>
+      <option value="">{B ? t(inherited!.look.cursorBlink.value ? 'host.blink.on' : 'host.blink.off') : t('host.blink.inherit', { v: t(inherited!.look.cursorBlink.value ? 'host.yes' : 'host.no') })}</option>
+      {#if !twin('true', inherited!.look.cursorBlink.value)}<option value="true">{t('host.blink.on')}</option>{/if}
+      {#if !twin('false', inherited!.look.cursorBlink.value)}<option value="false">{t('host.blink.off')}</option>{/if}
     </select>
   </div>
 
-  <label for="f-scrollback">Historia (wiersze)</label>
+  <label for="f-scrollback">{t('host.scrollback')}</label>
   <input id="f-scrollback" type="number" min="0" max="100000" step="1000" bind:value={scrollback}
     placeholder={`${inherited!.look.scrollback.value}`} />
 
-  <label for="f-line-height">Wysokość wiersza (%)</label>
+  <label for="f-line-height">{t('host.lineHeight')}</label>
   <input id="f-line-height" type="number" min="100" max="200" step="5" bind:value={lineHeight}
     placeholder={`${inherited!.look.lineHeight.value}`} />
 
-  {@render yn('f-bold', 'Pogrubienie', () => boldBright, (v) => (boldBright = v), inherited!.look.boldBright.value, 'jasnymi kolorami', 'tylko grubsze')}
+  {@render yn('f-bold', t('host.bold'), () => boldBright, (v) => (boldBright = v), inherited!.look.boldBright.value, t('host.bold.on'), t('host.bold.off'))}
 
-  <div class="preview wide" aria-label="Podgląd" style:background={p.background} style:color={p.foreground}
+  <div class="preview wide" aria-label={t('host.preview')} style:background={p.background} style:color={p.foreground}
     style:font-size="{effSize}px" style:line-height={effLine / 100} style:--cursor={p.cursor}
     style:font-family={fontStack(previewFont || null, 'var(--font-mono)')}
     style:border-color={(tabColor ? TAB_COLORS[tabColor].css : inherited?.look.tabColor ? TAB_COLORS[inherited.look.tabColor.value].css : null) ?? 'var(--border)'}>
-    <div>root@aix01:/home/root$ ls -l <b style:color={(boldBright ? boldBright === 'true' : inherited?.look.boldBright.value) ? p.ansi[15] : p.foreground}>pogrubione</b> <span style:background={p.selection}>zaznaczone</span><span class="cur {effCursor}" class:blink={effBlink}>&nbsp;</span></div>
-    <div>ikonki: <span aria-label="przykładowe ikonki Nerd Font">{'     '}</span></div>
+    <div>root@aix01:/home/root$ ls -l <b style:color={(boldBright ? boldBright === 'true' : inherited?.look.boldBright.value) ? p.ansi[15] : p.foreground}>{t('host.preview.bold')}</b> <span style:background={p.selection}>{t('host.preview.selected')}</span><span class="cur {effCursor}" class:blink={effBlink}>&nbsp;</span></div>
+    <div>{t('host.preview.icons')} <span aria-label={t('host.preview.iconsLabel')}>{'     '}</span></div>
     <div class="colors">{#each p.ansi as c, i (i)}<span style:background={c} title="ANSI {i}"></span>{/each}</div>
   </div>
 {/snippet}
 
 {#snippet tabField()}
-  <label for="f-tab-color">Kolor karty</label>
+  <label for="f-tab-color">{t('host.tabColor')}</label>
   <select id="f-tab-color" bind:value={tabColor}>
-    <option value="">{inh(inherited?.look.tabColor ? TAB_COLORS[inherited.look.tabColor.value].label.toLowerCase() : 'brak')}</option>
+    <option value="">{inh(inherited?.look.tabColor ? TAB_COLORS[inherited.look.tabColor.value].label.toLowerCase() : t('host.none'))}</option>
     {#each Object.entries(TAB_COLORS) as [k, v] (k)}{#if !twin(k, inherited?.look.tabColor?.value ?? 'none')}<option value={k}>{v.label}</option>{/if}{/each}
   </select>
 {/snippet}
 
 {#snippet vtFields()}
-  {@render yn('f-udk', 'Klawisze programowane (UDK)', () => udk, (v) => (udk = v), inherited!.udk.value, 'serwer może programować F6–F20', 'nie')}
-  <label for="f-nrcs">Zestaw narodowy (NRCS)</label>
+  {@render yn('f-udk', t('host.udk'), () => udk, (v) => (udk = v), inherited!.udk.value, t('host.udk.on'), t('host.no'))}
+  <label for="f-nrcs">{t('host.nrcs')}</label>
   <select id="f-nrcs" bind:value={nrcs}>
-    <option value="">{inh(inherited?.nrcs ? NRCS[inherited.nrcs.value] : 'brak (ASCII)')}</option>
+    <option value="">{inh(inherited?.nrcs ? NRCS[inherited.nrcs.value] : t('host.nrcs.none'))}</option>
     {#each Object.entries(NRCS) as [k, v] (k)}<option value={k}>{v}</option>{/each}
   </select>
   <label for="f-answerback">Answerback</label>
   <input id="f-answerback" bind:value={answerback} maxlength="32" spellcheck="false" autocomplete="off"
-    pattern="[ -~]*" title="Do 32 znaków ASCII, wysyłane, gdy serwer zapyta (ENQ)"
-    placeholder={inherited?.answerback ? `${inherited.answerback.value}` : 'brak'} />
+    pattern="[ -~]*" title={t('host.answerback.title')}
+    placeholder={inherited?.answerback ? `${inherited.answerback.value}` : t('host.none')} />
   {#if (udk ? udk === 'true' : inherited?.udk.value)}
-    <p class="warn wide" role="note">Serwer może zaprogramować, co wysyłają klawisze UDK. Włączaj tylko dla zaufanych serwerów: naciśnięcie takiego klawisza wyśle to, co ustawił serwer.</p>
+    <p class="warn wide" role="note">{t('host.udk.warn')}</p>
   {/if}
 {/snippet}
 
 {#snippet rdpClient()}
-  <label for="f-rdp-backend">Klient RDP</label>
-  <select id="f-rdp-backend" bind:value={rdpBackend}
-    title="Klienty Windows same sprawdzają certyfikat. Systemowy (mstsc): hasło na chwilę trafia do Menedżera poświadczeń Windows.">
+  <label for="f-rdp-backend">{t('host.rdpClient')}</label>
+  <select id="f-rdp-backend" bind:value={rdpBackend} title={t('host.rdpClient.title')}>
     <option value="">{inh(RDP_BACKENDS[inherited!.rdpBackend.value])}</option>
     {#each Object.entries(RDP_BACKENDS) as [value, label] (value)}{#if !twin(value, inherited!.rdpBackend.value)}<option {value}>{label}</option>{/if}{/each}
   </select>
 {/snippet}
 
 {#snippet desktopFields()}
-  {@render pick('f-rdp-colors', 'Głębia kolorów', () => rdpColors, (v) => (rdpColors = v as '' | '16' | '24' | '32'), COLORS, String(inherited!.rdpColors.value))}
-  {@render pick('f-rdp-speed', 'Łącze', () => rdpSpeed, (v) => (rdpSpeed = v as '' | RdpSpeed), SPEEDS, inherited!.rdpSpeed.value)}
+  {@render pick('f-rdp-colors', t('host.rdpColors'), () => rdpColors, (v) => (rdpColors = v as '' | '16' | '24' | '32'), COLORS, String(inherited!.rdpColors.value))}
+  {@render pick('f-rdp-speed', t('host.rdpSpeed'), () => rdpSpeed, (v) => (rdpSpeed = v as '' | RdpSpeed), SPEEDS, inherited!.rdpSpeed.value)}
 {/snippet}
 
 {#snippet resourceFields()}
-  {@render yn('f-rdp-clipboard', 'Schowek', () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
-    'wspólny z tym komputerem (tekst, pliki, obrazki)', 'wyłączony (serwer nie widzi schowka tego komputera)')}
+  {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
+    t('host.clipboard.on'), t('host.clipboard.off'))}
   {#if defaults && (fromTri(rdpClipboard) ?? inherited!.rdpClipboard.value)}
-    <label for="f-rdp-files">Pliki skopiowane na serwerze</label>
+    <label for="f-rdp-files">{t('host.files')}</label>
     <select id="f-rdp-files" disabled={!dev} value={dev?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
-      <option value="ask">Pytaj, gdzie zapisać</option>
-      <option value="clip">Od razu do schowka tego komputera (wklejasz {MAC ? '⌘V' : 'Ctrl V'})</option>
+      <option value="ask">{t('host.files.ask')}</option>
+      <option value="clip">{t('host.files.clip', { keys: MAC ? '⌘V' : 'Ctrl V' })}</option>
     </select>
-    <label for="f-rdp-max-file">Największy plik (GB)</label>
+    <label for="f-rdp-max-file">{t('host.files.maxFile')}</label>
     <input id="f-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!dev} value={dev?.rdpMaxFileGb ?? 4}
       onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
-    <label for="f-rdp-max-total">Razem w jednym kopiowaniu (GB)</label>
+    <label for="f-rdp-max-total">{t('host.files.maxTotal')}</label>
     <input id="f-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!dev} value={dev?.rdpMaxTotalGb ?? 16}
       onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
-    <p class="hint wide">Dotyczy tego komputera, nie zapisuje się w pliku hostów. Zmiany działają od razu. Od 1 do 64 GB na plik i od 1 do 256 GB razem; automatycznie tylko do 2 GB, większe przez „Zapisz…”.</p>
+    <p class="hint wide">{t('host.files.hint')}</p>
     {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
   {/if}
-  {@render pick('f-rdp-sound', 'Dźwięk', () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
-  {@render yn('f-rdp-drives', 'Dyski tego komputera', () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, 'widoczne na serwerze', 'niewidoczne')}
-  {@render yn('f-rdp-printers', 'Drukarki tego komputera', () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, 'dostępne na serwerze', 'niedostępne')}
+  {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
+  {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
+  {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
 {/snippet}
 
 <!-- The click comes from nowhere: sections and tabs are buttons. -->
-<form bind:this={form} class:side={sidenav} class:folder class:defaults data-tabs-host novalidate onsubmit={save}>
+<form bind:this={form} class:side={sidenav} class:folder class:defaults data-tabs-host novalidate onsubmit={save} style:--own={JSON.stringify(t('host.own'))}>
   {#if heading}
     <header><h2 id="editor-title">{title}</h2>{#if headSub}<span class="hint">{headSub}</span>{/if}</header>
   {/if}
 
   {#if loaded && folder}
     <div class="grid">
-      <label for="f-name">Nazwa</label>
+      <label for="f-name">{t('host.name')}</label>
       <input id="f-name" bind:this={nameInput} bind:value={name} required maxlength="200" />
-      <label for="f-parent">Folder</label>
+      <label for="f-parent">{t('host.folder')}</label>
       <select id="f-parent" bind:value={parent}>
-        <option value={null}>(główny poziom)</option>
+        <option value={null}>{t('host.topLevel')}</option>
         {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
     </div>
   {:else if loaded && defaults && part === 'look'}
-    <section class="card"><h3>Terminal</h3><p class="hint">Domyślny wygląd terminala. Hosty go dziedziczą, a każdy może mieć własny. Wymaga zapisu</p><div class="grid">{@render lookFields()}</div></section>
+    <section class="card"><h3>Terminal</h3><p class="hint">{t('host.look.hint')}</p><div class="grid">{@render lookFields()}</div></section>
   {:else if loaded && defaults}
     <!-- The tabs (Terminal | SSH | RDP) are the dialog's; this form holds one group's cards. -->
     {#if group === 'terminal'}
-      <section class="card" {...card('terminal')}><h3>Połączenie</h3><div class="grid">{@render connection()}</div></section>
-      <section class="card" {...card('terminal')}><h3>Ekran i klawiatura</h3><div class="grid">{@render terminalFields()}</div></section>
-      <section class="card" {...card('terminal')}><h3>Wygląd karty</h3><div class="grid">{@render tabField()}</div></section>
-      <section class="card" {...card('terminal')}><h3>Zaawansowane VT</h3><div class="grid">{@render vtFields()}</div></section>
-      <section class="card" {...card('ssh')}><h3>Logowanie</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
-      <section class="card" {...card('ssh')}><h3>Opcje SSH</h3><div class="grid">{@render sshOptions()}</div></section>
-      <section class="card" {...card('ssh')}><h3>Po zalogowaniu</h3><div class="grid">{@render loginField()}</div></section>
+      <section class="card" {...card('terminal')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
+      <section class="card" {...card('terminal')}><h3>{t('host.card.screen')}</h3><div class="grid">{@render terminalFields()}</div></section>
+      <section class="card" {...card('terminal')}><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
+      <section class="card" {...card('terminal')}><h3>{t('host.card.vt')}</h3><div class="grid">{@render vtFields()}</div></section>
+      <section class="card" {...card('ssh')}><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
+      <section class="card" {...card('ssh')}><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
+      <section class="card" {...card('ssh')}><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
     {:else}
-      <section class="card" {...card('rdp')}><h3>Połączenie</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
-      <section class="card" {...card('rdp')}><h3>Pulpit</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}{@render tabField()}</div></section>
-      <section class="card" {...card('rdp')}><h3>Zasoby lokalne</h3><div class="grid">{@render resourceFields()}</div></section>
+      <section class="card" {...card('rdp')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
+      <section class="card" {...card('rdp')}><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}{@render tabField()}</div></section>
+      <section class="card" {...card('rdp')}><h3>{t('common.section.zasoby')}</h3><div class="grid">{@render resourceFields()}</div></section>
     {/if}
   {:else if loaded}
     <!-- Protocol: the fields of the others stay hidden, their values are kept. -->
     <div class="proto" role="radiogroup" aria-labelledby="proto-label">
-      <span id="proto-label">Protokół</span>
+      <span id="proto-label">{t('host.protocol')}</span>
       <div class="seg">
         {#each Object.entries(PROTOCOLS) as [v, pr] (v)}
           <label class:on={protocol === v}>
@@ -903,79 +896,82 @@
     </div>
 
     <div class="panels" class:stacked>
-      <nav class="secs"><Tabs tabs={sections} bind:active={sec} prefix="host" label="Sekcje właściwości" vertical below={640} bind:stacked /></nav>
+      <nav class="secs"><Tabs tabs={sections} bind:active={sec} prefix="host" label={t('host.sections')} vertical below={640} bind:stacked /></nav>
 
       <div {...panel('ogolne')}>
-        <div class="grid">
-          <label for="f-name">Nazwa</label>
-          <input id="f-name" bind:this={nameInput} bind:value={name} maxlength="200" placeholder="Taka jak adres" />
-          <label for="f-address">Adres</label>
+        <div class="card"><div class="grid">
+          <label for="f-name">{t('host.name')}</label>
+          <input id="f-name" bind:this={nameInput} bind:value={name} maxlength="200" placeholder={t('host.name.placeholder')} />
+          <label for="f-address">{t('host.address')}</label>
           <div class="row">
             <input id="f-address" class="grow" bind:value={address} required maxlength="255" spellcheck="false"
-              placeholder="nazwa albo IP; można też root@host:2222" onchange={splitTyped} />
+              placeholder={t('host.address.placeholder')} onchange={splitTyped} />
             <input id="f-port" class="port" type="number" min="1" max="65535" bind:value={port} aria-label="Port"
               placeholder={`${PROTOCOLS[protocol].port}`} />
           </div>
           {#if split}<p class="done wide" role="status">{split}</p>{/if}
-          <label for="f-user">Użytkownik</label>
-          <input id="f-user" bind:value={username} maxlength="256" spellcheck="false" autocomplete="off" placeholder="brak" />
-          <label for="f-password">Hasło</label>
+          <label for="f-user">{t('host.user')}</label>
+          <input id="f-user" bind:value={username} maxlength="256" spellcheck="false" autocomplete="off" placeholder={t('host.none')} />
+          <label for="f-password">{t('host.password')}</label>
           <div class="row">
             <input id="f-password" class="grow" type="password" bind:value={newPassword} maxlength="1024" autocomplete="new-password"
               disabled={clearPassword}
-              placeholder={clearPassword ? 'zostanie usunięte' : ownPassword ? 'zapisane; wpisz nowe, by zmienić' : 'brak: program zapyta przy łączeniu'} />
+              placeholder={t(clearPassword ? 'host.password.removed' : ownPassword ? 'host.password.saved' : 'host.password.none')} />
             {#if ownPassword}
               <button type="button" onclick={() => { clearPassword = !clearPassword; newPassword = ''; }}>
-                {clearPassword ? 'Cofnij' : 'Wyczyść'}</button>
+                {t(clearPassword ? 'host.undo' : 'host.clear')}</button>
             {/if}
           </div>
           {#if protocol === 'ssh'}{@render sshKeyField()}{/if}
           {#if protocol === 'rdp'}{@render rdpClient()}{:else}{@render jumpField()}{/if}
-          <label for="f-parent">Folder</label>
+          <label for="f-parent">{t('host.folder')}</label>
           <select id="f-parent" bind:value={parent}>
-            <option value={null}>(główny poziom)</option>
+            <option value={null}>{t('host.topLevel')}</option>
             {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
           </select>
-          <label for="f-notes">Notatki</label>
+          <label for="f-notes">{t('host.notes')}</label>
           <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} use:validate={maxBytes(MAX_NOTES)} spellcheck="false"
-            placeholder="Do czego służy, kogo pytać, na co uważać"></textarea>
-        </div>
+            placeholder={t('host.notes.placeholder')}></textarea>
+        </div></div>
       </div>
 
       {#if protocol !== 'rdp'}
         <div {...panel('terminal')}>
-          <div class="grid">
-            {@render terminalFields()}
-            {#if protocol === 'ssh'}{@render loginField()}{/if}
+          <div class="stack">
+            <section class="card"><h3>{t('host.card.screen')}</h3><div class="grid">{@render terminalFields()}</div></section>
+            {#if protocol === 'ssh'}
+              <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
+            {/if}
           </div>
         </div>
-        <div {...panel('wyglad')}><div class="grid">{@render lookFields()}</div></div>
+        <!-- Every section in the same boxes (a lone box needs no title: the section list names it). -->
+        <div {...panel('wyglad')}><div class="card"><div class="grid">{@render lookFields()}</div></div></div>
       {:else}
-        <div {...panel('pulpit')}><div class="grid">{@render desktopFields()}</div></div>
-        <div {...panel('zasoby')}><div class="grid">{@render resourceFields()}</div></div>
+        <div {...panel('pulpit')}><div class="card"><div class="grid">{@render desktopFields()}</div></div></div>
+        <div {...panel('zasoby')}><div class="card"><div class="grid">{@render resourceFields()}</div></div></div>
       {/if}
 
       <div {...panel('zaawansowane')}>
         <div class="stack">
-          <section class="card"><h3>Połączenie</h3><div class="grid">{@render connection()}</div></section>
+          <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
           {#if protocol === 'ssh'}
             <section class="card"><h3>SSH</h3><div class="grid">{@render sshOptions()}</div></section>
           {/if}
           {#if protocol === 'rdp'}
-            <section class="card"><h3>Klawisze</h3><div class="grid">{@render keymapField(true)}</div></section>
+            <section class="card"><h3>{t('host.card.keys')}</h3><div class="grid">{@render keymapField(true)}</div></section>
           {:else}
-            <section class="card"><h3>Terminal VT</h3><div class="grid">{@render vtFields()}</div></section>
+            <section class="card"><h3>{t('host.card.vtTerminal')}</h3><div class="grid">{@render vtFields()}</div></section>
           {/if}
-          <section class="card"><h3>Wygląd karty</h3><div class="grid">{@render tabField()}</div></section>
+          <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
         </div>
       </div>
     </div>
     <!-- Below the sections, so switching the protocol never moves what is above (the list, the fields). -->
     {#if protocol === 'telnet'}
-      <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />Bez szyfrowania</span>Telnet przesyła wszystko, także hasła, bez szyfrowania. Używaj tylko w zaufanej sieci.</p>
+      <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.telnet.chip')}</span>{t('host.telnet.warn')}</p>
     {/if}
     {#if protocol === 'ssh' && effLegacy}
-      <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />Słabsze szyfrowanie</span>Stare algorytmy SSH są słabsze kryptograficznie. Włączaj je tylko dla serwerów, które nie znają nowych.</p>
+      <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.legacy.chip')}</span>{t('host.legacy.warn')}</p>
     {/if}
   {/if}
 
@@ -983,31 +979,30 @@
 
   <div class="actions">
     {#if mode.kind === 'edit'}
-      <button type="button" class="danger" onclick={() => (askDelete = true)}>{folder ? 'Usuń folder…' : 'Usuń host…'}</button>
+      <button type="button" class="danger" onclick={() => (askDelete = true)}>{t(folder ? 'host.deleteFolder…' : 'host.deleteHost…')}</button>
     {/if}
     <span class="spacer"></span>
     {#if mode.kind !== 'new'}
       <span class="state" role="status">
-        {#if changed}<span class="dot" aria-hidden="true"></span>Niezapisane zmiany{:else if done && stay}<span class="done">{done}</span>{/if}
+        {#if changed}<span class="dot" aria-hidden="true"></span>{t('host.unsaved')}{:else if done && stay}<span class="done">{done}</span>{/if}
       </span>
     {/if}
-    {#if !stay}<button type="button" onclick={close}>Anuluj</button>{/if}
+    {#if !stay}<button type="button" onclick={close}>{t('host.cancel')}</button>{/if}
     {#if mode.kind === 'new'}
-      <button type="submit" class={folder ? 'primary' : ''} disabled={!loaded || busy}>Dodaj</button>
-      {#if !folder}<button type="submit" value="connect" class="primary" disabled={!loaded || busy}>Dodaj i połącz</button>{/if}
+      <button type="submit" class={folder ? 'primary' : ''} disabled={!loaded || busy}>{t('host.add')}</button>
+      {#if !folder}<button type="submit" value="connect" class="primary" disabled={!loaded || busy}>{t('host.addConnect')}</button>{/if}
     {:else}
-      <button type="submit" class="primary" disabled={!loaded || busy || !changed}>Zapisz</button>
+      <button type="submit" class="primary" disabled={!loaded || busy || !changed}>{t('host.save')}</button>
     {/if}
   </div>
 </form>
 
 {#if askDelete}
-  <ConfirmDialog title={folder ? 'Usunąć folder?' : 'Usunąć host?'} ok={folder ? 'Usuń folder' : 'Usuń host'} onanswer={remove}
-    text={folder ? `Folder „${name}” zniknie razem z całą zawartością.\nOtwarte sesje działają dalej.`
-      : `Host „${name}” zniknie z drzewa razem z zapisanym hasłem.\nOtwarte sesje działają dalej.`} />
+  <ConfirmDialog title={t(folder ? 'host.deleteFolder.ask' : 'host.deleteHost.ask')} ok={t(folder ? 'host.deleteFolder' : 'host.deleteHost')} onanswer={remove}
+    text={t(folder ? 'host.deleteFolder.text' : 'host.deleteHost.text', { name })} />
 {/if}
 {#if askDiscard}
-  <ConfirmDialog title="Odrzucić zmiany?" ok="Odrzuć zmiany"
+  <ConfirmDialog title={t('host.discard.ask')} ok={t('host.discard')}
     onanswer={(yes) => { askDiscard = false; if (yes) ondone(false); }} />
 {/if}
 
@@ -1073,7 +1068,7 @@
   .grid > label:has(+ .row > select:first-child > option[value='']:not(:checked))::after,
   .grid > label:has(+ .row > input.grow:not([required], #f-password):not(:placeholder-shown))::after,
   .grid > label:has(+ textarea:not(#f-notes):not(:placeholder-shown))::after {
-    content: 'własne'; margin-left: var(--space-2); padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--text-sm); font-weight: 500;
+    content: var(--own); margin-left: var(--space-2); padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--text-sm); font-weight: 500;
     color: var(--fg-muted); border: 1px solid var(--border); vertical-align: 1px;
   }
   /* A value set for this element: a bar at the left of the field. */

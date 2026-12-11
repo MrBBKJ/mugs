@@ -4,6 +4,7 @@
   import { TAB_COLORS } from './vt';
   import { when, type Recent } from './recent';
   import { shortcuts, type ActionId } from './shortcuts.svelte';
+  import { t, type Key } from './i18n';
 
   /** What the start screen shows of a host. */
   export type HostBrief = { name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] };
@@ -34,37 +35,37 @@
     if (next) { e.preventDefault(); next.focus(); }
   }
 
-  const START_KEYS: [string, ActionId][] = [['szukaj', 'search'], ['nowy host', 'newHost'], ['ustawienia', 'settings']];
+  const START_KEYS: [Key, ActionId][] = [['main.start.search', 'search'], ['main.start.newHost', 'newHost'], ['main.start.settings', 'settings']];
 </script>
 
 <section class="start" aria-labelledby="start-title">
   <div class="start-in">
     {#if empty}
-      <h1 id="start-title">Brak hostów</h1>
+      <h1 id="start-title">{t('main.noHosts')}</h1>
       <div class="actions">
-        <button type="button" class="primary" onclick={onnew}><Icon name="plus" size={15} /> Nowy host</button>
-        <button type="button" onclick={onimport}><Icon name="download" size={15} /> Importuj hosty…</button>
+        <button type="button" class="primary" onclick={onnew}><Icon name="plus" size={15} /> {t('main.newHost')}</button>
+        <button type="button" onclick={onimport}><Icon name="download" size={15} /> {t('main.importHosts')}</button>
       </div>
     {:else}
-      <h1 id="start-title">{recent.length ? 'Ostatnio używane' : 'Brak ostatnio używanych'}</h1>
-      {#if !sidebarOpen}<p><button type="button" onclick={onsidebar}>Pokaż drzewo hostów</button></p>{/if}
+      <h1 id="start-title">{t(recent.length ? 'main.start.recent' : 'main.start.noRecent')}</h1>
+      {#if !sidebarOpen}<p><button type="button" onclick={onsidebar}>{t('main.showTree')}</button></p>{/if}
       {#if reopen.length}
         <div class="reopen">
-          <span><Icon name="history" size={16} /> Ostatnio otwarte: {reopen.map((h) => host(h).name).join(', ')}</span>
-          <button type="button" class="primary" onclick={onrestore}>Otwórz ponownie ({reopen.length})</button>
-          <button type="button" onclick={ondismiss}>Nie teraz</button>
+          <span><Icon name="history" size={16} /> {t('main.start.lastOpen', { names: reopen.map((h) => host(h).name).join(', ') })}</span>
+          <button type="button" class="primary" onclick={onrestore}>{t('main.start.reopen', { n: reopen.length })}</button>
+          <button type="button" onclick={ondismiss}>{t('main.start.notNow')}</button>
         </div>
       {/if}
       {#if recent.length}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <ul class="recent" aria-label="Ostatnio używane hosty" onkeydown={arrows}>
+        <ul class="recent" aria-label={t('main.start.recentList')} onkeydown={arrows}>
           {#each recent as r (r.id)}
             {@const n = host(r.id)}
             {@const color = n.tabColor ? TAB_COLORS[n.tabColor] : null}
             <li>
               <button type="button" class="recent-host" onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
                 class:colored={!!color?.css}
-                aria-label="Połącz: {n.name} ({PROTOCOLS[n.protocol ?? 'ssh'].label}, {n.address}{color?.css ? `, kolor: ${color.label.toLowerCase()}` : ''}), ostatnio {when(r.at)}">
+                aria-label={t('main.start.connect', { name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address: n.address ?? '', color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '', when: when(r.at) })}>
                 <span class="recent-icon" aria-hidden="true"><Icon name={n.protocol === 'rdp' ? 'monitor' : 'terminal'} size={16} /></span>
                 <span class="recent-name">{#if n.tabColor === 'red'}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}<span class="ellipsis">{n.name}</span></span>
                 <span class="recent-addr ellipsis">{n.address}</span>
@@ -76,9 +77,9 @@
         </ul>
       {/if}
     {/if}
-    <ul class="chips" aria-label="Skróty">
+    <ul class="chips" aria-label={t('main.start.shortcuts')}>
       {#each START_KEYS as [what, id] (id)}
-        {#if shortcuts.label(id)}<li><kbd>{shortcuts.label(id)}</kbd> {what}</li>{/if}
+        {#if shortcuts.label(id)}<li><kbd>{shortcuts.label(id)}</kbd> {t(what)}</li>{/if}
       {/each}
     </ul>
   </div>

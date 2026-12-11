@@ -145,7 +145,7 @@ fn b64(bytes: &[u8]) -> String {
 fn unb64(s: &str) -> Res<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(s)
-        .map_err(|_| "Zła ścieżka.".to_string())
+        .map_err(|_| trs!("Zła ścieżka.", "Bad path.").to_string())
 }
 
 /// A server name for the eyes: decoded with the host's character set, hidden characters
@@ -161,14 +161,23 @@ fn shown(charset: Charset, raw: &[u8]) -> String {
 fn error(e: SftpError) -> String {
     match e {
         SftpError::Status(s) => match s.status_code {
-            StatusCode::NoSuchFile => "Nie ma takiego pliku albo folderu.".into(),
-            StatusCode::PermissionDenied => "Brak uprawnień.".into(),
-            _ => format!(
+            StatusCode::NoSuchFile => trs!(
+                "Nie ma takiego pliku albo folderu.",
+                "No such file or folder."
+            )
+            .into(),
+            StatusCode::PermissionDenied => trs!("Brak uprawnień.", "Permission denied.").into(),
+            _ => tr!(
                 "Serwer odmówił: {}",
+                "The server refused: {}",
                 shown(codec::Charset::UTF8, s.error_message.as_bytes())
             ),
         },
-        SftpError::Timeout => "Serwer nie odpowiedział na czas.".into(),
+        SftpError::Timeout => trs!(
+            "Serwer nie odpowiedział na czas.",
+            "The server did not answer in time."
+        )
+        .into(),
         e => format!("SFTP: {e}"),
     }
 }
@@ -177,21 +186,31 @@ fn error(e: SftpError) -> String {
 async fn session(sessions: &Sessions, id: u64) -> Res<(Arc<Slot>, Arc<RawSftpSession>)> {
     let slot = sessions.sftp_slot(id)?;
     if slot.charset.is_none() {
-        return Err("Pliki (SFTP) są tylko w sesjach SSH.".into());
+        return Err(trs!(
+            "Pliki (SFTP) są tylko w sesjach SSH.",
+            "Files (SFTP) are only in SSH sessions."
+        )
+        .into());
     }
     let mut cached = slot.sftp.lock().await;
     if let Some(s) = cached.as_ref() {
         return Ok((slot.clone(), s.clone()));
     }
-    let stream = sessions
-        .open_sftp(id)?
-        .await
-        .map_err(|_| "Sesja jest już zamknięta.".to_string())??;
+    let stream = sessions.open_sftp(id)?.await.map_err(|_| {
+        trs!(
+            "Sesja jest już zamknięta.",
+            "The session is already closed."
+        )
+        .to_string()
+    })??;
     let raw = RawSftpSession::new(stream);
     raw.set_timeout(REQUEST_SECS);
-    raw.init()
-        .await
-        .map_err(|e| format!("Serwer nie uruchomił SFTP ({e}). Czy ma włączony podsystem sftp?"))?;
+    raw.init().await.map_err(|e| {
+        tr!(
+            "Serwer nie uruchomił SFTP ({e}). Czy ma włączony podsystem sftp?",
+            "The server did not start SFTP ({e}). Does it have the sftp subsystem turned on?"
+        )
+    })?;
     let raw = Arc::new(raw);
     *cached = Some(raw.clone());
     Ok((slot.clone(), raw))
@@ -369,10 +388,10 @@ struct Go<'a> {
 impl Go<'_> {
     fn on(&self) -> Res<()> {
         if self.sessions.sftp_slot(self.id).is_err() {
-            return Err("Sesja została zamknięta.".into());
+            return Err(trs!("Sesja została zamknięta.", "The session was closed.").into());
         }
         if self.slot.cancel.load(Ordering::Acquire) != self.generation {
-            return Err("Przerwano.".into());
+            return Err(trs!("Przerwano.", "Stopped.").into());
         }
         Ok(())
     }
@@ -385,7 +404,12 @@ impl<'a> Busy<'a> {
     fn take(slot: &'a Slot) -> Res<Self> {
         slot.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "Przesyłanie plików już trwa w tej sesji.")?;
+            .map_err(|_| {
+                trs!(
+                    "Przesyłanie plików już trwa w tej sesji.",
+                    "A file transfer is already running in this session."
+                )
+            })?;
         // Each transfer starts with its own flow and auto-lock allowance.
         *slot.flow.lock().unwrap_or_else(PoisonError::into_inner) = Flow::default();
         Ok(Busy(slot))
@@ -466,8 +490,12 @@ async fn download_one(
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<PathBuf> {
-    let local = crate::rdp_files::incoming_name(name)
-        .ok_or_else(|| format!("Nazwa „{name}” nie nadaje się na plik."))?;
+    let local = crate::rdp_files::incoming_name(name).ok_or_else(|| {
+        tr!(
+            "Nazwa „{name}” nie nadaje się na plik.",
+            "The name “{name}” cannot be used for a file."
+        )
+    })?;
     let size = raw
         .stat(remote.clone())
         .await
@@ -482,8 +510,12 @@ async fn download_one(
         .await
         .map_err(error)?
         .handle;
-    let (path, mut out) = crate::rdp_files::create_unique(dir, &local)
-        .map_err(|e| format!("Nie można utworzyć pliku „{local}”: {e}"))?;
+    let (path, mut out) = crate::rdp_files::create_unique(dir, &local).map_err(|e| {
+        tr!(
+            "Nie można utworzyć pliku „{local}”: {e}",
+            "Cannot create the file “{local}”: {e}"
+        )
+    })?;
     let result = async {
         use std::io::Write as _;
         // Written so far; asked for so far; the piece size (what the server gives).
@@ -518,10 +550,14 @@ async fn download_one(
             offset += data.len() as u64;
             *total += data.len() as u64;
             if *total > MAX_TRANSFER {
-                return Err("Za dużo danych naraz (najwyżej 64 GB).".into());
+                return Err(trs!(
+                    "Za dużo danych naraz (najwyżej 64 GB).",
+                    "Too much data at once (at most 64 GB)."
+                )
+                .into());
             }
             out.write_all(data)
-                .map_err(|e| format!("Zapis „{local}”: {e}"))?;
+                .map_err(|e| tr!("Zapis „{local}”: {e}", "Saving “{local}”: {e}"))?;
             progress(offset, size);
             if data.len() < asked as usize {
                 // Less than asked: what is in flight after it would leave a gap. Ask again
@@ -533,7 +569,8 @@ async fn download_one(
                 ahead = offset;
             }
         }
-        out.sync_all().map_err(|e| format!("Zapis „{local}”: {e}"))
+        out.sync_all()
+            .map_err(|e| tr!("Zapis „{local}”: {e}", "Saving “{local}”: {e}"))
     }
     .await;
     let _ = raw.close(handle).await;
@@ -567,7 +604,10 @@ pub async fn sftp_download<R: Runtime>(
 ) -> Res<Option<Downloaded>> {
     store.require_unlocked()?;
     if names.is_empty() || names.len() > MAX_FILES {
-        return Err(format!("Wybierz od 1 do {MAX_FILES} plików."));
+        return Err(tr!(
+            "Wybierz od 1 do {MAX_FILES} plików.",
+            "Choose 1 to {MAX_FILES} files."
+        ));
     }
     let dir = SftpString::from(unb64(&dir)?);
     let names = names.iter().map(|n| unb64(n)).collect::<Res<Vec<_>>>()?;
@@ -617,7 +657,10 @@ pub async fn sftp_download<R: Runtime>(
             .await
             .map_err(|e| {
                 if saved > 0 {
-                    format!("{e} Zapisano wcześniej plików: {saved}.")
+                    tr!(
+                        "{e} Zapisano wcześniej plików: {saved}.",
+                        "{e} Files saved before: {saved}."
+                    )
                 } else {
                     e
                 }
@@ -652,7 +695,10 @@ pub async fn sftp_pick_upload<R: Runtime>(
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Pliki do wysłania na serwer")
+        .set_title(trs!(
+            "Pliki do wysłania na serwer",
+            "Files to send to the server"
+        ))
         .pick_files(move |p| {
             let _ = tx.send(p);
         });
@@ -733,7 +779,11 @@ async fn upload_one(
             }
             *total += n as u64;
             if *total > MAX_TRANSFER {
-                return Err("Za dużo danych naraz (najwyżej 64 GB).".to_string());
+                return Err(trs!(
+                    "Za dużo danych naraz (najwyżej 64 GB).",
+                    "Too much data at once (at most 64 GB)."
+                )
+                .to_string());
             }
             while acks.len() >= depth(acked, started, chunk)
                 && let Some((sent, ack)) = acks.pop_front()
@@ -796,7 +846,11 @@ pub async fn sftp_upload(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     if picked.is_empty() {
-        return Err("Najpierw wybierz pliki do wysłania.".into());
+        return Err(trs!(
+            "Najpierw wybierz pliki do wysłania.",
+            "Choose the files to send first."
+        )
+        .into());
     }
     let names: Vec<(String, Vec<u8>)> = picked
         .iter()
@@ -858,9 +912,12 @@ pub async fn sftp_upload(
         .await
         .map_err(|e| {
             if sent > 0 {
-                format!("„{name}”: {e} Wysłano wcześniej plików: {sent}.")
+                tr!(
+                    "„{name}”: {e} Wysłano wcześniej plików: {sent}.",
+                    "“{name}”: {e} Files sent before: {sent}."
+                )
             } else {
-                format!("„{name}”: {e}")
+                tr!("„{name}”: {e}", "“{name}”: {e}")
             }
         })?;
         sent += 1;

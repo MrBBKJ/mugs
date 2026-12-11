@@ -1,10 +1,11 @@
 <script lang="ts">
   import { contrast, customVars, resetCustom, saveTheme, theme, THEMES } from './theme.svelte';
   import HostForm from './HostForm.svelte';
+  import { t } from './i18n';
 
   let { dirty = $bindable(false), onsaved }: { dirty?: boolean; onsaved?: () => void } = $props();
 
-  const COLORS = [['bg', 'Tło'], ['surface', 'Panele i okna'], ['fg', 'Tekst'], ['accent', 'Akcent (przyciski, zaznaczenie)']] as const;
+  const COLORS = [['bg', 'settings.color.bg'], ['surface', 'settings.color.surface'], ['fg', 'settings.color.fg'], ['accent', 'settings.color.accent']] as const;
   /** Same rule for every tile: window background, side panel, text, accent (from the theme's variables). */
   const customStyle = $derived(Object.entries(customVars(theme.custom)).map(([k, v]) => `${k}:${v}`).join(';'));
   const weak = $derived(theme.name === 'custom' && contrast(theme.custom.fg, theme.custom.bg) < 4.5);
@@ -15,23 +16,23 @@
 {/snippet}
 
 <div class="look">
-  <section class="set" aria-label="Motyw programu">
-    <h3>Motyw programu</h3>
-    <div class="set-row note"><span class="hint">Zmiana działa od razu</span></div>
+  <section class="set" aria-label={t('settings.theme')}>
+    <h3>{t('settings.theme')}</h3>
+    <div class="set-row note"><span class="hint">{t('settings.theme.now')}</span></div>
     <div class="set-row">
-      <div class="themes" role="radiogroup" aria-label="Motyw programu">
-        {#each THEMES as t (t.id)}
-          <label class="theme" class:on={theme.name === t.id}>
-            <input type="radio" name="theme" value={t.id} bind:group={theme.name} onchange={saveTheme} />
+      <div class="themes" role="radiogroup" aria-label={t('settings.theme')}>
+        {#each THEMES as th (th.id)}
+          <label class="theme" class:on={theme.name === th.id}>
+            <input type="radio" name="theme" value={th.id} bind:group={theme.name} onchange={saveTheme} />
             <span class="swatch" aria-hidden="true">
-              {#if t.id === 'system'}
+              {#if th.id === 'system'}
                 {@render strip('light')}
                 {@render strip('dark')}
               {:else}
-                {@render strip(t.id, t.id === 'custom' ? customStyle : undefined)}
+                {@render strip(th.id, th.id === 'custom' ? customStyle : undefined)}
               {/if}
             </span>
-            {t.label}
+            {th.label}
           </label>
         {/each}
       </div>
@@ -39,13 +40,13 @@
     {#if theme.name === 'custom'}
       <div class="set-row colors">
         {#each COLORS as [k, label] (k)}
-          <label class="color"><input type="color" bind:value={theme.custom[k]} oninput={saveTheme} /> {label}</label>
+          <label class="color"><input type="color" bind:value={theme.custom[k]} oninput={saveTheme} /> {t(label)}</label>
         {/each}
       </div>
       <div class="set-row">
-        {#if weak}<p class="warn" role="status">Tekst ma za mały kontrast z tłem i może być słabo czytelny. Rozjaśnij tekst albo przyciemnij tło (albo odwrotnie).</p>{/if}
+        {#if weak}<p class="warn" role="status">{t('settings.theme.weak')}</p>{/if}
         <span class="spacer"></span>
-        <button type="button" onclick={() => { resetCustom(); saveTheme(); }}>Przywróć kolory przykładowe</button>
+        <button type="button" onclick={() => { resetCustom(); saveTheme(); }}>{t('settings.theme.reset')}</button>
       </div>
     {/if}
   </section>

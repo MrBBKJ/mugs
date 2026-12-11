@@ -18,6 +18,7 @@
   import { MAC, shortcuts } from './shortcuts.svelte';
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
+  import { t } from './i18n';
 
   let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false }: {
     host: string;
@@ -415,14 +416,13 @@
     onbroadcast?.(text, true);
   }
 
-  /** A paste waiting for a yes (more lines, control characters or a lot of text). */
+  /** A paste waiting for a yes (it holds control characters). */
   let pasteAsk = $state<{ text: string; question: string } | null>(null);
   /** Every paste goes through here: Ctrl+Shift+V, the key map's "Wklej", the browser's paste. */
   function paste(text: string) {
     if (!text || id === null) return;
-    const check = pasteCheck(text);
-    if (!check) pasteNow(text);
-    else pasteAsk = { text, question: pasteQuestion(check, pastePreview(text)) };
+    if (!pasteCheck(text)) pasteNow(text);
+    else pasteAsk = { text, question: pasteQuestion(pastePreview(text)) };
   }
   function pasteAnswer(yes: boolean) {
     const text = pasteAsk?.text;
@@ -535,16 +535,16 @@
   <WarningBar {opened} />
   <!-- Only when there is something to show: on-screen buttons, logging or its error (start logging: tab menu). -->
   {#if opened && (opened.keys.buttons.length || logging || toolbarError)}
-    <div class="toolbar" role="toolbar" aria-label="Sesja">
+    <div class="toolbar" role="toolbar" aria-label={t('session.toolbar')}>
       {#each opened.keys.buttons as b, i (i)}
         <button type="button" class="pad" title={b.label} onclick={() => { run(b.action); term.focus(); }}>{b.label}</button>
       {/each}
       <span class="spacer"></span>
       {#if toolbarError}<span class="err" role="alert">{toolbarError}</span>{/if}
-      {#if logging}<span class="rec" title="{logging}. Plik zawiera sekwencje sterujące serwera: czytaj go w edytorze albo less, nie przez cat w terminalu.">Zapis: {logging.split(/[\\/]/).pop()}</span>{/if}
+      {#if logging}<span class="rec" title={t('session.log.file', { path: logging })}>{t('session.log.on', { name: logging.split(/[\\/]/).pop() ?? '' })}</span>{/if}
       {#if logging}
-        <button type="button" class="icon on" aria-pressed="true" title="Zatrzymaj zapis sesji"
-          aria-label="Zatrzymaj zapis sesji" onclick={toggleLog}>
+        <button type="button" class="icon on" aria-pressed="true" title={t('session.log.stop')}
+          aria-label={t('session.log.stop')} onclick={toggleLog}>
           <Icon name="record" size={14} />
         </button>
       {/if}
@@ -556,7 +556,7 @@
   </div>
   <SessionOverlay {conn} {ongiveup} />
   {#if pasteAsk}
-    <ConfirmDialog title="Wkleić do terminala?" text={pasteAsk.question} ok="Wklej" onanswer={pasteAnswer} />
+    <ConfirmDialog title={t('session.paste.title')} text={pasteAsk.question} ok={t('session.paste.ok')} onanswer={pasteAnswer} />
   {/if}
 </div>
 

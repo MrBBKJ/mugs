@@ -170,24 +170,39 @@ pub(crate) fn parse(text: &str) -> Parsed {
         }
     }
     if matches_skipped > 0 {
-        out.skip("Match", format!("pominięte bloki Match: {matches_skipped}"));
+        out.skip(
+            "Match",
+            tr!(
+                "pominięte bloki Match: {matches_skipped}",
+                "skipped Match blocks: {matches_skipped}"
+            ),
+        );
     }
     if skipped_hosts > 0 {
         out.skip(
             "Host",
-            format!("pominięte linie Host (za dużo albo za długie wzorce): {skipped_hosts}"),
+            tr!(
+                "pominięte linie Host (za dużo albo za długie wzorce): {skipped_hosts}",
+                "skipped Host lines (too many or too long patterns): {skipped_hosts}"
+            ),
         );
     }
     if long_values > 0 {
         out.skip(
-            "Opcje",
-            format!("pominięte opcje z wartością dłuższą niż {MAX_VALUE} znaków: {long_values}"),
+            trs!("Opcje", "Options"),
+            tr!(
+                "pominięte opcje z wartością dłuższą niż {MAX_VALUE} znaków: {long_values}",
+                "skipped options with a value longer than {MAX_VALUE} characters: {long_values}"
+            ),
         );
     }
     if includes > 0 {
         out.skip(
             "Include",
-            format!("pominięte pliki Include: {includes} (zaimportuj je osobno)"),
+            tr!(
+                "pominięte pliki Include: {includes} (zaimportuj je osobno)",
+                "skipped Include files: {includes} (import them separately)"
+            ),
         );
     }
 
@@ -220,11 +235,23 @@ pub(crate) fn parse(text: &str) -> Parsed {
     let mut chains: Vec<(String, Vec<String>)> = Vec::new();
     for alias in &names {
         if out.items.len() >= MAX_ITEMS {
-            out.skip(alias, format!("więcej niż {MAX_ITEMS} hostów"));
+            out.skip(
+                alias,
+                tr!(
+                    "więcej niż {MAX_ITEMS} hostów",
+                    "more than {MAX_ITEMS} hosts"
+                ),
+            );
             continue;
         }
         let Some(name) = clean_name(alias) else {
-            out.skip(alias, "nazwa nie nadaje się do drzewa");
+            out.skip(
+                alias,
+                trs!(
+                    "nazwa nie nadaje się do drzewa",
+                    "the name cannot be used in the tree"
+                ),
+            );
             continue;
         };
         let mut found = plain
@@ -249,18 +276,37 @@ pub(crate) fn parse(text: &str) -> Parsed {
         let hostname = match first("hostname") {
             Some(v) if v.len() == 1 => v[0].clone(),
             Some(v) => {
-                out.skip(alias, format!("niepoprawny adres „{}”", v.join(" ")));
+                out.skip(
+                    alias,
+                    tr!(
+                        "niepoprawny adres „{}”",
+                        "invalid address “{}”",
+                        v.join(" ")
+                    ),
+                );
                 continue;
             }
             None => alias.clone(),
         };
         if hostname.replace("%%", "").replace("%h", "").contains('%') {
-            out.skip(alias, format!("adres z tokenami ssh ({hostname})"));
+            out.skip(
+                alias,
+                tr!(
+                    "adres z tokenami ssh ({hostname})",
+                    "address with ssh tokens ({hostname})"
+                ),
+            );
             continue;
         }
         let address = hostname.replace("%h", alias).replace("%%", "%");
         let Ok(address) = model::check_address(address.trim()).map(str::to_string) else {
-            out.skip(alias, format!("niepoprawny adres „{address}”"));
+            out.skip(
+                alias,
+                tr!(
+                    "niepoprawny adres „{address}”",
+                    "invalid address “{address}”"
+                ),
+            );
             continue;
         };
         let mut host = Host {
@@ -271,14 +317,18 @@ pub(crate) fn parse(text: &str) -> Parsed {
         if let Some(p) = first("port").and_then(|v| v.into_iter().next()) {
             match p.parse::<u16>() {
                 Ok(p) if p > 0 => host.port = (p != 22).then_some(p),
-                _ => out.skip(alias, format!("port „{p}” pominięty")),
+                _ => out.skip(alias, tr!("port „{p}” pominięty", "port “{p}” skipped")),
             }
         }
         if let Some(u) = first("user").and_then(|v| v.into_iter().next()) {
             match clean_user(&u) {
-                Ok(u) if u.as_deref().is_some_and(|u| u.contains('%')) => {
-                    out.skip(alias, "użytkownik z tokenami ssh pominięty")
-                }
+                Ok(u) if u.as_deref().is_some_and(|u| u.contains('%')) => out.skip(
+                    alias,
+                    trs!(
+                        "użytkownik z tokenami ssh pominięty",
+                        "user with ssh tokens skipped"
+                    ),
+                ),
                 Ok(u) => host.user = u,
                 Err(why) => out.skip(alias, why),
             }
@@ -286,17 +336,32 @@ pub(crate) fn parse(text: &str) -> Parsed {
         if let Some(k) = first("identityfile").and_then(|v| v.into_iter().next()) {
             if k.eq_ignore_ascii_case("none") {
             } else if k.contains('%') || !model::check_ssh_key_path(&k) {
-                out.skip(alias, format!("plik klucza „{k}” pominięty"));
+                out.skip(
+                    alias,
+                    tr!("plik klucza „{k}” pominięty", "key file “{k}” skipped"),
+                );
             } else if k.chars().take(2).filter(|&c| c == '\\' || c == '/').count() == 2 {
                 // A network (UNC) or device path: Windows would contact that machine at connect
                 // time, and the preview does not show key paths (audit run-2).
-                out.skip(alias, format!("plik klucza „{k}” w sieci pominięty"));
+                out.skip(
+                    alias,
+                    tr!(
+                        "plik klucza „{k}” w sieci pominięty",
+                        "key file “{k}” on the network skipped"
+                    ),
+                );
             } else {
                 host.ssh_key = Some(k);
             }
         }
         if first("proxycommand").is_some() {
-            out.skip(alias, "ProxyCommand pominięte (host bez bastionu)");
+            out.skip(
+                alias,
+                trs!(
+                    "ProxyCommand pominięte (host bez bastionu)",
+                    "ProxyCommand skipped (host without a jump host)"
+                ),
+            );
         }
         if let Some(j) = first("proxyjump").and_then(|v| v.into_iter().next()) {
             if j.eq_ignore_ascii_case("none") {
@@ -335,7 +400,10 @@ pub(crate) fn parse(text: &str) -> Parsed {
         if let Some(missing) = hops.iter().find(|h| find(h).is_none()) {
             out.skip(
                 &name,
-                format!("bastion „{missing}” spoza pliku: host bez bastionu"),
+                tr!(
+                    "bastion „{missing}” spoza pliku: host bez bastionu",
+                    "jump host “{missing}” is not in the file: host without a jump host"
+                ),
             );
             continue;
         }
@@ -368,11 +436,17 @@ pub(crate) fn parse(text: &str) -> Parsed {
             }
             (Some(_), true) => out.skip(
                 &hop,
-                "ma już własny bastion, łańcuch ProxyJump go nie zmienia",
+                trs!(
+                    "ma już własny bastion, łańcuch ProxyJump go nie zmienia",
+                    "already has its own jump host, the ProxyJump chain does not change it"
+                ),
             ),
             (_, false) => out.skip(
                 &hop,
-                "różne łańcuchy ProxyJump prowadzą przez ten host: bastion ustaw sam",
+                trs!(
+                    "różne łańcuchy ProxyJump prowadzą przez ten host: bastion ustaw sam",
+                    "different ProxyJump chains go through this host: set the jump host yourself"
+                ),
             ),
         }
     }
@@ -398,7 +472,13 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 if let ItemKind::Host(h) = &mut out.items[at].kind {
                     h.jump = None;
                 }
-                out.skip(&name, "bastiony tworzą pętlę: host bez bastionu");
+                out.skip(
+                    &name,
+                    trs!(
+                        "bastiony tworzą pętlę: host bez bastionu",
+                        "the jump hosts form a loop: host without a jump host"
+                    ),
+                );
                 break;
             }
             walked[next] = start + 1;

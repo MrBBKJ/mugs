@@ -115,31 +115,44 @@ fn protocol(name: &str) -> Result<Protocol, String> {
         "RDP" => Ok(Protocol::Rdp),
         "SSH2" => Ok(Protocol::Ssh),
         "Telnet" => Ok(Protocol::Telnet),
-        "SSH1" => Err("SSH1 nie jest obsługiwany".into()),
-        other => Err(format!("protokół {other} nie jest obsługiwany")),
+        "SSH1" => Err(trs!("SSH1 nie jest obsługiwany", "SSH1 is not supported").into()),
+        other => Err(tr!(
+            "protokół {other} nie jest obsługiwany",
+            "protocol {other} is not supported"
+        )),
     }
 }
 
 pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Plik nie jest w UTF-8.".to_string())?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| trs!("Plik nie jest w UTF-8.", "The file is not in UTF-8.").to_string())?;
     let text = text.trim_start_matches('\u{feff}');
     let options = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_XML_NODES,
     };
-    let xml = roxmltree::Document::parse_with_options(text, options)
-        .map_err(|e| format!("To nie jest plik połączeń mRemoteNG (XML): {e}"))?;
+    let xml = roxmltree::Document::parse_with_options(text, options).map_err(|e| {
+        tr!(
+            "To nie jest plik połączeń mRemoteNG (XML): {e}",
+            "This is not an mRemoteNG connections file (XML): {e}"
+        )
+    })?;
     let root = xml.root_element();
     if root.tag_name().name() != "Connections" {
-        return Err("To nie jest plik połączeń mRemoteNG (brak elementu Connections).".into());
+        return Err(trs!(
+            "To nie jest plik połączeń mRemoteNG (brak elementu Connections).",
+            "This is not an mRemoteNG connections file (no Connections element)."
+        )
+        .into());
     }
     let version: f64 = root
         .attribute("ConfVersion")
         .and_then(|v| v.replace(',', ".").parse().ok())
         .unwrap_or(0.0);
     if version > MAX_CONF_VERSION {
-        return Err(format!(
-            "Plik jest w nowszym formacie mRemoteNG ({version}), niż ten program zna (do {MAX_CONF_VERSION})."
+        return Err(tr!(
+            "Plik jest w nowszym formacie mRemoteNG ({version}), niż ten program zna (do {MAX_CONF_VERSION}).",
+            "The file is in a newer mRemoteNG format ({version}) than this program knows (up to {MAX_CONF_VERSION})."
         ));
     }
     let crypto = if version >= 2.6 {
@@ -188,17 +201,26 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
             &mut count,
         )
     } else if passwords == Passwords::Unsupported {
-        return Err("Plik jest cały zaszyfrowany w sposób, którego ten program nie zna.".into());
+        return Err(trs!(
+            "Plik jest cały zaszyfrowany w sposób, którego ten program nie zna.",
+            "The whole file is encrypted in a way this program does not know."
+        )
+        .into());
     } else if passwords != Passwords::Read {
         // The hosts themselves are encrypted: nothing to show without the password.
         Vec::new()
     } else {
-        let inner = d
-            .decrypt(root.text().unwrap_or(""))
-            .ok_or("Nie udało się odszyfrować zawartości pliku.")?;
+        let inner = d.decrypt(root.text().unwrap_or("")).ok_or(trs!(
+            "Nie udało się odszyfrować zawartości pliku.",
+            "Could not decrypt the file's contents."
+        ))?;
         let wrapped = Zeroizing::new(format!("<r>{}</r>", inner.as_str()));
-        let inner = roxmltree::Document::parse_with_options(&wrapped, options)
-            .map_err(|e| format!("Odszyfrowana zawartość nie jest poprawnym XML: {e}"))?;
+        let inner = roxmltree::Document::parse_with_options(&wrapped, options).map_err(|e| {
+            tr!(
+                "Odszyfrowana zawartość nie jest poprawnym XML: {e}",
+                "The decrypted contents are not valid XML: {e}"
+            )
+        })?;
         nodes(
             inner.root_element(),
             &Inherited::default(),
@@ -231,12 +253,23 @@ fn nodes(
             skip(
                 skipped,
                 raw_name,
-                format!("więcej niż {MAX_ITEMS} elementów"),
+                tr!(
+                    "więcej niż {MAX_ITEMS} elementów",
+                    "more than {MAX_ITEMS} items"
+                ),
             );
             continue;
         }
         let Some(name) = clean_name(raw_name) else {
-            skip(skipped, raw_name, "nazwa nie nadaje się do drzewa".into());
+            skip(
+                skipped,
+                raw_name,
+                trs!(
+                    "nazwa nie nadaje się do drzewa",
+                    "the name cannot be used in the tree"
+                )
+                .into(),
+            );
             continue;
         };
         let inherit = |what: &str| {
@@ -293,7 +326,10 @@ fn nodes(
                 skip(
                     skipped,
                     &name,
-                    format!("folder głębiej niż {MAX_LEVELS} poziomów: pominięty z zawartością"),
+                    tr!(
+                        "folder głębiej niż {MAX_LEVELS} poziomów: pominięty z zawartością",
+                        "folder deeper than {MAX_LEVELS} levels: skipped with its contents"
+                    ),
                 );
                 continue;
             } else {
@@ -313,7 +349,7 @@ fn nodes(
                 continue;
             }
             _ => {
-                skip(skipped, &name, "brak protokołu".into());
+                skip(skipped, &name, trs!("brak protokołu", "no protocol").into());
                 continue;
             }
         };
@@ -322,7 +358,10 @@ fn nodes(
             skip(
                 skipped,
                 &name,
-                format!("niepoprawny albo pusty adres „{address}”"),
+                tr!(
+                    "niepoprawny albo pusty adres „{address}”",
+                    "invalid or empty address “{address}”"
+                ),
             );
             continue;
         };
@@ -344,7 +383,11 @@ fn nodes(
             skip(
                 skipped,
                 &name,
-                "hasła nie udało się odszyfrować: host bez hasła".into(),
+                trs!(
+                    "hasła nie udało się odszyfrować: host bez hasła",
+                    "the password could not be decrypted: host without a password"
+                )
+                .into(),
             );
         }
         // The editor's limit for host passwords applies to imported ones too.
@@ -354,7 +397,10 @@ fn nodes(
                 skip_into(
                     skipped,
                     &name,
-                    "hasło dłuższe niż 1024 znaki: host bez hasła",
+                    trs!(
+                        "hasło dłuższe niż 1024 znaki: host bez hasła",
+                        "password longer than 1024 characters: host without a password"
+                    ),
                 );
             }
             fits

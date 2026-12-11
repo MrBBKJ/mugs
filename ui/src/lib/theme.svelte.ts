@@ -1,18 +1,19 @@
 // The program's colour theme: chosen on each computer (kept in this window's storage, not
 // in the hosts file). Terminals with the "Jak motyw programu" colours follow it.
 import { appScheme, SCHEMES, type Palette } from './vt';
+import { t } from './i18n';
 
 export type ThemeName = 'system' | 'dark' | 'light' | 'dracula' | 'graphite' | 'custom';
 export interface CustomTheme { bg: string; surface: string; fg: string; accent: string }
 
 /** The tiles are drawn from each theme's CSS variables (app.css), so nothing here can drift. */
 export const THEMES: { id: ThemeName; label: string }[] = [
-  { id: 'system', label: 'Jak w systemie' },
-  { id: 'dark', label: 'Ciemny' },
-  { id: 'light', label: 'Jasny' },
+  { id: 'system', get label() { return t('settings.theme.system'); } },
+  { id: 'dark', get label() { return t('common.scheme.dark'); } },
+  { id: 'light', get label() { return t('common.scheme.light'); } },
   { id: 'dracula', label: 'Dracula' },
-  { id: 'graphite', label: 'Grafit' },
-  { id: 'custom', label: 'Własny' },
+  { id: 'graphite', get label() { return t('settings.theme.graphite'); } },
+  { id: 'custom', get label() { return t('settings.theme.custom'); } },
 ];
 
 const DEFAULT_CUSTOM: CustomTheme = { bg: '#1e1e2e', surface: '#27273a', fg: '#e4e4ef', accent: '#7aa2f7' };

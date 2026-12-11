@@ -1,5 +1,6 @@
 // Key combinations for the program's shortcuts (see shortcuts.svelte.ts): read from a key
 // press, written for people, checked.
+import { t } from './i18n.ts';
 
 /** A key with its modifiers: `Ctrl+Shift+KeyW` (modifiers in this order, then `KeyboardEvent.code`). */
 export type Combo = string;
@@ -22,7 +23,7 @@ export function comboOf(e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 
 const KEY_NAMES: Record<string, string> = {
   Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Quote: "'", BracketLeft: '[', BracketRight: ']',
   Backslash: '\\', Minus: '−', Equal: '=', Backquote: '`', PageDown: 'PgDn', PageUp: 'PgUp',
-  ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Escape: 'Esc', Space: 'Spacja',
+  ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Escape: 'Esc',
   Enter: 'Enter', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
 };
 
@@ -34,6 +35,7 @@ const MAC_KEY_NAMES: Record<string, string> = {
 function keyName(p: string, mac: boolean): string {
   if (mac && MAC_KEY_NAMES[p]) return MAC_KEY_NAMES[p];
   if (mac && /^F\d+$/.test(p)) return `Fn ${p}`;
+  if (p === 'Space') return t('settings.key.space');
   return KEY_NAMES[p] ?? p.replace(/^Key/, '').replace(/^Digit/, '').replace(/^Numpad/, 'Num ');
 }
 
@@ -51,13 +53,13 @@ export function shown(c: Combo, mac = MAC): string {
  *  window or the system keeps. */
 export function usable(c: Combo, mac = MAC): string | null {
   const parts = c.split('+');
-  if (parts.includes('Other')) return mac ? '⌃ Control zostaje dla terminala. Użyj ⌘ albo ⌥.' : 'Klawisz Win zostaje dla systemu. Użyj Ctrl albo Alt.';
-  if (!parts.includes('Ctrl') && !parts.includes('Alt')) return mac ? 'Skrót musi zawierać ⌘ albo ⌥.' : 'Skrót musi zawierać Ctrl albo Alt.';
-  if (['Ctrl+Shift+KeyC', 'Ctrl+Shift+KeyV'].includes(c)) return 'Ten skrót służy w terminalu do kopiowania i wklejania.';
+  if (parts.includes('Other')) return t(mac ? 'settings.usable.controlMac' : 'settings.usable.win');
+  if (!parts.includes('Ctrl') && !parts.includes('Alt')) return t(mac ? 'settings.usable.needModMac' : 'settings.usable.needMod');
+  if (['Ctrl+Shift+KeyC', 'Ctrl+Shift+KeyV'].includes(c)) return t('settings.usable.copyPaste');
   // macOS: ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z edit, ⌘Q / ⌘H / ⌘M / ⌘W / ⌘Tab belong to the window and the system.
-  if (mac && ['KeyC', 'KeyV', 'KeyX', 'KeyA', 'KeyZ'].map((k) => `Ctrl+${k}`).includes(c)) return 'Na macOS ten skrót służy do edycji (kopiuj, wklej…).';
-  if (mac && ['Ctrl+KeyQ', 'Ctrl+KeyH', 'Ctrl+KeyM', 'Ctrl+KeyW', 'Ctrl+Tab', 'Ctrl+Space', 'Ctrl+Shift+KeyZ'].includes(c)) return 'Tego skrótu używa macOS.';
-  if (!mac && ['Alt+F4', 'Ctrl+Alt+Delete', 'Alt+Tab'].includes(c)) return 'Tego skrótu używa system.';
+  if (mac && ['KeyC', 'KeyV', 'KeyX', 'KeyA', 'KeyZ'].map((k) => `Ctrl+${k}`).includes(c)) return t('settings.usable.editMac');
+  if (mac && ['Ctrl+KeyQ', 'Ctrl+KeyH', 'Ctrl+KeyM', 'Ctrl+KeyW', 'Ctrl+Tab', 'Ctrl+Space', 'Ctrl+Shift+KeyZ'].includes(c)) return t('settings.usable.macos');
+  if (!mac && ['Alt+F4', 'Ctrl+Alt+Delete', 'Alt+Tab'].includes(c)) return t('settings.usable.system');
   return null;
 }
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { t } from './i18n';
 
   /** Asks before something that cannot be undone. "Anuluj" has the focus, Esc cancels. */
   let { title, text = '', ok, onanswer }: {
@@ -23,7 +24,7 @@
   <h2 id="confirm-title">{title}</h2>
   {#if text}<p id="confirm-text">{text}</p>{/if}
   <div class="row">
-    <button type="button" bind:this={cancel} onclick={() => onanswer(false)}>Anuluj</button>
+    <button type="button" bind:this={cancel} onclick={() => onanswer(false)}>{t('vault.cancel')}</button>
     <button type="button" class="danger" onclick={() => onanswer(true)}>{ok}</button>
   </div>
 </dialog>

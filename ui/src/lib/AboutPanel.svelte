@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { api } from './api';
+  import { t } from './i18n';
 
   const version = api.version().catch(() => '?');
 </script>
@@ -10,14 +11,14 @@
     <span class="logo" aria-hidden="true"><Icon name="logo" size={28} stroke={1.75} /></span>
     <div>
       <h3>Mugs</h3>
-      <p>Menedżer sesji SSH, Telnet i RDP</p>
+      <p>{t('settings.about.tagline')}</p>
     </div>
   </div>
 
-  <section class="set" aria-label="Informacje o programie">
-    <div class="set-row"><span class="name">Wersja</span><span class="value">{#await version}…{:then v}{v}{/await}</span></div>
-    <div class="set-row"><span class="name">Autor</span><span class="value">Bartosz Kosmowski</span></div>
-    <div class="set-row"><span class="name">Licencja</span><span class="value">MIT lub Apache 2.0</span></div>
+  <section class="set" aria-label={t('settings.about.info')}>
+    <div class="set-row"><span class="name">{t('settings.about.version')}</span><span class="value">{#await version}…{:then v}{v}{/await}</span></div>
+    <div class="set-row"><span class="name">{t('settings.about.author')}</span><span class="value">Bartosz Kosmowski</span></div>
+    <div class="set-row"><span class="name">{t('settings.about.license')}</span><span class="value">{t('settings.about.licenses')}</span></div>
   </section>
 </div>
 

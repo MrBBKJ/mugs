@@ -24,11 +24,30 @@ use crate::store::{Open, Store, check_master_password, parse, vault_error};
 
 type Res<T> = Result<T, String>;
 
-pub const CONFLICT_PENDING: &str = "Plik z hostami zmienił się na innym komputerze. Najpierw wybierz wersję, potem powtórz zmianę.";
-const FOREIGN: &str = "Plik z hostami w folderze jest zaszyfrowany innym hasłem (zmienionym na innym komputerze albo plik podmieniono). Zmiany są wstrzymane: zablokuj plik i odblokuj go aktualnym hasłem.";
-pub(crate) const OTHER_VERSION: &str = "Plik z hostami zapisała inna (nowsza) wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.";
-const BUSY: &str =
-    "Plik z hostami jest właśnie zmieniany (synchronizacja). Spróbuj ponownie za chwilę.";
+pub fn conflict_pending() -> &'static str {
+    trs!(
+        "Plik z hostami zmienił się na innym komputerze. Najpierw wybierz wersję, potem powtórz zmianę.",
+        "The hosts file changed on another computer. Choose a version first, then repeat the change."
+    )
+}
+fn foreign() -> &'static str {
+    trs!(
+        "Plik z hostami w folderze jest zaszyfrowany innym hasłem (zmienionym na innym komputerze albo plik podmieniono). Zmiany są wstrzymane: zablokuj plik i odblokuj go aktualnym hasłem.",
+        "The hosts file in the folder is encrypted with another password (changed on another computer, or the file was replaced). Changes are paused: lock the file and unlock it with the current password."
+    )
+}
+pub(crate) fn other_version() -> &'static str {
+    trs!(
+        "Plik z hostami zapisała inna (nowsza) wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.",
+        "The hosts file was saved by another (newer) version of the program. Changes are paused and the file will not be overwritten: update the program on this computer."
+    )
+}
+fn busy() -> &'static str {
+    trs!(
+        "Plik z hostami jest właśnie zmieniany (synchronizacja). Spróbuj ponownie za chwilę.",
+        "The hosts file is being changed right now (sync). Try again in a moment."
+    )
+}
 /// How often the file is checked for changes from other devices.
 const POLL: Duration = Duration::from_secs(2);
 /// Unreadable reads in a row before a changed file counts as damaged (not half-written).
@@ -118,8 +137,12 @@ impl Config {
 
     pub(crate) fn save(&self, data: &Path) -> Res<()> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        vault::write_file(&data.join("config.json"), &json)
-            .map_err(|e| format!("Nie udało się zapisać ustawień: {e}"))
+        vault::write_file(&data.join("config.json"), &json).map_err(|e| {
+            tr!(
+                "Nie udało się zapisać ustawień: {e}",
+                "Could not save the settings: {e}"
+            )
+        })
     }
 }
 
@@ -356,13 +379,19 @@ fn device() -> &'static str {
             .or_else(from_cmd)
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "nieznany komputer".into())
+            .unwrap_or_else(|| trs!("nieznany komputer", "unknown computer").into())
     });
     &NAME
 }
 
 /// Why an unlock was refused although the password opened the file.
-pub const OLD_PASSWORD: &str = "Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono już nowszym. Może to być przywrócona stara kopia (np. z historii wersji synchronizacji). Odblokuj aktualnym hasłem albo otwórz mimo to, jeśli to zamierzone.";
+/// The UI recognises this refusal by the start of either text.
+pub fn old_password() -> &'static str {
+    trs!(
+        "Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono już nowszym. Może to być przywrócona stara kopia (np. z historii wersji synchronizacji). Odblokuj aktualnym hasłem albo otwórz mimo to, jeśli to zamierzone.",
+        "This file is encrypted with a password that this computer has since replaced with a newer one. It may be a restored old copy (e.g. from the sync service's version history). Unlock it with the current password, or open it anyway if that is intended."
+    )
+}
 
 impl Store {
     /// Base name for this file's `.bak1..3`: always in the data directory, so a sync
@@ -497,10 +526,19 @@ impl Store {
     /// Writes sealed bytes (atomically, with backups) and this device's copy of them.
     pub(crate) fn write_out(&self, w: &Write) -> Res<()> {
         if let Some(dir) = w.path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                tr!(
+                    "Nie udało się utworzyć katalogu: {e}",
+                    "Could not create the folder: {e}"
+                )
+            })?;
         }
-        private_dir(&self.data).map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+        private_dir(&self.data).map_err(|e| {
+            tr!(
+                "Nie udało się utworzyć katalogu: {e}",
+                "Could not create the folder: {e}"
+            )
+        })?;
         let previous = (!w.previous.is_empty()).then_some(w.previous.as_slice());
         match previous {
             Some(previous) => {
@@ -510,15 +548,15 @@ impl Store {
             None => vault::write_first(&w.path, &w.bytes),
         }
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => "W tym miejscu pojawił się w międzyczasie plik z hostami (np. z synchronizacji). Otwórz go przez „Mam już plik z hostami…”.".to_string(),
-            _ => format!("Nie udało się zapisać pliku: {e}"),
+            std::io::ErrorKind::AlreadyExists => trs!("W tym miejscu pojawił się w międzyczasie plik z hostami (np. z synchronizacji). Otwórz go przez „Mam już plik z hostami…”.", "A hosts file appeared here in the meantime (e.g. from sync). Open it with “I already have a hosts file…”.").to_string(),
+            _ => tr!("Nie udało się zapisać pliku: {e}", "Could not save the file: {e}"),
         })?;
         let _ = vault::write_file(&self.shadow(), &w.bytes);
         Ok(())
     }
 
     /// The open state right after the password opened `disk_bytes` (parsed as `doc`).
-    /// Refuses ([`OLD_PASSWORD`]) a file sealed with a password this device knows was
+    /// Refuses ([`old_password()`]) a file sealed with a password this device knows was
     /// replaced, unless `accept_old`: a restored old copy must not silently bring back a
     /// changed (maybe leaked) password.
     pub(crate) fn unlocked(
@@ -541,7 +579,7 @@ impl Store {
         } else {
             // A password this device replaced, whatever the file says about itself.
             if retired.contains(&key.salt()) {
-                return Err(OLD_PASSWORD.into());
+                return Err(old_password().into());
             }
             // Another salt than last seen here: only a file that names ours as retired (a
             // password changed on another device) continues it, and only if the password is
@@ -550,7 +588,7 @@ impl Store {
             if seen != Some(key.salt()) {
                 if seen.is_some_and(|seen| !doc.retired_salts.contains(&seen)) || is_old_password()
                 {
-                    return Err(OLD_PASSWORD.into());
+                    return Err(old_password().into());
                 }
                 if let Some(seen) = seen {
                     self.retire_locally(seen);
@@ -589,9 +627,9 @@ impl Store {
     /// `seen` is the file read just before (always read: a sync client may keep the time).
     pub(crate) fn refresh(&self, open: &mut Open, seen: Look) -> Res<()> {
         match self.judge(open, seen) {
-            Check::Foreign { .. } => Err(FOREIGN.into()),
-            Check::OtherVersion { .. } => Err(OTHER_VERSION.into()),
-            Check::Unreadable { damaged: false } => Err(BUSY.into()),
+            Check::Foreign { .. } => Err(foreign().into()),
+            Check::OtherVersion { .. } => Err(other_version().into()),
+            Check::Unreadable { damaged: false } => Err(busy().into()),
             _ => Ok(()),
         }
     }
@@ -773,10 +811,10 @@ impl Store {
     pub(crate) fn resolve(&self, keep: Keep) -> Res<()> {
         let _writing = self.writer();
         let copy = self.with_open(|open| {
-            let c = open
-                .conflict
-                .take()
-                .ok_or("Nie ma konfliktu do rozstrzygnięcia.")?;
+            let c = open.conflict.take().ok_or(trs!(
+                "Nie ma konfliktu do rozstrzygnięcia.",
+                "There is no conflict to resolve."
+            ))?;
             let ours = open.doc.clone();
             let (mut next, dropped, label) = match keep {
                 Keep::Ours => (ours, c.theirs.clone(), "druga-wersja"),
@@ -824,11 +862,15 @@ impl Store {
         let seen = look(&self.path());
         let failed = self.with_open(|open| {
             if expected.is_some_and(|s| s != open.key.salt()) {
-                return Err("Plik z hostami zmienił się w międzyczasie. Spróbuj ponownie.".into());
+                return Err(trs!(
+                    "Plik z hostami zmienił się w międzyczasie. Spróbuj ponownie.",
+                    "The hosts file changed in the meantime. Try again."
+                )
+                .into());
             }
             self.refresh(open, seen)?;
             if open.conflict.is_some() {
-                return Err(CONFLICT_PENDING.into());
+                return Err(conflict_pending().into());
             }
             let mut doc = open.doc.clone();
             doc.retire_salt(open.key.salt());
@@ -880,7 +922,7 @@ impl Store {
         // YubiKey entries hold the old file key: they open nothing any more.
         crate::yubikey::forget_all(self);
         Ok((failed > 0).then(|| {
-            format!("Hasło zmienione, ale {failed} kopii na tym komputerze nie udało się przeszyfrować ani usunąć.")
+            tr!("Hasło zmienione, ale {failed} kopii na tym komputerze nie udało się przeszyfrować ani usunąć.", "Password changed, but {failed} copies on this computer could not be re-encrypted or removed.")
         }))
     }
 
@@ -905,9 +947,18 @@ impl Store {
     fn keep_aside(&self, key: &vault::Key, doc: &Document, label: &str) -> Res<()> {
         let bytes = key.seal(&doc.to_json()).map_err(vault_error)?;
         let dir = self.conflicts_dir();
-        private_dir(&dir).map_err(|e| format!("Nie udało się zachować drugiej wersji: {e}"))?;
-        vault::write_file(&dir.join(format!("{}-{label}.mrmv", now())), &bytes)
-            .map_err(|e| format!("Nie udało się zachować drugiej wersji: {e}"))
+        private_dir(&dir).map_err(|e| {
+            tr!(
+                "Nie udało się zachować drugiej wersji: {e}",
+                "Could not keep the other version: {e}"
+            )
+        })?;
+        vault::write_file(&dir.join(format!("{}-{label}.mrmv", now())), &bytes).map_err(|e| {
+            tr!(
+                "Nie udało się zachować drugiej wersji: {e}",
+                "Could not keep the other version: {e}"
+            )
+        })
     }
 }
 
@@ -990,7 +1041,10 @@ pub(crate) fn auto_lock(store: &Store, sessions: &Sessions) {
     if let Some(minutes) = store.file.auto_lock_due() {
         lock_now(store, sessions);
         store.file.emit(FileEvent::Locked {
-            reason: format!("Plik zablokowano po {minutes} min bez aktywności."),
+            reason: tr!(
+                "Plik zablokowano po {minutes} min bez aktywności.",
+                "The file was locked after {minutes} min without activity."
+            ),
         });
     } else if sessions.windows_client_open() || sessions.transferring() {
         // Work in Windows' own client never reaches the page, and a long transfer needs no
@@ -1190,13 +1244,22 @@ pub async fn old_data_remove(store: State<'_, Store>) -> Res<()> {
         return Ok(());
     };
     if store.path().starts_with(&old) {
-        return Err("Plik z hostami w użyciu leży w tym folderze.".into());
+        return Err(trs!(
+            "Plik z hostami w użyciu leży w tym folderze.",
+            "The hosts file in use is in this folder."
+        )
+        .into());
     }
     // `remove_dir_all` does not follow links inside the folder.
     tauri::async_runtime::spawn_blocking(move || std::fs::remove_dir_all(&old))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Nie udało się usunąć folderu: {e}"))
+        .map_err(|e| {
+            tr!(
+                "Nie udało się usunąć folderu: {e}",
+                "Could not remove the folder: {e}"
+            )
+        })
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -1273,7 +1336,11 @@ pub fn app_quit<R: Runtime>(app: AppHandle<R>) {
 pub fn settings_auto_lock(store: State<'_, Store>, minutes: u32) -> Res<()> {
     store.require_unlocked()?;
     if !AUTO_LOCK_CHOICES.contains(&minutes) {
-        return Err("Niedozwolony czas automatycznej blokady.".into());
+        return Err(trs!(
+            "Niedozwolony czas automatycznej blokady.",
+            "This auto-lock time is not allowed."
+        )
+        .into());
     }
     let mut config = Config::load(&store.data);
     config.auto_lock_minutes = minutes;
@@ -1311,7 +1378,7 @@ pub(crate) async fn pick<R: Runtime>(app: &AppHandle<R>, folder: bool) -> Option
         });
     } else {
         dialog
-            .add_filter("Plik z hostami", &["mrmv"])
+            .add_filter(trs!("Plik z hostami", "Hosts file"), &["mrmv"])
             .pick_file(move |p| {
                 let _ = tx.send(p);
             });
@@ -1436,20 +1503,33 @@ impl Store {
     fn restore(&self, password: &Zeroizing<String>, which: &str) -> Res<()> {
         let store = self;
         if store.lock().is_some() {
-            return Err("Plik z hostami jest już odblokowany.".into());
+            return Err(trs!(
+                "Plik z hostami jest już odblokowany.",
+                "The hosts file is already unlocked."
+            )
+            .into());
         }
         let copy = store
             .copies(password.as_bytes(), Some(which))
             .pop()
-            .ok_or("Ta kopia już się nie otwiera tym hasłem. Spróbuj ponownie.")?;
+            .ok_or(trs!(
+                "Ta kopia już się nie otwiera tym hasłem. Spróbuj ponownie.",
+                "This copy no longer opens with this password. Try again."
+            ))?;
         // The only copy opened, so the only owner of its key.
-        let key = std::rc::Rc::into_inner(copy.key).ok_or("Błąd klucza kopii.")?;
+        let key = std::rc::Rc::into_inner(copy.key)
+            .ok_or(trs!("Błąd klucza kopii.", "Copy key error."))?;
         let is_old = || store.is_retired_password(password.as_bytes());
         let mut open = store.unlocked(key, copy.doc, &copy.bytes, false, is_old)?;
         let path = store.path();
         if path.exists() {
             let dir = store.conflicts_dir();
-            private_dir(&dir).map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+            private_dir(&dir).map_err(|e| {
+                tr!(
+                    "Nie udało się utworzyć katalogu: {e}",
+                    "Could not create the folder: {e}"
+                )
+            })?;
             let name = shown_name(&path.file_name().unwrap_or_default().to_string_lossy());
             let kept = dir.join(format!("{}-uszkodzony-{name}", now()));
             // Moved, not read: a damaged file may be anything (too large, not a regular file).
@@ -1461,8 +1541,9 @@ impl Store {
                     .and_then(|bytes| vault::write_file(&kept, &bytes).ok())
                     .and_then(|()| std::fs::remove_file(&path).ok())
                     .ok_or_else(|| {
-                        format!(
-                            "Nie udało się odłożyć uszkodzonego pliku (zostaje na miejscu): {e}"
+                        tr!(
+                            "Nie udało się odłożyć uszkodzonego pliku (zostaje na miejscu): {e}",
+                            "Could not move the damaged file aside (it stays in place): {e}"
                         )
                     })?;
             }
@@ -1497,14 +1578,18 @@ pub async fn vault_move<R: Runtime>(
         return Ok(true);
     }
     if target.exists() {
-        return Err("W tym folderze jest już plik z hostami. Użyj „Otwórz inny plik”.".into());
+        return Err(trs!(
+            "W tym folderze jest już plik z hostami. Użyj „Otwórz inny plik”.",
+            "This folder already has a hosts file. Use “Open another file”."
+        )
+        .into());
     }
     let _writing = store.writer();
     let seen = look(&old);
     store.with_open(|open| {
         store.refresh(open, seen)?;
         if open.conflict.is_some() {
-            return Err(CONFLICT_PENDING.into());
+            return Err(conflict_pending().into());
         }
         store.set_path(target.clone());
         let doc = open.doc.clone();
@@ -1559,7 +1644,10 @@ fn start_over(store: &Store) -> Res<String> {
     let old = store.path();
     let dir = default_path(&store.data)
         .parent()
-        .ok_or("Brak folderu programu.")?
+        .ok_or(trs!(
+            "Brak folderu programu.",
+            "The program folder is missing."
+        ))?
         .to_path_buf();
     let path = free_name(store, &dir, &old)?;
     store.set_path(path.clone());
@@ -1578,7 +1666,13 @@ fn free_name(store: &Store, dir: &Path, old: &Path) -> Res<PathBuf> {
     std::iter::once(dir.join(name))
         .chain((1..100).map(|n| dir.join(format!("hosts-{}-{n}.mrmv", now()))))
         .find(|p| free(p))
-        .ok_or_else(|| "Nie udało się wybrać nazwy nowego pliku.".into())
+        .ok_or_else(|| {
+            trs!(
+                "Nie udało się wybrać nazwy nowego pliku.",
+                "Could not choose a name for the new file."
+            )
+            .into()
+        })
 }
 
 /// Before the file is made: where it will be (`local`: the app's folder, else a folder the user
@@ -1605,7 +1699,11 @@ pub async fn vault_new_location<R: Runtime>(
 fn new_location(store: &Store, dir: &Path) -> Res<()> {
     let old = store.path();
     if old.exists() {
-        return Err("Plik z hostami już istnieje.".into());
+        return Err(trs!(
+            "Plik z hostami już istnieje.",
+            "The hosts file already exists."
+        )
+        .into());
     }
     if old.parent() == Some(dir) {
         return Ok(());
@@ -1614,10 +1712,11 @@ fn new_location(store: &Store, dir: &Path) -> Res<()> {
         .join(default_path(&store.data).file_name().unwrap_or_default())
         .exists()
     {
-        return Err(
-            "W tym folderze jest już plik z hostami. Otwórz go przez „Mam już plik z hostami…”."
-                .into(),
-        );
+        return Err(trs!(
+            "W tym folderze jest już plik z hostami. Otwórz go przez „Mam już plik z hostami…”.",
+            "This folder already has a hosts file. Open it with “I already have a hosts file…”."
+        )
+        .into());
     }
     let path = free_name(store, dir, &old)?;
     store.set_path(path.clone());
@@ -1658,8 +1757,13 @@ pub(crate) async fn blocking<R: Runtime, T: Send + 'static>(
 pub(crate) fn check_current(store: &Store, current: &Zeroizing<String>) -> Res<[u8; 16]> {
     let (salt, probe) =
         store.with_open(|o| Ok((o.key.salt(), o.key.seal(b"probe").map_err(vault_error)?)))?;
-    vault::open(&probe, current.as_bytes())
-        .map_err(|_| "Obecne hasło jest nieprawidłowe.".to_string())?;
+    vault::open(&probe, current.as_bytes()).map_err(|_| {
+        trs!(
+            "Obecne hasło jest nieprawidłowe.",
+            "The current password is wrong."
+        )
+        .to_string()
+    })?;
     Ok(salt)
 }
 
@@ -1690,8 +1794,9 @@ fn password_changed(store: &Store, new_key: vault::Key, checked: [u8; 16]) -> Re
     let warning = store.change_key(new_key, Some(checked))?;
     // The copy the previous version left still opens with the old password.
     let old = crate::migrate::old_folder(&store.data).map(|p| {
-        format!(
+        tr!(
             "Folder poprzedniej wersji ({}) dalej otwiera się starym hasłem: usuń go w tej sekcji (Dane poprzedniej wersji).",
+            "The previous version's folder ({}) still opens with the old password: remove it in this section (Previous version data).",
             p.display()
         )
     });
@@ -1815,7 +1920,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let pw = Zeroizing::new(String::from_utf8(PW.to_vec()).unwrap());
         let e = store.restore(&pw, "last-seen").unwrap_err();
-        assert_eq!(e, OLD_PASSWORD);
+        assert_eq!(e, old_password());
         assert_eq!(
             std::fs::read(&path).unwrap(),
             bytes,
@@ -1952,7 +2057,7 @@ mod tests {
         let (_d, store) = store();
         open_new(&store);
         diverge(&store);
-        assert_eq!(add(&store, "more").unwrap_err(), CONFLICT_PENDING);
+        assert_eq!(add(&store, "more").unwrap_err(), conflict_pending());
         let d = store
             .with_open(|o| Ok(sync::diff(&o.doc, &o.conflict.as_ref().unwrap().theirs)))
             .unwrap();
@@ -2002,7 +2107,7 @@ mod tests {
         assert!(store.resolve(Keep::Theirs).is_err());
         assert_eq!(
             add(&store, "x").unwrap_err(),
-            CONFLICT_PENDING,
+            conflict_pending(),
             "nothing overwritten"
         );
     }
@@ -2015,7 +2120,7 @@ mod tests {
         let old = std::fs::read(&path).unwrap();
         add(&store, "newer").unwrap();
         std::fs::write(&path, &old).unwrap();
-        assert_eq!(add(&store, "x").unwrap_err(), CONFLICT_PENDING);
+        assert_eq!(add(&store, "x").unwrap_err(), conflict_pending());
         let relation = store
             .with_open(|o| Ok(o.conflict.as_ref().unwrap().relation))
             .unwrap();
@@ -2032,7 +2137,7 @@ mod tests {
             other.seal(&Document::new().to_json()).unwrap(),
         )
         .unwrap();
-        assert_eq!(add(&store, "x").unwrap_err(), FOREIGN);
+        assert_eq!(add(&store, "x").unwrap_err(), foreign());
     }
 
     #[test]
@@ -2048,7 +2153,7 @@ mod tests {
         let newer = key.seal(&serde_json::to_vec(&json).unwrap()).unwrap();
         std::fs::write(&path, &newer).unwrap();
         for _ in 0..5 {
-            assert_eq!(add(&store, "x").unwrap_err(), OTHER_VERSION);
+            assert_eq!(add(&store, "x").unwrap_err(), other_version());
         }
         assert_eq!(std::fs::read(&path).unwrap(), newer, "never overwritten");
         let seen = look(&path);
@@ -2068,7 +2173,7 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.truncate(bytes.len() / 2);
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(add(&store, "x").unwrap_err(), BUSY);
+        assert_eq!(add(&store, "x").unwrap_err(), busy());
         let _ = add(&store, "x");
         add(&store, "x").unwrap();
         assert_eq!(names(&store), ["x"]);
@@ -2214,7 +2319,7 @@ mod tests {
         .unwrap();
         tick(&store, 3);
         assert!(store.lock().is_some(), "not locked");
-        assert_eq!(add(&store, "x").unwrap_err(), FOREIGN);
+        assert_eq!(add(&store, "x").unwrap_err(), foreign());
     }
 
     #[test]
@@ -2296,7 +2401,7 @@ mod tests {
             .unlocked(key, doc.clone(), &before, false, || false)
             .err()
             .unwrap();
-        assert_eq!(err, OLD_PASSWORD);
+        assert_eq!(err, old_password());
         let (key, _) = vault::open(&before, PW).unwrap();
         assert!(
             store.unlocked(key, doc, &before, true, || false).is_ok(),
@@ -2352,7 +2457,8 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(
-            err, OLD_PASSWORD,
+            err,
+            old_password(),
             "this device retired that password itself"
         );
     }
@@ -2380,7 +2486,7 @@ mod tests {
             .unlocked(key, parse(&plain).unwrap(), &crafted, false, is_old)
             .err()
             .unwrap();
-        assert_eq!(err, OLD_PASSWORD);
+        assert_eq!(err, old_password());
         assert!(
             !store.retired_salts().contains(&current),
             "the genuine current password is not retired by the attempt"
@@ -2413,7 +2519,7 @@ mod tests {
                 })
                 .err()
                 .unwrap();
-            assert_eq!(err, OLD_PASSWORD);
+            assert_eq!(err, old_password());
             drop(store.lock().take());
         }
         // The user may still choose that copy, and a password never replaced opens.

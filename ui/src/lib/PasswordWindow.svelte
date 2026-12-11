@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import NewPassword from './NewPassword.svelte';
+  import { t } from './i18n';
 
   /** A small window asking for one or more passwords (never stored, cleared as soon as the call ends). */
   let { title, fields, ok, waiting = '', newPassword = false, run, onclose }: {
@@ -59,7 +60,7 @@
     <div class="row">
       {#if busy && waiting}<span class="wait" role="status">{waiting}</span>{/if}
       <span class="spacer"></span>
-      <button type="button" disabled={busy} onclick={() => onclose(false)}>Anuluj</button>
+      <button type="button" disabled={busy} onclick={() => onclose(false)}>{t('session.cancel')}</button>
       <button type="submit" class="primary" disabled={busy || (newPassword && !nextOk)}>{ok}</button>
     </div>
   </form>

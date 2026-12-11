@@ -1,29 +1,11 @@
 // Pasting into a terminal: when to ask first, and what the question shows.
-
-/** Above this many characters a paste is "large" and asked about even on one line. */
-export const LARGE_PASTE = 5000;
+import { t } from './i18n.ts';
 
 /** Control characters other than line breaks and Tab (ESC could end bracketed paste). */
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/;
 
-export interface PasteCheck {
-  lines: number;
-  chars: number;
-  control: boolean;
-  large: boolean;
-}
-
-/**
- * Why a paste needs a yes: `null` when it is one plain line. Every line break is a press of
- * Enter, so the server may run the lines as commands (a trailing break runs the only one).
- */
-export function pasteCheck(text: string): PasteCheck | null {
-  const breaks = text.match(/\r\n|\r|\n/g)?.length ?? 0;
-  const control = CONTROL.test(text);
-  const large = text.length > LARGE_PASTE;
-  if (!breaks && !control && !large) return null;
-  return { lines: breaks + 1 - (/(\r\n|\r|\n)$/.test(text) ? 1 : 0), chars: text.length, control, large };
-}
+/** Whether a paste needs a yes: only control characters do (several lines or a lot of text go straight in). */
+export const pasteCheck = (text: string): boolean => CONTROL.test(text);
 
 /** A control character as the terminal convention writes it: ESC is ^[, BEL is ^G, DEL is ^?. */
 function caret(c: string): string {
@@ -46,13 +28,5 @@ export function pastePreview(text: string, maxLines = 5, width = 80): string {
   return shown.join('\n') + (all.length > maxLines ? '\n…' : '');
 }
 
-/** The question's text: what is in the clipboard and why it matters. */
-export function pasteQuestion(c: PasteCheck, preview: string): string {
-  const what: string[] = [];
-  const few = c.lines % 10 >= 2 && c.lines % 10 <= 4 && (c.lines % 100 < 12 || c.lines % 100 > 14);
-  if (c.lines > 1) what.push(`${c.lines} ${few ? 'linie' : 'linii'}`);
-  else if (c.lines === 1 && !c.large && !c.control) what.push('linię zakończoną Enterem');
-  if (c.large) what.push(`${c.chars} znaków`);
-  if (c.control) what.push('znaki sterujące (pokazane jako ^ i znak, np. ^[ to Esc)');
-  return `Schowek zawiera ${what.join(', ')}. Każdy koniec linii działa jak Enter: serwer może od razu wykonać te polecenia.\n\n${preview}`;
-}
+/** The question's text: why it matters, then the start of the text. */
+export const pasteQuestion = (preview: string): string => `${t('session.paste.text')}\n\n${preview}`;

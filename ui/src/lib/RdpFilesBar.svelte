@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { barSummary, sizeText, type ClipFile, type Limits } from './fmt';
+  import { t } from './i18n';
 
   /** Files the server copied to its clipboard: names and sizes first, nothing is saved until asked. */
   let { files, note, saving, limits, auto, onsave, onhide }: {
@@ -8,8 +9,8 @@
   } = $props();
 
   const sum = $derived(files ? barSummary(files, limits) : null);
-  // Several files: the whole list is open from the start (the server picks the names, not the user).
-  let shown = $state(true);
+  // Several files: the list starts hidden (it takes a lot of room); "Pokaż pliki" opens it.
+  let shown = $state(false);
 </script>
 
 <div class="bar" role="status">
@@ -17,20 +18,20 @@
   {#if sum && files}
     <span class="what" class:wrap={files.length === 1}><span class="first" title={files.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
     {#if sum.tooBig}
-      <span class="muted big">Za duże do zapisu: najwyżej {limits.fileGb} GB na plik i {limits.totalGb} GB razem.</span>
+      <span class="muted big">{t('session.rdp.tooBig', { file: limits.fileGb, total: limits.totalGb })}</span>
     {:else if !auto}
-      <button type="button" class="primary save" disabled={saving} onclick={onsave}>Zapisz…</button>
+      <button type="button" class="primary save" disabled={saving} onclick={onsave}>{t('session.rdp.save')}</button>
     {/if}
     {#if files.length > 1}
       <button type="button" class="quiet toggle" aria-expanded={shown} aria-controls="clip-files" onclick={() => (shown = !shown)}>
-        <Icon name={shown ? 'chevronDown' : 'chevron'} size={14} />{shown ? 'Ukryj pliki' : 'Pokaż pliki'}</button>
+        <Icon name={shown ? 'chevronDown' : 'chevron'} size={14} />{t(shown ? 'session.rdp.hideFiles' : 'session.rdp.showFiles')}</button>
     {/if}
   {/if}
   {#if note}<span class="muted">{note}</span>{/if}
-  <button type="button" class="icon x" aria-label="Ukryj" title="Ukryj" onclick={onhide}><Icon name="x" size={16} /></button>
+  <button type="button" class="icon x" aria-label={t('session.rdp.hide')} title={t('session.rdp.hide')} onclick={onhide}><Icon name="x" size={16} /></button>
 </div>
 {#if files && files.length > 1 && shown}
-  <ul id="clip-files" aria-label="Pliki w schowku">
+  <ul id="clip-files" aria-label={t('session.rdp.list')}>
     {#each files as f, i (i)}<li><span class="nm">{f.name}</span><span class="muted">{sizeText(f.size, limits)}</span></li>{/each}
   </ul>
 {/if}

@@ -1,13 +1,18 @@
 /** Pure helpers of the key map editor: layers, the same-key test, counts. Tested by `npm run test:ui`. */
 
 import type { Action, Binding } from './api';
+import { labels, t } from './i18n.ts';
 
 export type Layer = { ctrl: boolean; alt: boolean; shift: boolean; meta: boolean };
 
 /** Kinds of function, in the order the picker offers them. */
-export const KIND_LABELS: Record<Action['kind'], string> = {
-  terminal: 'Klawisz terminala', send: 'Tekst', copy: 'Kopiuj', paste: 'Wklej', nothing: 'Nic',
-};
+export const KIND_LABELS = labels<Action['kind']>({
+  terminal: 'common.kind.terminal',
+  send: 'common.kind.send',
+  copy: 'common.kind.copy',
+  paste: 'common.kind.paste',
+  nothing: 'common.kind.nothing',
+});
 
 /** Two bindings are for the same PC key in the same layer. */
 export const same = (a: Binding, b: Binding) =>
@@ -16,11 +21,8 @@ export const same = (a: Binding, b: Binding) =>
 /** No modifier held: the first chip. */
 export const noLayer = (l: Layer) => !l.ctrl && !l.alt && !l.shift && !l.meta;
 
-/** "1 zmiana", "3 zmiany", "5 zmian" (Polish plural). */
-export function changeCount(n: number): string {
-  const few = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14);
-  return `${n} ${n === 1 ? 'zmiana' : few ? 'zmiany' : 'zmian'}`;
-}
+/** "1 zmiana", "3 zmiany", "5 zmian"; "1 change", "3 changes". */
+export const changeCount = (n: number): string => t('common.changes', { n });
 
 /** The function a PC key has in `layer`: own binding first, else the template's. */
 export function effective(own: Binding[], template: Binding[], code: string, layer: Layer): { own?: Binding; template?: Binding } {

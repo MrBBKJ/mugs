@@ -4,10 +4,12 @@
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
   import { api } from './api';
+  import { t } from './i18n';
 
-  let { conn, keyWord = 'klucz hosta', ongiveup }: {
+  let { conn, cert = false, ongiveup }: {
     conn: Connection;
-    keyWord?: string;
+    /** RDP: the server's certificate (not a host key) changed. */
+    cert?: boolean;
     /** Cancel in a question (password, key, user): the tab closes. */
     ongiveup?: () => void;
   } = $props();
@@ -46,7 +48,7 @@
   function giveUp() {
     user = password = '';
     if (ongiveup) ongiveup();
-    else conn.closed('Łączenie anulowane.');
+    else conn.closed(t('session.givenUp'));
   }
 
   function submit(e: SubmitEvent) {
@@ -72,7 +74,7 @@
 </script>
 
 {#snippet actions(label: string)}
-  <div class="row"><button type="button" onclick={giveUp}>Anuluj</button><button class="primary" type="submit">{label}</button></div>
+  <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" type="submit">{label}</button></div>
 {/snippet}
 
 <svelte:window onkeydown={esc} />
@@ -82,62 +84,62 @@
   <div class="overlay" role="status" bind:this={overlayEl}>
     {#if conn.stage === 'connecting'}
       <div class="connecting">
-        <p>Łączenie…</p>
-        <button type="button" onclick={() => conn.cancel()}>Przerwij</button>
+        <p>{t('session.connecting')}</p>
+        <button type="button" onclick={() => conn.cancel()}>{t('session.stop')}</button>
       </div>
     {:else if conn.stage === 'trust' && problem?.kind === 'unknownHostKey'}
       <div class="card" role="dialog" tabindex="-1" aria-labelledby="ov-t" bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="key" size={16} /></span>
-          <div><h3 id="ov-t">Nowy serwer</h3><p class="sub">{problem.host} · {problem.address}</p></div>
+          <div><h3 id="ov-t">{t('session.trust.title')}</h3><p class="sub">{problem.host} · {problem.address}</p></div>
         </div>
         <div class="fp">
           <span class="chip">{problem.keyType}</span>
           <code>{problem.fingerprint}</code>
-          <button type="button" class="icon" aria-label="Kopiuj odcisk" title={copied ? 'Skopiowano' : 'Kopiuj odcisk'}
+          <button type="button" class="icon" aria-label={t('session.trust.copy')} title={t(copied ? 'session.trust.copied' : 'session.trust.copy')}
             onclick={() => copy(problem.fingerprint)}><Icon name={copied ? 'check' : 'copy'} size={16} /></button>
         </div>
-        <div class="row"><button type="button" onclick={giveUp}>Anuluj</button><button class="primary" onclick={() => conn.trustAndRetry()}>Zaufaj i połącz</button></div>
+        <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" onclick={() => conn.trustAndRetry()}>{t('session.trust.ok')}</button></div>
       </div>
     {:else if conn.stage === 'changed' && problem?.kind === 'hostKeyChanged'}
       <div class="card danger-card" role="alert">
         <div class="head">
           <span class="badge danger"><Icon name="alert" size={16} /></span>
-          <h3>Zmienił się {keyWord} „{problem.host}”</h3>
+          <h3>{t(cert ? 'session.changed.cert' : 'session.changed.key', { host: problem.host })}</h3>
         </div>
-        <p>Serwer przedstawił inny klucz niż zapamiętany. Może to oznaczać przechwycenie połączenia. Połączenie przerwane.</p>
+        <p>{t('session.changed.text')}</p>
         <code>{problem.fingerprint}</code>
-        <p class="hint">Jeśli zmiana jest zamierzona (np. reinstalacja serwera), {problem.userFile ? `usuń wiersz ${problem.line} z twojego pliku ~/.ssh/known_hosts` : 'usuń stary klucz w Ustawienia → Klucze serwerów'}.</p>
+        <p class="hint">{problem.userFile ? t('session.changed.hintFile', { line: problem.line }) : t('session.changed.hintSettings')}</p>
       </div>
     {:else if (conn.stage === 'user' && problem?.kind === 'needUser') || (conn.stage === 'password' && problem?.kind === 'authFailed')}
       {@const both = problem.kind === 'needUser'}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">Zaloguj do {problem.host}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
-        {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">Logowanie nieudane</p>{/if}
+        <div><h3 id="ov-t">{t('session.login.title', { host: problem.host })}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+        {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
         {#if both}
-          <input class="field" aria-label="Użytkownik" placeholder="Użytkownik" autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
+          <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
         {/if}
-        <PasswordField id="ov-pw" label="Hasło" autocomplete="current-password" maxlength={1024} required={!both} bind:value={password} bind:input={pwEl} />
-        <label class="chk"><input type="checkbox" bind:checked={save} />Zapisz w hoście</label>
-        {@render actions('Połącz')}
+        <PasswordField id="ov-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both} bind:value={password} bind:input={pwEl} />
+        <label class="chk"><input type="checkbox" bind:checked={save} />{t('session.login.save')}</label>
+        {@render actions(t('session.connect'))}
       </form>
     {:else if conn.stage === 'passphrase' && problem?.kind === 'keyPassphrase'}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">Hasło do klucza: {problem.host}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
-        {#if problem.wrong}<p class="error" role="alert">Złe hasło klucza</p>{/if}
-        <PasswordField id="ov-pk" label="Hasło do klucza" autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
-        {@render actions('Połącz')}
+        <div><h3 id="ov-t">{t('session.passphrase.title', { host: problem.host })}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+        {#if problem.wrong}<p class="error" role="alert">{t('session.passphrase.wrong')}</p>{/if}
+        <PasswordField id="ov-pk" label={t('session.passphrase')} autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
+        {@render actions(t('session.connect'))}
       </form>
     {:else if conn.stage === 'retry'}
       <div class="card" role="status">
-        <p>{conn.message} Ponowne łączenie za {conn.countdown} s (próba {conn.retries} z 5).</p>
-        <div class="row"><button type="button" onclick={() => conn.stopRetrying()}>Nie łącz ponownie</button>
-          <button class="primary" type="button" onclick={() => conn.retryNow()}>Połącz teraz</button></div>
+        <p>{t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries })}</p>
+        <div class="row"><button type="button" onclick={() => conn.stopRetrying()}>{t('session.retry.stop')}</button>
+          <button class="primary" type="button" onclick={() => conn.retryNow()}>{t('session.retry.now')}</button></div>
       </div>
     {:else}
       <div class="card">
         <p class:error={conn.stage === 'error'}>{conn.message}</p>
-        <div class="row"><button onclick={() => conn.connect()}>Połącz ponownie</button></div>
+        <div class="row"><button onclick={() => conn.connect()}>{t('session.reconnect')}</button></div>
       </div>
     {/if}
   </div>
@@ -146,7 +148,7 @@
 {#if conn.stage === 'open' && conn.saveError}
   <div class="save-error" role="alert">
     <span>{conn.saveError}</span>
-    <button type="button" class="icon" aria-label="Zamknij" title="Zamknij" onclick={() => (conn.saveError = '')}><Icon name="x" size={16} /></button>
+    <button type="button" class="icon" aria-label={t('session.close')} title={t('session.close')} onclick={() => (conn.saveError = '')}><Icon name="x" size={16} /></button>
   </div>
 {/if}
 

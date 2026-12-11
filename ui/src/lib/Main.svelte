@@ -24,6 +24,7 @@
   import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
   import { lastTabs, recentHosts, rememberTabs, when } from './recent';
   import { MAC, TREE_KEYS, shortcuts, type ActionId } from './shortcuts.svelte';
+  import { t, type Key } from './i18n';
 
   let { onlock, onswitched = onlock, locked = false }: {
     onlock: () => void;
@@ -238,21 +239,22 @@
 
   /** The sort entries of the whole tree (every option with all subfolders). */
   function sortItems(disabled: boolean): MenuItem[] {
-    const by = (label: string, s: SortBy): MenuItem => ({
-      label, name: `Sortuj drzewo: ${label[0].toLowerCase()}${label.slice(1)}`, disabled, indent: true, action: () => run(() => api.sort(null, s, true)),
-    });
-    return [{ heading: 'Sortuj drzewo' }, by('Nazwa A–Z', 'name'), by('Nazwa Z–A', 'name-desc'), by('Adres', 'address'), by('Protokół', 'protocol')];
+    const by = (key: Key, s: SortBy): MenuItem => {
+      const label = t(key);
+      return { label, name: t('main.sortOf', { how: `${label[0].toLowerCase()}${label.slice(1)}` }), disabled, indent: true, action: () => run(() => api.sort(null, s, true)) };
+    };
+    return [{ heading: t('main.sort') }, by('main.sort.name', 'name'), by('main.sort.nameDesc', 'name-desc'), by('main.sort.address', 'address'), by('main.sort.protocol', 'protocol')];
   }
 
   /** What the "⋯" button and the empty area share: import, sort, open and close every folder. */
   function treeItems(): MenuItem[] {
     return [
-      { label: 'Importuj hosty…', icon: 'download', action: () => (importing = true) },
+      { label: t('main.importHosts'), icon: 'download', action: () => (importing = true) },
       'separator',
       ...sortItems(!nodes.length),
       'separator',
-      { label: 'Rozwiń wszystkie', icon: 'expandAll', action: () => expandAll(true) },
-      { label: 'Zwiń wszystkie', icon: 'collapseAll', action: () => expandAll(false) },
+      { label: t('main.expandAll'), icon: 'expandAll', action: () => expandAll(true) },
+      { label: t('main.collapseAll'), icon: 'collapseAll', action: () => expandAll(false) },
     ];
   }
 
@@ -266,42 +268,42 @@
     let items: MenuItem[];
     if (!node) {
       items = [
-        { label: 'Nowy host', icon: 'plus', action: () => create(false, null) },
-        { label: 'Nowy folder', icon: 'folderPlus', action: () => create(true, null) },
+        { label: t('main.newHost'), icon: 'plus', action: () => create(false, null) },
+        { label: t('main.newFolder'), icon: 'folderPlus', action: () => create(true, null) },
         'separator',
         ...treeItems(),
       ];
     } else {
       items = node.folder
         ? [
-            { label: 'Połącz ze wszystkimi', icon: 'plug', action: () => connectAll(node), disabled: !hostsIn(node).length },
-            { label: 'Nowy host tutaj', icon: 'plus', action: () => create(false, node.id) },
-            { label: 'Nowy folder tutaj', icon: 'folderPlus', action: () => create(true, node.id) },
+            { label: t('main.connectAll'), icon: 'plug', action: () => connectAll(node), disabled: !hostsIn(node).length },
+            { label: t('main.newHostHere'), icon: 'plus', action: () => create(false, node.id) },
+            { label: t('main.newFolderHere'), icon: 'folderPlus', action: () => create(true, node.id) },
             'separator',
-            { ...fixed('Zmień nazwę', TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
-            { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
+            { ...fixed(t('main.rename'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
             'separator',
-            { ...fixed('Usuń…', TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+            { ...fixed(t('main.remove'), TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ]
         : [
-            { ...fixed('Połącz', 'Enter'), icon: 'plug', action: () => tabs.connect(node.id) },
-            { label: 'Połącz obok', icon: 'columns', action: () => tabs.connectBeside(node.id), disabled: !tabs.list.length || tabs.shown.length >= MAX_PANES },
+            { ...fixed(t('main.connect'), 'Enter'), icon: 'plug', action: () => tabs.connect(node.id) },
+            { label: t('main.connectBeside'), icon: 'columns', action: () => tabs.connectBeside(node.id), disabled: !tabs.list.length || tabs.shown.length >= MAX_PANES },
             'separator',
-            { ...fixed('Edytuj…', TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
-            { label: 'Powiel', icon: 'copy', action: () => duplicate(node.id) },
-            { label: 'Kopiuj adres', icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
+            { ...fixed(t('main.edit'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
+            { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
+            { label: t('main.copyAddress'), icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
             'separator',
-            { ...fixed('Usuń…', TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
+            { ...fixed(t('main.remove'), TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ];
     }
-    menu = { ...at, items, label: node ? `Menu: ${node.name}` : 'Menu drzewa', back };
+    menu = { ...at, items, label: node ? t('main.menu.of', { name: node.name }) : t('main.menu.tree'), back };
   }
 
   /** The "⋯" button above the tree. */
   function moreMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
     const r = b.getBoundingClientRect();
-    menu = { x: r.left, y: r.bottom + 4, label: 'Menu drzewa', back: b, items: treeItems() };
+    menu = { x: r.left, y: r.bottom + 4, label: t('main.menu.tree'), back: b, items: treeItems() };
   }
 
   /** A copy right after the original (with its password, copied by the backend), selected. */
@@ -320,27 +322,27 @@
     const others = tabs.list.filter((t) => t.key !== tab.key).map((t) => t.key);
     menu = {
       ...at,
-      label: `Menu karty: ${tab.title}`,
+      label: t('main.menu.tab', { name: tab.title }),
       back: e.currentTarget instanceof HTMLElement ? e.currentTarget.querySelector<HTMLElement>('button') : null,
       items: [
-        { label: 'Połącz ponownie', icon: 'refresh', action: () => tabs.reconnect(tab.key) },
-        { ...keyed('Powiel', 'duplicate'), icon: 'copy', action: () => tabs.duplicate(tab.key, false) },
-        { label: 'Powiel obok', icon: 'columns', action: () => tabs.duplicate(tab.key, true), disabled: tabs.shown.length >= MAX_PANES },
+        { label: t('main.reconnect'), icon: 'refresh', action: () => tabs.reconnect(tab.key) },
+        { ...keyed(t('main.duplicate'), 'duplicate'), icon: 'copy', action: () => tabs.duplicate(tab.key, false) },
+        { label: t('main.duplicateBeside'), icon: 'columns', action: () => tabs.duplicate(tab.key, true), disabled: tabs.shown.length >= MAX_PANES },
         'separator',
         ...(tab.rdp ? [] : [tab.watchQuiet
-          ? { label: 'Nie powiadamiaj', icon: 'coffee' as const, action: () => (tab.watchQuiet = false) }
-          : { label: 'Powiadom, gdy skończy', icon: 'coffee' as const, action: () => watchQuiet(tab) }]),
+          ? { label: t('main.noWatch'), icon: 'coffee' as const, action: () => (tab.watchQuiet = false) }
+          : { label: t('main.watchQuiet'), icon: 'coffee' as const, action: () => watchQuiet(tab) }]),
         ...(tab.log ? [tab.log.on
-          ? { label: 'Zatrzymaj zapis', icon: 'record' as const, action: tab.log.toggle }
-          : { label: 'Zapisuj do pliku…', icon: 'record' as const, action: tab.log.toggle }] : []),
-        { label: 'Edytuj host…', icon: 'pencil', action: () => (editor = { kind: 'edit', id: tab.host }), disabled: !index.has(tab.host) },
+          ? { label: t('main.stopLog'), icon: 'record' as const, action: tab.log.toggle }
+          : { label: t('main.startLog'), icon: 'record' as const, action: tab.log.toggle }] : []),
+        { label: t('main.editHost'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: tab.host }), disabled: !index.has(tab.host) },
         'separator',
-        { ...keyed('Zamknij', 'closeTab'), icon: 'x', action: () => tabs.close(tab.key) },
-        { label: 'Zamknij pozostałe', action: () => others.forEach((k) => tabs.close(k)), disabled: !others.length },
+        { ...keyed(t('main.close'), 'closeTab'), icon: 'x', action: () => tabs.close(tab.key) },
+        { label: t('main.closeOthers'), action: () => others.forEach((k) => tabs.close(k)), disabled: !others.length },
       ],
     };
     if (tabs.groupOf(tab.key) >= 0) {
-      menu.items.splice(3, 0, { label: 'Wyjmij z podziału', icon: 'ungroup', action: () => tabs.detach(tab.key) });
+      menu.items.splice(3, 0, { label: t('main.detach'), icon: 'ungroup', action: () => tabs.detach(tab.key) });
     }
   }
 
@@ -364,13 +366,13 @@
     // From the keyboard (menu key, Shift+F10) there is no pointer: under the entry.
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     menu = {
-      ...(e.clientX ? { x: e.clientX, y: e.clientY } : { x: r.left + 8, y: r.bottom }), label: 'Menu podziału',
+      ...(e.clientX ? { x: e.clientX, y: e.clientY } : { x: r.left + 8, y: r.bottom }), label: t('main.menu.group'),
       back: e.currentTarget instanceof HTMLElement ? e.currentTarget.querySelector<HTMLElement>('button') : null,
       items: [
-        { label: 'Pokaż podział', action: () => tabs.selectGroup(g) },
-        { label: 'Rozdziel na osobne karty (sesje zostają otwarte)', action: () => tabs.ungroup(g) },
+        { label: t('main.showGroup'), action: () => tabs.selectGroup(g) },
+        { label: t('main.ungroup'), action: () => tabs.ungroup(g) },
         'separator',
-        { label: `Zamknij wszystkie sesje podziału (${keys.length})`, action: () => keys.forEach((k) => tabs.close(k)) },
+        { label: t('main.closeGroup', { n: keys.length }), action: () => keys.forEach((k) => tabs.close(k)) },
       ],
     };
   }
@@ -382,7 +384,7 @@
   function connectAll(n: TreeNode) {
     const all = hostsIn(n);
     tabs.openGrid(all);
-    if (all.length > MAX_PANES) error = `Otwarto 16 pierwszych hostów z ${all.length} (więcej nie zmieści się w siatce).`;
+    if (all.length > MAX_PANES) error = t('main.tooMany', { n: all.length });
   }
 
   /** Opens (`open`) or closes every folder of the tree. */
@@ -416,7 +418,7 @@
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      error = 'Nie udało się skopiować do schowka.';
+      error = t('main.copyFailed');
     }
   }
 
@@ -430,15 +432,15 @@
     const inside = node ? hostsIn(node).length : 0;
     ask = n.folder
       ? {
-          title: 'Usunąć folder?',
-          text: `Folder „${n.name}” zniknie razem z całą zawartością${inside ? ` (hostów w środku: ${inside})` : ''}.\nOtwarte sesje działają dalej.`,
-          ok: 'Usuń folder',
+          title: t('main.removeFolder.title'),
+          text: t('main.removeFolder.text', { name: n.name, inside: inside ? t('main.removeFolder.inside', { n: inside }) : '' }),
+          ok: t('main.removeFolder.ok'),
           action: () => run(() => api.remove(id)),
         }
       : {
-          title: 'Usunąć host?',
-          text: `Host „${n.name}” zniknie z drzewa razem z zapisanym hasłem.\nOtwarte sesje działają dalej.`,
-          ok: 'Usuń host',
+          title: t('main.removeHost.title'),
+          text: t('main.removeHost.text', { name: n.name }),
+          ok: t('main.removeHost.ok'),
           action: () => run(() => api.remove(id)),
         };
   }
@@ -479,12 +481,12 @@
   const hostList = $derived([...index].filter(([, n]) => !n.folder).map(([id, n]) => ({ id, name: n.name })));
 
   /** A tab in words: name, protocol and address, state, colour (not only shown by colour). */
-  function tabAbout(t: Tab): string {
-    const state = { connecting: 'łączy się', waiting: 'czeka na Ciebie', open: 'połączona', closed: 'zakończona', error: 'błąd' }[t.status];
-    const color = Object.values(TAB_COLORS).find((c) => c.css && c.css === t.color);
-    const act = t.activity === 'bell' ? 'dzwonek' : t.activity === 'quiet' ? 'ucichła' : t.activity === 'output' ? 'nowe dane'
-      : t.watchQuiet ? 'powiadomi, gdy skończy' : '';
-    return [`${t.title}: ${t.protocol} ${t.address}`, state, act, color && `kolor: ${color.label.toLowerCase()}`, t.warning]
+  function tabAbout(tab: Tab): string {
+    const state = t(({ connecting: 'main.about.connecting', waiting: 'main.state.waiting', open: 'main.about.open', closed: 'main.state.closed', error: 'main.state.error' } as const)[tab.status]);
+    const color = Object.values(TAB_COLORS).find((c) => c.css && c.css === tab.color);
+    const act = tab.activity === 'bell' ? t('main.about.bell') : tab.activity === 'quiet' ? t('main.about.quiet') : tab.activity === 'output' ? t('main.about.output')
+      : tab.watchQuiet ? t('main.about.watching') : '';
+    return [`${tab.title}: ${tab.protocol} ${tab.address}`, state, act, color && t('main.colorOf', { color: color.label.toLowerCase() }), tab.warning]
       .filter(Boolean).join(', ');
   }
 
@@ -595,13 +597,13 @@
     if (!tab) return;
     const list = snippetsFor(tab.host);
     menu = {
-      x: r.left, y: r.bottom + 4, label: 'Polecenia', back: b,
+      x: r.left, y: r.bottom + 4, label: t('main.snippets'), back: b,
       items: [
-        { heading: tabs.broadcast && group().includes(tab.key) ? `Do zaznaczonych paneli (${sharedPanes()})` : `Do: ${tab.title}` },
+        { heading: tabs.broadcast && group().includes(tab.key) ? t('main.snippets.toShared', { n: sharedPanes() }) : t('main.snippets.to', { name: tab.title }) },
         ...list.map((s) => ({ label: s.name, action: () => sendSnippet(tab, s), disabled: !tab.write })),
-        ...(list.length ? [] : [{ heading: 'Brak zapisanych poleceń dla tego hosta.' }]),
+        ...(list.length ? [] : [{ heading: t('main.snippets.none') }]),
         'separator' as const,
-        { label: 'Zarządzaj poleceniami…', action: () => (settings = 'polecenia') },
+        { label: t('main.snippets.manage'), action: () => (settings = 'polecenia') },
       ],
     };
   }
@@ -616,11 +618,11 @@
   function restartQuiet(tab: Tab) {
     clearTimeout(quietTimers.get(tab.key));
     quietTimers.set(tab.key, setTimeout(() => {
-      const t = tabs.find(tab.key);
-      if (!t?.watchQuiet) return;
-      t.watchQuiet = false;
-      t.activity = 'quiet';
-      say(`Sesja ${t.title} ucichła.`);
+      const now = tabs.find(tab.key);
+      if (!now?.watchQuiet) return;
+      now.watchQuiet = false;
+      now.activity = 'quiet';
+      say(t('main.quiet', { name: now.title }));
       api.attention().catch(() => {});
     }, QUIET_MS));
   }
@@ -669,21 +671,20 @@
     if (tabs.layout) walk(tabs.layout);
     return dirs.size === 0 ? 'single' : dirs.size > 1 ? 'grid' : dirs.has('row') ? 'row' : 'column';
   });
-  const LAYOUT_NAMES = { single: 'jedna sesja', row: 'obok siebie', column: 'jedna pod drugą', grid: 'siatka' };
-  const layoutName = $derived(LAYOUT_NAMES[layoutKind] + (tabs.layout ? ` (${tabs.shown.length})` : ''));
+  const layoutName = $derived(t(`main.layout.${layoutKind}`) + (tabs.layout ? ` (${tabs.shown.length})` : ''));
   function layoutMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
     const r = b.getBoundingClientRect();
     const full = tabs.shown.length >= MAX_PANES;
     menu = {
-      x: r.right - 320, y: r.bottom + 4, label: 'Układ sesji', back: b,
+      x: r.right - 320, y: r.bottom + 4, label: t('main.layout.menu'), back: b,
       items: [
-        { label: 'Jedna sesja', help: 'Tylko bieżąca karta', keys: shortcuts.label('layoutSingle'), panes: [1, 1], checked: layoutKind === 'single', action: () => (tabs.layout = null) },
-        { label: 'Obok siebie', help: 'Dzieli panel z fokusem w pionie', keys: shortcuts.label('layoutRow'), panes: [2, 1], checked: layoutKind === 'row', action: () => tabs.split('row'), disabled: full },
-        { label: 'Jedna pod drugą', help: 'Dzieli panel z fokusem w poziomie', keys: shortcuts.label('layoutColumn'), panes: [1, 2], checked: layoutKind === 'column', action: () => tabs.split('column'), disabled: full },
-        { label: 'Siatka', help: 'Wszystkie karty, do 16', keys: shortcuts.label('layoutGrid'), panes: [2, 2], checked: layoutKind === 'grid', action: () => tabs.grid(), disabled: tabs.list.length < 2 },
+        { label: t('main.layout.singleItem'), help: t('main.layout.singleHelp'), keys: shortcuts.label('layoutSingle'), panes: [1, 1], checked: layoutKind === 'single', action: () => (tabs.layout = null) },
+        { label: t('main.layout.rowItem'), help: t('main.layout.rowHelp'), keys: shortcuts.label('layoutRow'), panes: [2, 1], checked: layoutKind === 'row', action: () => tabs.split('row'), disabled: full },
+        { label: t('main.layout.columnItem'), help: t('main.layout.columnHelp'), keys: shortcuts.label('layoutColumn'), panes: [1, 2], checked: layoutKind === 'column', action: () => tabs.split('column'), disabled: full },
+        { label: t('main.layout.gridItem'), help: t('main.layout.gridHelp'), keys: shortcuts.label('layoutGrid'), panes: [2, 2], checked: layoutKind === 'grid', action: () => tabs.grid(), disabled: tabs.list.length < 2 },
         'separator',
-        { heading: 'Karty można też przeciągać na krawędź panelu.' },
+        { heading: t('main.layout.drag') },
       ],
     };
   }
@@ -789,12 +790,6 @@
     act[id]();
   }
 
-  /** Polish plural: 1 → one, 2–4 (not 12–14) → few, else many. */
-  function plural(n: number, one: string, few: string, many: string): string {
-    const isFew = n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20);
-    return `${n} ${n === 1 ? one : isFew ? few : many}`;
-  }
-
   /** "Zapisano host …": shown a few seconds in the status bar after the editor closes. */
   let saved = $state('');
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -820,34 +815,34 @@
 <div class="shell" class:collapsed={!sidebarOpen} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
   <aside class="sidebar" id="sidebar" hidden={!sidebarOpen}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-    <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Szerokość listy hostów"
-      aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title="Przeciągnij, żeby zmienić szerokość (dwuklik: domyślna)"
+    <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
+      aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title={t('main.sidebar.widthTip')}
       onpointerdown={dragSidebar} onkeydown={sidebarKey} ondblclick={() => setSidebarWidth(SIDEBAR_DEFAULT)}></div>
-    <div class="brand" role="toolbar" aria-label="Hosty">
+    <div class="brand" role="toolbar" aria-label={t('main.sidebar.hosts')}>
       <span class="logo" aria-hidden="true"><Icon name="logo" size={21} stroke={1.75} /></span>
-      <span class="app-name" title="Mugs: menedżer sesji SSH, Telnet i RDP">Mugs</span>
-      <button class="icon" title="Nowy folder" aria-label="Nowy folder" onclick={() => create(true)}><Icon name="folderPlus" /></button>
-      <button class="icon" title="Edytuj zaznaczony (F2)" aria-label="Edytuj zaznaczony" disabled={!tree.selected}
+      <span class="app-name" title={t('main.sidebar.about')}>Mugs</span>
+      <button class="icon" title={t('main.newFolder')} aria-label={t('main.newFolder')} onclick={() => create(true)}><Icon name="folderPlus" /></button>
+      <button class="icon" title="{t('main.sidebar.edit')} (F2)" aria-label={t('main.sidebar.edit')} disabled={!tree.selected}
         onclick={edit}><Icon name="pencil" /></button>
-      <button class="icon" title="Sortuj, rozwiń, zwiń, importuj" aria-label="Menu drzewa" aria-haspopup="menu"
-        aria-expanded={menu?.label === 'Menu drzewa'} onclick={moreMenu}><Icon name="more" /></button>
+      <button class="icon" title={t('main.sidebar.moreTip')} aria-label={t('main.menu.tree')} aria-haspopup="menu"
+        aria-expanded={menu?.label === t('main.menu.tree')} onclick={moreMenu}><Icon name="more" /></button>
     </div>
-    <button class="primary new-host" onclick={() => create(false)}><Icon name="plus" size={15} /> Nowy host</button>
+    <button class="primary new-host" onclick={() => create(false)}><Icon name="plus" size={15} /> {t('main.newHost')}</button>
 
     <div class="search">
       <Icon name="search" size={14} />
-      <input type="search" bind:this={search} bind:value={tree.filter} placeholder="Szukaj hosta"
-        aria-label="Szukaj hostów po nazwie, adresie albo folderze{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
+      <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
+        aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
         spellcheck="false" onkeydown={searchKey} />
       {#if !tree.filter && shortcuts.label('search')}<kbd aria-hidden="true">{shortcuts.label('search')}</kbd>{/if}
       {#if tree.filter}
-        <button class="icon" type="button" title="Pokaż całe drzewo (Esc)" aria-label="Wyczyść wyszukiwanie"
+        <button class="icon" type="button" title={t('main.search.all')} aria-label={t('main.search.clear')}
           onclick={endSearch}><Icon name="x" size={14} /></button>
       {/if}
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <nav class="tree" class:drop={!!tree.drop && tree.drop.row === null} aria-label="Drzewo hostów"
+    <nav class="tree" class:drop={!!tree.drop && tree.drop.row === null} aria-label={t('main.tree.label')}
       onclick={(e) => { if (e.target === e.currentTarget) tree.selected = null; }}
       oncontextmenu={(e) => { if (!e.defaultPrevented) { tree.selected = null; openMenu(e, null); } }}
       onkeydown={(e) => {
@@ -885,32 +880,32 @@
           {/each}
         </ul>
       {:else if nodes.length}
-        <p class="empty">Brak wyników dla „{tree.filter}”</p>
+        <p class="empty">{t('main.tree.noResults', { query: tree.filter })}</p>
       {:else}
-        <p class="empty">Brak hostów</p>
+        <p class="empty">{t('main.noHosts')}</p>
       {/if}
     </nav>
     {#if conflictPending && !showConflict}
       <div class="conflict" role="alert">
-        Plik zmieniono też na innym komputerze.
-        <button type="button" onclick={() => (showConflict = true)}>Wybierz wersję</button>
+        {t('main.conflict')}
+        <button type="button" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button>
       </div>
     {/if}
     {#if error}<p class="error tree-error" role="alert">{error}</p>{/if}
     <div class="side-foot">
-      <button class="icon" title={withKeys('Ustawienia', 'settings')} aria-label="Ustawienia" onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
+      <button class="icon" title={withKeys(t('main.settings'), 'settings')} aria-label={t('main.settings')} onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
       <span class="spacer"></span>
-      <button type="button" title={withKeys('Zablokuj plik z hostami', 'lock', 'poza sesją')} onclick={lock}><Icon name="lock" size={14} /> Zablokuj</button>
+      <button type="button" title={withKeys(t('main.lockFile'), 'lock', t('main.lockOutside'))} onclick={lock}><Icon name="lock" size={14} /> {t('main.lock')}</button>
     </div>
   </aside>
 
   <main class="sessions">
     <div class="tabbar">
     <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
-      title={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'}
-      aria-label={sidebarOpen ? 'Zwiń drzewo hostów' : 'Pokaż drzewo hostów'} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
+      title={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')}
+      aria-label={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="tabs" role="tablist" aria-label="Sesje" tabindex="-1" onwheel={tabWheel} bind:this={tabStrip}
+    <div class="tabs" role="tablist" aria-label={t('main.sessions')} tabindex="-1" onwheel={tabWheel} bind:this={tabStrip}
       ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore ??= -1; } }}
       ondragleave={(e) => { if (e.target === e.currentTarget) tabBefore = null; }}
       ondrop={(e) => barDrop(e, tabBefore ?? -1)}>
@@ -932,28 +927,28 @@
     </div>
       {#if tabs.find(tabs.active ?? -1)?.files}
         {@const f = tabs.find(tabs.active ?? -1)!.files!}
-        <button type="button" class="layout-button" aria-pressed={f.open} class:pressed={f.open} aria-label="Pliki na serwerze (SFTP)"
-          title="Pliki na serwerze (SFTP)" onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">Pliki</span></button>
+        <button type="button" class="layout-button" aria-pressed={f.open} class:pressed={f.open} aria-label={t('main.files.tip')}
+          title={t('main.files.tip')} onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
       {/if}
       {#if tabs.find(tabs.active ?? -1)?.rdp === false}
-        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === 'Polecenia'}
-          aria-label="Polecenia" title="Zapisane polecenia" onclick={snippetMenu}><Icon name="terminal" size={16} />
-          <span class="btn-label">Polecenia</span> <Icon name="chevronDown" size={14} /></button>
+        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.snippets')}
+          aria-label={t('main.snippets')} title={t('main.snippets.tip')} onclick={snippetMenu}><Icon name="terminal" size={16} />
+          <span class="btn-label">{t('main.snippets')}</span> <Icon name="chevronDown" size={14} /></button>
       {/if}
       {#if tabs.broadcast}
         <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
-          title="To, co piszesz w zaznaczonym panelu, trafia do wszystkich zaznaczonych (pole „Pisz razem” w nagłówku panelu). Kliknij, aby wyłączyć."
-          aria-label="Piszesz do {sharedPanes()} paneli{sharedTelnet() ? ', w tym Telnet bez szyfrowania' : ''}, kliknij, aby wyłączyć">
-          <Icon name="keyboard" size={15} /><span class="btn-label">Piszesz do {sharedPanes()} paneli{sharedTelnet() ? ' (w tym Telnet: bez szyfrowania)' : ''}</span><span class="btn-short">{sharedPanes()}</span><Icon name="x" size={13} /></button>
+          title={t('main.broadcast.tip')}
+          aria-label={t('main.broadcast.label', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.labelTelnet') : '' })}>
+          <Icon name="keyboard" size={15} /><span class="btn-label">{t('main.broadcast.on', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.onTelnet') : '' })}</span><span class="btn-short">{sharedPanes()}</span><Icon name="x" size={13} /></button>
       {:else if terminalPanes().length >= 2}
-        <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label="Pisz do wielu paneli"
-          title="Pisz do kilku paneli naraz; w nagłówku panelu wybierzesz, które biorą udział">
-          <Icon name="keyboard" size={16} /><span class="btn-label">Pisz do wielu</span></button>
+        <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label={t('main.broadcast.start')}
+          title={t('main.broadcast.startTip')}>
+          <Icon name="keyboard" size={16} /><span class="btn-label">{t('main.broadcast.short')}</span></button>
       {/if}
       {#if tabs.list.length}
-        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === 'Układ sesji'}
-          aria-label="Układ: {layoutName}" title="Układ: {layoutName}"
-          onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} /> <span class="btn-label">Układ: {layoutName}</span>
+        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.layout.menu')}
+          aria-label={t('main.layout', { name: layoutName })} title={t('main.layout', { name: layoutName })}
+          onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} /> <span class="btn-label">{t('main.layout', { name: layoutName })}</span>
           <Icon name="chevronDown" size={14} /></button>
       {/if}
     </div>
@@ -975,7 +970,7 @@
             <RdpView host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)}
-              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? 'Telnet: bez szyfrowania' : o.legacySsh ? 'Stare algorytmy SSH' : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
+              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
@@ -991,16 +986,16 @@
           ondismiss={() => { restorable = []; rememberTabs([]); }} />
       {/each}
       {#each tabs.geo.dividers as d (d.path)}
-        {@const [l, t, rr, b] = d.rect}
-        {@const at = d.dir === 'row' ? l + (rr - l) * d.ratio : t + (b - t) * d.ratio}
+        {@const [l, top, rr, b] = d.rect}
+        {@const at = d.dir === 'row' ? l + (rr - l) * d.ratio : top + (b - top) * d.ratio}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-        <div class="divider {d.dir}" role="separator" tabindex="0" aria-label="Podział sesji: przeciągnij albo użyj strzałek"
+        <div class="divider {d.dir}" role="separator" tabindex="0" aria-label={t('main.divider')}
           aria-orientation={d.dir === 'row' ? 'vertical' : 'horizontal'} aria-valuenow={Math.round(d.ratio * 100)}
           aria-valuemin={10} aria-valuemax={90}
           style:left={d.dir === 'row' ? `calc(${at * 100}% - 3.5px)` : `${l * 100}%`}
-          style:top={d.dir === 'column' ? `calc(${at * 100}% - 3.5px)` : `${t * 100}%`}
+          style:top={d.dir === 'column' ? `calc(${at * 100}% - 3.5px)` : `${top * 100}%`}
           style:width={d.dir === 'column' ? `${(rr - l) * 100}%` : null}
-          style:height={d.dir === 'row' ? `${(b - t) * 100}%` : null}
+          style:height={d.dir === 'row' ? `${(b - top) * 100}%` : null}
           onpointerdown={(e) => dragDivider(e, d.path, d.dir, d.rect)} onkeydown={(e) => dividerKey(e, d.path, d.ratio)}></div>
       {/each}
       {#if tabDrag !== null || hostDrag}
@@ -1019,7 +1014,7 @@
           }}>
           {#if dropZone}
             <div class="drop-zone" style:inset={tabs.zoneInset(dropZone)}>
-              {dropZone.side === 'center' ? 'Pokaż tutaj' : 'Podziel'}
+              {t(dropZone.side === 'center' ? 'main.drop.here' : 'main.drop.split')}
             </div>
           {/if}
         </div>
@@ -1029,19 +1024,19 @@
 
   <footer class="status">
     {#if tabs.list.length}
-      <span class="mugs" title={plural(tabs.list.length, 'otwarta sesja', 'otwarte sesje', 'otwartych sesji')}>
-        <Icon name="logo" size={14} />{plural(tabs.list.length, 'kubek', 'kubki', 'kubków')} na stole{waiting ? `, ${waiting} czeka na Ciebie` : ''}
+      <span class="mugs" title={t('main.openSessions', { n: tabs.list.length })}>
+        <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
       </span>
     {/if}
     {#if !sidebarOpen && conflictPending && !showConflict}
-      <span class="notice">Plik zmieniono też na innym komputerze.
-        <button type="button" class="link" onclick={() => (showConflict = true)}>Wybierz wersję</button></span>
+      <span class="notice">{t('main.conflict')}
+        <button type="button" class="link" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button></span>
     {/if}
     {#if !sidebarOpen && error}<span class="notice msg error-text" role="alert" title={error}>{error}</span>{/if}
     <span class="notice msg" role="status" title={saved}>{saved}</span>
     {#if fileState.notice}
       <span class="notice msg" title={fileState.notice}>{fileState.notice}</span>
-      <button class="dismiss" aria-label="Ukryj komunikat" onclick={() => (fileState.notice = '')}>×</button>
+      <button class="dismiss" aria-label={t('main.dismiss')} onclick={() => (fileState.notice = '')}>×</button>
     {/if}
     <span class="spacer"></span>
     {#await version then v}<span>Mugs {v}</span>{/await}
@@ -1143,7 +1138,7 @@
   .tree-error { margin: 0; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line); }
   .sessions { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
   .tabbar {
-    display: flex; align-items: flex-end; min-width: 0; height: 48px; padding-right: 12px;
+    display: flex; align-items: flex-end; gap: 8px; min-width: 0; height: 48px; padding-right: 12px;
     background: var(--surface); border-bottom: 1px solid var(--line);
   }
   .tabs { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding-right: var(--space-2); }
@@ -1176,7 +1171,7 @@
   /* Panes that get what is typed in the focused one. */
   .slot.shared { outline: 2px dashed var(--warn); outline-offset: -2px; }
   .broadcast-on {
-    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; margin-right: 8px; padding: 0 12px;
+    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px;
     background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn); font-weight: 600; white-space: nowrap;
   }
   .broadcast-on:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }

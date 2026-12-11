@@ -91,10 +91,15 @@ impl Logger {
 
     /// The hosts file was locked: the log ends, with a note in the file and in the UI.
     fn locked(mut self) {
-        let _ = self.tx.try_send(
-            b"\r\n[Menedzer sesji: plik z hostami zablokowany, zapis przerwany]\r\n".to_vec(),
+        let note = trs!(
+            "\r\n[Menedzer sesji: plik z hostami zablokowany, zapis przerwany]\r\n",
+            "\r\n[Session manager: hosts file locked, log stopped]\r\n"
         );
-        self.stop("Zapis sesji przerwany: plik z hostami został zablokowany.");
+        let _ = self.tx.try_send(note.as_bytes().to_vec());
+        self.stop(trs!(
+            "Zapis sesji przerwany: plik z hostami został zablokowany.",
+            "Session log stopped: the hosts file was locked."
+        ));
     }
 
     /// Logs into a file already open for writing (made private by its creator).
@@ -127,20 +132,26 @@ impl Logger {
     /// `false` once the log is full or its file failed: stop logging.
     pub fn write(&mut self, bytes: &[u8]) -> bool {
         if self.written + bytes.len() as u64 > MAX_LOG_BYTES {
-            let _ = self
-                .tx
-                .try_send(b"\r\n[Menedzer sesji: limit 1 GiB, zapis przerwany]\r\n".to_vec());
-            return self.stop("Zapis sesji przerwany: plik osiągnął limit 1 GiB.");
+            let note = trs!(
+                "\r\n[Menedzer sesji: limit 1 GiB, zapis przerwany]\r\n",
+                "\r\n[Session manager: 1 GiB limit, log stopped]\r\n"
+            );
+            let _ = self.tx.try_send(note.as_bytes().to_vec());
+            return self.stop(trs!(
+                "Zapis sesji przerwany: plik osiągnął limit 1 GiB.",
+                "Session log stopped: the file reached the 1 GiB limit."
+            ));
         }
         match self.tx.try_send(bytes.to_vec()) {
             Ok(()) => {
                 self.written += bytes.len() as u64;
                 if std::mem::take(&mut self.dropped) {
                     // Never blocks: if even this does not fit, the gap stays unmarked.
-                    let _ = self.tx.try_send(
-                        b"\r\n[Menedzer sesji: dysk nie nadazal, czesc wyjscia pominieta]\r\n"
-                            .to_vec(),
+                    let note = trs!(
+                        "\r\n[Menedzer sesji: dysk nie nadazal, czesc wyjscia pominieta]\r\n",
+                        "\r\n[Session manager: the disk could not keep up, some output skipped]\r\n"
                     );
+                    let _ = self.tx.try_send(note.as_bytes().to_vec());
                 }
                 true
             }
@@ -148,9 +159,10 @@ impl Logger {
                 self.dropped = true;
                 true
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                self.stop("Zapis sesji przerwany: nie udało się pisać do pliku.")
-            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => self.stop(trs!(
+                "Zapis sesji przerwany: nie udało się pisać do pliku.",
+                "Session log stopped: could not write to the file."
+            )),
         }
     }
 }
@@ -175,9 +187,13 @@ fn push(map: &Map, id: u64, live: &Live, command: Command) -> Result<(), String>
         Err(mpsc::error::TrySendError::Full(_)) => {
             live.flow.stuck.store(true, Ordering::Release);
             lock(map).remove(&id);
-            Err(STUCK.into())
+            Err(stuck().into())
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => Err("Sesja jest już zamknięta.".into()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(trs!(
+            "Sesja jest już zamknięta.",
+            "The session is already closed."
+        )
+        .into()),
     }
 }
 
@@ -203,9 +219,16 @@ fn keepalive(seconds: u32) -> Option<Duration> {
 
 /// The connection went away by itself (not logged out, not closed here): the UI may connect
 /// again when the host asks for it. The UI matches this text.
-pub const DROPPED: &str = "Połączenie zostało zerwane.";
+pub fn dropped() -> &'static str {
+    trs!("Połączenie zostało zerwane.", "The connection was dropped.")
+}
 
-const STUCK: &str = "Serwer przestał odbierać dane: sesja zamknięta.";
+fn stuck() -> &'static str {
+    trs!(
+        "Serwer przestał odbierać dane: sesja zamknięta.",
+        "The server stopped taking data: session closed."
+    )
+}
 
 enum Command {
     Text(String),
@@ -273,10 +296,13 @@ impl Sessions {
     }
 
     fn get(&self, id: u64) -> Result<Arc<Live>, String> {
-        lock(&self.live)
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| "Sesja jest już zamknięta.".into())
+        lock(&self.live).get(&id).cloned().ok_or_else(|| {
+            trs!(
+                "Sesja jest już zamknięta.",
+                "The session is already closed."
+            )
+            .into()
+        })
     }
 
     fn send(&self, id: u64, command: Command) -> Result<(), String> {
@@ -439,10 +465,16 @@ impl Conn {
             (Conn::Telnet(i, _), Command::Keepalive) => i.keepalive().await.is_ok(),
             (Conn::Ssh(i), Command::Sftp(reply)) => {
                 let stream = i.sftp().await.map_err(|e| match e {
-                    ssh::Error::Network(m) if m.contains("refused") => {
-                        "Serwer nie pozwala na SFTP.".to_string()
-                    }
-                    _ => "Serwer nie otworzył SFTP na czas.".to_string(),
+                    ssh::Error::Network(m) if m.contains("refused") => trs!(
+                        "Serwer nie pozwala na SFTP.",
+                        "The server does not allow SFTP."
+                    )
+                    .to_string(),
+                    _ => trs!(
+                        "Serwer nie otworzył SFTP na czas.",
+                        "The server did not open SFTP in time."
+                    )
+                    .to_string(),
                 });
                 let _ = reply.send(stream);
                 true
@@ -499,8 +531,8 @@ impl Out {
     fn reason(&mut self) -> Option<String> {
         match self {
             Out::External(_, reason) | Out::Rdp(_, _, reason) => reason.take(),
-            Out::Ssh(o) if o.dropped() => Some(DROPPED.into()),
-            Out::Telnet(o) if o.dropped() => Some(DROPPED.into()),
+            Out::Ssh(o) if o.dropped() => Some(dropped().into()),
+            Out::Telnet(o) if o.dropped() => Some(dropped().into()),
             _ => None,
         }
     }
@@ -516,12 +548,12 @@ pub enum OpenError {
     /// The user abandoned the connect (`session_cancel`), or the file was locked meanwhile.
     Cancelled,
     /// Ask the user, then call again with `trust[host_id] = fingerprint`. Also the built-in
-    /// RDP client's unknown certificate (`key_type` "Certyfikat").
+    /// RDP client's unknown certificate (`key_type` trs!("Certyfikat", "Certificate")).
     UnknownHostKey {
         host: String,
         host_id: Uuid,
         fingerprint: String,
-        /// "ED25519", "RSA", "ECDSA"... (SSH) or "Certyfikat" (RDP).
+        /// "ED25519", "RSA", "ECDSA"... (SSH) or trs!("Certyfikat", "Certificate") (RDP).
         key_type: String,
         /// `address:port` of this hop (IPv6 in brackets).
         address: String,
@@ -595,7 +627,7 @@ pub struct Opened {
     screen: Option<ScreenSize>,
     /// The server may switch 80/132 columns (DECCOLM).
     column_switch: bool,
-    /// Terminals: connect again when the connection drops (see [`DROPPED`]).
+    /// Terminals: connect again when the connection drops (see [`dropped()`]).
     auto_reconnect: bool,
     /// SSH: typed once the session is open.
     login_commands: Option<String>,
@@ -636,7 +668,10 @@ fn key_path(p: &str) -> std::path::PathBuf {
 pub async fn pick_ssh_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<String> {
     use tauri_plugin_dialog::DialogExt as _;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().set_title("Klucz prywatny SSH");
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title(trs!("Klucz prywatny SSH", "SSH private key"));
     let ssh_dir = key_path("~/.ssh");
     if ssh_dir.is_dir() {
         dialog = dialog.set_directory(ssh_dir);
@@ -663,9 +698,13 @@ fn ssh_hop(
     trust: Option<String>,
     passphrase: Option<Zeroizing<String>>,
 ) -> Result<ssh::Hop, OpenError> {
-    let user = hop
-        .user
-        .ok_or_else(|| failed(format!("Ustaw nazwę użytkownika dla „{}”.", hop.name)))?;
+    let user = hop.user.ok_or_else(|| {
+        failed(tr!(
+            "Ustaw nazwę użytkownika dla „{}”.",
+            "Set the user name for “{}”.",
+            hop.name
+        ))
+    })?;
     Ok(ssh::Hop {
         target: ssh::Target {
             host: hop.address,
@@ -814,7 +853,11 @@ async fn open(
         .iter()
         .find(|h| model::check_address(&h.address) != Ok(h.address.as_str()))
     {
-        return Err(failed(format!("„{}”: nieprawidłowy adres hosta.", h.name)));
+        return Err(failed(tr!(
+            "„{}”: nieprawidłowy adres hosta.",
+            "“{}”: invalid host address.",
+            h.name
+        )));
     }
     let names: Vec<String> = conn.hops.iter().map(|h| h.name.clone()).collect();
     let addresses: Vec<String> = conn
@@ -826,7 +869,9 @@ async fn open(
     let ids = conn.ids;
     let mut hops = conn.hops;
     fill_users(&mut hops, &ids, users.unwrap_or_default(), conn.rdp_backend)?;
-    let mut target = hops.pop().ok_or_else(|| failed("Host nie istnieje."))?;
+    let mut target = hops
+        .pop()
+        .ok_or_else(|| failed(trs!("Host nie istnieje.", "The host does not exist.")))?;
     let terminal = target.protocol != Protocol::Rdp;
     // A fixed or locked screen is the size from the start, whatever the window is; with
     // "maximised" the window decides (the UI sends the size it shows).
@@ -842,7 +887,11 @@ async fn open(
         (None, _) => ssh::DEFAULT_TERM.to_string(),
     };
     if let Some(b) = hops.iter().find(|b| b.protocol != Protocol::Ssh) {
-        return Err(failed(format!("Bastion „{}” musi używać SSH.", b.name)));
+        return Err(failed(tr!(
+            "Bastion „{}” musi używać SSH.",
+            "Jump host “{}” must use SSH.",
+            b.name
+        )));
     }
     let rdp_trust = trust.get(&host).cloned();
     let legacy_ssh = hops.iter().any(|h| h.legacy_ssh)
@@ -1074,9 +1123,14 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
             host_id: id,
             wrong,
         },
-        ssh::Error::KeyFile(m) => failed(format!("„{name}”: klucz SSH: {m}")),
-        ssh::Error::Network(m) => failed(format!("„{name}”: nie można połączyć: {m}")),
-        ssh::Error::Protocol(m) => failed(format!("„{name}”: błąd SSH: {m}")),
+        ssh::Error::KeyFile(m) => failed(tr!("„{name}”: klucz SSH: {m}", "“{name}”: SSH key: {m}")),
+        ssh::Error::Network(m) => failed(tr!(
+            "„{name}”: nie można połączyć: {m}",
+            "“{name}”: cannot connect: {m}"
+        )),
+        ssh::Error::Protocol(m) => {
+            failed(tr!("„{name}”: błąd SSH: {m}", "“{name}”: SSH error: {m}"))
+        }
     }
 }
 
@@ -1110,10 +1164,12 @@ fn open_mstsc(
     extras: mstsc::Extras,
 ) -> Result<(Conn, Out), OpenError> {
     if !mstsc::supported() {
-        return Err(failed(
+        return Err(failed(trs!(
             "Systemowy klient RDP (mstsc) jest dostępny tylko na Windows. \
-             Wybierz w ustawieniach hosta klienta wbudowanego.",
-        ));
+                 Wybierz w ustawieniach hosta klienta wbudowanego.",
+            "The system RDP client (mstsc) is only available on Windows. \
+                 Choose the built-in client in the host's settings."
+        )));
     }
     let user = target.user.clone().unwrap_or_default();
     let (domain, username) = split_domain(&user);
@@ -1189,10 +1245,12 @@ async fn open_rdp(
 ) -> Result<(Conn, Out, (u16, u16)), OpenError> {
     let (host, (cols, rows, scale)) = (rdp.host, rdp.size);
     let target_name = target.name.clone();
-    let user = target
-        .user
-        .clone()
-        .ok_or_else(|| failed(format!("Ustaw nazwę użytkownika dla „{target_name}”.")))?;
+    let user = target.user.clone().ok_or_else(|| {
+        failed(tr!(
+            "Ustaw nazwę użytkownika dla „{target_name}”.",
+            "Set the user name for “{target_name}”."
+        ))
+    })?;
     let Some(password) = rdp.password else {
         return Err(OpenError::AuthFailed {
             host: target_name,
@@ -1206,7 +1264,12 @@ async fn open_rdp(
     let known = sessions
         .rdp_certs
         .lookup(&target.address, target.port)
-        .map_err(|e| failed(format!("Nie można odczytać zapamiętanych kluczy RDP: {e}")))?;
+        .map_err(|e| {
+            failed(tr!(
+                "Nie można odczytać zapamiętanych kluczy RDP: {e}",
+                "Cannot read the remembered RDP keys: {e}"
+            ))
+        })?;
     let connect = rdp_proto::Connect {
         host: target.address.clone(),
         port: target.port,
@@ -1236,14 +1299,20 @@ async fn open_rdp(
                 // The process only connects to the certificate the user accepted; anything
                 // else from it is not written.
                 if trusted.as_deref() != Some(fingerprint.as_str()) {
-                    return Err(failed(
+                    return Err(failed(trs!(
                         "Proces RDP zgłosił inny klucz serwera niż przyjęty.",
-                    ));
+                        "The RDP process reported another server key than the accepted one."
+                    )));
                 }
                 sessions
                     .rdp_certs
                     .learn(&target.address, target.port, &fingerprint)
-                    .map_err(|e| failed(format!("Nie udało się zapisać klucza serwera: {e}")))?;
+                    .map_err(|e| {
+                        failed(tr!(
+                            "Nie udało się zapisać klucza serwera: {e}",
+                            "Could not save the server key: {e}"
+                        ))
+                    })?;
             }
             // First message on the channel: the size, so frames that beat the
             // command's reply to the webview are drawn on a canvas of the right size.
@@ -1265,7 +1334,7 @@ async fn open_rdp(
             host: target_name,
             host_id: host,
             fingerprint,
-            key_type: "Certyfikat".into(),
+            key_type: trs!("Certyfikat", "Certificate").into(),
             address: address_port(&target.address, target.port),
         }),
         Outcome::ChangedCert(fingerprint) => Err(OpenError::HostKeyChanged {
@@ -1279,7 +1348,7 @@ async fn open_rdp(
             host_id: host,
             tried_password: true,
         }),
-        Outcome::Failed(m) => Err(failed(format!("„{target_name}”: {m}"))),
+        Outcome::Failed(m) => Err(failed(tr!("„{target_name}”: {m}", "“{target_name}”: {m}"))),
     }
 }
 
@@ -1307,7 +1376,7 @@ async fn open_telnet(
             opts.timeout,
         )
         .await
-        .map_err(|e| failed(format!("„{}”: {e}", target.name)))?;
+        .map_err(|e| failed(tr!("„{}”: {e}", "“{}”: {e}", target.name)))?;
         (s, None)
     } else {
         let (stream, keep) = ssh::tunnel(chain, &target.address, target.port, opts)
@@ -1370,9 +1439,10 @@ async fn start(
         if sessions.epoch.load(Ordering::Acquire) != epoch {
             drop(live);
             conn_w.close().await;
-            return Err(failed(
+            return Err(failed(trs!(
                 "Plik z hostami został zablokowany w trakcie łączenia.",
-            ));
+                "The hosts file was locked while connecting."
+            )));
         }
         live.insert(
             id,
@@ -1446,12 +1516,13 @@ async fn start(
         let reason: Cow<'static, str> = 'session: loop {
             let chunk = tokio::select! {
                 chunk = out.next(&focused) => chunk,
-                _ = ended.changed() => break 'session "Sesja zamknięta.".into(),
+                _ = ended.changed() => break 'session trs!("Sesja zamknięta.", "Session closed.").into(),
             };
             let Some(chunk) = chunk else {
-                break out
-                    .reason()
-                    .map_or("Połączenie zakończone.".into(), Cow::Owned);
+                break out.reason().map_or(
+                    trs!("Połączenie zakończone.", "Connection ended.").into(),
+                    Cow::Owned,
+                );
             };
             let text = decoder.decode(chunk);
             let n = text.len();
@@ -1462,20 +1533,24 @@ async fn start(
                 }
             }
             if output.send(InvokeResponseBody::Raw(text)).is_err() {
-                break "Okno sesji zostało zamknięte.".into();
+                break trs!(
+                    "Okno sesji zostało zamknięte.",
+                    "The session window was closed."
+                )
+                .into();
             }
             flow.unacked.fetch_add(n, Ordering::AcqRel);
             while flow.unacked.load(Ordering::Acquire) > MAX_UNACKED {
                 tokio::select! {
                     _ = flow.acked.notified() => {}
-                    _ = ended.changed() => break 'session "Sesja zamknięta.".into(),
+                    _ = ended.changed() => break 'session trs!("Sesja zamknięta.", "Session closed.").into(),
                 }
             }
         };
         // Dropping the entry (if still there) also stops the writer and closes the connection.
         lock(&map).remove(&id);
         let reason = if flow.stuck.load(Ordering::Acquire) {
-            STUCK.into()
+            stuck().into()
         } else {
             reason
         };
@@ -1671,7 +1746,11 @@ pub async fn session_log<R: tauri::Runtime>(
     }
     let live = sessions.get(id)?;
     if live.rdp {
-        return Err("Zapis sesji działa tylko dla terminala.".into());
+        return Err(trs!(
+            "Zapis sesji działa tylko dla terminala.",
+            "Session logs work only for terminals."
+        )
+        .into());
     }
     if !on {
         *live.log.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -1681,7 +1760,7 @@ pub async fn session_log<R: tauri::Runtime>(
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("Zapis sesji", &["log", "txt"])
+        .add_filter(trs!("Zapis sesji", "Session log"), &["log", "txt"])
         .set_file_name("sesja.log")
         .save_file(move |p| {
             let _ = tx.send(p);
@@ -1694,10 +1773,10 @@ pub async fn session_log<R: tauri::Runtime>(
         let path = path.clone();
         move || match log_target(&path, &data, &vault) {
             None => Err(
-                "Zapisu sesji nie można umieścić w katalogu danych programu ani w miejscu pliku z hostami i jego kopii."
+                trs!("Zapisu sesji nie można umieścić w katalogu danych programu ani w miejscu pliku z hostami i jego kopii.", "A session log cannot be placed in the program's data folder or where the hosts file and its copies are.")
                     .to_string(),
             ),
-            Some(target) => Logger::create(&target).map_err(|e| format!("Nie można utworzyć pliku: {e}")),
+            Some(target) => Logger::create(&target).map_err(|e| tr!("Nie można utworzyć pliku: {e}", "Cannot create the file: {e}")),
         }
     })
     .await
@@ -1739,22 +1818,38 @@ pub async fn session_log_auto(
     store.require_unlocked()?;
     let live = sessions.get(id)?;
     if live.rdp {
-        return Err("Zapis sesji działa tylko dla terminala.".into());
+        return Err(trs!(
+            "Zapis sesji działa tylko dla terminala.",
+            "Session logs work only for terminals."
+        )
+        .into());
     }
     let folder = crate::file::Config::load(&store.data)
         .log_folder
         .filter(|d| d.is_dir())
-        .ok_or("Ustaw folder zapisów: Ustawienia → Program i skróty.")?;
-    let name = crate::rdp_files::safe_name(&format!("{name}.log")).ok_or("Zła nazwa zapisu.")?;
+        .ok_or(trs!(
+            "Ustaw folder zapisów: Ustawienia → Program i skróty.",
+            "Set the session log folder: Settings → Program and shortcuts."
+        ))?;
+    let name = crate::rdp_files::safe_name(&format!("{name}.log"))
+        .ok_or(trs!("Zła nazwa zapisu.", "Bad session log name."))?;
     let (data, vault) = (store.data.clone(), store.path());
     let logger = tauri::async_runtime::spawn_blocking(move || {
         // Checked before anything is created; then the new file itself is kept (no reopening
         // by path, which another user of a shared folder could swap meanwhile).
         log_target(&folder.join(&name), &data, &vault).ok_or_else(|| {
-            "Folder zapisów jest w katalogu danych programu albo przy pliku z hostami.".to_string()
+            trs!(
+                "Folder zapisów jest w katalogu danych programu albo przy pliku z hostami.",
+                "The session log folder is in the program's data folder or next to the hosts file."
+            )
+            .to_string()
         })?;
-        let (path, file) = crate::rdp_files::create_unique_own(&folder, &name)
-            .map_err(|e| format!("Nie można utworzyć pliku zapisu: {e}"))?;
+        let (path, file) = crate::rdp_files::create_unique_own(&folder, &name).map_err(|e| {
+            tr!(
+                "Nie można utworzyć pliku zapisu: {e}",
+                "Cannot create the session log file: {e}"
+            )
+        })?;
         Ok::<_, String>((Logger::from_file(file), path))
     })
     .await
@@ -1791,7 +1886,8 @@ pub fn session_write(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
 #[tauri::command(async)]
 pub fn clipboard_text(store: State<'_, Store>) -> Result<String, String> {
     store.with_open(|_| Ok(()))?;
-    crate::os_clipboard::text().ok_or_else(|| "Schowek nie zawiera tekstu.".into())
+    crate::os_clipboard::text()
+        .ok_or_else(|| trs!("Schowek nie zawiera tekstu.", "The clipboard has no text.").into())
 }
 
 /// Copy from a terminal: `navigator.clipboard.writeText` needs a fresh gesture in WKWebView (copy on select has none).
@@ -1962,18 +2058,21 @@ fn remote_files(
     store.require_unlocked()?;
     // Not the session itself (`Live` holds its only command sender): closing the tab or
     // locking must still end it while a save runs.
-    let files = sessions
-        .get(id)?
-        .files
-        .clone()
-        .ok_or("To nie jest sesja pulpitu zdalnego.")?;
+    let files = sessions.get(id)?.files.clone().ok_or(trs!(
+        "To nie jest sesja pulpitu zdalnego.",
+        "This is not a remote desktop session."
+    ))?;
     let list = files
         .remote
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     if list.is_empty() {
-        return Err("Serwer nie ma teraz plików w schowku.".into());
+        return Err(trs!(
+            "Serwer nie ma teraz plików w schowku.",
+            "The server has no files in the clipboard now."
+        )
+        .into());
     }
     let limits = crate::file::Config::load(&store.data).rdp_limits();
     Ok((files, list, limits))
@@ -2000,7 +2099,10 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
             .await
             .map_err(|(e, saved)| match saved {
                 0 => e,
-                _ => format!("{e} Zapisano wcześniej plików: {saved}."),
+                _ => tr!(
+                    "{e} Zapisano wcześniej plików: {saved}.",
+                    "{e} Files saved before: {saved}."
+                ),
             })?;
     Ok(Some(SavedFiles {
         count: made.len(),
@@ -2019,7 +2121,11 @@ type Claim = (
 fn claim_download(files: &crate::rdp_files::RdpFiles) -> Result<Claim, String> {
     let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
-        return Err("Zapisywanie plików już trwa.".into());
+        return Err(trs!(
+            "Zapisywanie plików już trwa.",
+            "Files are already being saved."
+        )
+        .into());
     }
     let (tx, rx) = mpsc::channel(2);
     let weak = tx.downgrade();
@@ -2089,31 +2195,49 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         .unwrap_or_else(PoisonError::into_inner)
         != Some(id)
     {
-        return Err("Sesja nie ma fokusu, użyj Zapisz…".into());
+        return Err(trs!(
+            "Sesja nie ma fokusu, użyj Zapisz…",
+            "The session does not have focus, use Save…"
+        )
+        .into());
     }
     let (files, list, limits) = remote_files(&sessions, &store, id)?;
     if !crate::rdp_files::auto_ok(&list) {
-        return Err("Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…".into());
+        return Err(trs!(
+            "Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…",
+            "Files without a given size or over 2 GB: use Save…"
+        )
+        .into());
     }
     let shown: Vec<_> = list.iter().map(|(_, f)| f.clone()).collect();
     let (text, held) = (crate::os_clipboard::text(), crate::os_clipboard::files());
     if let Some(n) = crate::rdp_files::already_on_clipboard(&shown, &held) {
         return Ok(n);
     }
-    let root = staging_root(&app).ok_or("Brak folderu na pliki tymczasowe.")?;
+    let root = staging_root(&app).ok_or(trs!(
+        "Brak folderu na pliki tymczasowe.",
+        "No folder for temporary files."
+    ))?;
     // The slot first: a refused second download must not leave a folder behind.
     let claim = claim_download(&files)?;
     let dir = match crate::rdp_files::fresh_staging(&root) {
         Ok(d) => d,
         Err(e) => {
             release_download(&files, &claim.0);
-            return Err(format!("Nie można utworzyć folderu tymczasowego: {e}"));
+            return Err(tr!(
+                "Nie można utworzyć folderu tymczasowego: {e}",
+                "Cannot create a temporary folder: {e}"
+            ));
         }
     };
     let made = match download(&files, &list, &dir, limits, claim).await {
         // The user copied something here meanwhile: theirs stays.
         Ok(_) if (crate::os_clipboard::text(), crate::os_clipboard::files()) != (text, held) => {
-            Err("Schowek zmienił się w trakcie, użyj Zapisz…".to_string())
+            Err(trs!(
+                "Schowek zmienił się w trakcie, użyj Zapisz…",
+                "The clipboard changed in the meantime, use Save…"
+            )
+            .to_string())
         }
         Ok(made) => crate::os_clipboard::set_files(&made).map(|()| made),
         Err((e, _)) => Err(e),

@@ -1,29 +1,30 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import type { Opened } from './api';
+  import { t } from './i18n';
 
   let { opened }: { opened: Opened | null } = $props();
 
   // Both can apply at once (Telnet behind a bastion that uses old SSH algorithms).
   const warning = $derived(
     [
-      opened?.protocol === 'telnet' && 'Telnet: połączenie bez szyfrowania. Wszystko, co wpiszesz (także hasła), widać w sieci.',
-      opened?.legacySsh && 'Włączone stare algorytmy SSH (SHA-1, CBC). Szyfrowanie jest słabsze niż zwykle.',
+      opened?.protocol === 'telnet' && t('main.warn.telnet'),
+      opened?.legacySsh && t('main.warn.legacy'),
     ].filter(Boolean).join(' '),
   );
   // A narrow pane shows these instead of a cut-off sentence (container query below).
   const short = $derived(
     [
-      opened?.protocol === 'telnet' && 'Telnet: bez szyfrowania, także hasła',
-      opened?.legacySsh && 'Stare algorytmy SSH: słabsze szyfrowanie',
+      opened?.protocol === 'telnet' && t('main.warn.telnetShort'),
+      opened?.legacySsh && t('main.warn.legacyShort'),
     ].filter(Boolean).join('. '),
   );
 </script>
 
 {#if warning || opened?.via.length}
   <div class="bar" class:warn={!!warning} role="status">
-    {#if warning}<span class="chip"><Icon name="lockOpen" size={13} />{opened?.protocol === 'telnet' ? 'Bez szyfrowania' : 'Słabsze szyfrowanie'}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
-    {#if opened?.via.length}<span class="via" title={opened.via.join(' → ')}>Przez: {opened.via.join(' → ')}</span>{/if}
+    {#if warning}<span class="chip"><Icon name="lockOpen" size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : 'main.weaker')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
+    {#if opened?.via.length}<span class="via" title={opened.via.join(' → ')}>{t('main.warn.via', { hosts: opened.via.join(' → ') })}</span>{/if}
   </div>
 {/if}
 

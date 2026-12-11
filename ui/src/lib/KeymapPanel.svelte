@@ -8,6 +8,7 @@
   import Icon from './Icon.svelte';
   import KeyboardView, { type CapInfo } from './KeyboardView.svelte';
   import { extent, MODIFIER_CAPS, PC, vtKeyboard, type Cap } from './keyboards';
+  import { t } from './i18n';
 
   let { onchanged, dirty = $bindable(false) }: {
     /** A map was saved or deleted (hosts may use it). */
@@ -46,7 +47,7 @@
   let tab = $state<'keys' | 'buttons' | 'rdp'>('keys');
   /** Bindings the map takes from its template: folded by default (about 60 rows). */
   let showInherited = $state(false);
-  const TABS = [['keys', 'Klawisze'], ['buttons', 'Przyciski'], ['rdp', 'RDP']] as const;
+  const TABS = [['keys', 'settings.km.tab.keys'], ['buttons', 'settings.km.tab.buttons'], ['rdp', 'settings.km.tab.rdp']] as const;
   // On a Mac the keys are Control, Option and Command (Meta), written as on its keyboard.
   const LAYERS = MAC
     ? ([['shift', '⇧ Shift'], ['ctrl', '⌃ Control'], ['alt', '⌥ Option'], ['meta', '⌘ Command']] as const)
@@ -59,15 +60,18 @@
   let bodyH = $state(600);
   let chipsH = $state(32);
   let pickedH = $state(56);
+  let bodyW = $state(1200);
+  /** A wide window: the picked-key panel stands at the right, so the keyboards get the full height. */
+  const side = $derived(bodyW >= 1000);
   /** Both keyboards (terminal above, PC below) share one key unit, as large as fits the window
-   *  (22–40 px); a smaller window scrolls the body (and the pictures sideways in their box), with
-   *  the picked-key panel kept at its bottom. */
+   *  (22–48 px); a smaller window scrolls the body (and the pictures sideways in their box), with
+   *  the picked-key panel kept at its bottom (or at the right, see `side`). */
   const UNITS = Math.max(extent(PC).w, extent(vtKeyboard(false)).w);
   const HUNITS = extent(PC).h + extent(vtKeyboard(false)).h;
   // Around the pictures: box padding 2×16, legend ~26, the VT header, gaps and line ~53; the body
-  // padding 2×16 and its three gaps 3×16.
-  const uHigh = $derived(Math.floor((bodyH - chipsH - pickedH - 32 - 26 - 53 - 32 - 48) / HUNITS));
-  const u = $derived(Math.max(22, Math.min(40, Math.floor((kbdWidth - 36) / UNITS), uHigh)));
+  // padding 2×16 and the gap under the layer row 16 (with the panel below: its height and two gaps more).
+  const uHigh = $derived(Math.floor((bodyH - chipsH - (side ? 0 : pickedH + 32) - 32 - 26 - 53 - 32 - 16) / HUNITS));
+  const u = $derived(Math.max(22, Math.min(48, Math.floor((kbdWidth - 36) / UNITS), uHigh)));
 
 
   onMount(load);
@@ -94,7 +98,7 @@
 
   function select(m: KeyMapDef) {
     if (dirty) {
-      error = 'Najpierw zapisz albo odrzuć zmiany w tej mapie.';
+      error = t('settings.km.saveFirst');
       return;
     }
     tab = 'keys';
@@ -103,14 +107,14 @@
 
   function newMap(template: Template = 'vt220', from?: KeyMapDef) {
     if (dirty) {
-      error = 'Najpierw zapisz albo odrzuć zmiany w tej mapie.';
+      error = t('settings.km.saveFirst');
       return;
     }
     selected = null;
     tab = 'keys';
     draft = from
-      ? { ...$state.snapshot(from), id: null, name: `${from.name} (kopia)`, buttons: from.buttons ?? [], rdp: from.rdp ?? [] }
-      : { id: null, name: 'Nowa mapa', template, bindings: [], buttons: [], rdp: [] };
+      ? { ...$state.snapshot(from), id: null, name: t('settings.km.copyName', { name: from.name }), buttons: from.buttons ?? [], rdp: from.rdp ?? [] }
+      : { id: null, name: t('settings.km.newMap'), template, bindings: [], buttons: [], rdp: [] };
     dirty = true;
     sendErrors.clear();
     error = '';
@@ -122,16 +126,16 @@
     data && draft ? (data.templates.find((t) => t.template === draft!.template)?.bindings ?? []) : [],
   );
   /** Template bindings no own binding replaces. */
-  const inherited = $derived(draft ? templateRows.filter((t) => !draft!.bindings.some((o) => same(o, t))) : []);
+  const inherited = $derived(draft ? templateRows.filter((x) => !draft!.bindings.some((o) => same(o, x))) : []);
 
   function actionLabel(a: Action): string {
     if (a.kind === 'terminal') return vtKeyLabel(a.key);
-    if (a.kind === 'send') return `Tekst: ${formatSend(a.text)}`;
+    if (a.kind === 'send') return t('settings.km.sendText', { text: formatSend(a.text) });
     return ACTIONS[a.kind];
   }
 
-  function override(t: Binding) {
-    draft!.bindings.push($state.snapshot(t));
+  function override(b: Binding) {
+    draft!.bindings.push($state.snapshot(b));
     touch();
   }
 
@@ -145,16 +149,16 @@
   /** Short form of a function, for a key cap. */
   function shortAction(a: Action): string {
     if (a.kind === 'terminal') return vtKeyLabel(a.key).replace(/ \(.*\)$/, '');
-    if (a.kind === 'send') return formatSend(a.text) || '(pusty)';
-    return { nothing: 'wyłączony', copy: 'Kopiuj', paste: 'Wklej' }[a.kind];
+    if (a.kind === 'send') return formatSend(a.text) || t('settings.km.empty');
+    return a.kind === 'nothing' ? t('settings.km.off') : ACTIONS[a.kind];
   }
 
   function pcInfo(c: Cap): CapInfo {
-    if (MODIFIER_CAPS[c.id]) return { title: `${c.label}: pokaż warstwę z tym klawiszem` };
+    if (MODIFIER_CAPS[c.id]) return { title: t('settings.km.showLayer', { key: c.label }) };
     const own = ownFor(c.id);
     if (own) return { kind: 'own', sub: shortAction(own.action) };
-    const t = templateFor(c.id);
-    if (t) return { kind: 'template', sub: shortAction(t.action) };
+    const tpl = templateFor(c.id);
+    if (tpl) return { kind: 'template', sub: shortAction(tpl.action) };
     return { kind: 'none' };
   }
 
@@ -177,7 +181,7 @@
   });
 
   function vtInfo(c: Cap): CapInfo {
-    return c.id === litVt ? { kind: 'own', title: `${c.label}: funkcja wybranego klawisza PC` } : {};
+    return c.id === litVt ? { kind: 'own', title: t('settings.km.litVt', { key: c.label }) } : {};
   }
 
   /** Gives PC key `code` (in the layer shown) this function: changes its own binding or adds one. */
@@ -199,7 +203,7 @@
 
   function pickVt(id: string) {
     if (!pcSel) {
-      error = 'Najpierw wybierz klawisz PC na dolnej klawiaturze (albo przeciągnij na niego klawisz terminala).';
+      error = t('settings.km.pickPcFirst');
       return;
     }
     assign(pcSel, { kind: 'terminal', key: id });
@@ -248,7 +252,7 @@
     if (capture.kind === 'select') {
       layer = { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey };
       pcSel = PC.some((c) => c.id === e.code) ? e.code : null;
-      if (!pcSel) error = `Klawisza ${e.code} nie ma na obrazku; dodaj go na liście.`;
+      if (!pcSel) error = t('settings.km.notPictured', { code: e.code });
     } else if (capture.kind === 'binding') {
       const b: Binding = { key: e.code, action: { kind: 'send', text: '' } };
       if (e.ctrlKey) b.ctrl = true;
@@ -257,10 +261,10 @@
       if (e.metaKey) b.meta = true;
       const own = draft!.bindings.findIndex((o) => same(o, b));
       if (own >= 0) {
-        error = `${keyLabel(b)} jest już przypisany niżej.`;
+        error = t('settings.km.taken', { key: keyLabel(b) });
       } else {
-        const t = templateRows.find((t) => same(t, b));
-        draft!.bindings.push(t ? $state.snapshot(t) : b);
+        const tpl = templateRows.find((x) => same(x, b));
+        draft!.bindings.push(tpl ? $state.snapshot(tpl) : b);
         touch();
       }
     } else {
@@ -273,7 +277,7 @@
   async function save() {
     if (!draft) return;
     if (sendErrors.size) {
-      error = 'Popraw błędne ciągi przed zapisem.';
+      error = t('settings.km.badSend');
       return;
     }
     busy = true;
@@ -310,38 +314,38 @@
 
 {#snippet actionEditor(h: { action: Action }, name: string)}
   <span class="action">
-    <select aria-label="Rodzaj dla {name}" value={h.action.kind}
+    <select aria-label={t('settings.km.kindFor', { name })} value={h.action.kind}
       onchange={(e) => setKind(h, e.currentTarget.value as Action['kind'])}>
       {#each Object.entries(ACTIONS) as [k, label] (k)}<option value={k}>{label}</option>{/each}
     </select>
     {#if h.action.kind === 'terminal'}
-      <select aria-label="Klawisz terminala dla {name}" class="vtkey" bind:value={h.action.key} onchange={touch}>
+      <select aria-label={t('settings.km.vtKeyFor', { name })} class="vtkey" bind:value={h.action.key} onchange={touch}>
         {#each data?.vtKeys ?? [] as k (k)}<option value={k}>{vtKeyLabel(k)}</option>{/each}
       </select>
     {:else if h.action.kind === 'send'}
-      <input class="send" aria-label="Tekst dla {name}" spellcheck="false" value={sendSource(h.action)}
-        placeholder="np. \e[001q albo ls -l\r" oninput={(e) => setSend(h, e.currentTarget.value)} />
+      <input class="send" aria-label={t('settings.km.textFor', { name })} spellcheck="false" value={sendSource(h.action)}
+        placeholder={t('settings.km.sendPh')} oninput={(e) => setSend(h, e.currentTarget.value)} />
       <span class="bytes" class:bad={sendErrors.has(h.action)}>{sendErrors.get(h.action) ?? bytesPreview(h.action.text)}</span>
     {/if}
   </span>
 {/snippet}
 
 <div class="wrap">
-  <nav class="maps" aria-label="Mapy">
-    <span class="group-label">Własne</span>
+  <nav class="maps" aria-label={t('settings.km.maps')}>
+    <span class="group-label">{t('settings.km.own')}</span>
     {#each data?.maps ?? [] as m (m.id)}
       <button type="button" class="map own" aria-current={draft?.id === m.id ? 'page' : undefined} onclick={() => select(m)}>
         <span class="name">{m.name}</span><small>{TEMPLATES[m.template]}{m.bindings.length ? ` · ${changeCount(m.bindings.length)}` : ''}</small>
       </button>
     {/each}
     {#if draft && !draft.id}
-      <button type="button" class="map own" aria-current="page"><span class="name">{draft.name}</span><small>{TEMPLATES[draft.template]} · nowa</small></button>
+      <button type="button" class="map own" aria-current="page"><span class="name">{draft.name}</span><small>{t('settings.km.isNew', { template: TEMPLATES[draft.template] })}</small></button>
     {/if}
-    <button type="button" class="newmap" onclick={() => newMap()}><Icon name="plus" />Nowa mapa</button>
+    <button type="button" class="newmap" onclick={() => newMap()}><Icon name="plus" />{t('settings.km.newMap')}</button>
     <div class="builtin" role="group" aria-labelledby="km-from-template">
-      <span class="group-label" id="km-from-template">Nowa z szablonu</span>
-      {#each Object.entries(TEMPLATES) as [t, label] (t)}
-        <button type="button" class="map" title="Nowa mapa z szablonu: {label}" onclick={() => newMap(t as Template)}>
+      <span class="group-label" id="km-from-template">{t('settings.km.fromTemplate')}</span>
+      {#each Object.entries(TEMPLATES) as [tm, label] (tm)}
+        <button type="button" class="map" title={t('settings.km.fromTemplateOf', { template: label })} onclick={() => newMap(tm as Template)}>
           <span class="name">{label}</span>
         </button>
       {/each}
@@ -351,15 +355,15 @@
   <section class="main">
     {#if draft}
       <div class="head">
-        <label class="field grow"><span class="label-sm">Nazwa</span>
-          <input id="km-name" class="title" placeholder="Nazwa mapy" bind:value={draft.name} oninput={touch} maxlength="64" required /></label>
-        <label class="field"><span class="label-sm">Szablon</span>
+        <label class="field grow"><span class="label-sm">{t('settings.name')}</span>
+          <input id="km-name" class="title" placeholder={t('settings.km.namePh')} bind:value={draft.name} oninput={touch} maxlength="64" required /></label>
+        <label class="field"><span class="label-sm">{t('settings.km.template')}</span>
           <select id="km-template" bind:value={draft.template} onchange={touch}>
-            {#each Object.entries(TEMPLATES) as [t, label] (t)}<option value={t}>{label}</option>{/each}
+            {#each Object.entries(TEMPLATES) as [tm, label] (tm)}<option value={tm}>{label}</option>{/each}
           </select></label>
       </div>
 
-      <div class="tabs" role="tablist" aria-label="Edytor mapy">
+      <div class="tabs" role="tablist" aria-label={t('settings.km.editor')}>
         {#each TABS as [id, label] (id)}
           <button type="button" role="tab" id="km-tab-{id}" aria-selected={tab === id} aria-controls="km-panel-{id}" tabindex={tab === id ? 0 : -1}
             onclick={() => (tab = id)}
@@ -369,43 +373,43 @@
               e.preventDefault();
               tab = TABS[(TABS.findIndex(([x]) => x === id) + d + TABS.length) % TABS.length][0];
               document.getElementById(`km-tab-${tab}`)?.focus();
-            }}>{label}</button>
+            }}>{t(label)}</button>
         {/each}
       </div>
 
       {#if tab === 'keys'}
         <div role="tabpanel" id="km-panel-keys" aria-labelledby="km-tab-keys" class="pane">
           <div class="group-head">
-            <span class="group-label">Własne ({draft.bindings.length})</span>
+            <span class="group-label">{t('settings.km.ownCount', { n: draft.bindings.length })}</span>
             <span class="spacer"></span>
-            <button type="button" class="withicon" aria-haspopup="dialog" onclick={() => kbdDialog?.showModal()}><Icon name="keyboard" />Klawiatura…</button>
+            <button type="button" class="withicon" aria-haspopup="dialog" onclick={() => kbdDialog?.showModal()}><Icon name="keyboard" />{t('settings.km.keyboard')}</button>
             <button type="button" class="withicon" onclick={() => (capture = { kind: 'binding' })} class:primary={capture?.kind === 'binding'}>
-              <Icon name="plus" />{capture?.kind === 'binding' ? 'Naciśnij klawisz (Esc: anuluj)…' : 'Dodaj przypisanie…'}
+              <Icon name="plus" />{t(capture?.kind === 'binding' ? 'settings.km.pressCancel' : 'settings.km.addBinding')}
             </button>
           </div>
-          <div class="table" role="table" aria-label="Własne przypisania klawiszy">
+          <div class="table" role="table" aria-label={t('settings.km.ownBindings')}>
             {#each draft.bindings as b, i (i)}
-              {@const fromTemplate = templateRows.some((t) => same(t, b))}
+              {@const fromTemplate = templateRows.some((x) => same(x, b))}
               <div class="row" role="row">
                 <span class="key" role="cell">{keyLabel(b)}</span>
                 {@render actionEditor(b, keyLabel(b))}
-                <span class="src" role="cell">{fromTemplate ? 'zmienione' : ''}</span>
-                <button type="button" class="quiet" aria-label="{fromTemplate ? 'Przywróć z szablonu' : 'Usuń'}: {keyLabel(b)}" onclick={() => removeRow(draft!.bindings, i)}
-                  title={fromTemplate ? 'Przywróć z szablonu' : 'Usuń'}>
-                  {fromTemplate ? 'Przywróć' : 'Usuń'}</button>
+                <span class="src" role="cell">{fromTemplate ? t('settings.km.changed') : ''}</span>
+                <button type="button" class="quiet" aria-label="{t(fromTemplate ? 'settings.km.restoreTemplate' : 'settings.delete')}: {keyLabel(b)}" onclick={() => removeRow(draft!.bindings, i)}
+                  title={t(fromTemplate ? 'settings.km.restoreTemplate' : 'settings.delete')}>
+                  {t(fromTemplate ? 'settings.km.restore' : 'settings.delete')}</button>
               </div>
             {/each}
           </div>
           <div class="group-head">
             <button type="button" class="fold group-label" aria-expanded={showInherited} aria-controls="km-inherited" onclick={() => (showInherited = !showInherited)}>
-              <Icon name="chevronDown" />Z szablonu ({inherited.length})</button>
+              <Icon name="chevronDown" />{t('settings.km.templateCount', { n: inherited.length })}</button>
           </div>
-          <div class="table" role="table" id="km-inherited" aria-label="Przypisania z szablonu" hidden={!showInherited}>
-            {#each inherited as t (keyLabel(t))}
+          <div class="table" role="table" id="km-inherited" aria-label={t('settings.km.templateBindings')} hidden={!showInherited}>
+            {#each inherited as b (keyLabel(b))}
               <div class="row inherited" role="row">
-                <span class="key" role="cell">{keyLabel(t)}</span>
-                <span class="action" role="cell">{actionLabel(t.action)}</span>
-                <button type="button" class="quiet" aria-label="Zmień: {keyLabel(t)}" onclick={() => override(t)}>Zmień</button>
+                <span class="key" role="cell">{keyLabel(b)}</span>
+                <span class="action" role="cell">{actionLabel(b.action)}</span>
+                <button type="button" class="quiet" aria-label={t('settings.km.changeOf', { key: keyLabel(b) })} onclick={() => override(b)}>{t('settings.shortcuts.change')}</button>
               </div>
             {/each}
           </div>
@@ -413,16 +417,17 @@
           <dialog class="kbd" bind:this={kbdDialog} aria-labelledby="km-kbd-title"
             onclose={() => { if (capture?.kind === 'select') capture = null; }}>
             <header>
-              <h2 id="km-kbd-title">Klawiatura · {draft.name}</h2>
+              <h2 id="km-kbd-title">{t('settings.km.kbdTitle', { name: draft.name })}</h2>
               <span class="spacer"></span>
               <button type="button" class="withicon" class:primary={capture?.kind === 'select'} onclick={() => (capture = { kind: 'select' })}>
-                <Icon name="keyboard" />Naciśnij klawisz…</button>
-              <button type="button" class="x" aria-label="Zamknij klawiaturę" title="Zamknij (Esc)" onclick={() => kbdDialog?.close()}>×</button>
+                <Icon name="keyboard" />{t('settings.km.press')}</button>
+              <button type="button" class="x" aria-label={t('settings.km.closeKbd')} title={t('settings.closeEsc')} onclick={() => kbdDialog?.close()}>×</button>
             </header>
-            <div class="kbd-body" bind:clientHeight={bodyH}>
-              <div class="chips" role="group" aria-label="Warstwa" bind:clientHeight={chipsH}>
-                <span class="label-sm">Warstwa</span>
-                <button type="button" class="chip" aria-pressed={noLayer(layer)} aria-label="Bez modyfikatora" onclick={clearLayer}>Brak</button>
+            <div class="kbd-body" class:side bind:clientHeight={bodyH} bind:clientWidth={bodyW}>
+              <div class="kbd-main">
+              <div class="chips" role="group" aria-label={t('settings.km.layer')} bind:clientHeight={chipsH}>
+                <span class="label-sm">{t('settings.km.layer')}</span>
+                <button type="button" class="chip" aria-pressed={noLayer(layer)} aria-label={t('settings.km.noModifier')} onclick={clearLayer}>{t('settings.km.none')}</button>
                 {#each LAYERS as [m, label] (m)}
                   <button type="button" class="chip" aria-pressed={layer[m]} onclick={() => (layer[m] = !layer[m])}>{label}</button>
                 {/each}
@@ -430,49 +435,50 @@
               <div class="keyboards" bind:clientWidth={kbdWidth}>
                 <div id="km-vt" class="vtbox">
                   <div class="kbd-head">
-                    <span class="label-sm">Klawiatura terminala (VT220)</span>
+                    <span class="label-sm">{t('settings.km.vtHead')}</span>
                     <button type="button" class="small" aria-pressed={udkLayer} onclick={() => (udkLayer = !udkLayer)}
-                      title="Górny rząd: klawisze programowane przez serwer (Shift+F6–F20 na VT220)">UDK</button>
+                      title={t('settings.km.udkHelp')}>UDK</button>
                   </div>
-                  <KeyboardView name="Klawiatura terminala VT220" caps={vtKeyboard(udkLayer)} {u} drag label={vtInfo} onpick={pickVt} />
+                  <KeyboardView name={t('settings.km.vtName')} caps={vtKeyboard(udkLayer)} {u} drag label={vtInfo} onpick={pickVt} />
                 </div>
                 <div class="pcbox">
-                  <KeyboardView name="Klawiatura PC" caps={PC} {u} selected={pcSel} {pressed} label={pcInfo} onpick={pickPc}
+                  <KeyboardView name={t('settings.km.pcName')} caps={PC} {u} selected={pcSel} {pressed} label={pcInfo} onpick={pickPc}
                     ondropkey={(id, k) => { if (data?.vtKeys.includes(k)) assign(id, { kind: 'terminal', key: k }); }} />
                 </div>
-                <span class="legend"><i class="own"></i>własne <i class="template"></i>z szablonu</span>
+                <span class="legend"><i class="own"></i>{t('settings.km.legendOwn')} <i class="template"></i>{t('settings.km.legendTemplate')}</span>
               </div>
 
               {#if error}<p class="error" role="alert">{error}</p>{/if}
+              </div>
               <div class="picked" aria-live="polite" bind:clientHeight={pickedH}>
                 {#if pcSel}
                   {@const own = ownFor(pcSel)}
-                  {@const t = templateFor(pcSel)}
+                  {@const tpl = templateFor(pcSel)}
                   <strong class="key">{keyLabel(probe(pcSel))}</strong>
                   <span class="arrow"><Icon name="chevron" /></span>
                   {#if own}
                     {@render actionEditor(own, keyLabel(own))}
                     <span class="acts">
-                      {#if own.action.kind !== 'nothing'}<button type="button" class="quiet" onclick={() => assign(pcSel!, { kind: 'nothing' })}>Wyłącz klawisz</button>{/if}
-                      <button type="button" class="quiet" onclick={() => unbind(pcSel!)}>{t ? 'Przywróć' : 'Usuń przypisanie'}</button>
+                      {#if own.action.kind !== 'nothing'}<button type="button" class="quiet" onclick={() => assign(pcSel!, { kind: 'nothing' })}>{t('settings.km.disable')}</button>{/if}
+                      <button type="button" class="quiet" onclick={() => unbind(pcSel!)}>{t(tpl ? 'settings.km.restore' : 'settings.km.unbind')}</button>
                     </span>
-                  {:else if t}
-                    <span class="action">{actionLabel(t.action)}</span>
+                  {:else if tpl}
+                    <span class="action">{actionLabel(tpl.action)}</span>
                     <span class="acts">
-                      <button type="button" onclick={() => override(t)}>Zmień</button>
-                      {#if t.action.kind !== 'nothing'}<button type="button" class="quiet" onclick={() => { override(t); assign(pcSel!, { kind: 'nothing' }); }}>Wyłącz klawisz</button>{/if}
+                      <button type="button" onclick={() => override(tpl)}>{t('settings.shortcuts.change')}</button>
+                      {#if tpl.action.kind !== 'nothing'}<button type="button" class="quiet" onclick={() => { override(tpl); assign(pcSel!, { kind: 'nothing' }); }}>{t('settings.km.disable')}</button>{/if}
                     </span>
                   {:else}
                     <span class="action">
-                      <select aria-label="Rodzaj dla {keyLabel(probe(pcSel))}" value=""
+                      <select aria-label={t('settings.km.kindFor', { name: keyLabel(probe(pcSel)) })} value=""
                         onchange={(e) => { const k = e.currentTarget.value as Action['kind']; assign(pcSel!, k === 'terminal' ? { kind: k, key: 'pf1' } : k === 'send' ? { kind: k, text: '' } : { kind: k }); }}>
-                        <option value="" disabled>Bez przypisania</option>
+                        <option value="" disabled>{t('settings.km.unassigned')}</option>
                         {#each Object.entries(ACTIONS) as [k, label] (k)}<option value={k}>{label}</option>{/each}
                       </select>
                     </span>
                   {/if}
                 {:else}
-                  <span class="muted">Nie wybrano klawisza</span>
+                  <span class="muted">{t('settings.km.noKey')}</span>
                 {/if}
               </div>
             </div>
@@ -482,14 +488,14 @@
         <div role="tabpanel" id="km-panel-buttons" aria-labelledby="km-tab-buttons" class="pane">
           {#each draft.buttons as p, i (i)}
             <div class="row">
-              <input class="label" aria-label="Etykieta przycisku" bind:value={p.label} oninput={touch} maxlength="24" placeholder="Etykieta" />
-              {@render actionEditor(p, `przycisku ${p.label || i + 1}`)}
-              <button type="button" class="quiet" aria-label="Usuń przycisk {p.label || i + 1}" onclick={() => removeRow(draft!.buttons, i)}>Usuń</button>
+              <input class="label" aria-label={t('settings.km.buttonLabel')} bind:value={p.label} oninput={touch} maxlength="24" placeholder={t('settings.km.labelPh')} />
+              {@render actionEditor(p, t('settings.km.buttonName', { label: p.label || i + 1 }))}
+              <button type="button" class="quiet" aria-label={t('settings.km.deleteButton', { label: p.label || i + 1 })} onclick={() => removeRow(draft!.buttons, i)}>{t('settings.delete')}</button>
             </div>
           {/each}
           <div class="row-actions">
             <button type="button" class="withicon" onclick={() => { draft!.buttons.push({ label: '', action: { kind: 'send', text: '' } }); touch(); }}>
-              <Icon name="plus" />Dodaj przycisk</button>
+              <Icon name="plus" />{t('settings.km.addButton')}</button>
           </div>
         </div>
       {:else}
@@ -497,33 +503,33 @@
           {#each draft.rdp as r, i (i)}
             <div class="row">
               <button type="button" onclick={() => (capture = { kind: 'rdp', index: i, side: 'from' })}>
-                {capture?.kind === 'rdp' && capture.index === i && capture.side === 'from' ? 'Naciśnij…' : `Z: ${r.from || '?'}`}</button>
+                {capture?.kind === 'rdp' && capture.index === i && capture.side === 'from' ? t('settings.km.pressShort') : t('settings.km.from', { key: r.from || '?' })}</button>
               <span class="arrow"><Icon name="chevron" /></span>
               <button type="button" onclick={() => (capture = { kind: 'rdp', index: i, side: 'to' })}>
-                {capture?.kind === 'rdp' && capture.index === i && capture.side === 'to' ? 'Naciśnij…' : `Na: ${r.to || '?'}`}</button>
-              <button type="button" class="quiet" aria-label="Usuń zamianę {r.from || '?'} na {r.to || '?'}" onclick={() => { draft!.rdp.splice(i, 1); touch(); }}>Usuń</button>
+                {capture?.kind === 'rdp' && capture.index === i && capture.side === 'to' ? t('settings.km.pressShort') : t('settings.km.to', { key: r.to || '?' })}</button>
+              <button type="button" class="quiet" aria-label={t('settings.km.deleteRemap', { from: r.from || '?', to: r.to || '?' })} onclick={() => { draft!.rdp.splice(i, 1); touch(); }}>{t('settings.delete')}</button>
             </div>
           {/each}
           <div class="row-actions">
             <button type="button" class="withicon" onclick={() => { draft!.rdp.push({ from: 'CapsLock', to: 'ControlLeft' }); touch(); }}>
-              <Icon name="plus" />Dodaj zamianę</button>
+              <Icon name="plus" />{t('settings.km.addRemap')}</button>
           </div>
         </div>
       {/if}
     {:else}
-      <p class="muted">{data?.maps.length ? 'Nie wybrano mapy' : 'Brak własnych map'}</p>
+      <p class="muted">{t(data?.maps.length ? 'settings.km.noMap' : 'settings.km.noMaps')}</p>
     {/if}
   </section>
 
   <footer>
     {#if draft?.id}
-      <button type="button" class="danger quiet" onclick={remove}>{confirmDelete ? 'Na pewno usunąć? Hosty wrócą do dziedziczenia' : 'Usuń mapę…'}</button>
-      <button type="button" class="quiet" onclick={() => newMap(draft!.template, draft as KeyMapDef)}>Duplikuj</button>
+      <button type="button" class="danger quiet" onclick={remove}>{t(confirmDelete ? 'settings.km.deleteSure' : 'settings.km.deleteMap')}</button>
+      <button type="button" class="quiet" onclick={() => newMap(draft!.template, draft as KeyMapDef)}>{t('settings.km.duplicate')}</button>
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <span class="spacer"></span>
-    {#if dirty}<button type="button" onclick={() => (draft?.id ? pick(data!.maps.find((m) => m.id === draft!.id)!) : pick(data?.maps[0] ?? null))}>Odrzuć zmiany</button>{/if}
-    {#if draft}<button type="button" class="primary" disabled={!dirty || busy} onclick={save}>Zapisz</button>{/if}
+    {#if dirty}<button type="button" onclick={() => (draft?.id ? pick(data!.maps.find((m) => m.id === draft!.id)!) : pick(data?.maps[0] ?? null))}>{t('settings.km.discard')}</button>{/if}
+    {#if draft}<button type="button" class="primary" disabled={!dirty || busy} onclick={save}>{t('settings.save')}</button>{/if}
   </footer>
 </div>
 
@@ -577,7 +583,12 @@
   .x { width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }
   .x:hover { color: var(--fg); background: var(--muted); }
   .kbd-body { flex: 1; min-height: 0; overflow: auto; padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-4); }
-  .kbd-body > * { flex: none; }
+  .kbd-body > *, .kbd-main > * { flex: none; }
+  .kbd-main { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+  /* Wide: keyboards on the left, what the picked key does on the right (it stays in view). */
+  .kbd-body.side { flex-direction: row; align-items: flex-start; }
+  .side .kbd-main { flex: 1; }
+  .side .picked { width: 320px; top: 0; bottom: auto; flex-direction: column; align-items: stretch; }
   .keyboards { display: flex; flex-direction: column; gap: var(--space-2); overflow-x: auto; padding: var(--space-4); background: var(--bg); border-radius: var(--radius-lg); }
   .vtbox, .pcbox { display: grid; gap: var(--space-2); align-content: start; }
   .vtbox { padding-bottom: var(--space-3); border-bottom: 1px solid var(--line); }
@@ -621,4 +632,10 @@
     border-top: 1px solid var(--line); flex-wrap: wrap;
   }
   footer .error { flex: 1 1 100%; order: -1; }
+  /* In the column: the key as its title, then the fields one under another, full width
+     (after the row rules above, which it overrides). */
+  .side .picked .arrow { display: none; }
+  .side .picked .key { font-size: var(--text-lg); }
+  .side .picked .action { display: grid; gap: var(--space-2); }
+  .side .picked .action :is(select, input) { width: 100%; max-width: none; min-width: 0; }
 </style>

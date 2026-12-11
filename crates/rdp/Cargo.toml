@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.5.1-rc.1"
+version = "0.5.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,7 +13,8 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-rdp-proto = { version = "0.5.1-rc.1", path = "../rdp-proto" }
+lang = { version = "0.5.2", path = "../lang" }
+rdp-proto = { version = "0.5.2", path = "../rdp-proto" }
 socket2 = "0.6.5"
 # Versions matched to ironrdp-client 0.1 (the reference client).
 ironrdp-connector = "0.10"

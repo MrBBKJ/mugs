@@ -35,8 +35,9 @@ fn exe() -> Result<PathBuf, String> {
     if path.exists() {
         Ok(path)
     } else {
-        Err(format!(
+        Err(tr!(
             "Brak programu {} (zbuduj: cargo build --manifest-path crates/rdp/Cargo.toml).",
+            "The program {} is missing (build it: cargo build --manifest-path crates/rdp/Cargo.toml).",
             path.display()
         ))
     }
@@ -68,7 +69,10 @@ impl KnownCerts {
         if model::check_address(host) != Ok(host) || !fingerprint_shape(fingerprint) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "nieprawidłowy adres albo odcisk",
+                trs!(
+                    "nieprawidłowy adres albo odcisk",
+                    "invalid address or fingerprint"
+                ),
             ));
         }
         let _pin = ssh::known_hosts::PIN_FILES
@@ -133,23 +137,40 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
         })
         // TLS key logging (SSLKEYLOGFILE) must never apply to RDP sessions.
         .env_remove("SSLKEYLOGFILE")
+        .env("MUGS_LANG", if lang::is_en() { "en" } else { "pl" })
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Nie udało się uruchomić procesu RDP: {e}"))?;
+        .map_err(|e| {
+            tr!(
+                "Nie udało się uruchomić procesu RDP: {e}",
+                "Could not start the RDP process: {e}"
+            )
+        })?;
     // Windows: ends with this program even after a crash, and has the same memory ceiling
     // the process sets itself on Linux (rdp::MAX_DATA, 1.5 GiB).
     #[cfg(windows)]
     if let Some(h) = child.raw_handle() {
         mstsc::contain(h as isize, Some(1536 * 1024 * 1024));
     }
-    let mut stdin = child.stdin.take().ok_or("brak stdin procesu RDP")?;
-    let mut stdout = child.stdout.take().ok_or("brak stdout procesu RDP")?;
+    let mut stdin = child.stdin.take().ok_or(trs!(
+        "brak stdin procesu RDP",
+        "no stdin of the RDP process"
+    ))?;
+    let mut stdout = child.stdout.take().ok_or(trs!(
+        "brak stdout procesu RDP",
+        "no stdout of the RDP process"
+    ))?;
     let request = Request::Connect(c);
     let sent = rdp_proto::write(&mut stdin, &request).await;
     if let Request::Connect(mut c) = request {
         c.password.zeroize();
     }
-    sent.map_err(|e| format!("Proces RDP nie przyjął polecenia: {e}"))?;
+    sent.map_err(|e| {
+        tr!(
+            "Proces RDP nie przyjął polecenia: {e}",
+            "The RDP process did not take the command: {e}"
+        )
+    })?;
 
     loop {
         let event = tokio::time::timeout(
@@ -157,13 +178,25 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
             rdp_proto::read::<_, Event>(&mut stdout),
         )
         .await
-        .map_err(|_| "Przekroczono czas łączenia RDP.".to_string())?
-        .map_err(|e| format!("Błąd procesu RDP: {e}"))?;
+        .map_err(|_| {
+            trs!(
+                "Przekroczono czas łączenia RDP.",
+                "RDP connection timed out."
+            )
+            .to_string()
+        })?
+        .map_err(|e| tr!("Błąd procesu RDP: {e}", "RDP process error: {e}"))?;
         return Ok(match event {
             Some(Event::Connected { width, height, .. })
                 if width > MAX_SIDE || height > MAX_SIDE =>
             {
-                Outcome::Failed("Proces RDP podał zbyt duży rozmiar pulpitu.".into())
+                Outcome::Failed(
+                    trs!(
+                        "Proces RDP podał zbyt duży rozmiar pulpitu.",
+                        "The RDP process gave a desktop size that is too large."
+                    )
+                    .into(),
+                )
             }
             Some(Event::Connected {
                 width,
@@ -186,7 +219,9 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
             }
             Some(Event::Error { message }) => Outcome::Failed(message),
             Some(Event::Closed { reason }) => Outcome::Failed(reason),
-            None => Outcome::Failed("Proces RDP zakończył się.".into()),
+            None => {
+                Outcome::Failed(trs!("Proces RDP zakończył się.", "The RDP process ended.").into())
+            }
             Some(_) => continue,
         });
     }
@@ -216,7 +251,12 @@ pub fn start_mstsc(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Nie udało się uruchomić mstsc: {e}"))?;
+        .map_err(|e| {
+            tr!(
+                "Nie udało się uruchomić mstsc: {e}",
+                "Could not start mstsc: {e}"
+            )
+        })?;
     // mstsc's window closes with this program (also after a crash), not left behind.
     #[cfg(windows)]
     if let Some(h) = child.raw_handle() {
@@ -242,7 +282,7 @@ pub fn start_mstsc(
             }
         }
         cleanup.now();
-        let _ = exited_tx.send("Połączenie zakończone.".to_string());
+        let _ = exited_tx.send(trs!("Połączenie zakończone.", "Connection ended.").to_string());
     });
     Ok((kill_tx, exited_rx))
 }

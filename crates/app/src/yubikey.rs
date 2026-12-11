@@ -77,15 +77,33 @@ fn load(path: &Path) -> Res<Registry> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
-        Err(e) => return Err(format!("Nie można odczytać listy kluczy YubiKey: {e}")),
+        Err(e) => {
+            return Err(tr!(
+                "Nie można odczytać listy kluczy YubiKey: {e}",
+                "Cannot read the YubiKey list: {e}"
+            ));
+        }
     };
     if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err("Lista kluczy YubiKey jest uszkodzona.".into());
+        return Err(trs!(
+            "Lista kluczy YubiKey jest uszkodzona.",
+            "The YubiKey list is damaged."
+        )
+        .into());
     }
-    let text =
-        std::fs::read(path).map_err(|e| format!("Nie można odczytać listy kluczy YubiKey: {e}"))?;
-    let mut r: Registry = serde_json::from_slice(&text)
-        .map_err(|_| "Lista kluczy YubiKey jest uszkodzona.".to_string())?;
+    let text = std::fs::read(path).map_err(|e| {
+        tr!(
+            "Nie można odczytać listy kluczy YubiKey: {e}",
+            "Cannot read the YubiKey list: {e}"
+        )
+    })?;
+    let mut r: Registry = serde_json::from_slice(&text).map_err(|_| {
+        trs!(
+            "Lista kluczy YubiKey jest uszkodzona.",
+            "The YubiKey list is damaged."
+        )
+        .to_string()
+    })?;
     r.entries.retain(Entry::valid);
     r.entries.truncate(MAX_KEYS);
     Ok(r)
@@ -94,15 +112,21 @@ fn load(path: &Path) -> Res<Registry> {
 fn save(path: &Path, r: &Registry) -> Res<()> {
     if r.entries.is_empty() {
         return match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("Nie udało się usunąć listy kluczy: {e}"))
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(tr!(
+                "Nie udało się usunąć listy kluczy: {e}",
+                "Could not remove the key list: {e}"
+            )),
             _ => Ok(()),
         };
     }
     let json = serde_json::to_vec_pretty(r).map_err(|e| e.to_string())?;
     // Atomic, created 0600.
-    vault::write_file(path, &json).map_err(|e| format!("Nie udało się zapisać listy kluczy: {e}"))
+    vault::write_file(path, &json).map_err(|e| {
+        tr!(
+            "Nie udało się zapisać listy kluczy: {e}",
+            "Could not save the key list: {e}"
+        )
+    })
 }
 
 /// The KEK from the key's answer; both wiped when dropped.
@@ -141,7 +165,11 @@ fn device() -> Res<Dev> {
             .map_err(yk_error)
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    Err("YubiKey nie jest obsługiwany w tym systemie.".into())
+    Err(trs!(
+        "YubiKey nie jest obsługiwany w tym systemie.",
+        "YubiKey is not supported on this system."
+    )
+    .into())
 }
 
 #[cfg(test)]
@@ -164,11 +192,15 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
     reg.entries
         .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
     if reg.entries.iter().any(|e| e.serial == serial) {
-        return Err(format!("YubiKey {serial} jest już dodany."));
+        return Err(tr!(
+            "YubiKey {serial} jest już dodany.",
+            "YubiKey {serial} is already added."
+        ));
     }
     if reg.entries.len() >= MAX_KEYS {
-        return Err(format!(
-            "Można dodać najwyżej {MAX_KEYS} klucze. Usuń któryś."
+        return Err(tr!(
+            "Można dodać najwyżej {MAX_KEYS} klucze. Usuń któryś.",
+            "You can add at most {MAX_KEYS} keys. Remove one."
         ));
     }
     let mut challenge = [0u8; 64];
@@ -206,22 +238,27 @@ pub(crate) fn forget_all(store: &Store) {
 pub(crate) fn unlock(store: &Store) -> Res<()> {
     let reg = load(&registry_path(store))?;
     if reg.entries.is_empty() {
-        return Err("Do tego pliku nie dodano YubiKeya. Odblokuj hasłem.".into());
+        return Err(trs!(
+            "Do tego pliku nie dodano YubiKeya. Odblokuj hasłem.",
+            "No YubiKey was added to this file. Unlock it with the password."
+        )
+        .into());
     }
     let mut dev = device()?;
     let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
-    let entry = reg
-        .entries
-        .iter()
-        .find(|e| e.serial == serial)
-        .ok_or(format!(
-            "YubiKey {serial} nie jest dodany do tego pliku. Odblokuj hasłem."
-        ))?;
+    let entry = reg.entries.iter().find(|e| e.serial == serial).ok_or(tr!(
+        "YubiKey {serial} nie jest dodany do tego pliku. Odblokuj hasłem.",
+        "YubiKey {serial} is not added to this file. Unlock it with the password."
+    ))?;
     let bytes = vault::read(&store.path()).map_err(vault_error)?;
     if vault::file_salt(&bytes).map(|s| hex(&s)).as_ref() != Some(&entry.salt) {
-        return Err("Hasło pliku zmieniono po dodaniu klucza (np. na innym komputerze) albo to inna kopia pliku. Odblokuj hasłem i dodaj klucz ponownie.".into());
+        return Err(trs!("Hasło pliku zmieniono po dodaniu klucza (np. na innym komputerze) albo to inna kopia pliku. Odblokuj hasłem i dodaj klucz ponownie.", "The file's password changed after the key was added (e.g. on another computer), or this is another copy of the file. Unlock it with the password and add the key again.").into());
     }
-    let key = answer_key(&mut dev, entry, " Odblokuj hasłem.")?;
+    let key = answer_key(
+        &mut dev,
+        entry,
+        trs!(" Odblokuj hasłem.", " Unlock it with the password."),
+    )?;
     let plain = key.open(&bytes).map_err(vault_error)?;
     let doc = parse(&plain)?;
     // No password typed: nothing to compare with replaced passwords (the salt check above
@@ -234,13 +271,22 @@ pub(crate) fn unlock(store: &Store) -> Res<()> {
 
 /// The file key `entry` holds, unwrapped with the key's answer to its challenge (touch).
 fn answer_key(dev: &mut Dev, entry: &Entry, then: &str) -> Res<vault::Key> {
-    let challenge = unhex(&entry.challenge).ok_or("Lista kluczy YubiKey jest uszkodzona.")?;
-    let wrapped = unhex(&entry.wrapped).ok_or("Lista kluczy YubiKey jest uszkodzona.")?;
+    let challenge = unhex(&entry.challenge).ok_or(trs!(
+        "Lista kluczy YubiKey jest uszkodzona.",
+        "The YubiKey list is damaged."
+    ))?;
+    let wrapped = unhex(&entry.wrapped).ok_or(trs!(
+        "Lista kluczy YubiKey jest uszkodzona.",
+        "The YubiKey list is damaged."
+    ))?;
     let mut ch = [0u8; 64];
     ch.copy_from_slice(&challenge);
     let answer = yubikey::challenge_response(dev, &ch, &mut || {}).map_err(yk_error)?;
     vault::Key::unwrap(&wrapped, &kek(&answer, &ch)).map_err(|_| {
-        format!("Klucz dał inną odpowiedź niż przy dodaniu (inny sekret w slocie 2?).{then}")
+        tr!(
+            "Klucz dał inną odpowiedź niż przy dodaniu (inny sekret w slocie 2?).{then}",
+            "The key gave another answer than when it was added (another secret in slot 2?).{then}"
+        )
     })
 }
 
@@ -257,12 +303,18 @@ pub(crate) fn prove(store: &Store) -> Res<[u8; 16]> {
         .entries
         .iter()
         .find(|e| e.serial == serial && e.salt == hex(&salt))
-        .ok_or(format!(
-            "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle."
+        .ok_or(tr!(
+            "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle.",
+            "YubiKey {serial} is not added to this file with the current password."
         ))?;
     let key = answer_key(&mut dev, entry, "")?;
-    key.open(&probe)
-        .map_err(|_| "Ten YubiKey nie otwiera otwartego pliku.".to_string())?;
+    key.open(&probe).map_err(|_| {
+        trs!(
+            "Ten YubiKey nie otwiera otwartego pliku.",
+            "This YubiKey does not open the open file."
+        )
+        .to_string()
+    })?;
     Ok(salt)
 }
 

@@ -1,15 +1,16 @@
 import type { Group, Protocol } from './api';
 import type { IconName } from './icons';
+import { t } from './i18n.ts';
 
 export type SectionId = 'ogolne' | 'terminal' | 'wyglad' | 'pulpit' | 'zasoby' | 'zaawansowane';
 
 const ALL: Record<SectionId, { label: string; icon: IconName }> = {
-  ogolne: { label: 'Ogólne', icon: 'pencil' },
-  terminal: { label: 'Terminal', icon: 'terminal' },
-  wyglad: { label: 'Wygląd', icon: 'palette' },
-  pulpit: { label: 'Pulpit', icon: 'monitor' },
-  zasoby: { label: 'Zasoby lokalne', icon: 'plug' },
-  zaawansowane: { label: 'Zaawansowane', icon: 'sliders' },
+  ogolne: { get label() { return t('common.section.ogolne'); }, icon: 'pencil' },
+  terminal: { get label() { return t('common.section.terminal'); }, icon: 'terminal' },
+  wyglad: { get label() { return t('common.section.wyglad'); }, icon: 'palette' },
+  pulpit: { get label() { return t('common.section.pulpit'); }, icon: 'monitor' },
+  zasoby: { get label() { return t('common.section.zasoby'); }, icon: 'plug' },
+  zaawansowane: { get label() { return t('common.section.zaawansowane'); }, icon: 'sliders' },
 };
 
 const BY_PROTOCOL: Record<Protocol, SectionId[]> = {

@@ -30,8 +30,9 @@ pub(crate) fn check_master_password(password: &str) -> Res<()> {
     if ok {
         Ok(())
     } else {
-        Err(format!(
-            "Hasło główne musi mieć co najmniej {MIN_PASSWORD_CHARS} znaków, w tym wielką literę i znak specjalny (np. ! ? # % -)."
+        Err(tr!(
+            "Hasło główne musi mieć co najmniej {MIN_PASSWORD_CHARS} znaków, w tym wielką literę i znak specjalny (np. ! ? # % -).",
+            "The master password needs at least {MIN_PASSWORD_CHARS} characters, including an upper-case letter and a special character (e.g. ! ? # % -)."
         ))
     }
 }
@@ -115,15 +116,19 @@ impl Store {
         if self.lock().is_some() {
             Ok(())
         } else {
-            Err("Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.".into())
+            Err(trs!(
+                "Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.",
+                "The hosts file is locked: unlock it to do this."
+            )
+            .into())
         }
     }
 
     pub(crate) fn with_open<T>(&self, f: impl FnOnce(&mut Open) -> Res<T>) -> Res<T> {
-        f(self
-            .lock()
-            .as_mut()
-            .ok_or("Plik z hostami jest zablokowany.")?)
+        f(self.lock().as_mut().ok_or(trs!(
+            "Plik z hostami jest zablokowany.",
+            "The hosts file is locked."
+        ))?)
     }
 
     /// Applies `edit` to a copy of the document and saves it; memory and disk change together.
@@ -144,7 +149,7 @@ impl Store {
         let (out, write) = self.with_open(|open| {
             self.refresh(open, seen)?;
             if open.conflict.is_some() {
-                return Err(crate::file::CONFLICT_PENDING.into());
+                return Err(crate::file::conflict_pending().into());
             }
             let mut next = open.doc.clone();
             let out = edit(&mut next)?;
@@ -174,34 +179,58 @@ impl Store {
             (Err(e), None, _) => Err(e),
             // Locked (and maybe opened again) while writing: the change is on disk, but this
             // session of the file never sees it in memory.
-            (Ok(()), _, _) => Err("Plik z hostami został zablokowany w trakcie zapisu.".into()),
+            (Ok(()), _, _) => Err(trs!(
+                "Plik z hostami został zablokowany w trakcie zapisu.",
+                "The hosts file was locked while saving."
+            )
+            .into()),
         }
     }
 }
 
 pub(crate) fn vault_error(e: vault::Error) -> String {
     match e {
-        vault::Error::WrongPasswordOrCorrupt => "Nieprawidłowe hasło albo uszkodzony plik.".into(),
-        vault::Error::TooLarge => "Plik jest za duży.".into(),
-        vault::Error::NotAVaultFile => "To nie jest plik Menedżera sesji.".into(),
-        vault::Error::UnsupportedVersion(_) => "Plik pochodzi z nowszej wersji programu.".into(),
-        vault::Error::KdfOutOfRange => "Plik ma niedozwolone parametry szyfrowania.".into(),
-        vault::Error::OtherKey => "Plik jest zaszyfrowany innym hasłem.".into(),
-        vault::Error::Io(e) => format!("Błąd odczytu/zapisu: {e}"),
-        vault::Error::Crypto => "Błąd szyfrowania.".into(),
+        vault::Error::WrongPasswordOrCorrupt => trs!(
+            "Nieprawidłowe hasło albo uszkodzony plik.",
+            "Wrong password or damaged file."
+        )
+        .into(),
+        vault::Error::TooLarge => trs!("Plik jest za duży.", "The file is too large.").into(),
+        vault::Error::NotAVaultFile => trs!(
+            "To nie jest plik Menedżera sesji.",
+            "This is not a Mugs hosts file."
+        )
+        .into(),
+        vault::Error::UnsupportedVersion(_) => trs!(
+            "Plik pochodzi z nowszej wersji programu.",
+            "The file comes from a newer version of the program."
+        )
+        .into(),
+        vault::Error::KdfOutOfRange => trs!(
+            "Plik ma niedozwolone parametry szyfrowania.",
+            "The file has encryption parameters that are not allowed."
+        )
+        .into(),
+        vault::Error::OtherKey => trs!(
+            "Plik jest zaszyfrowany innym hasłem.",
+            "The file is encrypted with another password."
+        )
+        .into(),
+        vault::Error::Io(e) => tr!("Błąd odczytu/zapisu: {e}", "Read/write error: {e}"),
+        vault::Error::Crypto => trs!("Błąd szyfrowania.", "Encryption error.").into(),
     }
 }
 
 pub(crate) fn tree_error(e: TreeError) -> String {
     match e {
-        TreeError::NotFound => "Element nie istnieje.",
-        TreeError::ParentNotFolder => "Elementy można umieszczać tylko w folderach.",
-        TreeError::IntoItself => "Folderu nie można przenieść do niego samego.",
-        TreeError::TooDeep => "Za dużo zagnieżdżonych folderów.",
-        TreeError::BadName => "Nazwa jest pusta albo za długa.",
-        TreeError::BadAddress => "Adres jest pusty, za długi albo zawiera spacje.",
+        TreeError::NotFound => trs!("Element nie istnieje.", "The item does not exist."),
+        TreeError::ParentNotFolder => trs!("Elementy można umieszczać tylko w folderach.", "Items can only be placed in folders."),
+        TreeError::IntoItself => trs!("Folderu nie można przenieść do niego samego.", "A folder cannot be moved into itself."),
+        TreeError::TooDeep => trs!("Za dużo zagnieżdżonych folderów.", "Too many nested folders."),
+        TreeError::BadName => trs!("Nazwa jest pusta albo za długa.", "The name is empty or too long."),
+        TreeError::BadAddress => trs!("Adres jest pusty, za długi albo zawiera spacje.", "The address is empty, too long or contains spaces."),
         TreeError::BadJump => {
-            "Bastion nie istnieje, nie jest hostem albo łańcuch bastionów się zapętla (lub jest dłuższy niż 5)."
+            trs!("Bastion nie istnieje, nie jest hostem albo łańcuch bastionów się zapętla (lub jest dłuższy niż 5).", "The jump host does not exist, is not a host, or the jump host chain loops (or is longer than 5).")
         }
     }
     .into()
@@ -210,10 +239,15 @@ pub(crate) fn tree_error(e: TreeError) -> String {
 /// Parses decrypted file contents; serde errors can quote file content, so none is passed on.
 pub(crate) fn parse(plain: &[u8]) -> Res<Document> {
     // It decrypted with the key, so it is not damage: another program version wrote it.
-    const OTHER: &str = "Plik z hostami zapisała inna (nowsza) wersja programu. Zaktualizuj program na tym komputerze.";
-    let doc = Document::from_json(plain).map_err(|_| OTHER)?;
+    let other = || {
+        trs!(
+            "Plik z hostami zapisała inna (nowsza) wersja programu. Zaktualizuj program na tym komputerze.",
+            "The hosts file was saved by another (newer) version of the program. Update the program on this computer."
+        )
+    };
+    let doc = Document::from_json(plain).map_err(|_| other())?;
     if doc.schema != Document::SCHEMA {
-        return Err(OTHER.into());
+        return Err(other().into());
     }
     Ok(doc)
 }
@@ -267,12 +301,16 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
     check_master_password(&password)?;
     let path = store.path();
     if path.exists() {
-        return Err("Plik z hostami już istnieje.".into());
+        return Err(trs!(
+            "Plik z hostami już istnieje.",
+            "The hosts file already exists."
+        )
+        .into());
     }
     // A new file would rotate the old backups out after three edits.
     if vault::has_backups(&store.backups(&path)) {
         return Err(
-            "Są kopie zapasowe (.bak1–.bak3) poprzedniego pliku. Przywróć jedną z nich jako plik główny albo przenieś je w inne miejsce, zanim utworzysz nowy plik."
+            trs!("Są kopie zapasowe (.bak1–.bak3) poprzedniego pliku. Przywróć jedną z nich jako plik główny albo przenieś je w inne miejsce, zanim utworzysz nowy plik.", "There are backups (.bak1–.bak3) of the previous file. Restore one of them as the main file or move them elsewhere before you create a new file.")
                 .into(),
         );
     }
@@ -281,8 +319,12 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
         .map_err(|e| e.to_string())?
         .map_err(vault_error)?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Nie udało się utworzyć katalogu: {e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            tr!(
+                "Nie udało się utworzyć katalogu: {e}",
+                "Could not create the folder: {e}"
+            )
+        })?;
     }
     let mut open = Open {
         key,
@@ -299,7 +341,7 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
 
 #[tauri::command]
 /// `accept_old`: open even a file sealed with a password this device knows was replaced
-/// (the user confirmed after [`crate::file::OLD_PASSWORD`]).
+/// (the user confirmed after [`crate::file::old_password()`]).
 pub async fn vault_unlock(
     store: State<'_, Store>,
     password: String,
@@ -391,7 +433,9 @@ impl Store {
             let mut ids = doc.jump_chain(id).map_err(tree_error)?;
             ids.push(id);
             let hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
-            let e = doc.effective(Some(id), false).ok_or("Host nie istnieje.")?;
+            let e = doc
+                .effective(Some(id), false)
+                .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
             Ok(Connection {
                 ids,
                 hops,
@@ -431,11 +475,19 @@ impl Store {
 }
 
 fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
-    let node = doc.find(id).ok_or("Host nie istnieje.")?;
+    let node = doc
+        .find(id)
+        .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
     let Kind::Host { address } = &node.kind else {
-        return Err("Połączyć można się tylko z hostem.".into());
+        return Err(trs!(
+            "Połączyć można się tylko z hostem.",
+            "You can only connect to a host."
+        )
+        .into());
     };
-    let e = doc.effective(Some(id), false).ok_or("Host nie istnieje.")?;
+    let e = doc
+        .effective(Some(id), false)
+        .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
     Ok(Hop {
         name: node.name.clone(),
         protocol: e.protocol.value,
@@ -774,7 +826,9 @@ fn inherits(doc: &Document, builtin_only: bool) -> Inherits {
 pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
     store.with_open(|o| {
         let doc = &o.doc;
-        let n = doc.find(id).ok_or("Element nie istnieje.")?;
+        let n = doc
+            .find(id)
+            .ok_or(trs!("Element nie istnieje.", "The item does not exist."))?;
         let address = match &n.kind {
             Kind::Host { address } => Some(address.clone()),
             Kind::Folder { .. } => None,
@@ -849,7 +903,7 @@ fn own_settings(settings: &Settings) -> OwnSettings {
 pub fn inherited_for_new(store: State<'_, Store>, parent: Option<Uuid>) -> Res<Inherits> {
     store.with_open(|o| {
         if parent.is_some_and(|p| o.doc.find(p).is_none()) {
-            return Err("Folder nie istnieje.".into());
+            return Err(trs!("Folder nie istnieje.", "The folder does not exist.").into());
         }
         Ok(inherits(&o.doc, false))
     })
@@ -976,13 +1030,19 @@ fn check_login(username: Option<&str>, password: &PasswordChange) -> Result<(), 
     if username.is_some_and(|u| u.chars().count() > MAX_USERNAME_CHARS) {
         return Err(SaveError::at(
             "f-user",
-            format!("Nazwa użytkownika może mieć najwyżej {MAX_USERNAME_CHARS} znaków."),
+            tr!(
+                "Nazwa użytkownika może mieć najwyżej {MAX_USERNAME_CHARS} znaków.",
+                "The user name can have at most {MAX_USERNAME_CHARS} characters."
+            ),
         ));
     }
     if username.is_some_and(|u| u.chars().any(char::is_control)) {
         return Err(SaveError::at(
             "f-user",
-            "Nazwa użytkownika nie może zawierać znaków sterujących.",
+            trs!(
+                "Nazwa użytkownika nie może zawierać znaków sterujących.",
+                "The user name cannot contain control characters."
+            ),
         ));
     }
     if let PasswordChange::Set(p) = password
@@ -990,7 +1050,10 @@ fn check_login(username: Option<&str>, password: &PasswordChange) -> Result<(), 
     {
         return Err(SaveError::at(
             "f-password",
-            format!("Hasło może mieć najwyżej {MAX_HOST_PASSWORD_CHARS} znaków."),
+            tr!(
+                "Hasło może mieć najwyżej {MAX_HOST_PASSWORD_CHARS} znaków.",
+                "The password can have at most {MAX_HOST_PASSWORD_CHARS} characters."
+            ),
         ));
     }
     Ok(())
@@ -1004,7 +1067,10 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-connect-timeout",
-            "Czas oczekiwania na połączenie: od 5 do 300 sekund.",
+            trs!(
+                "Czas oczekiwania na połączenie: od 5 do 300 sekund.",
+                "Connection timeout: 5 to 300 seconds."
+            ),
         ));
     }
     if input
@@ -1014,8 +1080,9 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-login-commands",
-            format!(
+            tr!(
                 "Polecenia po zalogowaniu: najwyżej {} bajtów, bez znaków sterujących.",
+                "Commands after login: at most {} bytes, no control characters.",
                 model::MAX_LOGIN_COMMANDS
             ),
         ));
@@ -1026,13 +1093,19 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-rdp-colors",
-            "Głębia kolorów: 16, 24 albo 32 bity.",
+            trs!(
+                "Głębia kolorów: 16, 24 albo 32 bity.",
+                "Colour depth: 16, 24 or 32 bits."
+            ),
         ));
     }
     if input.keepalive.is_some_and(|k| !model::check_keepalive(k)) {
         return Err(SaveError::at(
             "f-keepalive",
-            "Podtrzymanie połączenia: 0 (wyłączone) albo od 5 do 3600 sekund.",
+            trs!(
+                "Podtrzymanie połączenia: 0 (wyłączone) albo od 5 do 3600 sekund.",
+                "Keepalive: 0 (off) or 5 to 3600 seconds."
+            ),
         ));
     }
     check_login(input.username.as_deref(), &input.password)?;
@@ -1041,7 +1114,10 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-encoding",
-            format!("Nieznane albo nieobsługiwane kodowanie: {label}"),
+            tr!(
+                "Nieznane albo nieobsługiwane kodowanie: {label}",
+                "Unknown or unsupported encoding: {label}"
+            ),
         ));
     }
     if let Some(k) = input.ssh_key.as_deref().map(str::trim)
@@ -1050,8 +1126,9 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-ssh-key",
-            format!(
+            tr!(
                 "Ścieżka do klucza SSH: najwyżej {} znaków, bez znaków sterujących.",
+                "SSH key path: at most {} characters, no control characters.",
                 model::MAX_SSH_KEY_PATH
             ),
         ));
@@ -1061,8 +1138,9 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-term-type",
-            format!(
+            tr!(
                 "Typ terminala może mieć najwyżej {} znaków: litery a–z, cyfry i - + . _",
+                "The terminal type can have at most {} characters: letters a–z, digits and - + . _",
                 model::MAX_TERMINAL_TYPE
             ),
         ));
@@ -1071,27 +1149,40 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
         return Err(match e {
             model::LookError::FontFamily => SaveError::at(
                 "f-font",
-                "Nazwa czcionki: litery, cyfry, spacje i -, najwyżej 64 znaki.",
+                trs!(
+                    "Nazwa czcionki: litery, cyfry, spacje i -, najwyżej 64 znaki.",
+                    "Font name: letters, digits, spaces and -, at most 64 characters."
+                ),
             ),
             model::LookError::FontSize => SaveError::at(
                 "f-font-size",
-                format!(
+                tr!(
                     "Rozmiar czcionki: {}–{}.",
+                    "Font size: {}–{}.",
                     model::FONT_SIZES.start(),
                     model::FONT_SIZES.end()
                 ),
             ),
-            model::LookError::Colors => {
-                SaveError::at("f-scheme", "Kolory w postaci #rrggbb, 16 kolorów ANSI.")
-            }
+            model::LookError::Colors => SaveError::at(
+                "f-scheme",
+                trs!(
+                    "Kolory w postaci #rrggbb, 16 kolorów ANSI.",
+                    "Colours as #rrggbb, 16 ANSI colours."
+                ),
+            ),
             model::LookError::Scrollback => SaveError::at(
                 "f-scrollback",
-                format!("Historia: najwyżej {} wierszy.", model::MAX_SCROLLBACK),
+                tr!(
+                    "Historia: najwyżej {} wierszy.",
+                    "History: at most {} lines.",
+                    model::MAX_SCROLLBACK
+                ),
             ),
             model::LookError::LineHeight => SaveError::at(
                 "f-line-height",
-                format!(
+                tr!(
                     "Wysokość wiersza: {}–{}%.",
+                    "Line height: {}–{}%.",
                     model::LINE_HEIGHTS.start(),
                     model::LINE_HEIGHTS.end()
                 ),
@@ -1105,8 +1196,9 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     {
         return Err(SaveError::at(
             "f-answerback",
-            format!(
+            tr!(
                 "Answerback: najwyżej {} znaków ASCII, bez znaków sterujących.",
+                "Answerback: at most {} ASCII characters, no control characters.",
                 model::MAX_ANSWERBACK
             ),
         ));
@@ -1114,8 +1206,9 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
     if input.screen.is_some_and(|s| !s.is_valid()) {
         return Err(SaveError::at(
             "f-cols",
-            format!(
+            tr!(
                 "Rozmiar ekranu: kolumny {}–{}, wiersze {}–{}.",
+                "Screen size: columns {}–{}, rows {}–{}.",
                 model::SCREEN_COLS.start(),
                 model::SCREEN_COLS.end(),
                 model::SCREEN_ROWS.start(),
@@ -1189,9 +1282,11 @@ fn apply(s: &mut Settings, input: SettingsInput) {
 /// An own key map chosen for a node must exist.
 fn check_keymap(doc: &Document, input: &SettingsInput) -> Res<()> {
     match input.keymap {
-        Some(KeyMap::Custom(id)) if !doc.keymaps.iter().any(|m| m.id == id) => {
-            Err("Wybrana mapa klawiszy już nie istnieje.".into())
-        }
+        Some(KeyMap::Custom(id)) if !doc.keymaps.iter().any(|m| m.id == id) => Err(trs!(
+            "Wybrana mapa klawiszy już nie istnieje.",
+            "The chosen key map no longer exists."
+        )
+        .into()),
         _ => Ok(()),
     }
 }
@@ -1247,23 +1342,51 @@ pub struct KeymapInput {
 fn keymap_error(e: model::KeyMapError) -> String {
     use model::KeyMapError as E;
     match e {
-        E::TooMany => format!("Można mieć najwyżej {} map klawiszy.", model::MAX_KEYMAPS),
-        E::BadName => format!(
+        E::TooMany => tr!(
+            "Można mieć najwyżej {} map klawiszy.",
+            "You can have at most {} key maps.",
+            model::MAX_KEYMAPS
+        ),
+        E::BadName => tr!(
             "Nazwa mapy jest pusta albo dłuższa niż {} znaków.",
+            "The key map name is empty or longer than {} characters.",
             model::MAX_KEYMAP_NAME
         ),
-        E::TooManyBindings => format!("Najwyżej {} przypisań w mapie.", model::MAX_BINDINGS),
-        E::BadKey(k) => format!("Nieznany klawisz: {k}"),
-        E::UnknownTerminalKey(k) => format!("Nieznany klawisz terminala: {k}"),
-        E::TextTooLong => format!("Ciąg może mieć najwyżej {} bajtów.", model::MAX_SEND_BYTES),
-        E::TooManyButtons => format!("Najwyżej {} przycisków.", model::MAX_BUTTONS),
-        E::BadLabel => format!(
+        E::TooManyBindings => tr!(
+            "Najwyżej {} przypisań w mapie.",
+            "At most {} bindings in a key map.",
+            model::MAX_BINDINGS
+        ),
+        E::BadKey(k) => tr!("Nieznany klawisz: {k}", "Unknown key: {k}"),
+        E::UnknownTerminalKey(k) => tr!(
+            "Nieznany klawisz terminala: {k}",
+            "Unknown terminal key: {k}"
+        ),
+        E::TextTooLong => tr!(
+            "Ciąg może mieć najwyżej {} bajtów.",
+            "The text can have at most {} bytes.",
+            model::MAX_SEND_BYTES
+        ),
+        E::TooManyButtons => tr!(
+            "Najwyżej {} przycisków.",
+            "At most {} buttons.",
+            model::MAX_BUTTONS
+        ),
+        E::BadLabel => tr!(
             "Etykieta przycisku jest pusta albo dłuższa niż {} znaków.",
+            "The button label is empty or longer than {} characters.",
             model::MAX_BUTTON_LABEL
         ),
-        E::TooManyRemaps => format!("Najwyżej {} zamian klawiszy RDP.", model::MAX_RDP_REMAPS),
+        E::TooManyRemaps => tr!(
+            "Najwyżej {} zamian klawiszy RDP.",
+            "At most {} RDP key remaps.",
+            model::MAX_RDP_REMAPS
+        ),
         E::Duplicate(k) => {
-            format!("Klawisz {k} (z tymi samymi modyfikatorami) jest przypisany dwa razy.")
+            tr!(
+                "Klawisz {k} (z tymi samymi modyfikatorami) jest przypisany dwa razy.",
+                "The key {k} (with the same modifiers) is bound twice."
+            )
         }
     }
 }
@@ -1282,7 +1405,11 @@ pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
     let id = def.id;
     store.change_with(|doc| {
         if map.id.is_some() && !doc.keymaps.iter().any(|m| m.id == id) {
-            return Err("Ta mapa klawiszy już nie istnieje.".into());
+            return Err(trs!(
+                "Ta mapa klawiszy już nie istnieje.",
+                "This key map no longer exists."
+            )
+            .into());
         }
         doc.save_keymap(def).map_err(keymap_error)
     })?;
@@ -1293,9 +1420,13 @@ pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
 #[tauri::command(async)]
 pub fn keymap_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
     store.change_with(|doc| {
-        doc.remove_keymap(id)
-            .then_some(())
-            .ok_or_else(|| "Ta mapa klawiszy już nie istnieje.".into())
+        doc.remove_keymap(id).then_some(()).ok_or_else(|| {
+            trs!(
+                "Ta mapa klawiszy już nie istnieje.",
+                "This key map no longer exists."
+            )
+            .into()
+        })
     })
 }
 
@@ -1326,26 +1457,42 @@ pub fn snippet_save(store: State<'_, Store>, snippet: SnippetInput) -> Res<Uuid>
         target: snippet.target,
     };
     s.check().map_err(|e| match e {
-        model::SnippetError::Name => format!(
+        model::SnippetError::Name => tr!(
             "Nazwa: 1–{} znaków, bez znaków niewidocznych.",
+            "Name: 1–{} characters, no invisible characters.",
             model::MAX_SNIPPET_NAME
         ),
-        model::SnippetError::Text => format!(
+        model::SnippetError::Text => tr!(
             "Polecenie: 1–{} bajtów, bez znaków sterujących (poza nową linią i tabulatorem).",
+            "Command: 1–{} bytes, no control characters (except new line and tab).",
             model::MAX_SNIPPET_TEXT
         ),
     })?;
     let id = s.id;
     store.change_with(|doc| {
         if s.target.is_some_and(|t| doc.find(t).is_none()) {
-            return Err("Wybrany host albo folder już nie istnieje.".into());
+            return Err(trs!(
+                "Wybrany host albo folder już nie istnieje.",
+                "The chosen host or folder no longer exists."
+            )
+            .into());
         }
         let count = doc.snippets.len();
         match doc.snippets.iter_mut().find(|x| x.id == id) {
             Some(old) => *old = s,
-            None if snippet.id.is_some() => return Err("To polecenie już nie istnieje.".into()),
+            None if snippet.id.is_some() => {
+                return Err(trs!(
+                    "To polecenie już nie istnieje.",
+                    "This command no longer exists."
+                )
+                .into());
+            }
             None if count >= model::MAX_SNIPPETS => {
-                return Err(format!("Najwyżej {} poleceń.", model::MAX_SNIPPETS));
+                return Err(tr!(
+                    "Najwyżej {} poleceń.",
+                    "At most {} commands.",
+                    model::MAX_SNIPPETS
+                ));
             }
             None => doc.snippets.push(s),
         }
@@ -1359,9 +1506,13 @@ pub fn snippet_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
     store.change_with(|doc| {
         let before = doc.snippets.len();
         doc.snippets.retain(|s| s.id != id);
-        (doc.snippets.len() < before)
-            .then_some(())
-            .ok_or_else(|| "To polecenie już nie istnieje.".into())
+        (doc.snippets.len() < before).then_some(()).ok_or_else(|| {
+            trs!(
+                "To polecenie już nie istnieje.",
+                "This command no longer exists."
+            )
+            .into()
+        })
     })
 }
 
@@ -1372,7 +1523,7 @@ pub fn session_look(store: State<'_, Store>, host: Uuid) -> Res<LookValues> {
         let e = o
             .doc
             .effective(Some(host), false)
-            .ok_or("Host nie istnieje.")?;
+            .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
         Ok(LookValues::from(&e.look))
     })
 }
@@ -1410,8 +1561,9 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
     if notes.len() > model::MAX_NOTES {
         return Err(SaveError::at(
             "f-notes",
-            format!(
+            tr!(
                 "Notatki są za długie (najwyżej {} KB).",
+                "The notes are too long (at most {} KB).",
                 model::MAX_NOTES / 1024
             ),
         ));
@@ -1489,7 +1641,10 @@ fn check_defaults(input: &SettingsInput) -> Result<(), SaveError> {
     match set.into_iter().find(|(_, set)| *set) {
         Some((field, _)) => Err(SaveError::at(
             field,
-            "Protokół, port, użytkownika i hasło ustawia się przy hoście, nie w ustawieniach domyślnych.",
+            trs!(
+                "Protokół, port, użytkownika i hasło ustawia się przy hoście, nie w ustawieniach domyślnych.",
+                "Protocol, port, user and password are set on the host, not in the default settings."
+            ),
         )),
         None => Ok(()),
     }
@@ -1528,7 +1683,10 @@ pub fn node_save_login(
     if matches!(password, PasswordChange::Clear) {
         return Err(SaveError::at(
             "f-password",
-            "Tu hasło można tylko zapisać, nie usunąć.",
+            trs!(
+                "Tu hasło można tylko zapisać, nie usunąć.",
+                "Here the password can only be saved, not removed."
+            ),
         ));
     }
     // The same limits as a host's form.
@@ -1536,7 +1694,11 @@ pub fn node_save_login(
     Ok(store.change_with(|doc| {
         let node = doc.node_mut(id).map_err(tree_error)?;
         if !matches!(node.kind, Kind::Host { .. }) {
-            return Err("Dane logowania zapisuje się tylko w hoście.".into());
+            return Err(trs!(
+                "Dane logowania zapisuje się tylko w hoście.",
+                "Login details are saved only on a host."
+            )
+            .into());
         }
         if username.is_some() {
             node.settings.username = username;

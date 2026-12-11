@@ -4,7 +4,8 @@ SSH, Telnet and RDP session manager for administrators who work with many server
 included (IBM AIX, for example). Hosts sit in a folder tree on the left, sessions open as tabs on
 the right. Built with Rust, Tauri 2 and Svelte 5.
 
-[Polski opis](README.pl.md) · The program's interface is in Polish.
+[Polski opis](README.pl.md) · The interface is in English and Polish: it follows the system
+language and can be switched in Settings.
 
 ## Features
 
@@ -28,8 +29,8 @@ files) is treated as untrusted and size-limited.
 
 ## Status
 
-Version 0.5.1-rc.1. Linux is the main platform. Windows packages are built, but get less testing on
-real Windows; macOS builds come from CI only and are experimental.
+Version 0.5.2. Linux is the main platform. Windows packages are built, but get less testing on
+real Windows; macOS builds are experimental.
 
 ## Building
 
@@ -60,6 +61,18 @@ On macOS build the app, then the disk image with
 ```bash
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
 ```
+
+All packages from one Mac (Apple Silicon), into `wydanie/<version>/{macos,windows,linux}/`:
+
+```bash
+scripts/build-all.sh
+```
+
+Or one at a time: `scripts/build-mac.sh [arm64|x64|all]` (zipped `Mugs.app`, plus a `.dmg` when
+dmgbuild is installed), `scripts/build-windows.sh` (NSIS installer and a portable zip, cross-built;
+needs `brew install llvm makensis` and the MSVC CRT and SDK from
+`xwin --accept-license splat --output ~/.xwin`), `scripts/build-linux.sh [x64|arm64]` (`.deb` and
+`.AppImage` built in a Podman container from `packaging/linux/Containerfile`).
 
 `.github/workflows/package.yml` builds packages for Linux, Windows and macOS (Apple Silicon and
 Intel) by hand, and on a `v*` tag also publishes them with checksums as a GitHub release.

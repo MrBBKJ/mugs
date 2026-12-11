@@ -1,10 +1,12 @@
 import { api, type OpenError } from './api';
 import { dropPassword, forget, remember, takeAll, type PendingSave } from './loginSave';
+import { t } from './i18n';
 
 export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
 
-/** The backend's word for a connection that went away by itself (`sessions::DROPPED`). */
-export const DROPPED = 'Połączenie zostało zerwane.';
+/** The backend's words, in either language, for a connection that went away by itself
+ *  (`sessions::dropped()`). */
+export const DROPPED = ['Połączenie zostało zerwane.', 'The connection was dropped.'];
 /** Waits before each automatic reconnect, in seconds. */
 const RETRY_AFTER = [5, 10, 20, 30, 60];
 /** `waiting`: the program asks the user something (host key, password, user name). */
@@ -63,7 +65,7 @@ export class Connection {
       this.retries = 0;
       this.set('open');
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
-      for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = `Nie zapisano logowania w hoście: ${typeof e === 'object' && e && 'message' in e ? e.message : e}`));
+      for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
     } catch (e) {
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
@@ -75,7 +77,7 @@ export class Connection {
       }
       else if (err.kind === 'keyPassphrase') this.set('passphrase');
       else if (err.kind === 'needUser') this.set('user');
-      else if (err.kind === 'cancelled') this.closed('Łączenie przerwane.');
+      else if (err.kind === 'cancelled') this.closed(t('session.cancelled'));
       else {
         this.message = err.message;
         this.set('error');
@@ -114,7 +116,7 @@ export class Connection {
 
   closed(reason: string) {
     this.message = reason;
-    if (this.autoReconnect && reason === DROPPED && !this.destroyed && this.retries < RETRY_AFTER.length) {
+    if (this.autoReconnect && DROPPED.includes(reason) && !this.destroyed && this.retries < RETRY_AFTER.length) {
       this.countdown = RETRY_AFTER[this.retries++];
       this.set('retry');
       this.retryTimer = setInterval(() => {

@@ -87,18 +87,21 @@ fn remove_leftovers(parent: &Path, name: &str) {
 
 /// Why the copy failed, for the unlock screen (the next start tries again while the new
 /// folder is empty).
-static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Folder and error only: the text is made when asked, after the UI has set the language.
+static FAILED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
 
 pub fn remember_failure(new: &Path, e: &std::io::Error) {
     let old = new.parent().map(|p| p.join(OLD_ID)).unwrap_or_default();
-    let _ = FAILED.set(format!(
-        "Nie udało się skopiować danych poprzedniej wersji ({}): {e}. Zamknij starą wersję programu, jeśli działa, i uruchom Mugs ponownie. Nie twórz nowego pliku, dopóki dane się nie przeniosą.",
-        old.display()
-    ));
+    let _ = FAILED.set((old.display().to_string(), e.to_string()));
 }
 
 pub fn failure() -> Option<String> {
-    FAILED.get().cloned()
+    FAILED.get().map(|(old, e)| {
+        tr!(
+            "Nie udało się skopiować danych poprzedniej wersji ({old}): {e}. Zamknij starą wersję programu, jeśli działa, i uruchom Mugs ponownie. Nie twórz nowego pliku, dopóki dane się nie przeniosą.",
+            "Could not copy the previous version's data ({old}): {e}. Close the old version of the program if it is running, and start Mugs again. Do not create a new file until the data has moved."
+        )
+    })
 }
 
 /// The previous version's data folder next to `data`, if it is there (a real folder, not a

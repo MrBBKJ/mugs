@@ -3,6 +3,7 @@
   import { api, PROTOCOLS, type ImportPreview, type ImportSource } from './api';
   import Icon from './Icon.svelte';
   import { selectAll, state as pickState, toggleRow } from './importSelect';
+  import { t } from './i18n';
 
   /** Hosts from OpenSSH's ~/.ssh/config or an mRemoteNG file, into a new top-level folder or an existing one. */
   let { folders, onclose }: {
@@ -29,10 +30,7 @@
   /** Rows picked for import (indices into `preview.rows`). */
   let picked = $state<Set<number>>(new Set());
 
-  /** Polish number forms: 1 host, 2 hosty, 5 hostów. */
-  const pl = (n: number, one: string, few: string, many: string) =>
-    `${n} ${n === 1 ? one : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? few : many}`;
-  const hostsN = (n: number) => pl(n, 'host', 'hosty', 'hostów');
+  const hostsN = (n: number) => t('host.import.hosts', { n });
 
   async function load(s: ImportSource, p: string | null) {
     source = s;
@@ -42,7 +40,7 @@
     try {
       preview = await api.importPreview(s, p !== null, password || null);
       picked = selectAll(preview.rows);
-      folder ||= s === 'mremoteng' ? 'Import z mRemoteNG' : 'Import z ~/.ssh/config';
+      folder ||= t('host.import.from', { source: s === 'mremoteng' ? 'mRemoteNG' : '~/.ssh/config' });
       if (preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword') {
         await tick();
         passwordInput?.focus();
@@ -73,7 +71,7 @@
         folder: parent ? null : folder.trim(), parent: parent || null, selected,
       });
       const into = parent ? folders.find((f) => f.id === parent)?.label ?? '' : folder.trim();
-      onclose(id, `Zaimportowano ${hostsN(count)} do folderu „${into}”.`);
+      onclose(id, t('host.import.done', { hosts: hostsN(count), folder: into }));
     } catch (e) {
       error = String(e);
     } finally {
@@ -96,42 +94,42 @@
 
 <dialog bind:this={dialog} class:loaded={!!preview} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); onclose(null); }}>
   <header>
-    <h2 id="import-title">Importuj hosty</h2>
-    <button type="button" class="icon x" aria-label="Zamknij" title="Zamknij (Esc)" onclick={() => onclose(null)}><Icon name="x" size={16} /></button>
+    <h2 id="import-title">{t('host.import.title')}</h2>
+    <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={() => onclose(null)}><Icon name="x" size={16} /></button>
   </header>
   <div class="body">
-    <div class="sources" role="radiogroup" aria-label="Źródło">
+    <div class="sources" role="radiogroup" aria-label={t('host.import.source')}>
       <button type="button" role="radio" aria-checked={source === 'ssh-config' && !path} class="src" onclick={() => { password = ''; load('ssh-config', null); }}>
-        ~/.ssh/config<small>{source === 'ssh-config' && !path && preview?.hosts ? hostsN(preview.hosts) : 'Domyślny plik'}</small></button>
+        ~/.ssh/config<small>{source === 'ssh-config' && !path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.defaultFile')}</small></button>
       <button type="button" role="radio" aria-checked={source === 'ssh-config' && !!path} class="src" onclick={() => pick('ssh-config')}>
-        Inny plik OpenSSH…<small>{source === 'ssh-config' && path && preview?.hosts ? hostsN(preview.hosts) : 'Wybierz plik'}</small></button>
+        {t('host.import.otherFile')}<small>{source === 'ssh-config' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.pickFile')}</small></button>
       <button type="button" role="radio" aria-checked={source === 'mremoteng'} class="src" onclick={() => pick('mremoteng')}>
         mRemoteNG…<small>{source === 'mremoteng' && preview?.hosts ? hostsN(preview.hosts) : 'confCons.xml'}</small></button>
     </div>
 
-    {#if busy}<p class="hint" role="status">Wczytuję…</p>{/if}
+    {#if busy}<p class="hint" role="status">{t('host.import.loading')}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
     {#if preview && source}
       {#if preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword'}
         <form class="ask" onsubmit={(e) => { e.preventDefault(); load(source!, path); }}>
-          <input type="password" aria-label="Hasło pliku mRemoteNG" placeholder="Hasło pliku mRemoteNG" bind:this={passwordInput} bind:value={password} autocomplete="off" />
-          <button type="submit" disabled={!password}>Odczytaj</button>
-          {#if preview.passwords === 'wrongPassword'}<span class="error" role="alert">To hasło nie pasuje.</span>{/if}
+          <input type="password" aria-label={t('host.import.password')} placeholder={t('host.import.password')} bind:this={passwordInput} bind:value={password} autocomplete="off" />
+          <button type="submit" disabled={!password}>{t('host.import.read')}</button>
+          {#if preview.passwords === 'wrongPassword'}<span class="error" role="alert">{t('host.import.wrongPassword')}</span>{/if}
         </form>
       {:else if preview.passwords === 'unsupported'}
-        <p class="warn" role="note">Hasła są zaszyfrowane w sposób, którego program nie zna: hosty przyjdą bez haseł.</p>
+        <p class="warn" role="note">{t('host.import.unsupported')}</p>
       {:else if preview.passwords === 'read' && withPassword}
-        <label class="chk"><input type="checkbox" bind:checked={withPasswords} />Importuj zapisane hasła ({hostsN(withPassword)})</label>
+        <label class="chk"><input type="checkbox" bind:checked={withPasswords} />{t('host.import.withPasswords', { hosts: hostsN(withPassword) })}</label>
       {/if}
 
       {#if preview.rows.length}
         <div class="table">
           <table>
             <thead><tr>
-              <th class="cb"><input type="checkbox" use:dash={all} checked={all === true} aria-label="Zaznacz wszystkie" disabled={more}
+              <th class="cb"><input type="checkbox" use:dash={all} checked={all === true} aria-label={t('host.import.all')} disabled={more}
                 onchange={(e) => (picked = e.currentTarget.checked ? selectAll(preview!.rows) : new Set())} /></th>
-              <th>Nazwa</th><th>Adres</th><th>Protokół</th><th>Użytkownik</th>{#if withPassword}<th>Hasło</th>{/if}<th>Bastion</th>
+              <th>{t('host.name')}</th><th>{t('host.address')}</th><th>{t('host.protocol')}</th><th>{t('host.user')}</th>{#if withPassword}<th>{t('host.password')}</th>{/if}<th>{t('host.import.jump')}</th>
             </tr></thead>
             <tbody>
               {#each preview.rows as r, i (i)}
@@ -140,24 +138,24 @@
                   <td class="cb"><input type="checkbox" use:dash={st} checked={st === true} aria-label={r.name} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} /></td>
                   <td style:padding-left="{8 + r.depth * 16}px">
                     <span class="nm"><Icon name={r.folder ? 'folder' : r.protocol === 'rdp' ? 'monitor' : 'terminal'} size={14} />{r.name}
-                      {#if r.hasNotes}<span class="muted" title="Ma notatkę"><Icon name="notes" size={12} /></span>{/if}</span>
+                      {#if r.hasNotes}<span class="muted" title={t('host.import.hasNote')}><Icon name="notes" size={12} /></span>{/if}</span>
                   </td>
                   <td class="mono">{r.address ?? ''}{r.port ? `:${r.port}` : ''}</td>
                   <td class="mono">{r.protocol ? PROTOCOLS[r.protocol].label : ''}</td>
                   <td class="mono">{r.user ?? ''}</td>
-                  {#if withPassword}<td class="mono">{r.hasPassword ? 'tak' : ''}</td>{/if}
+                  {#if withPassword}<td class="mono">{r.hasPassword ? t('host.yes') : ''}</td>{/if}
                   <td class="mono">{r.via ?? ''}</td>
                 </tr>
               {/each}
             </tbody>
           </table>
-          {#if preview.more}<p class="hint pad">Pokazane pierwsze {preview.rows.length} wierszy.</p>{/if}
+          {#if preview.more}<p class="hint pad">{t('host.import.firstRows', { n: preview.rows.length })}</p>{/if}
         </div>
       {/if}
 
       {#if preview.skipped.length}
         <details>
-          <summary>Pominięte albo zmienione: {preview.skipped.length}</summary>
+          <summary>{t('host.import.skipped', { n: preview.skipped.length })}</summary>
           <ul class="skipped">{#each preview.skipped as s, i (i)}<li><strong>{s.name}</strong>: {s.why}</li>{/each}</ul>
         </details>
       {/if}
@@ -165,15 +163,15 @@
   </div>
   {#if preview?.hosts}
     <footer>
-      <label for="imp-parent">Do folderu</label>
+      <label for="imp-parent">{t('host.import.into')}</label>
       <select id="imp-parent" bind:value={parent}>
-        <option value="">Nowy folder</option>
+        <option value="">{t('host.newFolder')}</option>
         {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
-      {#if !parent}<input id="imp-folder" aria-label="Nazwa nowego folderu" placeholder="Nowy folder" bind:value={folder} required maxlength="200" />{/if}
+      {#if !parent}<input id="imp-folder" aria-label={t('host.import.folderName')} placeholder={t('host.newFolder')} bind:value={folder} required maxlength="200" />{/if}
       <span class="spacer"></span>
-      <button type="button" onclick={() => onclose(null)}>Anuluj</button>
-      <button type="button" class="primary" disabled={busy || (!parent && !folder.trim()) || !count} onclick={apply}>Importuj {hostsN(count)}</button>
+      <button type="button" onclick={() => onclose(null)}>{t('host.cancel')}</button>
+      <button type="button" class="primary" disabled={busy || (!parent && !folder.trim()) || !count} onclick={apply}>{t('host.import.apply', { hosts: hostsN(count) })}</button>
     </footer>
   {/if}
 </dialog>

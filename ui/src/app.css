@@ -191,7 +191,8 @@ dialog::backdrop { background: var(--scrim); }
 .spin { display: grid; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
-/* Windows and menus fade in and rise a few pixels. Only opacity and transform move. */
+/* Windows fade in and rise a few pixels; menus grow out of where they were opened (ContextMenu).
+   Only opacity and transform move. */
 dialog[open] { animation: enter var(--dur-pop) var(--ease); }
 dialog[open]::backdrop { animation: fade var(--dur-pop) var(--ease); }
 @keyframes enter { from { opacity: 0; transform: translateY(4px); } }
@@ -212,4 +213,6 @@ dialog[open]::backdrop { animation: fade var(--dur-pop) var(--ease); }
 .set-row .name { flex: 1; min-width: 0; font-weight: 500; }
 .set-row .value { min-width: 0; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .set :is(button, select, input:not([type='checkbox'], [type='radio'])) { height: var(--control-h); }
+/* Choices at the end of a row share one width, so their edges line up down the card. */
+.set-row > select { min-width: 160px; }
 .set-row .sub { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; overflow-wrap: anywhere; }

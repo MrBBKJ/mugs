@@ -29,7 +29,7 @@ impl Limits {
     /// The limits for these whole-GB values: 1..=64 per file, 1..=256 in total, total >= file.
     pub fn from_gb(file: u32, total: u32) -> Result<Limits, String> {
         if !(1..=64).contains(&file) || !(1..=256).contains(&total) || total < file {
-            return Err("Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.".into());
+            return Err(trs!("Limity: najwyżej od 1 do 64 GB na plik i od 1 do 256 GB razem, a razem nie mniej niż na plik.", "Limits: 1 to 64 GB per file and 1 to 256 GB in total, and the total no less than per file.").into());
         }
         Ok(Limits {
             file: u64::from(file) * GB,
@@ -38,8 +38,9 @@ impl Limits {
     }
 
     fn too_big(self) -> String {
-        format!(
+        tr!(
             "Za duże do zapisu: najwyżej {} GB na plik i {} GB razem.",
+            "Too large to save: at most {} GB per file and {} GB in total.",
             self.file / GB,
             self.total / GB
         )
@@ -291,11 +292,15 @@ pub(crate) fn check_save_folder(store: &crate::store::Store, dir: &Path) -> Resu
     let inside = |d: &Path| canonical(d).is_some_and(|(d, t)| t.starts_with(d));
     let same = |d: &Path| canonical(d).is_some_and(|(d, t)| t == d);
     if inside(&store.data) || store.path().parent().is_some_and(same) {
-        return Err("Wybierz inny folder: tu są pliki programu (dane albo plik z hostami).".into());
+        return Err(trs!(
+            "Wybierz inny folder: tu są pliki programu (dane albo plik z hostami).",
+            "Choose another folder: the program's files are here (data or the hosts file)."
+        )
+        .into());
     }
     if in_hidden_folder(dir) {
         return Err(
-            "Wybierz inny folder: ukryte foldery (np. .ssh, .config, AppData) trzymają klucze, ustawienia i programy uruchamiane przy logowaniu."
+            trs!("Wybierz inny folder: ukryte foldery (np. .ssh, .config, AppData) trzymają klucze, ustawienia i programy uruchamiane przy logowaniu.", "Choose another folder: hidden folders (e.g. .ssh, .config, AppData) hold keys, settings and programs started at login.")
                 .into(),
         );
     }
@@ -343,7 +348,10 @@ pub(crate) fn create_unique_own(
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::other("za dużo plików o tej nazwie"))
+    Err(std::io::Error::other(trs!(
+        "za dużo plików o tej nazwie",
+        "too many files with this name"
+    )))
 }
 
 /// Saves the server's files into `dir`. `ask(index, position)` requests the next piece; pieces
@@ -367,22 +375,51 @@ pub async fn save_all(
     let mut total = 0u64;
     let mut made = Vec::new();
     for (saved, (index, f)) in files.iter().enumerate() {
-        let (path, mut out) = create_unique(dir, &f.name)
-            .map_err(|e| (format!("Nie można utworzyć pliku „{}”: {e}", f.name), saved))?;
+        let (path, mut out) = create_unique(dir, &f.name).map_err(|e| {
+            (
+                tr!(
+                    "Nie można utworzyć pliku „{}”: {e}",
+                    "Cannot create the file “{}”: {e}",
+                    f.name
+                ),
+                saved,
+            )
+        })?;
         let result = async {
             let mut position = 0u64;
             loop {
                 if !ask(*index, position) {
-                    return Err("Sesja została zamknięta.".to_string());
+                    return Err(
+                        trs!("Sesja została zamknięta.", "The session was closed.").to_string()
+                    );
                 }
                 let (got, data) = tokio::time::timeout(PIECE_TIMEOUT, pieces.recv())
                     .await
-                    .map_err(|_| "Serwer nie przysłał danych na czas.".to_string())?
-                    .ok_or("Serwer skopiował coś nowego albo sesja została zamknięta.")?;
+                    .map_err(|_| {
+                        trs!(
+                            "Serwer nie przysłał danych na czas.",
+                            "The server did not send the data in time."
+                        )
+                        .to_string()
+                    })?
+                    .ok_or(trs!(
+                        "Serwer skopiował coś nowego albo sesja została zamknięta.",
+                        "The server copied something new or the session was closed."
+                    ))?;
                 if got != *index {
-                    return Err("Serwer przysłał nie ten plik.".into());
+                    return Err(trs!(
+                        "Serwer przysłał nie ten plik.",
+                        "The server sent the wrong file."
+                    )
+                    .into());
                 }
-                let mut data = data.ok_or_else(|| format!("Serwer odmówił pliku „{}”.", f.name))?;
+                let mut data = data.ok_or_else(|| {
+                    tr!(
+                        "Serwer odmówił pliku „{}”.",
+                        "The server refused the file “{}”.",
+                        f.name
+                    )
+                })?;
                 // Never more than asked for: the rest of a file of known size, one piece.
                 let room = if f.size > 0 {
                     (f.size - position.min(f.size)).min(FILE_CHUNK.into())
@@ -393,15 +430,20 @@ pub async fn save_all(
                 position += data.len() as u64;
                 total += data.len() as u64;
                 if position > limits.file || total > limits.total {
-                    return Err(format!("Plik „{}”: {}", f.name, limits.too_big()));
+                    return Err(tr!(
+                        "Plik „{}”: {}",
+                        "File “{}”: {}",
+                        f.name,
+                        limits.too_big()
+                    ));
                 }
                 out.write_all(&data)
-                    .map_err(|e| format!("Zapis „{}”: {e}", f.name))?;
+                    .map_err(|e| tr!("Zapis „{}”: {e}", "Saving “{}”: {e}", f.name))?;
                 let done = data.len() < FILE_CHUNK as usize || (f.size > 0 && position >= f.size);
                 if done {
                     return out
                         .sync_all()
-                        .map_err(|e| format!("Zapis „{}”: {e}", f.name));
+                        .map_err(|e| tr!("Zapis „{}”: {e}", "Saving “{}”: {e}", f.name));
                 }
             }
         }

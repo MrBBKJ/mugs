@@ -1,6 +1,7 @@
 /** Terminal helpers: screen size, VT keys and identity, key maps, colours. Pure (tested by `npm run test:ui`). */
 
 import type { Action, Binding, Colors, LookValues, Nrcs } from './api';
+import { labels, t } from './i18n.ts';
 
 /** Font size of a screen that follows the window, and the bounds of a scaled one. */
 export const BASE_FONT = 14;
@@ -111,22 +112,22 @@ export function parseSend(src: string): string {
     const c = src[i];
     if (c === '\\') {
       const n = src[++i];
-      if (n === undefined) throw 'Ciąg nie może kończyć się na \\.';
+      if (n === undefined) throw t('settings.send.trailing');
       if (n === 'x') {
         const hex = src.slice(i + 1, i + 3);
-        if (!/^[0-7][0-9a-fA-F]$/.test(hex)) throw `\\x wymaga dwóch cyfr szesnastkowych 00–7F (jest „${hex}”).`;
+        if (!/^[0-7][0-9a-fA-F]$/.test(hex)) throw t('settings.send.hex', { hex });
         out += String.fromCharCode(parseInt(hex, 16));
         i += 2;
         continue;
       }
       const map: Record<string, string> = { e: '\x1b', r: '\r', n: '\n', t: '\t', '\\': '\\', '^': '^' };
-      if (!(n in map)) throw `Nieznane \\${n}. Dozwolone: \\e \\r \\n \\t \\\\ \\^ \\xHH.`;
+      if (!(n in map)) throw t('settings.send.unknown', { c: n });
       out += map[n];
     } else if (c === '^' && i + 1 < src.length) {
       const n = src[++i].toUpperCase();
       if (n === '?') out += '\x7f';
       else if (n >= '@' && n <= '_') out += String.fromCharCode(n.charCodeAt(0) - 64);
-      else throw `^${src[i]} nie jest znakiem sterującym (dozwolone ^@…^_ i ^?).`;
+      else throw t('settings.send.ctrl', { c: src[i] });
     } else {
       out += c;
     }
@@ -233,37 +234,44 @@ const DRACULA = ['#21222c', '#ff5555', '#50fa7b', '#f1fa8c', '#bd93f9', '#ff79c6
 
 /** Built-in colour schemes (`model::Colors` names); `app` is the program's theme, see `appScheme`. */
 export const SCHEMES: Record<Exclude<Colors['scheme'], 'custom' | 'app'>, { label: string } & Palette> = {
-  dark: { label: 'Ciemny', background: '#0b1016', foreground: '#d7dee6', cursor: '#3cc8b4', selection: '#26394b', ansi: TANGO },
+  dark: { get label() { return t('common.scheme.dark'); }, background: '#0b1016', foreground: '#d7dee6', cursor: '#3cc8b4', selection: '#26394b', ansi: TANGO },
   light: {
-    label: 'Jasny', background: '#ffffff', foreground: '#1e293b', cursor: '#0f766e', selection: '#bfdbfe',
+    get label() { return t('common.scheme.light'); }, background: '#ffffff', foreground: '#1e293b', cursor: '#0f766e', selection: '#bfdbfe',
     ansi: ['#000000', '#c91b00', '#00a600', '#a68b00', '#0225c7', '#c930c7', '#00a5b4', '#bfbfbf',
       '#686868', '#e1251b', '#00b800', '#b39a00', '#4a5aff', '#e33fe3', '#00a8b4', '#4d4d4d'],
   },
-  dracula: { label: 'Dracula', background: '#282a36', foreground: '#f8f8f2', cursor: '#f8f8f2', selection: '#44475a', ansi: DRACULA },
-  'solarized-dark': { label: 'Solarized ciemny', background: '#002b36', foreground: '#839496', cursor: '#93a1a1', selection: '#073642', ansi: SOLARIZED },
-  'solarized-light': { label: 'Solarized jasny', background: '#fdf6e3', foreground: '#657b83', cursor: '#586e75', selection: '#eee8d5', ansi: SOLARIZED },
+  dracula: { get label() { return t('common.scheme.dracula'); }, background: '#282a36', foreground: '#f8f8f2', cursor: '#f8f8f2', selection: '#44475a', ansi: DRACULA },
+  'solarized-dark': { get label() { return t('common.scheme.solarized-dark'); }, background: '#002b36', foreground: '#839496', cursor: '#93a1a1', selection: '#073642', ansi: SOLARIZED },
+  'solarized-light': { get label() { return t('common.scheme.solarized-light'); }, background: '#fdf6e3', foreground: '#657b83', cursor: '#586e75', selection: '#eee8d5', ansi: SOLARIZED },
   green: {
-    label: 'Zielony na czarnym', background: '#000000', foreground: '#33ff33', cursor: '#33ff33', selection: '#145214',
+    get label() { return t('common.scheme.green'); }, background: '#000000', foreground: '#33ff33', cursor: '#33ff33', selection: '#145214',
     ansi: ['#000000', '#1f7a1f', '#33ff33', '#66ff66', '#1f7a1f', '#33cc33', '#66ff66', '#99ff99',
       '#0f3d0f', '#33cc33', '#66ff66', '#99ff99', '#33cc33', '#66ff66', '#99ff99', '#ccffcc'],
   },
   amber: {
-    label: 'Bursztynowy', background: '#000000', foreground: '#ffb000', cursor: '#ffb000', selection: '#523800',
+    get label() { return t('common.scheme.amber'); }, background: '#000000', foreground: '#ffb000', cursor: '#ffb000', selection: '#523800',
     ansi: ['#000000', '#995c00', '#ffb000', '#ffc640', '#995c00', '#cc8d00', '#ffc640', '#ffd480',
       '#4d2e00', '#cc8d00', '#ffc640', '#ffd480', '#cc8d00', '#ffc640', '#ffd480', '#ffe9bf'],
   },
   vt: {
-    label: 'Klasyczny VT (biały na czarnym)', background: '#000000', foreground: '#e5e5e5', cursor: '#e5e5e5', selection: '#4d4d4d',
+    get label() { return t('common.scheme.vt'); }, background: '#000000', foreground: '#e5e5e5', cursor: '#e5e5e5', selection: '#4d4d4d',
     ansi: ['#000000', '#cd0000', '#00cd00', '#cdcd00', '#0000ee', '#cd00cd', '#00cdcd', '#e5e5e5',
       '#7f7f7f', '#ff0000', '#00ff00', '#ffff00', '#5c5cff', '#ff00ff', '#00ffff', '#ffffff'],
   },
 };
 
 /** Names for the colour list: the program's theme first. */
-export const SCHEME_NAMES: Record<Exclude<Colors['scheme'], 'custom'>, string> = {
-  app: 'Jak motyw programu',
-  ...Object.fromEntries(Object.entries(SCHEMES).map(([k, v]) => [k, v.label])),
-} as Record<Exclude<Colors['scheme'], 'custom'>, string>;
+export const SCHEME_NAMES: Record<Exclude<Colors['scheme'], 'custom'>, string> = labels({
+  app: 'common.scheme.app',
+  'dark': 'common.scheme.dark',
+  'light': 'common.scheme.light',
+  'dracula': 'common.scheme.dracula',
+  'solarized-dark': 'common.scheme.solarized-dark',
+  'solarized-light': 'common.scheme.solarized-light',
+  'green': 'common.scheme.green',
+  'amber': 'common.scheme.amber',
+  'vt': 'common.scheme.vt',
+});
 
 /** The terminal colours of the program's current theme; set by `theme.svelte.ts`. */
 export const appScheme = { palette: (): Palette => SCHEMES.dark };
@@ -290,13 +298,13 @@ export function xtermTheme(c: Colors): Record<string, string> {
 
 /** CSS colour of a host's warning tab colour. */
 export const TAB_COLORS: Record<NonNullable<LookValues['tabColor']>, { label: string; css: string | null }> = {
-  none: { label: 'Bez koloru', css: null },
-  red: { label: 'Czerwony', css: '#dc2626' },
-  orange: { label: 'Pomarańczowy', css: '#ea580c' },
-  yellow: { label: 'Żółty', css: '#ca8a04' },
-  green: { label: 'Zielony', css: '#16a34a' },
-  blue: { label: 'Niebieski', css: '#2563eb' },
-  purple: { label: 'Fioletowy', css: '#9333ea' },
+  none: { get label() { return t('common.tabColor.none'); }, css: null },
+  red: { get label() { return t('common.tabColor.red'); }, css: '#dc2626' },
+  orange: { get label() { return t('common.tabColor.orange'); }, css: '#ea580c' },
+  yellow: { get label() { return t('common.tabColor.yellow'); }, css: '#ca8a04' },
+  green: { get label() { return t('common.tabColor.green'); }, css: '#16a34a' },
+  blue: { get label() { return t('common.tabColor.blue'); }, css: '#2563eb' },
+  purple: { get label() { return t('common.tabColor.purple'); }, css: '#9333ea' },
 };
 
 /** Only the Nerd Font icons (Arch: `ttf-nerd-fonts-symbols-mono`): icons work with any font. */

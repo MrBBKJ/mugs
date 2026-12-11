@@ -620,6 +620,37 @@ async fn wrong_password_and_changed_certificate_are_refused() {
     assert_ne!(fingerprint, "SHA256:someone-else");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_come_in_the_language_the_app_passes() {
+    // A port nothing listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mugs-rdp"))
+        .env("MUGS_LANG", "en")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut p = Proc {
+        stdin: child.stdin.take().unwrap(),
+        stdout: child.stdout.take().unwrap(),
+        child,
+    };
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::Error { message } = p.next().await else {
+        panic!("a closed port must fail")
+    };
+    assert!(message.starts_with("cannot connect: "), "{message}");
+    let Event::Closed { reason } = p.next().await else {
+        panic!("the process must say why it ends")
+    };
+    assert_eq!(reason, "Could not connect.");
+}
+
 /// The process limits its own data memory (Linux): a session stays far below the ceiling.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]

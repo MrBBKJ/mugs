@@ -5,6 +5,9 @@
 //! looks for it, and removed again shortly after start ([`Cleanup`]).
 //! mstsc does its own server certificate checks (with its own warning dialog).
 
+#[macro_use]
+extern crate lang;
+
 pub mod embed;
 
 use std::collections::HashMap;
@@ -68,7 +71,11 @@ fn account(l: &Launch<'_>) -> String {
 pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
     let bad = |s: &str| s.chars().any(char::is_control);
     if l.host.is_empty() || bad(l.host) || bad(l.username) || l.domain.is_some_and(bad) {
-        return Err("niedozwolone znaki w adresie albo nazwie użytkownika".into());
+        return Err(trs!(
+            "niedozwolone znaki w adresie albo nazwie użytkownika",
+            "the address or user name has characters that are not allowed"
+        )
+        .into());
     }
     // IPv6 literals need brackets before the port.
     let host = if l.host.contains(':') {
@@ -229,11 +236,13 @@ impl Ours {
         if let Some((n, s)) = self.0.get_mut(&key) {
             // Overwriting would hand this password to the session still logging in.
             if *s != secret {
-                return Err(
+                return Err(trs!(
                     "Inna sesja mstsc do tego adresu jeszcze się loguje innym kontem. \
-                     Spróbuj ponownie za minutę."
-                        .into(),
-                );
+                     Spróbuj ponownie za minutę.",
+                    "Another mstsc session to this address is still logging in with another \
+                     account. Try again in a minute."
+                )
+                .into());
             }
             *n += 1;
             return Ok(Use::Share);
@@ -242,11 +251,13 @@ impl Ours {
             Owner::User => return Ok(Use::Theirs),
             // Overwriting (and later deleting) it would break that copy's login.
             Owner::OtherRun => {
-                return Err(
+                return Err(trs!(
                     "Druga uruchomiona kopia programu loguje się teraz do tego adresu przez \
-                     mstsc. Spróbuj ponownie za minutę."
-                        .into(),
-                );
+                     mstsc. Spróbuj ponownie za minutę.",
+                    "Another running copy of the program is logging in to this address through \
+                     mstsc right now. Try again in a minute."
+                )
+                .into());
             }
             Owner::Absent | Owner::Mine | Owner::Orphan => {}
         }
@@ -349,7 +360,11 @@ pub fn prepare(l: &Launch<'_>) -> Result<Prepared, String> {
     #[cfg(not(windows))]
     {
         let _ = file_text;
-        Err("Systemowy klient RDP (mstsc) jest dostępny tylko na Windows.".into())
+        Err(trs!(
+            "Systemowy klient RDP (mstsc) jest dostępny tylko na Windows.",
+            "The system RDP client (mstsc) is only available on Windows."
+        )
+        .into())
     }
     #[cfg(windows)]
     {
@@ -371,7 +386,12 @@ pub fn prepare(l: &Launch<'_>) -> Result<Prepared, String> {
             .create_new(true)
             .open(&file)
             .and_then(|mut f| f.write_all(file_text.as_bytes()))
-            .map_err(|e| format!("Nie udało się zapisać pliku .rdp: {e}"))?;
+            .map_err(|e| {
+                tr!(
+                    "Nie udało się zapisać pliku .rdp: {e}",
+                    "Could not save the .rdp file: {e}"
+                )
+            })?;
         if let Some(password) = l.password {
             // Held across check and write, so two tabs opening at once agree.
             let mut ours = ours();
@@ -440,8 +460,9 @@ mod win {
         // racing second call opens the same mutex, its extra handle is harmless).
         let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if h.is_null() {
-            return Err(format!(
+            return Err(tr!(
                 "Nie udało się utworzyć znacznika sesji: {}",
+                "Could not create the session marker: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -573,8 +594,9 @@ mod win {
         if ok {
             Ok(())
         } else {
-            Err(format!(
+            Err(tr!(
                 "Nie udało się zapisać poświadczeń: {}",
+                "Could not save the credentials: {}",
                 std::io::Error::last_os_error()
             ))
         }

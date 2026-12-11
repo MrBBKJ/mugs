@@ -2,6 +2,9 @@
 //! Versions are told apart by [`Document::history`]: no clocks, no merging. When neither
 //! continues the other, the user picks one; [`diff`] says what differs, by name only.
 
+#[macro_use]
+extern crate lang;
+
 use std::collections::HashMap;
 
 use model::{Document, Kind, Node, Settings};
@@ -53,13 +56,14 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
         }
     };
     if ours.defaults != theirs.defaults || ours.rdp_defaults != theirs.rdp_defaults {
-        d.changed.push("Ustawienia domyślne".into());
+        d.changed
+            .push(trs!("Ustawienia domyślne", "Default settings").into());
     }
     if ours.snippets != theirs.snippets {
-        d.changed.push("Polecenia".into());
+        d.changed.push(trs!("Polecenia", "Commands").into());
     }
     if ours.keymaps != theirs.keymaps {
-        d.changed.push("Mapy klawiszy".into());
+        d.changed.push(trs!("Mapy klawiszy", "Key maps").into());
     }
     let mut ids: Vec<&Uuid> = a.keys().chain(b.keys()).collect();
     ids.sort();

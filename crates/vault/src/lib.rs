@@ -7,6 +7,9 @@
 //! "MRMV" | version u8 | m_cost u32 | t_cost u32 | p_cost u32 | salt [16] | nonce [24] | ciphertext + tag [16]
 //! ```
 
+#[macro_use]
+extern crate lang;
+
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -603,7 +606,10 @@ pub fn open_file(path: &Path) -> io::Result<fs::File> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("to nie jest zwykły plik"));
+        return Err(io::Error::other(trs!(
+            "to nie jest zwykły plik",
+            "not a regular file"
+        )));
     }
     Ok(file)
 }
@@ -630,9 +636,10 @@ pub fn replace_private(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(unix))]
     let other_names = false;
     if !meta.is_file() || other_names {
-        return Err(io::Error::other(
+        return Err(io::Error::other(trs!(
             "to nie jest zwykły plik albo ma też inną nazwę",
-        ));
+            "not a regular file, or it also has another name"
+        )));
     }
     #[cfg(unix)]
     {

@@ -135,6 +135,15 @@ export class TabsState {
       const k = this.active;
       if (k !== null) this.recent = [k, ...this.recent.filter((r) => r !== k)].slice(0, 32);
     });
+    // A host edited in the tree renames its open tabs (a deleted one keeps its last name).
+    $effect(() => {
+      for (const tab of this.list) {
+        const n = this.info(tab.host);
+        if (!n) continue;
+        if (tab.title !== n.name) tab.title = n.name;
+        if (tab.address !== (n.address ?? '')) tab.address = n.address ?? '';
+      }
+    });
   }
 
   find = (key: number) => this.list.find((t) => t.key === key);

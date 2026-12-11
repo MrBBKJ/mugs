@@ -57,9 +57,13 @@ pub async fn open(
     settings: Settings,
 ) -> Result<(u64, oneshot::Sender<()>, oneshot::Receiver<String>), String> {
     if !cfg!(windows) || host.parent == 0 {
-        return Err("Klient RDP Windows w karcie działa tylko na Windows. \
-                    Wybierz w ustawieniach hosta klienta wbudowanego."
-            .into());
+        return Err(trs!(
+            "Klient RDP Windows w karcie działa tylko na Windows. \
+             Wybierz w ustawieniach hosta klienta wbudowanego.",
+            "The Windows RDP client in a tab only works on Windows. \
+             Choose the built-in client in the host's settings."
+        )
+        .into());
     }
     let _ = HOST.set(host.clone());
     let handle = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -85,9 +89,13 @@ pub async fn open(
         });
         let _ = made_tx.send(made);
     }))?;
-    made_rx
-        .await
-        .map_err(|_| "Okno programu zostało zamknięte.".to_string())??;
+    made_rx.await.map_err(|_| {
+        trs!(
+            "Okno programu zostało zamknięte.",
+            "The program window was closed."
+        )
+        .to_string()
+    })??;
     Ok((handle, kill_tx, ended_rx))
 }
 
