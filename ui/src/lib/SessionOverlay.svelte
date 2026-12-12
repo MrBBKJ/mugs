@@ -1,16 +1,19 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
+  import { fade } from './motion';
   import type { Connection } from './connection.svelte';
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
   import { api } from './api';
+  import { commandRows } from './commandRows';
+  import { exposed, parseForwards } from './forwards';
   import { t } from './i18n';
 
   let { conn, cert = false, ongiveup }: {
     conn: Connection;
     /** RDP: the server's certificate (not a host key) changed. */
     cert?: boolean;
-    /** Cancel in a question (password, key, user): the tab closes. */
+    /** Cancel in a question (password, key, user), or "Zamknij kartę" after an error: the tab closes. */
     ongiveup?: () => void;
   } = $props();
   let user = $state('');
@@ -30,11 +33,24 @@
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
+  /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
+  type Part = 'commands' | 'ports';
+  const read: Record<Part, boolean> = $state({ commands: false, ports: false });
+  function readToEnd(el: HTMLElement, part: Part) {
+    read[part] = false;
+    // Height 0: the tab is in the background, nothing was shown.
+    const look = () => { if (el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight < 4) read[part] = true; };
+    el.addEventListener('scroll', look, { passive: true });
+    // Also when the pane or the fonts change its size.
+    const size = new ResizeObserver(look);
+    size.observe(el);
+    return { destroy: () => { el.removeEventListener('scroll', look); size.disconnect(); } };
+  }
 
   // Each question starts clean; "Zapisz w hoście" starts unticked (kept only when the same host was ticked before).
   $effect(() => {
     // Nothing is preselected on the key question: the card takes the focus (Esc works, Enter trusts nothing).
-    if (conn.stage === 'trust') tick().then(() => trustEl?.focus());
+    if (conn.stage === 'trust' || conn.stage === 'confirm') tick().then(() => trustEl?.focus());
     if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') {
       user = '';
       password = '';
@@ -59,7 +75,7 @@
     else conn.loginAndRetry(u, p, keep);
   }
 
-  const asking = $derived(['trust', 'user', 'password', 'passphrase'].includes(conn.stage));
+  const asking = $derived(['trust', 'confirm', 'user', 'password', 'passphrase'].includes(conn.stage));
   // Only the window that holds the focus gives up (several panes can ask at once).
   const esc = (e: KeyboardEvent) => { if (asking && e.key === 'Escape' && overlayEl?.contains(document.activeElement)) { e.stopPropagation(); giveUp(); } };
 
@@ -77,13 +93,27 @@
   <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" type="submit">{label}</button></div>
 {/snippet}
 
+{#snippet section(part: Part, title: string, list: Snippet)}
+  <section>
+    <h4 id="ov-{part}">{title}</h4>
+    <div class="box">
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrolled with the keyboard) -->
+      <div class="what {part}" class:more={!read[part]} role="region" tabindex="0" aria-labelledby="ov-{part}" use:readToEnd={part}>
+        {@render list()}
+      </div>
+      {#if !read[part]}<p class="hint scroll" id="ov-h-{part}">{t('session.confirm.scroll')}</p>{/if}
+    </div>
+  </section>
+{/snippet}
+
 <svelte:window onkeydown={esc} />
 
 {#if conn.stage !== 'open'}
   {@const problem = conn.problem}
-  <div class="overlay" role="status" bind:this={overlayEl}>
+  <div class="overlay" role="status" bind:this={overlayEl} transition:fade>
     {#if conn.stage === 'connecting'}
       <div class="connecting">
+        <span class="spin" aria-hidden="true"><Icon name="loader" size={20} /></span>
         <p>{t('session.connecting')}</p>
         <button type="button" onclick={() => conn.cancel()}>{t('session.stop')}</button>
       </div>
@@ -91,7 +121,7 @@
       <div class="card" role="dialog" tabindex="-1" aria-labelledby="ov-t" bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="key" size={16} /></span>
-          <div><h3 id="ov-t">{t('session.trust.title')}</h3><p class="sub">{problem.host} · {problem.address}</p></div>
+          <div><h3 id="ov-t">{t('session.trust.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
         </div>
         <div class="fp">
           <span class="chip">{problem.keyType}</span>
@@ -100,6 +130,53 @@
             onclick={() => copy(problem.fingerprint)}><Icon name={copied ? 'check' : 'copy'} size={16} /></button>
         </div>
         <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" onclick={() => conn.trustAndRetry()}>{t('session.trust.ok')}</button></div>
+      </div>
+    {:else if conn.stage === 'confirm' && problem?.kind === 'confirmRun'}
+      {@const rules = parseForwards(problem.rules.join('\n'))}
+      {@const commands = problem.commands ? commandRows(problem.commands) : []}
+      {@const allRead = (!commands.length || read.commands) && (!rules.length || read.ports)}
+      <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby="ov-d" bind:this={trustEl}>
+        <div class="head">
+          <span class="badge"><Icon name="alert" size={16} /></span>
+          <div><h3 id="ov-t">{t('session.confirm.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
+        </div>
+        <p id="ov-d">{t('session.confirm.text')}</p>
+        {#if commands.length}
+          {#snippet list()}
+            <ol>
+              {#each commands as c (c.from)}
+                <li class="line">
+                  <span class="n">{c.from}</span>
+                  {#if c.parts.length}<code>{#each c.parts as p, k (k)}<span class={p.kind}>{p.text}</span>{/each}</code>
+                  {:else}<span class="blank">{t('session.confirm.blank', { n: c.to - c.from + 1 })}</span>{/if}
+                </li>
+              {/each}
+            </ol>
+          {/snippet}
+          {@render section('commands', t('host.loginCommands'), list)}
+        {/if}
+        {#if rules.length}
+          {#snippet list()}
+            <ul>
+              {#each rules as r, i (i)}
+                <li>
+                  {#if r.raw}<code>{r.raw}</code>
+                  {:else}
+                    <span class="chip">{t(r.remote ? 'host.forwards.remote' : 'host.forwards.local')}</span>
+                    <code>{r.src}</code><Icon name="arrowRight" size={14} /><code>{r.dest}</code>
+                    {#if exposed(r.src)}<span class="mark"><Icon name="alert" size={14} />{t('session.confirm.open')}</span>{/if}
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/snippet}
+          {@render section('ports', t('host.forwards'), list)}
+        {/if}
+        <div class="row">
+          <button type="button" onclick={giveUp}>{t('session.cancel')}</button>
+          <button type="button" onclick={() => conn.approveAndRetry(false)}>{t('session.confirm.skip')}</button>
+          <button class="primary" type="button" disabled={!allRead} aria-describedby="ov-h-commands ov-h-ports" onclick={() => conn.approveAndRetry(true)}>{t('session.confirm.ok')}</button>
+        </div>
       </div>
     {:else if conn.stage === 'changed' && problem?.kind === 'hostKeyChanged'}
       <div class="card danger-card" role="alert">
@@ -110,6 +187,7 @@
         <p>{t('session.changed.text')}</p>
         <code>{problem.fingerprint}</code>
         <p class="hint">{problem.userFile ? t('session.changed.hintFile', { line: problem.line }) : t('session.changed.hintSettings')}</p>
+        {#if ongiveup}<div class="row"><button type="button" onclick={ongiveup}>{t('session.closeTab')}</button></div>{/if}
       </div>
     {:else if (conn.stage === 'user' && problem?.kind === 'needUser') || (conn.stage === 'password' && problem?.kind === 'authFailed')}
       {@const both = problem.kind === 'needUser'}
@@ -132,14 +210,17 @@
       </form>
     {:else if conn.stage === 'retry'}
       <div class="card" role="status">
-        <p>{t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries })}</p>
+        <p class="message">{t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries })}</p>
         <div class="row"><button type="button" onclick={() => conn.stopRetrying()}>{t('session.retry.stop')}</button>
           <button class="primary" type="button" onclick={() => conn.retryNow()}>{t('session.retry.now')}</button></div>
       </div>
     {:else}
       <div class="card">
-        <p class:error={conn.stage === 'error'}>{conn.message}</p>
-        <div class="row"><button onclick={() => conn.connect()}>{t('session.reconnect')}</button></div>
+        <p class="message" class:error={conn.stage === 'error'}>{conn.message}</p>
+        <div class="row">
+          {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
+          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.connect()}>{t('session.reconnect')}</button>
+        </div>
       </div>
     {/if}
   </div>
@@ -158,7 +239,7 @@
     padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); background: var(--surface); color: var(--danger);
     border: 1px solid var(--danger); border-radius: var(--radius); font-size: var(--text-help); overflow-wrap: anywhere;
   }
-  .save-error span { flex: 1; min-width: 0; }
+  .save-error span { flex: 1; min-width: 0; max-height: 72px; overflow: auto; }
   .save-error .icon { width: var(--control-h); height: var(--control-h); flex: none; }
   .overlay {
     position: absolute; inset: 0; display: grid; place-items: center; padding: var(--space-3);
@@ -166,26 +247,60 @@
     /* Small panes (a 4 × 4 grid): the card scrolls instead of hiding its buttons. */
     overflow: auto;
   }
+  /* A question rises into place; "connecting" waits a moment, so a quick connection shows no flash. */
+  .card { animation: rise-in var(--dur-enter) var(--ease-move); }
+  .connecting { animation: fade-in var(--dur-pop) var(--ease) 250ms both; }
   .card {
-    width: min(420px, 100%); display: grid; gap: var(--space-4); padding: var(--space-6); margin: auto;
+    width: min(420px, 100%); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); padding: var(--space-6); margin: auto;
     background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-modal);
+    /* Inside a pane, over the dark terminal: a small shadow, the hairline gives the edge. */
+    box-shadow: var(--shadow-pop);
   }
   .card:focus { outline: none; }
   .login { width: min(380px, 100%); gap: var(--space-3); }
+  .wide { width: min(480px, 100%); }
   .danger-card { border-color: var(--danger); }
   .danger-card h3 { color: var(--danger); }
   .head { display: flex; align-items: center; gap: var(--space-3); }
+  .head > div { min-width: 0; }
   .badge { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: var(--radius); background: var(--muted); color: var(--accent); }
   .badge.danger { color: var(--danger); }
   h3 { margin: 0; font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; }
   p { margin: 0; }
+  /* A server or a file can send a long text: it scrolls, the buttons stay. */
+  .message { max-height: min(200px, 40vh); overflow: auto; overflow-wrap: anywhere; }
+  /* A long name gives way, the address beside it never does. */
+  .sub bdi:first-child { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
   .sub { margin-top: 2px; font-size: var(--text-help); color: var(--fg-muted); overflow-wrap: anywhere; }
   .connecting { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
   /* The whole fingerprint, wrapped (never cut): it is what the user compares with the administrator's. */
   .fp { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
   .fp code { flex: 1; min-width: 0; padding: 0; border: 0; background: none; font-size: var(--text-help); line-height: 1.5; }
   .fp .icon { width: var(--control-h); height: var(--control-h); margin: -6px -10px -6px 0; flex: none; }
+  /* What the host runs by itself, in a box that scrolls; its bar always shows (macOS hides it otherwise). */
+  .what { max-height: min(184px, 30vh); overflow: auto; overscroll-behavior: contain; padding: var(--space-2) var(--space-3); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
+  .what.ports { max-height: min(120px, 20vh); }
+  /* More below: the last lines fade. */
+  .what.more { mask-image: linear-gradient(#000 calc(100% - 56px), transparent calc(100% - 20px)); }
+  .what::-webkit-scrollbar { width: 10px; }
+  .what::-webkit-scrollbar-thumb { background: var(--fg-muted); background-clip: padding-box; border: 3px solid transparent; border-radius: 5px; }
+  .what ol, .what ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+  .what li { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--fg-muted); }
+  .what li.line { align-items: baseline; }
+  .what code { min-width: 0; padding: 0; border: 0; background: none; color: var(--fg); font-variant-ligatures: none; }
+  .what .line code { white-space: pre-wrap; }
+  .what .n { flex: none; min-width: 2ch; text-align: right; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+  .what .blank { font-size: var(--text-sm); }
+  /* Not plain ASCII (a look-alike letter, an odd space) and folded gaps are seen. */
+  .what .odd { color: var(--warn); background: var(--muted); border-radius: 2px; }
+  .what .gap { color: var(--fg-muted); background: var(--muted); border-radius: 2px; }
+  .what ul li { flex-wrap: wrap; }
+  /* A long destination wraps beside its arrow, not under the rule. */
+  .what ul code:last-of-type { flex: 1 1 0; min-width: 16ch; }
+  .what .mark { margin-left: auto; display: flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); color: var(--warn); }
+  h4 { margin: 0 0 var(--space-2); font-size: var(--text-help); font-weight: 500; color: var(--fg-muted); }
+  .box { position: relative; }
+  .scroll { position: absolute; inset: auto 0 0; text-align: center; pointer-events: none; }
   .chip { flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--fg-muted); }
   code { font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
   .field { height: 40px; width: 100%; padding: 0 var(--space-3); }

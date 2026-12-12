@@ -34,6 +34,7 @@
   let changed = false;
   let keymapDirty = $state(false);
   let terminalDirty = $state(false);
+  let terminalViews = $state<DefaultsView[]>([]);
   let rdpDirty = $state(false);
   /** The terminal look in Wygląd (the same defaults, its own Zapisz). */
   let lookDirty = $state(false);
@@ -91,12 +92,12 @@
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-hosty" aria-labelledby="settings-tab-hosty" hidden={tab !== 'hosty'}>
     <div class="defaults">
-      <Tabs tabs={DEFAULT_TABS.map((t) => ({ ...t, mark: (t.id === 'rdp' ? rdpDirty : terminalDirty) }))} bind:active={() => view, (v) => (view = v as DefaultsView)}
+      <Tabs tabs={DEFAULT_TABS.map((t) => ({ ...t, mark: t.id === 'rdp' ? rdpDirty : terminalViews.includes(t.id) }))} bind:active={() => view, (v) => (view = v as DefaultsView)}
         prefix="defaults" label={t('settings.tab.hosty')} />
       <div role="tabpanel" id="defaults-panel-{view}" aria-labelledby="defaults-tab-{view}">
         <!-- Both forms stay mounted, so switching tabs keeps unsaved input. -->
         <div hidden={view === 'rdp'}>
-          <HostForm mode={{ kind: 'defaults' }} group="terminal" bind:view {hosts} stay heading={false} bind:dirty={terminalDirty} ondone={(c) => (changed ||= c)} />
+          <HostForm mode={{ kind: 'defaults' }} group="terminal" bind:view {hosts} stay heading={false} bind:dirty={terminalDirty} bind:dirtyViews={terminalViews} ondone={(c) => (changed ||= c)} />
         </div>
         <div hidden={view !== 'rdp'}>
           <HostForm mode={{ kind: 'defaults' }} group="rdp" bind:view {hosts} stay heading={false} bind:dirty={rdpDirty} ondone={(c) => (changed ||= c)} />
@@ -139,7 +140,12 @@
   }
   /* The key map list (two selects a row) uses the room; its keyboard pictures open in their own window. */
   dialog.wide { width: min(1180px, calc(100vw - 32px)); }
-  dialog[open] { display: flex; flex-direction: column; }
+  /* Widening for the key maps (and back) is a glide, not a jump: the window grows from its
+     centre while the new panel fades in. */
+  dialog[open] {
+    display: flex; flex-direction: column;
+    transition: opacity var(--dur-pop) var(--ease), transform var(--dur-enter) var(--ease-move), width var(--dur-enter) var(--ease-move);
+  }
   header { display: flex; align-items: center; padding: 12px 16px 12px 24px; }
   h2 { margin: 0; font-size: var(--text-lg); }
   .x { margin-left: auto; width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }

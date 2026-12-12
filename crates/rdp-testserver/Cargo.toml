@@ -1,0 +1,35 @@
+[package]
+name = "rdp-testserver"
+version = "0.5.3"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The RDP server the tests in crates/rdp/tests/session.rs connect to. Its own workspace and
+# Cargo.lock, apart from the client: it runs on ironrdp-server, which can lag behind the
+# IronRDP crates the client (what ships) uses. It never goes into a package.
+[workspace]
+
+[[bin]]
+name = "mugs-rdp-testserver"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+ironrdp-server = { version = "0.13", default-features = false, features = ["helper"] }
+ironrdp-cliprdr = "0.7"
+ironrdp-rdpsnd = "0.9"
+ironrdp-core = "0.2"
+ironrdp-displaycontrol = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

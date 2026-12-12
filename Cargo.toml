@@ -1,11 +1,12 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Own workspace and lock file: IronRDP and russh need incompatible curve25519-dalek versions.
-exclude = ["crates/rdp"]
+# Own workspaces and lock files: IronRDP and russh need incompatible curve25519-dalek versions,
+# and the RDP test server (ironrdp-server) can lag behind the IronRDP crates the client uses.
+exclude = ["crates/rdp", "crates/rdp-testserver"]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

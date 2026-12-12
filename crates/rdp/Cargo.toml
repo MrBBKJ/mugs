@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,21 +13,20 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-lang = { version = "0.5.2", path = "../lang" }
-rdp-proto = { version = "0.5.2", path = "../rdp-proto" }
+lang = { version = "0.5.3", path = "../lang" }
+rdp-proto = { version = "0.5.3", path = "../rdp-proto" }
 socket2 = "0.6.5"
-# Versions matched to ironrdp-client 0.1 (the reference client).
-ironrdp-connector = "0.10"
-ironrdp-session = "0.11"
-ironrdp-graphics = "0.9"
-ironrdp-pdu = "0.9"
-ironrdp-core = { version = "0.2", features = ["alloc"] }
-ironrdp-input = "0.7"
-ironrdp-displaycontrol = "0.8"
-ironrdp-dvc = "0.8"
-ironrdp-svc = "0.8"
-ironrdp-bulk = "0.1"
-ironrdp-tokio = "0.10"
+# One IronRDP release line (connector 0.12, session 0.14); bump them together.
+ironrdp-connector = "0.12"
+ironrdp-session = "0.14"
+ironrdp-graphics = "0.11"
+ironrdp-pdu = "0.11"
+ironrdp-core = { version = "0.3", features = ["alloc"] }
+ironrdp-input = "0.9"
+ironrdp-displaycontrol = "0.11"
+ironrdp-dvc = "0.10"
+ironrdp-svc = "0.10"
+ironrdp-tokio = "0.12"
 # Own TLS setup (src/tls.rs): ironrdp-tls skips handshake signature checks. ring: no C toolchain.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 x509-cert = "0.2"
@@ -37,7 +36,8 @@ sha2 = "0.10"
 base64 = "0.22"
 zeroize = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-ironrdp-cliprdr = "0.7"
+ironrdp-cliprdr = "0.9"
+ironrdp-rdpsnd = "0.11"
 
 # setrlimit without unsafe code here (memory ceiling for this process, Linux and macOS).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -46,11 +46,8 @@ rlimit = "0.10"
 [lints.rust]
 unsafe_code = "forbid"
 
+# The test server is crates/rdp-testserver (own workspace), run as a process by tests/session.rs.
 [dev-dependencies]
-anyhow = "1.0.104"
-async-trait = "0.1.92"
-bytes = "1.12.2"
-ironrdp-server = { version = "0.13", default-features = false, features = ["helper"] }
 tokio = { version = "1", features = ["process", "io-util", "rt-multi-thread", "macros", "net", "time"] }
 
 # Same as the main workspace: smaller debug builds in the shared target/.

@@ -35,6 +35,7 @@
   }
   /* A host (with the section list): one height for every section, as Settings. */
   dialog:has(:global(form.side)) { height: min(720px, calc(100vh - 32px)); }
-  /* A folder: only a name and a parent, a narrow window. */
-  dialog:has(:global(form.folder)) { width: min(460px, calc(100vw - 32px)); }
+  /* A folder: a name, a parent and a colour, a narrow window (wide enough for its buttons in one row
+     when editing: delete, "unsaved changes", cancel, save). */
+  dialog:has(:global(form.folder)) { width: min(560px, calc(100vw - 32px)); }
 </style>

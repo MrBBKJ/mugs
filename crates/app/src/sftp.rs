@@ -1721,6 +1721,7 @@ mod tests {
             keepalive: Some(Duration::from_secs(30)),
             timeout: Duration::from_secs(15),
             compression: false,
+            forwards: Vec::new(),
         };
         let fp = match ssh::connect(&[hop(None)], &opts).await {
             Err(ssh::HopError {

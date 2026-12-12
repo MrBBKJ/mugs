@@ -102,6 +102,18 @@ export function vtKeyLabel(name: string): string {
   return name.toUpperCase();
 }
 
+/** Groups of terminal keys, in the order a key picker lists them. */
+export type VtKeyGroup = 'fn' | 'udk' | 'edit' | 'cursor' | 'keypad' | 'other';
+export const VT_KEY_GROUPS: VtKeyGroup[] = ['fn', 'udk', 'edit', 'cursor', 'keypad', 'other'];
+export function vtKeyGroup(name: string): VtKeyGroup {
+  if (/^udk-/.test(name)) return 'udk';
+  if (/^f\d+$/.test(name) || name === 'help' || name === 'do') return 'fn';
+  if (['find', 'insert-here', 'remove', 'select', 'prev', 'next'].includes(name)) return 'edit';
+  if (['up', 'down', 'left', 'right'].includes(name)) return 'cursor';
+  if (/^(pf\d|kp-)/.test(name)) return 'keypad';
+  return 'other';
+}
+
 /**
  * Text with escapes as typed in the editor: `\e` ESC, `\r`, `\n`, `\t`, `\\`, `\^` (a caret),
  * `\xHH` (00–7F) and `^X` (Ctrl+X, `^?` = DEL). Throws a message for a bad escape.

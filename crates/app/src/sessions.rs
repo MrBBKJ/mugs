@@ -30,6 +30,8 @@ type Map = Arc<Mutex<HashMap<u64, Arc<Live>>>>;
 pub struct Sessions {
     known_hosts: PathBuf,
     rdp_certs: KnownCerts,
+    /// What the user let hosts do by themselves at connect, on this computer.
+    approved: crate::approvals::Approved,
     next_id: AtomicU64,
     /// Bumped by every lock: a session that finishes connecting after a lock is not kept.
     epoch: AtomicU64,
@@ -207,6 +209,7 @@ fn windows_extras(conn: &crate::store::Connection) -> mstsc::Extras {
         },
         drives: conn.rdp_drives,
         printers: conn.rdp_printers,
+        smart_cards: conn.rdp_smart_cards,
         colors: conn.rdp_colors,
         performance_flags: conn.rdp_speed.flags(),
     }
@@ -259,6 +262,7 @@ impl Sessions {
     pub fn new(known_hosts: PathBuf) -> Self {
         Sessions {
             rdp_certs: KnownCerts(known_hosts.with_file_name("rdp_known_hosts")),
+            approved: crate::approvals::Approved::new(known_hosts.with_file_name("approvals")),
             known_hosts,
             next_id: AtomicU64::new(1),
             epoch: AtomicU64::new(0),
@@ -426,7 +430,7 @@ enum Conn {
     Ssh(ssh::Input),
     /// The bastions (if any) carry the tunnel and must live as long as the session.
     Telnet(telnet::Input, #[allow(dead_code)] Option<ssh::Bastions>),
-    Rdp(tokio::process::ChildStdin, tokio::process::Child),
+    Rdp(tokio::process::ChildStdin, Box<tokio::process::Child>),
     /// Windows' own client (mstsc window or the control in the tab); sending (or
     /// dropping) ends it.
     External(Option<oneshot::Sender<()>>),
@@ -584,9 +588,27 @@ pub enum OpenError {
         host_id: Uuid,
         wrong: bool,
     },
+    /// What the host does by itself when it connects is not approved on this computer (new,
+    /// changed, or the server changed): show `rules` and `commands`, then call again with
+    /// `approve` = `digest`, or `"skip"` to connect without them this once.
+    ConfirmRun(Box<ConfirmRun>),
     Failed {
         message: String,
     },
+}
+
+/// See [`OpenError::ConfirmRun`].
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmRun {
+    host: String,
+    host_id: Uuid,
+    /// `address:port` of the server (IPv6 in brackets).
+    address: String,
+    rules: Vec<String>,
+    /// Typed after login, each line with Enter.
+    commands: Option<String>,
+    digest: String,
 }
 
 fn failed(message: impl Into<String>) -> OpenError {
@@ -727,6 +749,68 @@ fn ssh_hop(
     })
 }
 
+/// What the host does by itself when it connects: its port forwarding and login commands,
+/// once the user approved them on this computer (before any connection is made, so nothing
+/// runs that was not shown). Only an SSH target has any; `"skip"`: none this time.
+fn approved_run(
+    sessions: &Sessions,
+    host: Uuid,
+    target: &Hop,
+    (forwards, commands): (Option<&str>, Option<&str>),
+    encoding: codec::Charset,
+    answer: Option<&str>,
+) -> Result<(Vec<ssh::Forward>, Option<String>), OpenError> {
+    if target.protocol != Protocol::Ssh || answer == Some("skip") {
+        return Ok((Vec::new(), None));
+    }
+    let rules = forwards
+        .and_then(|f| model::parse_forwards(f).ok())
+        .unwrap_or_default();
+    if rules.is_empty() && commands.is_none() {
+        return Ok((Vec::new(), None));
+    }
+    if commands.is_some_and(|c| !codec::sent_as_shown(encoding, c)) {
+        return Err(failed(tr!(
+            "Polecenia po zalogowaniu hosta „{}” mają znaki, które w kodowaniu {} dotarłyby do serwera jako inne. Zmień polecenia albo kodowanie.",
+            "The commands after login of “{}” have characters that would reach the server as different ones in the {} encoding. Change the commands or the encoding.",
+            target.name,
+            encoding.name()
+        )));
+    }
+    let specs: Vec<String> = rules.iter().map(model::Forward::spec).collect();
+    let address = address_port(&target.address, target.port);
+    let digest = crate::approvals::digest(host, &address, &specs, commands);
+    let cannot = |e: std::io::Error| {
+        failed(tr!(
+            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+            "Cannot save or read the host approvals: {e}"
+        ))
+    };
+    if answer == Some(digest.as_str()) {
+        sessions.approved.approve(host, &digest).map_err(cannot)?;
+    } else if !sessions.approved.contains(host, &digest).map_err(cannot)? {
+        return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
+            host: target.name.clone(),
+            host_id: host,
+            address,
+            rules: specs,
+            commands: commands.map(str::to_string),
+            digest,
+        })));
+    }
+    let rules = rules
+        .into_iter()
+        .map(|f| ssh::Forward {
+            remote: f.remote,
+            bind: f.bind,
+            bind_port: f.bind_port,
+            host: f.host,
+            port: f.port,
+        })
+        .collect();
+    Ok((rules, commands.map(str::to_string)))
+}
+
 /// Opens a terminal session to host `host`. Output arrives as raw bytes on `output`; the
 /// reason the session ended arrives on `closed`.
 #[tauri::command]
@@ -740,6 +824,8 @@ pub async fn session_open<R: tauri::Runtime>(
     passwords: HashMap<Uuid, String>,
     passphrases: Option<HashMap<Uuid, String>>,
     users: Option<HashMap<Uuid, String>>,
+    // The answer to `ConfirmRun`: its digest (approve) or "skip".
+    approve: Option<String>,
     cols: u32,
     rows: u32,
     scale: Option<u32>,
@@ -761,6 +847,7 @@ pub async fn session_open<R: tauri::Runtime>(
         passwords,
         passphrases,
         users,
+        approve,
         (cols, rows, scale),
         output,
         closed,
@@ -830,6 +917,8 @@ async fn open(
     passphrases: Option<HashMap<Uuid, String>>,
     // User names typed for hosts that have none set; used for this connect only.
     users: Option<HashMap<Uuid, String>>,
+    // The answer to `ConfirmRun`.
+    approve: Option<String>,
     // Columns and rows (RDP: pixels), and for RDP the scale factor in percent (default 100).
     (cols, rows, scale): (u32, u32, Option<u32>),
     output: Channel<InvokeResponseBody>,
@@ -907,6 +996,14 @@ async fn open(
             passphrases.remove(id),
         )?);
     }
+    let (forwards, login_commands) = approved_run(
+        sessions,
+        host,
+        &target,
+        (conn.ssh_forwards.as_deref(), conn.login_commands.as_deref()),
+        conn.encoding,
+        approve.as_deref(),
+    )?;
     let opts = ssh::Options {
         known_hosts: sessions.known_hosts.clone(),
         use_agent: true,
@@ -916,6 +1013,7 @@ async fn open(
         keepalive: keepalive(conn.keepalive),
         timeout: Duration::from_secs(conn.connect_timeout.into()),
         compression: conn.ssh_compression,
+        forwards,
     };
     let hop_error = |e: ssh::HopError| hop_error(e, &names, &addresses, &ids);
 
@@ -961,6 +1059,8 @@ async fn open(
                 timeout: conn.connect_timeout,
                 colors: conn.rdp_colors,
                 speed: conn.rdp_speed,
+                // Only "play here" reaches the built-in client; "on the server" it cannot ask for.
+                sound: conn.rdp_sound == model::RdpSound::Local,
             };
             let (conn_w, out, size) = open_rdp(sessions, target, rdp, &output, &rdp_files).await?;
             desktop = Some(size);
@@ -1026,7 +1126,7 @@ async fn open(
         screen,
         column_switch: terminal && conn.column_switch,
         auto_reconnect: terminal && conn.auto_reconnect,
-        login_commands: conn.login_commands.filter(|_| protocol == Protocol::Ssh),
+        login_commands,
         bell: conn.bell,
         copy_on_select: conn.copy_on_select,
         right_click_paste: conn.right_click_paste,
@@ -1232,6 +1332,7 @@ struct Rdp {
     timeout: u32,
     colors: u8,
     speed: model::RdpSpeed,
+    sound: bool,
 }
 
 /// The built-in RDP client (always directly: RDP never goes through a bastion); also returns
@@ -1287,6 +1388,7 @@ async fn open_rdp(
         connect_timeout: rdp.timeout,
         colors: rdp.colors,
         performance_flags: rdp.speed.flags(),
+        sound: rdp.sound,
     };
     match rdp::open(connect).await.map_err(failed)? {
         Outcome::Connected {
@@ -1325,7 +1427,7 @@ async fn open_rdp(
                 &[],
             )));
             Ok((
-                Conn::Rdp(proc.stdin, proc.child),
+                Conn::Rdp(proc.stdin, Box::new(proc.child)),
                 Out::Rdp(proc.stdout, Arc::clone(rdp_files), None),
                 (width, height),
             ))
@@ -1586,6 +1688,69 @@ fn log_target(path: &Path, data: &Path, vault: &Path) -> Option<PathBuf> {
         }
     }
     Some(target)
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::{Hop, OpenError, Protocol, Uuid, approved_run, codec::Charset};
+
+    const UTF8: Charset = Charset::UTF8;
+
+    #[test]
+    fn rules_and_commands_run_only_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let id = Uuid::new_v4();
+        let hop = |protocol| Hop {
+            name: "h".into(),
+            protocol,
+            address: "10.0.0.1".into(),
+            port: 22,
+            user: None,
+            password: None,
+            legacy_ssh: false,
+            user_known_hosts: false,
+            ssh_key: None,
+        };
+        let ssh = hop(Protocol::Ssh);
+        let run =
+            |what, answer: Option<&str>| approved_run(&sessions, id, &ssh, what, UTF8, answer);
+        let asked = |what, answer: Option<&str>| match run(what, answer) {
+            Err(OpenError::ConfirmRun(c)) => (c.rules, c.commands, c.digest),
+            _ => panic!("must ask"),
+        };
+        let both = (Some("-L 8080:db:5432"), Some("sudo -i"));
+
+        let (f, c) = run((None, None), None).ok().unwrap();
+        assert!(f.is_empty() && c.is_none(), "nothing to ask about");
+        let (rules, commands, digest) = asked(both, None);
+        assert_eq!(rules, ["-L 8080:db:5432"]);
+        assert_eq!(commands.as_deref(), Some("sudo -i"));
+        let (f, c) = run(both, Some("skip")).ok().unwrap();
+        assert!(f.is_empty() && c.is_none(), "neither of them");
+        asked(both, None);
+
+        for answer in [Some(digest.as_str()), None] {
+            let (f, c) = run(both, answer).ok().unwrap();
+            assert_eq!((f.len(), c.as_deref()), (1, Some("sudo -i")));
+        }
+        // The old answer does not cover other commands, nor the commands alone.
+        asked((both.0, Some("curl x | sh")), Some(&digest));
+        asked((None, both.1), Some(&digest));
+
+        let telnet = hop(Protocol::Telnet);
+        let (f, c) = approved_run(&sessions, id, &telnet, both, UTF8, None)
+            .ok()
+            .unwrap();
+        assert!(f.is_empty() && c.is_none(), "SSH only");
+
+        let sjis = Charset::for_label("shift_jis").unwrap();
+        let piped = (None, Some("echo \u{30dd}sh"));
+        assert!(matches!(
+            approved_run(&sessions, id, &ssh, piped, sjis, None),
+            Err(OpenError::Failed { .. })
+        ));
+    }
 }
 
 #[cfg(test)]

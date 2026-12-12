@@ -1,9 +1,9 @@
-# Arch Linux package of Mugs (menedżer sesji), made from the project's own .deb (like AUR "-bin"
+# Arch Linux package of Mugs, made from the project's own .deb (like AUR "-bin"
 # packages). Build it with packaging/arch/build.sh, which first copies the .deb here.
 pkgname=mugs-bin
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Mugs: menedżer sesji SSH, Telnet i RDP z zaszyfrowanym plikiem hostów"
+pkgdesc="SSH, Telnet and RDP session manager with an encrypted hosts file"
 arch=('x86_64')
 url="https://github.com/MrBBKJ/mugs"
 license=('MIT OR Apache-2.0')

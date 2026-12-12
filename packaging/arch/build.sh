@@ -3,7 +3,7 @@
 # .deb that `npm run package -- --bundles deb,appimage` produced. Run from the project root.
 # Install the result with: sudo pacman -U <the .pkg.tar.zst>
 set -euo pipefail
-[ -f Cargo.toml ] && [ -d crates/app ] || { echo "run from the Mugs project root (multiremotemanager/)"; exit 2; }
+[ -f Cargo.toml ] && [ -d crates/app ] || { echo "run from the Mugs project root"; exit 2; }
 
 ver=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' crates/app/tauri.conf.json | head -1)
 deb=$(ls target/release/bundle/deb/*_"${ver}"_amd64.deb 2>/dev/null | head -1)

@@ -1,6 +1,7 @@
-# cargo-deny policy for both workspaces:
+# cargo-deny policy for all three workspaces:
 #   cargo deny check
-#   cargo deny --manifest-path crates/rdp/Cargo.toml check --config deny.toml
+#   cargo deny --manifest-path crates/rdp/Cargo.toml --config deny.toml check
+#   cargo deny --manifest-path crates/rdp-testserver/Cargo.toml --config deny.toml check
 
 [graph]
 all-features = false
@@ -9,13 +10,14 @@ all-features = false
 # Vulnerabilities always fail. Unmaintained/unsound crates fail when we depend on them
 # directly; transitive ones (GTK bindings under Tauri, sspi/winscard under IronRDP) are
 # listed by `cargo audit` and reviewed by hand.
-# The ignores below are for the RDP workspace; the main one warns advisory-not-detected.
+# The ignores below are for the RDP workspaces; where an advisory is absent, cargo-deny
+# warns advisory-not-detected.
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa =0.10.0-rc.18 is pinned by picky (IronRDP). Marvin is a timing attack on private-key decryption; the RDP client only does public-key operations (the private key is used by the test server). Revisit when IronRDP updates picky." },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek =5.0.0-rc.1 is pinned by picky/sspi (IronRDP) in the RDP process; the main app uses 5.1.0. The bug is in the AVX-512 backend, which is only used when built with that target feature (no target-cpu/target-feature/curve25519_dalek_backend anywhere in our builds). Revisit when IronRDP updates picky." },
+    { id = "RUSTSEC-2023-0071", reason = "rsa =0.10.0-rc.18 is pinned by picky (IronRDP). Marvin is a timing attack on private-key decryption; the RDP client only does public-key operations (the private key is used by the test server, which never ships). Revisit when IronRDP updates picky." },
+    { id = "RUSTSEC-2026-0620", reason = "Only in crates/rdp-testserver, which never ships: ironrdp-server 0.13 needs picky rc.25, which pins curve25519-dalek =5.0.0-rc.1 (the app and the RDP client use 5.1.0). The bug is in the AVX-512 backend, which is only used when built with that target feature (none of our builds set it). Remove when ironrdp-server 0.14 is out and the test server moves to it." },
 ]
 
 [licenses]

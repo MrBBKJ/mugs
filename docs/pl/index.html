@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mugs: menedżer sesji SSH, Telnet i&nbsp;RDP</title>
+  <meta name="description" content="Menedżer sesji SSH, Telnet i RDP o otwartym kodzie na Linuksa, Windows i macOS, dla administratorów, którzy pracują na wielu serwerach, także starszych.">
+  <meta property="og:title" content="Mugs: menedżer sesji SSH, Telnet i RDP">
+  <meta property="og:description" content="Menedżer sesji SSH, Telnet i RDP o otwartym kodzie na Linuksa, Windows i macOS, dla administratorów, którzy pracują na wielu serwerach, także starszych.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f151c" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../assets/icon-180.png">
+  <link rel="alternate" hreflang="en" href="../">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Przejdź do treści</a>
+  <header class="bar">
+    <nav class="wrap" aria-label="Główna">
+      <a class="home" href="index.html"><img src="../assets/icon.svg" width="30" height="30" alt="">Mugs</a>
+      <button type="button" class="menu-button" popovertarget="menu">Menu</button>
+      <div id="menu" class="links" popover>
+        <a href="#protocols">Protokoły</a>
+        <a href="#sessions">Sesje</a>
+        <a href="#keys">Klawisze</a>
+        <a href="#security">Bezpieczeństwo</a>
+        <a href="#download">Pobierz</a>
+        <a href="https://github.com/MrBBKJ/mugs" data-repo="">GitHub</a>
+      </div>
+      <a class="lang" href="../index.html" lang="en" hreflang="en">English</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <div class="hero wrap">
+      <div class="hero-top">
+        <div class="hero-text">
+          <h1>Wszystkie serwery na jednym stole</h1>
+          <p class="lead">Mugs to menedżer sesji SSH, Telnet i&nbsp;RDP dla administratorów, którzy pracują na wielu serwerach, także starszych. Po lewej drzewo hostów w&nbsp;folderach, po prawej sesje w&nbsp;kartach.</p>
+          <div class="actions">
+            <a class="button primary" href="#download">Pobierz Mugs</a>
+            <a class="button" href="https://github.com/MrBBKJ/mugs" data-repo="">Zobacz kod</a>
+          </div>
+          <p class="fine">Na Linuksa, Windows i&nbsp;macOS. Otwarty kod na licencji MIT albo Apache-2.0.</p>
+        </div>
+        <svg class="mug" viewBox="230 130 615 660" width="290" height="311" aria-hidden="true">
+          <path class="steam" d="M410 300c-46-42 46-78 0-128"/>
+          <path class="steam" d="M540 300c-46-42 46-78 0-128"/>
+          <path class="cup" d="M260 380h420v220a160 160 0 0 1-160 160H420a160 160 0 0 1-160-160zM680 430h40a95 95 0 0 1 0 190h-40"/>
+          <path class="prompt" d="M360 500l80 66-80 66M488 640h96"/>
+        </svg>
+      </div>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/img/main-m-pl-dark.webp" width="1180" height="1040">
+          <source media="(max-width: 640px)" srcset="../assets/img/main-m-pl-light.webp" width="1180" height="1040">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/main-pl-dark.webp">
+          <img src="../assets/img/main-pl-light.webp" width="2400" height="1150" alt="Mugs: po lewej drzewo hostów, po prawej dwie sesje SSH obok siebie, AIX i Debian" fetchpriority="high">
+        </picture>
+      </div>
+    </div>
+
+    <section id="protocols" class="wrap">
+      <h2>Trzy protokoły w&nbsp;jednym oknie</h2>
+      <dl class="rows">
+        <div><dt>SSH</dt><dd><p>Logujesz się plikiem klucza, przez agenta SSH albo hasłem, w&nbsp;razie potrzeby przez bastiony. Pliki SFTP otwierają się obok sesji, porty przekierujesz w&nbsp;obie strony (<code>-L</code> i&nbsp;<code>-R</code>), a&nbsp;zerwana sesja łączy się ponownie sama.</p><p>Stare algorytmy dla dawnych serwerów też są, ale dopiero gdy je włączysz.</p></dd></div>
+        <div><dt>Telnet</dt><dd><p>Własny klient RFC 854, który negocjuje typ terminala i&nbsp;rozmiar okna.</p><p>Każda sesja Telnet pokazuje ostrzeżenie.</p></dd></div>
+        <div><dt>RDP</dt><dd><p>Wbudowany klient (IronRDP) z&nbsp;dźwiękiem i&nbsp;pulpitem, który zmienia rozdzielczość razem z&nbsp;oknem. Schowek przenosi tekst, obrazki i&nbsp;pliki; pliki skopiowane na serwerze czekają, aż je zapiszesz, albo od razu trafiają na ten komputer.</p><p>Na Windows możesz też użyć klienta systemowego, osobno albo w&nbsp;karcie.</p></dd></div>
+      </dl>
+    </section>
+
+    <section id="sessions" class="wrap">
+      <h2>Wpisz raz, wykonaj na wszystkich</h2>
+      <p class="intro">Podziel kartę na panele obok siebie lub jeden pod drugim, albo ułóż do 16 sesji w&nbsp;siatkę. Potem pisz do kilku naraz: panele, które biorą udział, są oznaczone.</p>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/img/grid-m-pl-dark.webp" width="1144" height="1158">
+          <source media="(max-width: 640px)" srcset="../assets/img/grid-m-pl-light.webp" width="1144" height="1158">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/grid-pl-dark.webp">
+          <img src="../assets/img/grid-pl-light.webp" width="2000" height="903" alt="Cztery sesje SSH w siatce; te same polecenia wpisane do wszystkich naraz" loading="lazy">
+        </picture>
+      </div>
+      <div class="facts">
+          <div><h3>Zapisane polecenia</h3><p>Trzymaj pod ręką te, których często używasz, i&nbsp;wysyłaj je do sesji.</p></div>
+          <div><h3>Szukanie w&nbsp;terminalu</h3><p>Znajdź tekst w&nbsp;tym, co wypisała sesja SSH albo Telnet.</p></div>
+          <div><h3>Powiadomienie o&nbsp;końcu</h3><p>Mugs da znać, gdy długie polecenie się skończy.</p></div>
+          <div><h3>Zapis sesji</h3><p>Sesje mogą się zapisywać do wybranego folderu.</p></div>
+      </div>
+    </section>
+
+    <div id="keys" class="keys-band">
+      <div class="wrap">
+        <h2>F1 nie wszędzie znaczy to samo</h2>
+        <p class="intro">Stara aplikacja czeka na kody, które wysyłał jej własny terminal. Mugs ma mapy klawiszy VT100, VT220, VT320, aixterm i&nbsp;SCO. Wybierz klawisz albo naciśnij go na swojej klawiaturze, a&nbsp;zobaczysz, co trafia do serwera.</p>
+        <div class="board">
+          <div class="keys">
+            <div role="group" aria-label="Klawisze funkcyjne">
+              <button type="button" class="key" data-key="F1" aria-pressed="true">F1</button>
+              <button type="button" class="key" data-key="F2" aria-pressed="false">F2</button>
+              <button type="button" class="key" data-key="F3" aria-pressed="false">F3</button>
+              <button type="button" class="key" data-key="F4" aria-pressed="false">F4</button>
+              <button type="button" class="key" data-key="F5" aria-pressed="false">F5</button>
+              <button type="button" class="key" data-key="F6" aria-pressed="false">F6</button>
+              <button type="button" class="key" data-key="F7" aria-pressed="false">F7</button>
+              <button type="button" class="key" data-key="F8" aria-pressed="false">F8</button>
+              <button type="button" class="key" data-key="F9" aria-pressed="false">F9</button>
+              <button type="button" class="key" data-key="F10" aria-pressed="false">F10</button>
+              <button type="button" class="key" data-key="F11" aria-pressed="false">F11</button>
+              <button type="button" class="key" data-key="F12" aria-pressed="false">F12</button>
+            </div>
+            <div class="cluster" role="group" aria-label="Klawisze edycji">
+              <button type="button" class="key" data-key="Insert" aria-pressed="false">Ins</button>
+              <button type="button" class="key" data-key="Home" aria-pressed="false">Home</button>
+              <button type="button" class="key" data-key="PageUp" aria-pressed="false">PgUp</button>
+              <button type="button" class="key" data-key="Delete" aria-pressed="false">Del</button>
+              <button type="button" class="key" data-key="End" aria-pressed="false">End</button>
+              <button type="button" class="key" data-key="PageDown" aria-pressed="false">PgDn</button>
+            </div>
+          </div>
+          <table class="codes">
+            <caption>Co wysyła <span class="picked">F1</span></caption>
+            <thead><tr><th scope="col">Terminal</th><th scope="col">Jego klawisz</th><th scope="col">Kod</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">VT220, VT320</th><td>PF1</td><td>ESC O&nbsp;P</td></tr>
+              <tr><th scope="row">aixterm</th><td>F1</td><td>ESC [001q</td></tr>
+              <tr><th scope="row">SCO</th><td>F1</td><td>ESC [M</td></tr>
+            </tbody>
+          </table>
+          <p class="visually-hidden" role="status" aria-atomic="true" data-say="{key} wysyła {vt} na VT220, {aix} na aixterm i {sco} na SCO"></p>
+        </div>
+        <div class="after">
+          <h3>Każdy z&nbsp;nich możesz zmienić</h3>
+          <p class="intro">Edytor pokazuje, który klawisz PC wysyła który klawisz VT220. Działają też klawisze programowane przez serwer (UDK) i&nbsp;starsze kodowania, np. <span class="nb">ISO-8859-2</span>, CP852 i&nbsp;CP1250.</p>
+        </div>
+        <div class="shot" style="margin-top: 32px">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/img/keymap-m-pl-dark.webp" width="950" height="556">
+          <source media="(max-width: 640px)" srcset="../assets/img/keymap-m-pl-light.webp" width="950" height="556">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/keymap-pl-dark.webp">
+          <img src="../assets/img/keymap-pl-light.webp" width="2000" height="1163" alt="Edytor map klawiszy: klawiatura VT220 nad klawiaturą PC, F1 przypisany do PF1" loading="lazy">
+        </picture>
+        </div>
+      </div>
+    </div>
+
+    <section id="security" class="wrap">
+      <h2>Jeden plik z&nbsp;hostami, pod kluczem</h2>
+      <div class="split">
+        <div class="facts">
+          <div><h3>Szyfrowany hasłem głównym</h3><p>Argon2id i&nbsp;XChaCha20-Poly1305. Plik blokuje się sam, a&nbsp;odblokować go może także YubiKey, jeśli go ustawisz.</p></div>
+          <div><h3>Synchronizacja po Twojemu</h3><p>Trzymaj plik we wspólnym folderze. Gdy dwie kopie się różnią, wybierasz wersję.</p></div>
+          <div><h3>Porty otwierają się za Twoją zgodą</h3><p>Przekierowania portów zatwierdzasz raz na każdym komputerze i&nbsp;ponownie po każdej zmianie.</p></div>
+          <div><h3>Hasła zostają w&nbsp;środku</h3><p>Nigdy nie trafiają do interfejsu ani do dziennika. Dane z&nbsp;serwerów i&nbsp;synchronizowane pliki są traktowane jako niezaufane i&nbsp;mają limity.</p></div>
+        </div>
+        <div class="dialog">
+          <div class="shot">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/forwards-pl-dark.webp">
+          <img src="../assets/img/forwards-pl-light.webp" width="960" height="732" alt="Okno z pytaniem o zgodę na dwa przekierowania portów dla db-01 i przyciskami Anuluj, Połącz bez nich oraz Zezwól i połącz" loading="lazy">
+        </picture>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap look">
+      <div>
+        <h2>Przenieś hosty, wybierz wygląd</h2>
+        <div class="facts">
+          <div><h3>Import</h3><p>Z&nbsp;mRemoteNG, razem z&nbsp;hasłami, i&nbsp;z&nbsp;<code>~/.ssh/config</code>.</p></div>
+          <div><h3>Motywy</h3><p>Jasny, ciemny albo własny. Każdy host może mieć swój wygląd terminala, a&nbsp;host lub folder swój kolor karty.</p></div>
+          <div><h3>Skróty</h3><p>Zmienisz je po swojemu. Przełączanie kart i&nbsp;paneli działa też w&nbsp;sesji.</p></div>
+        </div>
+      </div>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/img/appearance-m-pl-dark.webp" width="1356" height="470">
+          <source media="(max-width: 640px)" srcset="../assets/img/appearance-m-pl-light.webp" width="1356" height="470">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/appearance-pl-dark.webp">
+          <img src="../assets/img/appearance-pl-light.webp" width="1600" height="1308" alt="Ustawienia, Wygląd: sześć motywów programu i domyślny wygląd terminala" loading="lazy">
+        </picture>
+      </div>
+    </section>
+
+    <section id="download" class="wrap download">
+      <h2>Pobierz</h2>
+      <p class="intro">Każde wydanie na GitHubie ma paczki dla wszystkich trzech systemów i&nbsp;ich sumy <span class="nb">SHA-256</span>. Interfejs jest po polsku i&nbsp;angielsku. Paczki nie są podpisane, więc przy pierwszym uruchomieniu system ostrzega.</p>
+      <dl class="rows">
+        <div data-os="linux"><dt>Linux<span class="yours" hidden>Twój system</span></dt><dd><p><code>.deb</code> i&nbsp;<code>.AppImage</code></p><p><code>PKGBUILD</code> dla Arch Linux jest w&nbsp;<code>packaging/arch</code>.</p></dd></div>
+        <div data-os="windows"><dt>Windows<span class="yours" hidden>Twój system</span></dt><dd><p>Instalator <code>.exe</code></p><p>Przy pierwszym uruchomieniu wybierz „Więcej informacji”, potem „Uruchom mimo to”.</p></dd></div>
+        <div data-os="mac"><dt>macOS<span class="yours" hidden>Twój system</span></dt><dd><p><code>.dmg</code> dla Apple Silicon i&nbsp;Intel</p><p>Za pierwszym razem spróbuj otworzyć program, potem wybierz „Otwórz mimo to” w&nbsp;Ustawieniach systemowych, Prywatność i&nbsp;ochrona.</p></dd></div>
+      </dl>
+      <div class="actions"><a class="button primary" href="https://github.com/MrBBKJ/mugs/releases/latest" data-repo="/releases/latest">Przejdź do wydań</a></div>
+
+      <div class="build">
+        <h3>Zbuduj samodzielnie</h3>
+        <div class="build-grid">
+          <div>
+            <p>Mugs jest napisany w&nbsp;Rust, Tauri 2 i&nbsp;Svelte 5. Potrzebujesz stabilnego Rusta, Node.js 22 lub nowszego z&nbsp;npm oraz:</p>
+            <ul>
+              <li><b>Linux:</b> <code>webkit2gtk-4.1</code>, <code>libsoup-3.0</code>, <code>gtk3</code>, <code>librsvg</code>, kompilator C i&nbsp;<code>pkg-config</code></li><li><b>Windows:</b> Visual Studio Build Tools z&nbsp;„Programowanie aplikacji klasycznych w&nbsp;C++”; WebView2 jest już w&nbsp;Windows 10 i&nbsp;11</li><li><b>macOS:</b> Xcode Command Line Tools</li>
+            </ul>
+          </div>
+          <div>
+            <div class="code">
+              <pre tabindex="0"><code>git clone <span data-repo-text>https://github.com/MrBBKJ/mugs</span> mugs
+cd mugs
+npm ci
+npm run tauri dev</code></pre>
+              <button type="button" class="copy" data-done="Skopiowano" hidden>Kopiuj</button>
+            </div>
+            <p class="fine">Tworzenie paczek i&nbsp;testy opisuje <a href="https://github.com/MrBBKJ/mugs/blob/main/README.pl.md#budowanie" data-repo="/blob/main/README.pl.md#budowanie">README</a>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>Mugs ma otwarty kod na licencji <a href="https://github.com/MrBBKJ/mugs/blob/main/LICENSE-MIT" data-repo="/blob/main/LICENSE-MIT">MIT</a> albo <a href="https://github.com/MrBBKJ/mugs/blob/main/LICENSE-APACHE" data-repo="/blob/main/LICENSE-APACHE">Apache-2.0</a>.</p>
+      <a href="https://github.com/MrBBKJ/mugs" data-repo="">Kod</a>
+      <a href="https://github.com/MrBBKJ/mugs/releases" data-repo="/releases">Wydania</a>
+      <a href="https://github.com/MrBBKJ/mugs/issues" data-repo="/issues">Zgłoszenia</a>
+    </div>
+  </footer>
+</body>
+</html>

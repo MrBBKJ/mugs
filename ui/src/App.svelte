@@ -113,11 +113,23 @@
 <style>
   .fatal { padding: var(--space-3); }
   .main-wrap { display: contents; }
-  /* Kept laid out (terminals keep their size), only not shown. */
+  /* Kept laid out (terminals keep their size), only not shown. Locking, the window sinks back
+     and fades under the lock screen as that fades in, then it is hidden. */
   .main-wrap.veiled { visibility: hidden; }
+  .main-wrap.veiled > :global(.shell) {
+    visibility: hidden; opacity: 0; transform: scale(0.98);
+    transition: opacity var(--dur-pop) var(--ease), transform var(--dur-pop) var(--ease-move), visibility 0s linear var(--dur-pop);
+  }
   .lock-screen {
     width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
     background: var(--bg); color: var(--fg);
   }
   .lock-screen::backdrop { background: var(--bg); }
+  /* The lock screen fades in like a window but does not rise: it fills the whole window. */
+  @starting-style { .lock-screen[open] { transform: none; } }
+  /* Unlocked (at the start or after a lock): the window fades in and settles from a few pixels
+     lower. Only opacity and a move, no scale: terminals keep their measured size. */
+  .main-wrap:not(.veiled) > :global(.shell) { animation: unveil var(--dur-enter) var(--ease-move); }
+  @keyframes unveil { from { opacity: 0; transform: translateY(10px); } }
+  @media (prefers-reduced-motion: reduce) { .main-wrap > :global(.shell) { animation: none; } }
 </style>

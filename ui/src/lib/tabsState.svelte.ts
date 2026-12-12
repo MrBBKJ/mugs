@@ -1,5 +1,6 @@
 import { remember } from './recent';
 import { PROTOCOLS, type TreeNode } from './api';
+import { TAB_COLORS } from './vt';
 import type { TabStatus } from './connection.svelte';
 import {
   balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
@@ -38,7 +39,7 @@ export type Side = Edge | 'center';
 export interface Zone { pane: number; side: Side }
 
 /** What a new tab shows of its host before connecting. */
-export type HostInfo = { name: string; address: string | null; protocol: TreeNode['protocol'] } | undefined;
+export type HostInfo = { name: string; address: string | null; protocol: TreeNode['protocol']; tabColor?: TreeNode['tabColor'] } | undefined;
 
 /** An entry of the tab bar: a session alone, or a split (several sessions, one entry). */
 export type BarItem = { tab: Tab } | { group: number; layout: Layout; tabs: Tab[] };
@@ -155,7 +156,9 @@ export class TabsState {
     const n = this.info(host);
     this.list.push({
       key, host, title: n?.name ?? '?', address: n?.address ?? '', protocol: PROTOCOLS[n?.protocol ?? 'ssh'].label,
-      rdp: n?.protocol === 'rdp', status: 'connecting', warning: '', color: null, via: [], gen: 0,
+      // The colour from the tree at once (a red folder's tab is red while it asks for a password);
+      // the session's look confirms it when it opens.
+      rdp: n?.protocol === 'rdp', status: 'connecting', warning: '', color: n?.tabColor ? TAB_COLORS[n.tabColor].css : null, via: [], gen: 0,
     });
     return key;
   }
@@ -286,7 +289,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', color: null, via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

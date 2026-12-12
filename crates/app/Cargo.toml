@@ -18,28 +18,28 @@ cbc = { version = "0.2.1", features = ["zeroize"] }
 fontdb = "0.24"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
-keygrab = { version = "0.5.2", path = "../keygrab" }
-lang = { version = "0.5.2", path = "../lang" }
+keygrab = { version = "0.5.3", path = "../keygrab" }
+lang = { version = "0.5.3", path = "../lang" }
 md5 = "0.8.1"
-model = { version = "0.5.2", path = "../model" }
-mstsc = { version = "0.5.2", path = "../mstsc" }
+model = { version = "0.5.3", path = "../model" }
+mstsc = { version = "0.5.3", path = "../mstsc" }
 pbkdf2 = "0.13.0"
-rdp-proto = { version = "0.5.2", path = "../rdp-proto" }
+rdp-proto = { version = "0.5.3", path = "../rdp-proto" }
 roxmltree = "0.20.0"
 russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
-ssh = { version = "0.5.2", path = "../ssh" }
-sync = { version = "0.5.2", path = "../sync" }
+ssh = { version = "0.5.3", path = "../ssh" }
+sync = { version = "0.5.3", path = "../sync" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-telnet = { version = "0.5.2", path = "../telnet" }
+telnet = { version = "0.5.3", path = "../telnet" }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
-vault = { version = "0.5.2", path = "../vault" }
-yubikey = { version = "0.5.2", path = "../yubikey" }
+vault = { version = "0.5.3", path = "../vault" }
+yubikey = { version = "0.5.3", path = "../yubikey" }
 zeroize = "1.9.2"
 
 [lints]

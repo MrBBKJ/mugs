@@ -604,12 +604,13 @@ pub fn open_file(path: &Path) -> io::Result<fs::File> {
     opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-    let file = opts.open(path)?;
+    let not_regular = || io::Error::other(trs!("to nie jest zwykły plik", "not a regular file"));
+    // Windows refuses to open a folder, with an error that does not say why.
+    let file = opts
+        .open(path)
+        .map_err(|e| if path.is_dir() { not_regular() } else { e })?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other(trs!(
-            "to nie jest zwykły plik",
-            "not a regular file"
-        )));
+        return Err(not_regular());
     }
     Ok(file)
 }

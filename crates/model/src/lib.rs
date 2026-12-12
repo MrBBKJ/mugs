@@ -82,6 +82,11 @@ pub struct Node {
     /// The user's own notes (what the server is for, whom to call); see [`clean_text`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// A folder's colour (user's decision 2026-12-11, the one thing a folder passes down): a
+    /// host inside with no colour of its own takes the nearest one. Unused on a host, whose
+    /// colour is a setting. Schema 8: a program at 7 would drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TabColor>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -144,6 +149,10 @@ pub struct Settings {
     /// Typed into an SSH session once it is open, each line with Enter; see [`check_login_commands`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_commands: Option<String>,
+    /// SSH port forwarding, one rule per line (`-L 8080:db:5432`, `-R 9000:localhost:3000`);
+    /// see [`parse_forwards`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_forwards: Option<String>,
     /// What the terminal does when the server rings the bell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bell: Option<Bell>,
@@ -165,6 +174,9 @@ pub struct Settings {
     /// RDP: this computer's printers on the server (Windows' own client only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_printers: Option<bool>,
+    /// RDP: this computer's smart cards, a YubiKey too, on the server (Windows' own client only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_smart_cards: Option<bool>,
     /// RDP colour depth: 16, 24 or 32 bits; see [`check_rdp_colors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_colors: Option<u8>,
@@ -200,12 +212,16 @@ impl Settings {
         *self == Settings::default()
     }
 
-    /// Clears what only a host may set (the defaults never hold it).
+    /// Clears what only a host may set (the defaults never hold it). The tab colour too: it
+    /// comes from the host or its folders, and the defaults have no field for it.
     fn strip_host_only(&mut self) {
+        self.appearance.tab_color = None;
         self.protocol = None;
         self.port = None;
         self.username = None;
         self.password = None;
+        // A rule in the defaults would open the same tunnel on every SSH server.
+        self.ssh_forwards = None;
     }
 }
 
@@ -303,12 +319,178 @@ pub fn check_connect_timeout(seconds: u32) -> bool {
     (5..=300).contains(&seconds)
 }
 
-/// At most 1 KB, no control or hidden characters but new lines and tabs.
+/// At most 1 KB, no control or hidden characters but new lines and tabs. Stricter than
+/// [`hidden_char`] (names may hold emoji): nothing that shows as nothing, because the user
+/// approves these commands by reading them.
 pub fn check_login_commands(text: &str) -> bool {
+    let blank = |c| {
+        matches!(c,
+            '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{2028}' | '\u{2029}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}')
+    };
     text.len() <= MAX_LOGIN_COMMANDS
         && text
             .chars()
-            .all(|c| c == '\n' || c == '\t' || !hidden_char(c))
+            .all(|c| c == '\n' || c == '\t' || !(hidden_char(c) || blank(c)))
+}
+
+/// Longest forwarding text, and most rules in it.
+pub const MAX_FORWARDS_TEXT: usize = 8 * 1024;
+pub const MAX_FORWARDS: usize = 16;
+
+/// One SSH port forwarding rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    /// `-R`: the server listens and this computer connects; `-L` the other way round.
+    pub remote: bool,
+    /// Where the listening side binds; `None`: this computer's loopback (`-L`), the server's
+    /// default (`-R`, usually its loopback too).
+    pub bind: Option<String>,
+    pub bind_port: u16,
+    /// Where the other side connects to.
+    pub host: String,
+    pub port: u16,
+}
+
+impl Forward {
+    /// The rule as one line, `-L [bind:]port:host:port` (IPv6 in brackets): what the user
+    /// is shown and approves.
+    pub fn spec(&self) -> String {
+        let br = |a: &str| {
+            if a.contains(':') {
+                format!("[{a}]")
+            } else {
+                a.to_string()
+            }
+        };
+        let bind = self.bind.as_deref().map(|b| format!("{}:", br(b)));
+        format!(
+            "-{} {}{}:{}:{}",
+            if self.remote { 'R' } else { 'L' },
+            bind.unwrap_or_default(),
+            self.bind_port,
+            br(&self.host),
+            self.port
+        )
+    }
+}
+
+/// `[bind:]port:host:hostport`, an address in brackets when it is IPv6 (`[::1]`).
+fn forward_spec(spec: &str) -> Option<(Option<String>, u16, String, u16)> {
+    let mut parts = Vec::new();
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (part, after) = if let Some(inner) = rest.strip_prefix('[') {
+            let end = inner.find(']')?;
+            let after = &inner[end + 1..];
+            if !(after.is_empty() || after.starts_with(':')) {
+                return None;
+            }
+            let addr = &inner[..end];
+            // Brackets only around an IPv6 address (so `[*]` or `[db]` is no way around the checks).
+            if !addr.contains(':')
+                || !addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || ":.".contains(c))
+            {
+                return None;
+            }
+            (addr, after.strip_prefix(':').unwrap_or(after))
+        } else {
+            match rest.split_once(':') {
+                Some((a, b)) => (a, b),
+                None => (rest, ""),
+            }
+        };
+        parts.push(part);
+        rest = after;
+    }
+    // Written one way only: digits, no sign, no leading zero (what the host form shows is
+    // exactly what runs).
+    let port = |p: &str| {
+        (!p.is_empty()
+            && p.len() <= 5
+            && !p.starts_with('0')
+            && p.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| p.parse::<u16>().ok())
+        .flatten()
+    };
+    let ip = |h: &str| h.parse::<std::net::IpAddr>().is_ok();
+    // A name ending in a number is no name: the system resolver reads `0` as 0.0.0.0 and
+    // `2130706433` or `127.1` as 127.0.0.1, so the rule would not do what it shows.
+    let host_ok = |h: &str| {
+        let last = h.strip_suffix('.').unwrap_or(h).rsplit('.').next();
+        let number = last.is_none_or(|l| {
+            let l = l.to_ascii_lowercase();
+            l.bytes().all(|b| b.is_ascii_digit())
+                || l.strip_prefix("0x")
+                    .is_some_and(|x| x.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        ip(h)
+            || (!number
+                && h.len() <= 253
+                && h.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)))
+    };
+    // Where it listens decides who can reach it: an address, never a name to look up.
+    let bind_ok = |b: &str| b == "*" || b == "localhost" || ip(b);
+    let (bind, rest) = match parts.len() {
+        3 => (None, &parts[..]),
+        4 => (Some(parts[0]), &parts[1..]),
+        _ => return None,
+    };
+    if !bind.is_none_or(bind_ok) || !host_ok(rest[1]) {
+        return None;
+    }
+    Some((
+        bind.map(str::to_string),
+        port(rest[0])?,
+        rest[1].to_string(),
+        port(rest[2])?,
+    ))
+}
+
+/// The forwarding rules, one per line: `-L [bind:]port:host:hostport` (a port here leads to
+/// `host:hostport` as the server sees it) or `-R [bind:]port:host:hostport` (a port on the
+/// server leads to `host:hostport` as this computer sees it). `bind` is an IP address,
+/// `localhost` or `*`. Empty lines are skipped. `Err`: the number (from 1) of the first line
+/// that is not a rule.
+pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, usize> {
+    if text.len() > MAX_FORWARDS_TEXT {
+        return Err(1);
+    }
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (remote, spec) = if let Some(r) = line.strip_prefix("-L") {
+            (false, r)
+        } else if let Some(r) = line.strip_prefix("-R") {
+            (true, r)
+        } else {
+            return Err(i + 1);
+        };
+        let (bind, bind_port, host, port) = forward_spec(spec.trim()).ok_or(i + 1)?;
+        // One rule per listening port and direction: the server names an `-R` port only by
+        // its number, and a second listener on the same port here could only fail.
+        let twin = out
+            .iter()
+            .any(|f: &Forward| f.remote == remote && f.bind_port == bind_port);
+        if out.len() == MAX_FORWARDS || twin {
+            return Err(i + 1);
+        }
+        out.push(Forward {
+            remote,
+            bind,
+            bind_port,
+            host,
+            port,
+        });
+    }
+    Ok(out)
 }
 
 /// RDP colour depth: 16, 24 or 32.
@@ -462,6 +644,8 @@ impl fmt::Debug for Secret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Own,
+    /// A folder's colour (only the tab colour comes from a folder).
+    Folder,
     Defaults,
     BuiltIn,
 }
@@ -491,6 +675,7 @@ pub struct Effective<'a> {
     pub connect_timeout: Inherited<u32>,
     pub ssh_compression: Inherited<bool>,
     pub login_commands: Option<Inherited<&'a str>>,
+    pub ssh_forwards: Option<Inherited<&'a str>>,
     pub bell: Inherited<Bell>,
     pub copy_on_select: Inherited<bool>,
     pub right_click_paste: Inherited<bool>,
@@ -498,6 +683,7 @@ pub struct Effective<'a> {
     pub rdp_sound: Inherited<RdpSound>,
     pub rdp_drives: Inherited<bool>,
     pub rdp_printers: Inherited<bool>,
+    pub rdp_smart_cards: Inherited<bool>,
     pub rdp_colors: Inherited<u8>,
     pub rdp_speed: Inherited<RdpSpeed>,
     /// `None`: the protocol's own default (see [`Settings::terminal_type`]).
@@ -534,6 +720,7 @@ fn fill(own: &mut Settings, from: &Settings) {
     take(&mut own.connect_timeout, &from.connect_timeout);
     take(&mut own.ssh_compression, &from.ssh_compression);
     take(&mut own.login_commands, &from.login_commands);
+    take(&mut own.ssh_forwards, &from.ssh_forwards);
     take(&mut own.bell, &from.bell);
     take(&mut own.copy_on_select, &from.copy_on_select);
     take(&mut own.right_click_paste, &from.right_click_paste);
@@ -541,6 +728,7 @@ fn fill(own: &mut Settings, from: &Settings) {
     take(&mut own.rdp_sound, &from.rdp_sound);
     take(&mut own.rdp_drives, &from.rdp_drives);
     take(&mut own.rdp_printers, &from.rdp_printers);
+    take(&mut own.rdp_smart_cards, &from.rdp_smart_cards);
     take(&mut own.rdp_colors, &from.rdp_colors);
     take(&mut own.rdp_speed, &from.rdp_speed);
     take(&mut own.terminal_type, &from.terminal_type);
@@ -559,6 +747,14 @@ fn fill(own: &mut Settings, from: &Settings) {
     take(&mut a.line_height, &f.line_height);
     take(&mut a.bold_bright, &f.bold_bright);
     take(&mut a.tab_color, &f.tab_color);
+}
+
+/// The colour of the innermost folder on `path` (outermost first) that has one.
+fn folder_color(path: &[&Node]) -> Option<TabColor> {
+    path.iter().rev().find_map(|n| match n.kind {
+        Kind::Folder { .. } => n.color.filter(|c| *c != TabColor::None),
+        Kind::Host { .. } => None,
+    })
 }
 
 /// Longest bastion chain followed before giving up.
@@ -632,6 +828,7 @@ impl Node {
             name: name.into(),
             settings: Settings::default(),
             notes: String::new(),
+            color: None,
             kind: Kind::Folder { children: vec![] },
         }
     }
@@ -642,6 +839,7 @@ impl Node {
             name: name.into(),
             settings: Settings::default(),
             notes: String::new(),
+            color: None,
             kind: Kind::Host {
                 address: address.into(),
             },
@@ -716,8 +914,9 @@ impl Document {
     /// clipboard again) and trusting `~/.ssh/known_hosts`. 6: notes, saved commands and the
     /// keepalive setting (a program at 5 would drop them). 7: separate RDP defaults and no
     /// protocol, port, user or password in the defaults (a program at 6 would give every host
-    /// the SSH defaults and lose the moved values). 1 to 6 are read and upgraded.
-    pub const SCHEMA: u32 = 7;
+    /// the SSH defaults and lose the moved values). 8: a folder's colour ([`Node::color`]; a
+    /// program at 7 would drop it on its next save). 1 to 7 are read and upgraded.
+    pub const SCHEMA: u32 = 8;
 
     pub fn new() -> Self {
         Document {
@@ -759,6 +958,11 @@ impl Document {
             .collect();
         clean_notes(&mut doc.nodes);
         doc.flatten_folder_settings();
+        // Before 8 the defaults could hold a tab colour (now a host's or a folder's): the hosts
+        // that took it keep it. After the folders, as below.
+        if (1..8).contains(&read) {
+            doc.push_default_colours(read >= 7);
+        }
         // After the folders: a folder's value was nearer to a host than the defaults'.
         if (1..7).contains(&read) {
             doc.split_defaults();
@@ -836,6 +1040,30 @@ impl Document {
     }
 
     /// The defaults a group of hosts takes.
+    /// Gives each host without a tab colour of its own the one of its defaults (`split`: the
+    /// file has separate RDP defaults, schema 7; before, every host took `defaults`).
+    fn push_default_colours(&mut self, split: bool) {
+        fn walk(nodes: &mut [Node], terminal: Option<TabColor>, rdp: Option<TabColor>) {
+            for n in nodes {
+                match &mut n.kind {
+                    Kind::Folder { children } => walk(children, terminal, rdp),
+                    Kind::Host { .. } => {
+                        let rdp_host = n.settings.protocol == Some(Protocol::Rdp);
+                        let own = &mut n.settings.appearance.tab_color;
+                        *own = own.or(if rdp_host { rdp } else { terminal });
+                    }
+                }
+            }
+        }
+        let terminal = self.defaults.appearance.tab_color;
+        let rdp = if split {
+            self.rdp_defaults.appearance.tab_color
+        } else {
+            terminal
+        };
+        walk(&mut self.nodes, terminal, rdp);
+    }
+
     pub fn defaults_of(&self, group: Group) -> &Settings {
         match group {
             Group::Terminal => &self.defaults,
@@ -1108,14 +1336,40 @@ impl Document {
         let Some(id) = id else {
             return Some(self.effective_defaults(Group::Terminal, skip_own));
         };
-        let own = &self.find(id)?.settings;
+        let path = self.path(id)?;
+        let own = &path.last()?.settings;
         let group = own.protocol.unwrap_or(Protocol::Ssh).group();
         let mut chain = Vec::with_capacity(2);
         if !skip_own {
             chain.push((Source::Own, own));
         }
         chain.push((Source::Defaults, self.defaults_of(group)));
-        Some(resolve(&chain, group))
+        let mut e = resolve(&chain, group);
+        // The tab colour: the host's own, else the nearest folder's, else the defaults'.
+        let above = &path[..path.len() - 1];
+        if let (false, Some(c)) = (
+            matches!(&e.look.tab_color, Some(t) if t.from == Source::Own),
+            folder_color(above),
+        ) {
+            e.look.tab_color = Some(Inherited {
+                value: c,
+                from: Source::Folder,
+            });
+        }
+        Some(e)
+    }
+
+    /// The colour a node takes from the folders around it (not its own).
+    pub fn color_above(&self, id: Uuid) -> Option<TabColor> {
+        let p = self.path(id)?;
+        folder_color(&p[..p.len() - 1])
+    }
+
+    /// The colour a host in `folder` (`None` = top level) takes from its folders.
+    pub fn color_in(&self, folder: Option<Uuid>) -> Option<TabColor> {
+        folder
+            .and_then(|f| self.path(f))
+            .and_then(|p| folder_color(&p))
     }
 
     /// A group's defaults in effect; with `builtin_only`, the built-in values under them.
@@ -1188,6 +1442,11 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
                 .as_deref()
                 .filter(|c| check_login_commands(c) && !c.trim().is_empty())
         }),
+        ssh_forwards: pick(chain, |s| {
+            s.ssh_forwards
+                .as_deref()
+                .filter(|f| parse_forwards(f).is_ok_and(|r| !r.is_empty()))
+        }),
         bell: pick(chain, |s| s.bell).unwrap_or(builtin(Bell::None)),
         copy_on_select: pick(chain, |s| s.copy_on_select).unwrap_or(builtin(false)),
         right_click_paste: pick(chain, |s| s.right_click_paste).unwrap_or(builtin(false)),
@@ -1195,6 +1454,7 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         rdp_sound: pick(chain, |s| s.rdp_sound).unwrap_or(builtin(RdpSound::Local)),
         rdp_drives: pick(chain, |s| s.rdp_drives).unwrap_or(builtin(false)),
         rdp_printers: pick(chain, |s| s.rdp_printers).unwrap_or(builtin(false)),
+        rdp_smart_cards: pick(chain, |s| s.rdp_smart_cards).unwrap_or(builtin(false)),
         rdp_colors: pick(chain, |s| s.rdp_colors.filter(|c| check_rdp_colors(*c)))
             .unwrap_or(builtin(32)),
         rdp_speed: pick(chain, |s| s.rdp_speed).unwrap_or(builtin(RdpSpeed::Lan)),
@@ -1226,15 +1486,6 @@ impl Document {
         out
     }
 
-    /// What a new node created in `parent` (`None` = top level) would inherit.
-    pub fn inherited_by_new_child(&self, parent: Option<Uuid>) -> Option<Effective<'_>> {
-        // Folders carry no settings: a new node gets the defaults, wherever it goes.
-        if let Some(p) = parent {
-            self.find(p)?;
-        }
-        self.effective(None, false)
-    }
-
     /// Bastions to pass through to reach `host`, outermost first (empty = direct).
     /// A bastion inherited by the bastion itself (it sits in the folder that sets it) is ignored.
     pub fn jump_chain(&self, host: Uuid) -> Result<Vec<Uuid>, TreeError> {
@@ -1264,6 +1515,104 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn login_commands_hold_nothing_that_cannot_be_seen() {
+        assert!(check_login_commands("sudo -i\n\techo zażółć"));
+        for c in [
+            '\r',
+            '\u{1b}',
+            '\u{202e}',
+            '\u{2028}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{e0100}',
+        ] {
+            assert!(!check_login_commands(&format!("ls{c}")), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_is_shown_in_one_form_that_parses_back_the_same() {
+        let text = "-L 8080:db:5432\n-R0.0.0.0:9000:localhost:3000\n-L [::1]:2222:[fe80::1]:22\n-L *:80:web:80";
+        let rules = parse_forwards(text).unwrap();
+        let specs: Vec<String> = rules.iter().map(Forward::spec).collect();
+        assert_eq!(
+            specs,
+            [
+                "-L 8080:db:5432",
+                "-R 0.0.0.0:9000:localhost:3000",
+                "-L [::1]:2222:[fe80::1]:22",
+                "-L *:80:web:80"
+            ]
+        );
+        assert_eq!(parse_forwards(&specs.join("\n")).unwrap(), rules);
+    }
+
+    #[test]
+    fn forwards_parse_like_openssh() {
+        use super::{Forward, MAX_FORWARDS, parse_forwards};
+        let f = |remote, bind: Option<&str>, bind_port, host: &str, port| Forward {
+            remote,
+            bind: bind.map(str::to_string),
+            bind_port,
+            host: host.into(),
+            port,
+        };
+        assert_eq!(
+            parse_forwards("-L 8080:db.internal:5432\n\n-R0.0.0.0:9000:localhost:3000\n-L [::1]:2222:[fe80::1]:22").unwrap(),
+            vec![
+                f(false, None, 8080, "db.internal", 5432),
+                f(true, Some("0.0.0.0"), 9000, "localhost", 3000),
+                f(false, Some("::1"), 2222, "fe80::1", 22),
+            ]
+        );
+        assert_eq!(parse_forwards("").unwrap(), vec![]);
+        for ok in [
+            "-L localhost:8080:db1:5432",
+            "-L 127.0.0.1:8080:10.0.0.5:80",
+            "-L *:8080:1.db-2.example.com.:80",
+        ] {
+            assert!(parse_forwards(ok).is_ok(), "{ok}");
+        }
+        for (bad, line) in [
+            ("-L 8080:db", 1),
+            ("ok\n", 1),
+            ("-L 8080:db:5432\n-D 1080", 2),
+            ("-L 0:db:5432", 1),
+            ("-L 8080:db:70000", 1),
+            ("-L 8080:db host:5432", 1),
+            ("-L a:b:8080:db:5432", 1),
+            ("-L [::1:2222:db:22", 1),
+            ("-L +8080:db:5432", 1),
+            ("-L 08080:db:5432", 1),
+            ("-L 8080:db:+22", 1),
+            ("-L [*]:8080:db:80", 1),
+            ("-L [db]:8080:x:80", 1),
+            ("-L 8080:[db]:80", 1),
+            ("-R 9000:a:1\n-R 127.0.0.1:9000:b:2", 2),
+            ("-L 8080:a:1\n-L 8080:b:2", 2),
+            ("# web", 1),
+            // What the resolver would read as 0.0.0.0 or 127.0.0.1, and names to listen on.
+            ("-L 0:8080:db:5432", 1),
+            ("-L 0x0:8080:db:5432", 1),
+            ("-L 127.1:8080:db:5432", 1),
+            ("-L lan.example.com:8080:db:5432", 1),
+            ("-R 9000:0:22", 1),
+            ("-R 9000:2130706433:22", 1),
+            ("-R 9000:0x7F000001:22", 1),
+            ("-R 9000:127.0.0.01:22", 1),
+            ("-R 9000:127.1.:22", 1),
+            ("-R 9000:.:22", 1),
+            ("-L [1:2]:8080:db:80", 1),
+        ] {
+            assert_eq!(parse_forwards(bad), Err(line), "{bad}");
+        }
+        let many: String = (1..=MAX_FORWARDS + 1)
+            .map(|p| format!("-L {p}:h:1\n"))
+            .collect();
+        assert_eq!(parse_forwards(&many), Err(MAX_FORWARDS + 1));
+    }
+
     use super::*;
 
     /// defaults(user=root) / dc(port=2222, pw) / aix(proto=telnet) / host
@@ -1284,9 +1633,56 @@ mod tests {
     }
 
     #[test]
+    fn a_host_takes_the_nearest_folders_colour_unless_it_has_its_own() {
+        let mut doc = Document::new();
+        let mut prod = Node::folder("prod");
+        prod.color = Some(TabColor::Red);
+        let mut db = Node::folder("db");
+        db.color = Some(TabColor::Blue);
+        let (prod_id, db_id) = (prod.id, db.id);
+        let (web, pg, mut quiet) = (
+            Node::host("web", "w"),
+            Node::host("pg", "p"),
+            Node::host("q", "q"),
+        );
+        quiet.settings.appearance.tab_color = Some(TabColor::None);
+        let (web_id, pg_id, quiet_id) = (web.id, pg.id, quiet.id);
+        doc.add(None, prod).unwrap();
+        doc.add(Some(prod_id), db).unwrap();
+        doc.add(Some(prod_id), web).unwrap();
+        doc.add(Some(db_id), pg).unwrap();
+        doc.add(Some(prod_id), quiet).unwrap();
+        let color = |id| {
+            doc.effective(Some(id), false)
+                .unwrap()
+                .look
+                .tab_color
+                .map(|t| (t.value, t.from))
+        };
+        assert_eq!(color(web_id), Some((TabColor::Red, Source::Folder)));
+        assert_eq!(
+            color(pg_id),
+            Some((TabColor::Blue, Source::Folder)),
+            "the nearest folder wins"
+        );
+        assert_eq!(
+            color(quiet_id),
+            Some((TabColor::None, Source::Own)),
+            "its own \"none\" wins"
+        );
+        assert_eq!(doc.color_in(Some(db_id)), Some(TabColor::Blue));
+        assert_eq!(doc.color_in(None), None);
+        assert_eq!(
+            doc.color_in(Some(prod_id)),
+            Some(TabColor::Red),
+            "a new host in Prod"
+        );
+    }
+
+    #[test]
     fn folders_hold_no_settings_hosts_use_their_own_then_the_defaults() {
         // `sample` has folder settings, as a file from before 2026-11-28 would.
-        let (mut doc, _, aix, host) = sample();
+        let (mut doc, _, _, host) = sample();
         let e = doc.effective(Some(host), false).unwrap();
         assert_eq!(
             (e.protocol.value, e.protocol.from),
@@ -1304,9 +1700,6 @@ mod tests {
         assert_eq!((e.port.value, e.port.from), (23, Source::Own));
         let inherited = doc.effective(Some(host), true).unwrap();
         assert_eq!(inherited.port.from, Source::BuiltIn);
-        let e = doc.inherited_by_new_child(Some(aix)).unwrap();
-        assert_eq!(e.username.unwrap().from, Source::Defaults);
-        assert_eq!(e.protocol.from, Source::BuiltIn);
     }
 
     #[test]
@@ -1418,7 +1811,7 @@ mod tests {
 
     #[test]
     fn terminal_type_and_screen_inherit_and_validate() {
-        let (mut doc, _, aix_id, host_id) = sample();
+        let (mut doc, _, _, host_id) = sample();
         let e = doc.effective(Some(host_id), false).unwrap();
         assert!(e.terminal_type.is_none());
         assert_eq!(
@@ -1444,11 +1837,6 @@ mod tests {
         assert_eq!(
             (e.column_switch.value, e.column_switch.from),
             (false, Source::Defaults)
-        );
-        let e = doc.inherited_by_new_child(Some(aix_id)).unwrap();
-        assert!(
-            e.terminal_type.is_none(),
-            "a new host inherits from the defaults only"
         );
 
         // Saved form, and files without the fields.
@@ -1618,8 +2006,14 @@ mod tests {
         own.jump = Some(NO_JUMP);
         own.appearance.tab_color = Some(TabColor::None);
         own.rdp_clipboard = Some(false);
+        // The defaults' colour is from before schema 8 (now a host's or a folder's).
+        doc.schema = 7;
 
         let back = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(
+            back.defaults.appearance.tab_color, None,
+            "left the defaults"
+        );
         assert_eq!(
             back.jump_chain(v).unwrap(),
             vec![b],
@@ -1800,6 +2194,7 @@ mod tests {
                     name: format!("h{i}"),
                     settings: Settings::default(),
                     notes: String::new(),
+                    color: None,
                     kind: Kind::Host {
                         address: format!("h{i}.example"),
                     },
@@ -1975,6 +2370,7 @@ mod tests {
             connect_timeout: Some(45),
             ssh_compression: Some(true),
             login_commands: Some("uptime".into()),
+            ssh_forwards: Some("-L 8080:db:5432".into()),
             bell: Some(Bell::Visual),
             copy_on_select: Some(true),
             right_click_paste: Some(true),
@@ -1982,6 +2378,7 @@ mod tests {
             rdp_sound: Some(RdpSound::Server),
             rdp_drives: Some(true),
             rdp_printers: Some(true),
+            rdp_smart_cards: Some(true),
             rdp_colors: Some(16),
             rdp_speed: Some(RdpSpeed::Modem),
             terminal_type: Some("vt220".into()),
@@ -2028,6 +2425,7 @@ mod tests {
             connect_timeout,
             ssh_compression,
             login_commands,
+            ssh_forwards,
             bell,
             copy_on_select,
             right_click_paste,
@@ -2035,6 +2433,7 @@ mod tests {
             rdp_sound,
             rdp_drives,
             rdp_printers,
+            rdp_smart_cards,
             rdp_colors,
             rdp_speed,
             terminal_type,
@@ -2082,6 +2481,7 @@ mod tests {
             rdp_sound,
             rdp_drives,
             rdp_printers,
+            rdp_smart_cards,
             rdp_colors,
             rdp_speed,
             screen,
@@ -2100,6 +2500,7 @@ mod tests {
             ssh_key,
             jump,
             login_commands,
+            ssh_forwards,
             terminal_type,
             nrcs,
             answerback,
@@ -2138,6 +2539,7 @@ mod tests {
         }
         doc.add(Some(dc_id), in_dc).unwrap();
         doc.defaults = every_setting(ids[1]);
+        doc.defaults.ssh_forwards = None; // newer than schema 6
         doc.schema = 6;
         let file = doc.to_json();
 

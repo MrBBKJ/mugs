@@ -4,10 +4,10 @@ import type { Dict, Msg } from '../i18n.ts';
 export const pl = {
   // Ekran odblokowania / nowego pliku
   'vault.newFile': 'Nowy plik z hostami',
-  'vault.noRecovery': 'Hasła nie da się odzyskać.',
+  'vault.noRecovery': 'Hasła nie da się odzyskać',
   'vault.where': 'Gdzie zapisać plik',
   'vault.thisComputer': 'Ten komputer',
-  'vault.syncFolder': 'Folder synchronizacji…',
+  'vault.syncFolder': 'Folder w chmurze…',
   'vault.backups': 'Brak pliku głównego, ale są jego kopie zapasowe (.bak1–.bak3) w tym samym katalogu. Przywróć jedną z nich jako plik główny albo przenieś je, zanim utworzysz nowy plik.',
   'vault.masterPassword': 'Hasło główne',
   'vault.copies': 'Plik z hostami nie otwiera się (może być uszkodzony), ale ten komputer ma jego kopie, które otwierają się tym hasłem:',
@@ -76,7 +76,7 @@ export const pl = {
 
 export const en: Dict<typeof pl> = {
   'vault.newFile': 'New hosts file',
-  'vault.noRecovery': 'The password cannot be recovered.',
+  'vault.noRecovery': 'The password cannot be recovered',
   'vault.where': 'Where to save the file',
   'vault.thisComputer': 'This computer',
   'vault.syncFolder': 'Sync folder…',

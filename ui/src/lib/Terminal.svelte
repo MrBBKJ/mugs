@@ -2,20 +2,23 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
+  import { SearchAddon } from '@xterm/addon-search';
   import '@xterm/xterm/css/xterm.css';
   import { api, type Action, type Binding, type LookValues, type Opened } from './api';
   import { BASE_FONT,
-    actionText, applyUdk, deviceAttributes, fits, fontFor, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
-    palette, TAB_COLORS, WIDE_COLS, xtermTheme, type Cell, type UdkState,
+    actionText, applyUdk, deviceAttributes, fits, fontFor, fontInstalled, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
+    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState,
   } from './vt';
   import { Connection, type TabStatus } from './connection.svelte';
+  import { loadFont } from './fonts';
   import { Acks } from './acks';
   import { settingsRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
   import SessionOverlay from './SessionOverlay.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { pasteCheck, pastePreview, pasteQuestion } from './paste';
-  import { MAC, shortcuts } from './shortcuts.svelte';
+  import { MAC, comboOf, shortcuts } from './shortcuts.svelte';
+  import TerminalSearch from './TerminalSearch.svelte';
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
   import { t } from './i18n';
@@ -58,6 +61,8 @@
   let box: HTMLDivElement;
   let term: Terminal;
   const fit = new FitAddon();
+  const search = new SearchAddon();
+  let finding = $state(false);
   let id: number | null = null;
   // The session may have just ended: a refused ack is fine.
   const acks = new Acks((id, n) => api.ack(id, n).catch(() => {}));
@@ -91,7 +96,7 @@
     udk = { keys: new Map(), locked: false };
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, attempt: conn.attemptId, cols: term.cols, rows: term.rows },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: term.cols, rows: term.rows },
       (bytes) => {
         // ENQ: the server asks for the answerback message.
         if (answerback && id !== null && bytes.includes(5)) api.write(id, answerback);
@@ -139,12 +144,15 @@
       fontFamily: css('--font-mono'),
       fontSize: DEFAULT_LOOK.fontSize,
       cursorBlink: true,
+      // The search addon's match highlighting (decorations) is proposed API.
+      allowProposedApi: true,
       scrollback: DEFAULT_LOOK.scrollback,
       // Server-sent (OSC 8) links stay inert: a server must not be able to open URLs here.
       linkHandler: { activate: () => {} },
       theme: xtermTheme(DEFAULT_LOOK.colors),
     });
     term.loadAddon(fit);
+    term.loadAddon(search);
     term.open(box);
     term.attachCustomKeyEventHandler(keys);
     // DECCOLM: note the switch; xterm.js resizes the buffer, then `layout` fits the font.
@@ -215,6 +223,7 @@
     });
     const observer = new ResizeObserver(() => layout());
     observer.observe(box);
+    window.addEventListener('mugs-relayout', layout);
     box.addEventListener('wheel', wheelZoom, { passive: false, capture: true });
     // The browser's own paste (menu of the window, middle button): before xterm.js sends it.
     box.addEventListener('paste', (e) => {
@@ -226,6 +235,7 @@
     conn.connect();
     return () => {
       observer.disconnect();
+      window.removeEventListener('mugs-relayout', layout);
       box.removeEventListener('wheel', wheelZoom, { capture: true });
     };
   });
@@ -261,7 +271,17 @@
 
   function applyLook(l: LookValues) {
     look = l;
-    term.options.fontFamily = fontStack(l.fontFamily, css('--font-mono'));
+    // A font this window cannot see yet (macOS: one the user installed) is loaded from its files
+    // first; until then the terminal uses the fallback, so the cells are measured only once.
+    const family = l.fontFamily;
+    term.options.fontFamily = fontStack(family && !fontInstalled(family) ? null : family, css('--font-mono'));
+    if (family && !fontInstalled(family)) {
+      loadFont(family).then((ok) => {
+        if (!ok || !term || look.fontFamily !== family) return;
+        term.options.fontFamily = fontStack(family, css('--font-mono'));
+        layout();
+      });
+    }
     term.options.theme = xtermTheme(l.colors);
     term.options.cursorStyle = l.cursorStyle;
     term.options.cursorBlink = l.cursorBlink;
@@ -291,7 +311,8 @@
     || (window.outerWidth >= screen.availWidth - 8 && window.outerHeight >= screen.availHeight - 8);
 
   function layout() {
-    if (!active || !term) return;
+    // The side panel is sliding (Main): fit once when it stops ('mugs-relayout').
+    if (!active || !term || 'sliding' in document.documentElement.dataset) return;
     // "maximised": the host's size only while the window is maximised, else as many as fit.
     const grid = fixed && (fixed.mode !== 'maximised' || maximised()) ? fixed : null;
     if (grid?.mode === 'locked') {
@@ -466,6 +487,12 @@
       if (e.type === 'keyup') swallowed = null;
       return false;
     }
+    // The find bar: before the key map, so a bound key cannot hide it.
+    if (opened && shortcuts.keys.find.includes(comboOf(e) ?? '')) {
+      e.preventDefault();
+      finding = true;
+      return false;
+    }
     // A shortcut that works in a session too: not for the server, the window acts on it.
     if (shortcuts.everywhere(e)) return false;
     const b = bindings.find((b) => matches(b, e));
@@ -527,11 +554,9 @@
   // A paste shared from another pane was already confirmed there.
   $effect(() => { if (opened) onwriter?.((d, paste) => id !== null && (paste ? term.paste(d) : api.write(id, d))); });
 
-  const tab = $derived(look.tabColor ? TAB_COLORS[look.tabColor].css : null);
 </script>
 
-<div class="session" class:hidden={!active} style:background={palette(look.colors).background}
-  style:box-shadow={tab ? `inset 0 0 0 3px ${tab}` : null}>
+<div class="session" class:hidden={!active} style:background={palette(look.colors).background}>
   <WarningBar {opened} />
   <!-- Only when there is something to show: on-screen buttons, logging or its error (start logging: tab menu). -->
   {#if opened && (opened.keys.buttons.length || logging || toolbarError)}
@@ -552,6 +577,7 @@
   {/if}
   <div class="main">
     <div class="term" class:flash={flashing} bind:this={box}></div>
+    {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     {#if filesOpen && opened}<FilesPanel id={opened.id} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
   </div>
   <SessionOverlay {conn} {ongiveup} />
@@ -563,7 +589,7 @@
 <style>
   .session { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term-bg); }
   .hidden { visibility: hidden; }
-  .main { flex: 1; min-height: 0; display: flex; }
+  .main { position: relative; flex: 1; min-height: 0; display: flex; }
   /* Visual bell: a short brightening of the terminal. */
   .term.flash { filter: brightness(1.8); }
   .term { position: relative; flex: 1; min-width: 0; min-height: 0; margin: 8px 0 0 8px; overflow: hidden; }

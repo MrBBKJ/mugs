@@ -411,6 +411,7 @@ pub struct Connection {
     pub connect_timeout: u32,
     pub ssh_compression: bool,
     pub login_commands: Option<String>,
+    pub ssh_forwards: Option<String>,
     pub bell: model::Bell,
     pub copy_on_select: bool,
     pub right_click_paste: bool,
@@ -418,6 +419,7 @@ pub struct Connection {
     pub rdp_sound: model::RdpSound,
     pub rdp_drives: bool,
     pub rdp_printers: bool,
+    pub rdp_smart_cards: bool,
     pub rdp_colors: u8,
     pub rdp_speed: model::RdpSpeed,
     /// Checked again here: the file may come from another device. `None`: protocol default.
@@ -453,6 +455,7 @@ impl Store {
                 connect_timeout: e.connect_timeout.value,
                 ssh_compression: e.ssh_compression.value,
                 login_commands: e.login_commands.map(|c| c.value.to_string()),
+                ssh_forwards: e.ssh_forwards.map(|c| c.value.to_string()),
                 bell: e.bell.value,
                 copy_on_select: e.copy_on_select.value,
                 right_click_paste: e.right_click_paste.value,
@@ -460,6 +463,7 @@ impl Store {
                 rdp_sound: e.rdp_sound.value,
                 rdp_drives: e.rdp_drives.value,
                 rdp_printers: e.rdp_printers.value,
+                rdp_smart_cards: e.rdp_smart_cards.value,
                 rdp_colors: e.rdp_colors.value,
                 rdp_speed: e.rdp_speed.value,
                 terminal_type: e
@@ -523,28 +527,32 @@ pub struct TreeNode {
 }
 
 /// The tree in the document's own order: the user's (moved by hand or sorted on request).
-fn tree_nodes(nodes: &[Node], doc: &Document) -> Vec<TreeNode> {
+fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) -> Vec<TreeNode> {
     nodes
         .iter()
         .map(|n| match &n.kind {
-            Kind::Folder { children } => TreeNode {
-                id: n.id,
-                name: n.name.clone(),
-                folder: true,
-                address: None,
-                protocol: None,
-                tab_color: None,
-                legacy_ssh: false,
-                has_notes: !n.notes.is_empty(),
-                children: tree_nodes(children, doc),
-            },
+            Kind::Folder { children } => {
+                // The folder's own colour (its bar); its hosts get it, or the nearest above.
+                let own = n.color.filter(|c| *c != model::TabColor::None);
+                TreeNode {
+                    id: n.id,
+                    name: n.name.clone(),
+                    folder: true,
+                    address: None,
+                    protocol: None,
+                    tab_color: own,
+                    legacy_ssh: false,
+                    has_notes: !n.notes.is_empty(),
+                    children: tree_nodes(children, doc, own.or(above)),
+                }
+            }
             Kind::Host { address } => {
                 let protocol = n.settings.protocol.unwrap_or(Protocol::Ssh);
                 let tab_color = n
                     .settings
                     .appearance
                     .tab_color
-                    .or(doc.defaults_of(protocol.group()).appearance.tab_color)
+                    .or(above)
                     .filter(|c| *c != model::TabColor::None);
                 let legacy_ssh = protocol == Protocol::Ssh
                     && n.settings
@@ -569,7 +577,7 @@ fn tree_nodes(nodes: &[Node], doc: &Document) -> Vec<TreeNode> {
 
 #[tauri::command]
 pub fn tree(store: State<'_, Store>) -> Res<Vec<TreeNode>> {
-    store.with_open(|o| Ok(tree_nodes(&o.doc.nodes, &o.doc)))
+    store.with_open(|o| Ok(tree_nodes(&o.doc.nodes, &o.doc, None)))
 }
 
 /// An inherited value. Only two origins matter to the editor, and they are separate fields of
@@ -602,6 +610,7 @@ pub struct EffectiveView {
     connect_timeout: Val<u32>,
     ssh_compression: Val<bool>,
     login_commands: Option<Val<String>>,
+    ssh_forwards: Option<Val<String>>,
     bell: Val<model::Bell>,
     copy_on_select: Val<bool>,
     right_click_paste: Val<bool>,
@@ -609,6 +618,7 @@ pub struct EffectiveView {
     rdp_sound: Val<model::RdpSound>,
     rdp_drives: Val<bool>,
     rdp_printers: Val<bool>,
+    rdp_smart_cards: Val<bool>,
     rdp_colors: Val<u8>,
     rdp_speed: Val<model::RdpSpeed>,
     /// `None`: the protocol's default (SSH xterm-256color, Telnet XTERM).
@@ -708,6 +718,9 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         login_commands: e.login_commands.map(|c| Val {
             value: c.value.to_string(),
         }),
+        ssh_forwards: e.ssh_forwards.map(|c| Val {
+            value: c.value.to_string(),
+        }),
         bell: val(e.bell),
         copy_on_select: val(e.copy_on_select),
         right_click_paste: val(e.right_click_paste),
@@ -715,6 +728,7 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         rdp_sound: val(e.rdp_sound),
         rdp_drives: val(e.rdp_drives),
         rdp_printers: val(e.rdp_printers),
+        rdp_smart_cards: val(e.rdp_smart_cards),
         rdp_colors: val(e.rdp_colors),
         rdp_speed: val(e.rdp_speed),
         terminal_type: e.terminal_type.map(|t| Val {
@@ -774,6 +788,7 @@ pub struct OwnSettings {
     connect_timeout: Option<u32>,
     ssh_compression: Option<bool>,
     login_commands: Option<String>,
+    ssh_forwards: Option<String>,
     bell: Option<model::Bell>,
     copy_on_select: Option<bool>,
     right_click_paste: Option<bool>,
@@ -781,6 +796,7 @@ pub struct OwnSettings {
     rdp_sound: Option<model::RdpSound>,
     rdp_drives: Option<bool>,
     rdp_printers: Option<bool>,
+    rdp_smart_cards: Option<bool>,
     rdp_colors: Option<u8>,
     rdp_speed: Option<model::RdpSpeed>,
     terminal_type: Option<String>,
@@ -822,6 +838,17 @@ fn inherits(doc: &Document, builtin_only: bool) -> Inherits {
     }
 }
 
+/// What a host inherits where it sits: the defaults, and the colour of the folders around it.
+fn inherits_in(doc: &Document, color: Option<model::TabColor>) -> Inherits {
+    let mut i = inherits(doc, false);
+    if let Some(c) = color {
+        for v in [&mut i.inherited_terminal, &mut i.inherited_rdp] {
+            v.look.tab_color = Some(Val { value: c });
+        }
+    }
+    i
+}
+
 #[tauri::command]
 pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
     store.with_open(|o| {
@@ -833,13 +860,21 @@ pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
             Kind::Host { address } => Some(address.clone()),
             Kind::Folder { .. } => None,
         };
+        let folder = address.is_none();
         Ok(Details {
             name: n.name.clone(),
-            folder: address.is_none(),
+            folder,
             address,
             notes: n.notes.clone(),
-            own: own_settings(&n.settings),
-            inherited: inherits(doc, false),
+            own: {
+                let mut own = own_settings(&n.settings);
+                // A folder's only setting is its colour, kept beside the (empty) settings.
+                if folder {
+                    own.appearance.tab_color = n.color;
+                }
+                own
+            },
+            inherited: inherits_in(doc, doc.color_above(id)),
         })
     })
 }
@@ -878,6 +913,7 @@ fn own_settings(settings: &Settings) -> OwnSettings {
         connect_timeout: settings.connect_timeout,
         ssh_compression: settings.ssh_compression,
         login_commands: settings.login_commands.clone(),
+        ssh_forwards: settings.ssh_forwards.clone(),
         bell: settings.bell,
         copy_on_select: settings.copy_on_select,
         right_click_paste: settings.right_click_paste,
@@ -885,6 +921,7 @@ fn own_settings(settings: &Settings) -> OwnSettings {
         rdp_sound: settings.rdp_sound,
         rdp_drives: settings.rdp_drives,
         rdp_printers: settings.rdp_printers,
+        rdp_smart_cards: settings.rdp_smart_cards,
         rdp_colors: settings.rdp_colors,
         rdp_speed: settings.rdp_speed,
         terminal_type: settings.terminal_type.clone(),
@@ -905,7 +942,7 @@ pub fn inherited_for_new(store: State<'_, Store>, parent: Option<Uuid>) -> Res<I
         if parent.is_some_and(|p| o.doc.find(p).is_none()) {
             return Err(trs!("Folder nie istnieje.", "The folder does not exist.").into());
         }
-        Ok(inherits(&o.doc, false))
+        Ok(inherits_in(&o.doc, o.doc.color_in(parent)))
     })
 }
 
@@ -949,6 +986,8 @@ pub struct SettingsInput {
     #[serde(default)]
     login_commands: Option<String>,
     #[serde(default)]
+    ssh_forwards: Option<String>,
+    #[serde(default)]
     bell: Option<model::Bell>,
     #[serde(default)]
     copy_on_select: Option<bool>,
@@ -962,6 +1001,8 @@ pub struct SettingsInput {
     rdp_drives: Option<bool>,
     #[serde(default)]
     rdp_printers: Option<bool>,
+    #[serde(default)]
+    rdp_smart_cards: Option<bool>,
     #[serde(default)]
     rdp_colors: Option<u8>,
     #[serde(default)]
@@ -1084,6 +1125,21 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
                 "Polecenia po zalogowaniu: najwyżej {} bajtów, bez znaków sterujących.",
                 "Commands after login: at most {} bytes, no control characters.",
                 model::MAX_LOGIN_COMMANDS
+            ),
+        ));
+    }
+    if let Some(Err(line)) = input
+        .ssh_forwards
+        .as_deref()
+        .map(|f| model::parse_forwards(&model::clean_text(f)))
+    {
+        return Err(SaveError::at(
+            "f-forwards",
+            tr!(
+                "Przekierowanie portów, wiersz {}: zapisz jako -L [adres:]port:host:port albo -R [adres:]port:host:port (najwyżej {} reguł).",
+                "Port forwarding, line {}: write it as -L [address:]port:host:port or -R [address:]port:host:port (at most {} rules).",
+                line,
+                model::MAX_FORWARDS
             ),
         ));
     }
@@ -1256,6 +1312,10 @@ fn apply(s: &mut Settings, input: SettingsInput) {
         .login_commands
         .map(|t| model::clean_text(&t))
         .filter(|t| !t.trim().is_empty());
+    s.ssh_forwards = input
+        .ssh_forwards
+        .map(|t| model::clean_text(&t))
+        .filter(|t| !t.trim().is_empty());
     s.bell = input.bell;
     s.copy_on_select = input.copy_on_select;
     s.right_click_paste = input.right_click_paste;
@@ -1263,6 +1323,7 @@ fn apply(s: &mut Settings, input: SettingsInput) {
     s.rdp_sound = input.rdp_sound;
     s.rdp_drives = input.rdp_drives;
     s.rdp_printers = input.rdp_printers;
+    s.rdp_smart_cards = input.rdp_smart_cards;
     s.rdp_colors = input.rdp_colors;
     s.rdp_speed = input.rdp_speed;
     s.terminal_type = terminal_type(input.terminal_type.as_deref());
@@ -1581,7 +1642,8 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
                 };
                 node.notes = notes;
                 if input.folder {
-                    // Folders only group hosts; they carry no settings.
+                    // Folders only group hosts; they carry no settings, only a colour.
+                    node.color = folder_color(&input.settings);
                     node.settings = Settings::default();
                 } else {
                     apply(&mut node.settings, input.settings);
@@ -1599,6 +1661,7 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
                     *a = new;
                 }
                 if matches!(node.kind, Kind::Folder { .. }) {
+                    node.color = folder_color(&input.settings);
                     node.settings = Settings::default();
                 } else {
                     apply(&mut node.settings, input.settings);
@@ -1610,6 +1673,14 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
         };
         Ok(id)
     })?)
+}
+
+/// A folder's colour from the form ("none" is no colour).
+fn folder_color(input: &SettingsInput) -> Option<model::TabColor> {
+    input
+        .appearance
+        .tab_color
+        .filter(|c| *c != model::TabColor::None)
 }
 
 /// The key map and the bastion a node points at exist (checked again when saving).
@@ -1646,6 +1717,19 @@ fn check_defaults(input: &SettingsInput) -> Result<(), SaveError> {
                 "Protocol, port, user and password are set on the host, not in the default settings."
             ),
         )),
+        None if input
+            .ssh_forwards
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty()) =>
+        {
+            Err(SaveError::at(
+                "f-forwards",
+                trs!(
+                    "Przekierowanie portów ustawia się przy hoście: w ustawieniach domyślnych otworzyłoby tunel na każdym serwerze.",
+                    "Port forwarding is set on the host: in the default settings it would open a tunnel on every server."
+                ),
+            ))
+        }
         None => Ok(()),
     }
 }
@@ -1661,7 +1745,23 @@ pub fn defaults_save(
     check_refs(&store, None, &settings)?;
     Ok(store.change(|doc| {
         check_jump(doc, None, &settings)?;
-        apply(doc.defaults_of_mut(group), settings);
+        let d = doc.defaults_of_mut(group);
+        apply(d, settings);
+        // A host's or a folder's (schema 8); the defaults have no field for it.
+        d.appearance.tab_color = None;
+        Ok(())
+    })?)
+}
+
+/// The RDP client the RDP defaults use, and nothing else: the answer to the question Windows
+/// users get once, when a hosts file has none (ui/src/lib/RdpClientDialog.svelte).
+#[tauri::command(async)]
+pub fn defaults_set_rdp_backend(
+    store: State<'_, Store>,
+    backend: RdpBackend,
+) -> Result<(), SaveError> {
+    Ok(store.change(|doc| {
+        doc.defaults_of_mut(Group::Rdp).rdp_backend = Some(backend);
         Ok(())
     })?)
 }
@@ -1814,6 +1914,7 @@ mod tests {
             connect_timeout: None,
             ssh_compression: None,
             login_commands: None,
+            ssh_forwards: None,
             bell: None,
             copy_on_select: None,
             right_click_paste: None,
@@ -1821,6 +1922,7 @@ mod tests {
             rdp_sound: None,
             rdp_drives: None,
             rdp_printers: None,
+            rdp_smart_cards: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,
@@ -1868,6 +1970,7 @@ mod tests {
             connect_timeout: None,
             ssh_compression: None,
             login_commands: None,
+            ssh_forwards: None,
             bell: None,
             copy_on_select: None,
             right_click_paste: None,
@@ -1875,6 +1978,7 @@ mod tests {
             rdp_sound: None,
             rdp_drives: None,
             rdp_printers: None,
+            rdp_smart_cards: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,

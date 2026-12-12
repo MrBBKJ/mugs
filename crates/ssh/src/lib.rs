@@ -64,6 +64,23 @@ pub struct Hop {
     pub user_known_hosts: Option<PathBuf>,
 }
 
+/// One port forwarding rule (`model::parse_forwards` reads them from a host's settings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    /// `-R`: the server listens, this computer connects on; `-L` the other way round.
+    pub remote: bool,
+    /// Where the listening side binds (`*`: every address); `None`: loopback here (`-L`),
+    /// the server's loopback (`-R`).
+    pub bind: Option<String>,
+    pub bind_port: u16,
+    /// Where the other side connects to.
+    pub host: String,
+    pub port: u16,
+}
+
+/// The server's ports this connection asked to listen on (`-R`), and where each leads here.
+type Remote = Arc<Mutex<Vec<(u32, String, u16)>>>;
+
 pub struct Options {
     /// The app's own known_hosts file (OpenSSH format).
     pub known_hosts: PathBuf,
@@ -78,6 +95,8 @@ pub struct Options {
     pub timeout: Duration,
     /// Ask for zlib compression (the server may still say no).
     pub compression: bool,
+    /// Port forwarding on the target (never on a bastion), set up once the shell is open.
+    pub forwards: Vec<Forward>,
 }
 
 /// Which hop (index into the hops passed to [`connect`]) failed, and how.
@@ -168,6 +187,7 @@ struct Client {
     id: Option<String>,
     trust: Option<String>,
     verdict: KeyVerdict,
+    remote: Remote,
 }
 
 /// Channels the server tries to open towards us (X11, agent, forwarding...) are refused:
@@ -289,17 +309,37 @@ impl client::Handler for Client {
         refuse(reply).await
     }
 
+    /// Only for a port this connection asked the server to listen on (`-R`); anything else
+    /// is refused, as before forwarding existed.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
-        _: Channel<client::Msg>,
+        channel: Channel<client::Msg>,
         _: &str,
-        _: u32,
+        connected_port: u32,
         _: &str,
         _: u32,
         reply: client::ChannelOpenHandle,
         _: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        refuse(reply).await
+        let to = self
+            .remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(port, ..)| *port == connected_port)
+            .map(|(_, host, port)| (host.clone(), *port));
+        let Some((host, port)) = to else {
+            return refuse(reply).await;
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+            if let Ok(Ok(mut local)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+                let mut remote = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            }
+        });
+        Ok(())
     }
 
     async fn server_channel_open_direct_streamlocal(
@@ -400,7 +440,8 @@ fn legacy_preferred() -> Preferred {
 /// Connects through `hops` (bastions first, target last), checking each host key and
 /// logging in on each, then starts a PTY shell on the target.
 pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> {
-    let (mut handles, password_used) = connect_chain(hops, opts).await?;
+    let remote = Remote::default();
+    let (mut handles, password_used) = connect_chain(hops, opts, &remote).await?;
     let last = hops.len().saturating_sub(1);
     let at = |e| HopError {
         hop: last,
@@ -427,15 +468,196 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
         })?
         .map_err(at)?;
     let (read, write) = channel.split();
+    let handle = Arc::new(handle);
+    let (listeners, notes) = start_forwards(&handle, &remote, &opts.forwards, opts.timeout).await;
     Ok(Session {
         password_used,
-        output: Output { read, ended: false },
+        output: Output {
+            read,
+            ended: false,
+            notes: (!notes.is_empty()).then_some(notes),
+        },
         input: Input {
             handle,
             bastions: handles,
             write,
+            _listeners: listeners,
         },
     })
+}
+
+/// The tasks that listen for `-L` forwards; they stop when the session goes.
+struct Listeners(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// `-L 127.0.0.1:8080 -> db:5432`, for the notes in the terminal.
+fn describe(f: &Forward) -> String {
+    let bind = match (f.remote, f.bind.as_deref()) {
+        (_, Some(b)) => b,
+        (false, None) => "127.0.0.1",
+        (true, None) => "localhost",
+    };
+    let bind = if bind.contains(':') {
+        format!("[{bind}]")
+    } else {
+        bind.to_string()
+    };
+    let host = if f.host.contains(':') {
+        format!("[{}]", f.host)
+    } else {
+        f.host.clone()
+    };
+    let side = if f.remote { "-R" } else { "-L" };
+    format!("{side} {bind}:{} -> {host}:{}", f.bind_port, f.port)
+}
+
+/// Sets up every forward; one that fails does not stop the others or the session, it is only
+/// told in the terminal, like each one that works.
+async fn start_forwards(
+    handle: &Arc<client::Handle<Client>>,
+    remote: &Remote,
+    forwards: &[Forward],
+    timeout: Duration,
+) -> (Listeners, Vec<u8>) {
+    let mut tasks = Vec::new();
+    let mut notes = String::new();
+    for f in forwards {
+        let started = if f.remote {
+            remote_forward(handle, remote, f, timeout).await
+        } else {
+            local_forward(handle, f).await.map(|task| tasks.push(task))
+        };
+        notes.push_str(&match started {
+            Ok(()) => tr!(
+                "\r\n[Menedzer sesji: przekierowanie {}]",
+                "\r\n[Session manager: forwarding {}]",
+                describe(f)
+            ),
+            Err(why) => tr!(
+                "\r\n[Menedzer sesji: przekierowanie {} nie dziala: {}]",
+                "\r\n[Session manager: forwarding {} failed: {}]",
+                describe(f),
+                why
+            ),
+        });
+    }
+    if !notes.is_empty() {
+        notes.push_str("\r\n");
+    }
+    (Listeners(tasks), notes.into_bytes())
+}
+
+/// `-L`: listens here; each connection becomes a direct-tcpip channel to `host:port` from the
+/// server. The listener holds the connection only weakly: closing the tab ends it.
+async fn local_forward(
+    handle: &Arc<client::Handle<Client>>,
+    f: &Forward,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let bind = match f.bind.as_deref() {
+        None => "127.0.0.1",
+        Some("*") => "0.0.0.0",
+        Some(b) => b,
+    };
+    let listener = listen(bind, f.bind_port).await?;
+    let weak = Arc::downgrade(handle);
+    let (host, port) = (f.host.clone(), u32::from(f.port));
+    Ok(tokio::spawn(async move {
+        while let Ok((mut local, peer)) = listener.accept().await {
+            let Some(handle) = weak.upgrade() else { break };
+            let host = host.clone();
+            tokio::spawn(async move {
+                let open = handle.channel_open_direct_tcpip(
+                    host,
+                    port,
+                    peer.ip().to_string(),
+                    u32::from(peer.port()),
+                );
+                let channel = tokio::time::timeout(CONNECT_TIMEOUT, open).await;
+                drop(handle);
+                if let Ok(Ok(channel)) = channel {
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                }
+            });
+        }
+    }))
+}
+
+/// A listener on `bind:port` that never takes the port over from a local service: macOS and
+/// Windows let 127.0.0.1:port be bound over a service on every address, and that service's
+/// local clients would then reach the SSH server instead.
+async fn listen(bind: &str, port: u16) -> Result<tokio::net::TcpListener, String> {
+    let addr = tokio::net::lookup_host((bind, port))
+        .await
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| trs!("nie ma takiego adresu", "no such address").to_string())?;
+    let bound = |addr: std::net::SocketAddr| {
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }?;
+        // On Unix it only lets a port be used again right after a closed connection (a
+        // reconnect); on Windows it would take over a port in use.
+        socket.set_reuseaddr(cfg!(unix))?;
+        socket.bind(addr)?;
+        Ok::<_, std::io::Error>(socket)
+    };
+    // Binding every address shows whether a service already has the port there (Linux refuses
+    // by itself). This socket never listens and is closed at once.
+    if !cfg!(target_os = "linux") && !addr.ip().is_unspecified() {
+        let every: std::net::IpAddr = if addr.is_ipv4() {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        };
+        bound((every, port).into()).map_err(|e| e.to_string())?;
+    }
+    bound(addr)
+        .and_then(|s| s.listen(128))
+        .map_err(|e| e.to_string())
+}
+
+/// `-R`: asks the server to listen; what it then opens on that port is let through (see
+/// `server_channel_open_forwarded_tcpip`) to `host:port` as seen from here.
+async fn remote_forward(
+    handle: &client::Handle<Client>,
+    remote: &Remote,
+    f: &Forward,
+    timeout: Duration,
+) -> Result<(), String> {
+    let bind = match f.bind.as_deref() {
+        None => "localhost",
+        Some("*") => "",
+        Some(b) => b,
+    };
+    let port = u32::from(f.bind_port);
+    let table = || {
+        remote
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    // In the table first: the server may open a channel as soon as it listens.
+    table().push((port, f.host.clone(), f.port));
+    let asked = tokio::time::timeout(timeout, handle.tcpip_forward(bind, port)).await;
+    match asked {
+        Ok(Ok(_)) => Ok(()),
+        failed => {
+            table().retain(|(p, ..)| *p != port);
+            Err(match failed {
+                Err(_) => trs!("serwer nie odpowiedzial", "the server did not answer").into(),
+                _ => trs!("serwer odmowil", "the server refused").into(),
+            })
+        }
+    }
 }
 
 /// A raw byte stream over an SSH channel (a tunnel or the SFTP subsystem).
@@ -495,7 +717,7 @@ pub async fn tunnel(
     port: u16,
     opts: &Options,
 ) -> Result<(russh::ChannelStream<client::Msg>, Bastions), HopError> {
-    let (handles, password_used) = connect_chain(bastions, opts).await?;
+    let (handles, password_used) = connect_chain(bastions, opts, &Remote::default()).await?;
     let target = bastions.len();
     let last = handles.last().ok_or(HopError {
         hop: 0,
@@ -515,9 +737,12 @@ pub async fn tunnel(
 }
 
 /// The logged-in connections, and per hop whether the stored password was what logged in.
+/// `remote`: the forward table of the last hop; every other hop gets its own empty one, so a
+/// bastion cannot open a channel into a forward the target asked for.
 async fn connect_chain(
     hops: &[Hop],
     opts: &Options,
+    remote: &Remote,
 ) -> Result<(Vec<client::Handle<Client>>, Vec<bool>), HopError> {
     // Every key first: a missing passphrase is asked before anything goes over the network.
     let keys = hops
@@ -534,7 +759,12 @@ async fn connect_chain(
     let mut handles: Vec<client::Handle<Client>> = Vec::new();
     let mut password_used = Vec::new();
     for (i, (hop, key)) in hops.iter().zip(&keys).enumerate() {
-        let (handle, used) = connect_hop(hop, key.as_ref(), handles.last(), opts)
+        let table = if i + 1 == hops.len() {
+            remote.clone()
+        } else {
+            Remote::default()
+        };
+        let (handle, used) = connect_hop(hop, key.as_ref(), handles.last(), opts, table)
             .await
             .map_err(|error| HopError { hop: i, error })?;
         handles.push(handle);
@@ -548,6 +778,7 @@ async fn connect_hop(
     key: Option<&PrivateKey>,
     via: Option<&client::Handle<Client>>,
     opts: &Options,
+    remote: Remote,
 ) -> Result<(client::Handle<Client>, bool), Error> {
     let t = &hop.target;
     let verdict = KeyVerdict::default();
@@ -559,6 +790,7 @@ async fn connect_hop(
         id: hop.id.clone(),
         trust: hop.trust.clone(),
         verdict: verdict.clone(),
+        remote,
     };
     let config = Arc::new(client::Config {
         keepalive_interval: opts.keepalive,
@@ -879,11 +1111,16 @@ pub struct Output {
     read: ChannelReadHalf,
     /// The server ended the shell (exit status, EOF or close): not a dropped connection.
     ended: bool,
+    /// What became of the port forwards, shown before the first output.
+    notes: Option<Vec<u8>>,
 }
 
 impl Output {
     /// Next chunk of terminal output (stdout and stderr), or `None` once the shell is gone.
     pub async fn next(&mut self) -> Option<Vec<u8>> {
+        if let Some(notes) = self.notes.take() {
+            return Some(notes);
+        }
         loop {
             match self.read.wait().await? {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
@@ -909,10 +1146,11 @@ impl Output {
 }
 
 pub struct Input {
-    handle: client::Handle<Client>,
+    handle: Arc<client::Handle<Client>>,
     /// Kept alive for the tunnel; disconnected after the target.
     bastions: Vec<client::Handle<Client>>,
     write: ChannelWriteHalf<client::Msg>,
+    _listeners: Listeners,
 }
 
 impl Input {
@@ -956,6 +1194,33 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forwarded_port_is_never_taken_over_but_is_free_again_at_once() {
+        use tokio::io::AsyncReadExt as _;
+        for every in ["0.0.0.0:0", "[::]:0"] {
+            // No IPv6 here: nothing to take over.
+            let Ok(service) = std::net::TcpListener::bind(every) else {
+                continue;
+            };
+            let port = service.local_addr().unwrap().port();
+            assert!(
+                listen("127.0.0.1", port).await.is_err() || cfg!(windows) && every != "0.0.0.0:0",
+                "{every}"
+            );
+        }
+
+        // This side closes first, so the port is left in TIME_WAIT, as after a dropped session.
+        let l = listen("127.0.0.1", 0).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        drop(l.accept().await.unwrap());
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        drop((client, l));
+        listen("127.0.0.1", port).await.unwrap();
+    }
 
     #[test]
     fn key_types_as_ssh_keygen_names_them() {

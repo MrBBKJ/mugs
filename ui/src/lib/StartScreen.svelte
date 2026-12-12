@@ -67,7 +67,7 @@
                 class:colored={!!color?.css}
                 aria-label={t('main.start.connect', { name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address: n.address ?? '', color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '', when: when(r.at) })}>
                 <span class="recent-icon" aria-hidden="true"><Icon name={n.protocol === 'rdp' ? 'monitor' : 'terminal'} size={16} /></span>
-                <span class="recent-name">{#if n.tabColor === 'red'}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}<span class="ellipsis">{n.name}</span></span>
+                <span class="recent-name"><span class="ellipsis">{n.name}</span></span>
                 <span class="recent-addr ellipsis">{n.address}</span>
                 <span class="recent-proto">{PROTOCOLS[n.protocol ?? 'ssh'].label}</span>
                 <span class="recent-when ellipsis">{when(r.at)}</span>
@@ -86,6 +86,7 @@
 </section>
 
 <style>
+  .start > :global(*) { animation: rise-in var(--dur-enter) var(--ease-move); }
   .start { height: 100%; overflow: auto; display: flex; justify-content: center; padding: 96px 32px 32px; }
   .start-in { width: 100%; max-width: 640px; display: flex; flex-direction: column; gap: 8px; }
   .start h1 { margin: 0 0 16px 16px; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; }
@@ -108,7 +109,6 @@
   .recent-host.colored { box-shadow: inset 3px 0 0 var(--host-color); }
   .recent-name { display: flex; align-items: center; gap: 4px; min-width: 0; font-weight: 500; }
   .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .danger-mark { color: var(--danger); display: grid; flex: none; }
   .recent-icon { display: grid; place-items: center; color: var(--fg-muted); }
   .recent-addr, .recent-proto, .recent-when { color: var(--fg-muted); font-size: var(--text-sm); }
   .recent-when { text-align: right; font-variant-numeric: tabular-nums; }

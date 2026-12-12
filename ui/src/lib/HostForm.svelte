@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { slideMark, still } from './motion';
   import { onMount, tick, untrack } from 'svelte';
   import {
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
@@ -14,16 +15,18 @@
     type Bell, type FileSettings, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
   } from './api';
   import { BASE_FONT, fontInstalled, fontStack, palette, SCHEME_NAMES, TAB_COLORS } from './vt';
+  import { loadFont } from './fonts';
   import { splitAddress } from './address';
-  import { MAC } from './combo';
+  import { MAC, WINDOWS } from './combo';
   import { groupOf, keepSection, sectionsFor, type DefaultsView } from './hostSections';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
+  import ForwardsEditor from './ForwardsEditor.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
   import { labels, rows, t } from './i18n';
 
-  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), group = 'terminal', view = $bindable('terminal'), part = 'all' }: {
+  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal'), part = 'all' }: {
     mode: EditorMode;
     /** Candidates for the bastion field. */
     hosts: { id: string; name: string }[];
@@ -37,6 +40,8 @@
     heading?: boolean;
     /** Something typed that is not saved yet (for the window around the form). */
     dirty?: boolean;
+    /** Defaults only: the tabs (Terminal, SSH) whose fields hold that unsaved input, for their marks. */
+    dirtyViews?: DefaultsView[];
     /** Defaults only: whose defaults this form holds (SSH and Telnet share the terminals'). */
     group?: Group;
     /** Defaults only: the tab shown (Terminal and SSH are the same form). */
@@ -49,6 +54,10 @@
 
   let form: HTMLFormElement;
   let done = $state('');
+  /** Just saved (a form that stays open): the save button pulses once. */
+  let savedPulse = $state(false);
+  /** Defaults: the rarely changed VT card starts folded, open when it holds own values. */
+  let vtOpen = $state(false);
   let nameInput: HTMLInputElement | undefined = $state();
   let loaded = $state(false);
   let busy = $state(false);
@@ -135,8 +144,15 @@
   }
   /** The chosen (or inherited) font is not installed on this computer. */
   const missingFont = $derived(previewFont && !listed(previewFont) && !fontInstalled(previewFont) ? previewFont : '');
-  /** Installed (the system lists it) but not seen by this window yet: installed after the start. */
-  const fontNeedsRestart = $derived(!!previewFont && listed(previewFont) && !fontInstalled(previewFont));
+  /** Installed (the system lists it) but this window cannot see it (macOS: installed by the user):
+   * loaded from its files; `ok: false` when that failed. */
+  let fontLoad = $state<{ font: string; ok: boolean }>({ font: '', ok: true });
+  $effect(() => {
+    const f = previewFont;
+    if (!f || !listed(f) || fontInstalled(f)) return;
+    loadFont(f).then((ok) => { if (previewFont === f) fontLoad = { font: f, ok }; });
+  });
+  const fontUnreadable = $derived(!!previewFont && fontLoad.font === previewFont && !fontLoad.ok);
   // The preview shows what the terminal will use: own choice, else inherited.
   const effCursor = $derived(cursorStyle || inherited?.look.cursorStyle.value || 'block');
   const effBlink = $derived(cursorBlink ? cursorBlink === 'true' : (inherited?.look.cursorBlink.value ?? true));
@@ -156,6 +172,8 @@
   }
   let jump = $state('');
   let rdpBackend = $state<RdpBackend | ''>('');
+  /** This host connects through Windows' own client, here (only on Windows does it run). */
+  const windowsClient = $derived(WINDOWS && (rdpBackend || inherited?.rdpBackend.value || 'builtin') !== 'builtin');
   let rdpClipboard = $state<Tri>('');
   /** Seconds between keepalives; `null`: inherit, 0: off. */
   let keepalive = $state<number | null>(null);
@@ -163,6 +181,8 @@
   let connectTimeout = $state<number | null>(null);
   let sshCompression = $state<Tri>('');
   let loginCommands = $state('');
+  let sshForwards = $state('');
+  let forwardsEditor = $state<ReturnType<typeof ForwardsEditor>>();
   let bell = $state<'' | Bell>('');
   let copyOnSelect = $state<Tri>('');
   let rightClickPaste = $state<Tri>('');
@@ -170,6 +190,7 @@
   let rdpSound = $state<'' | RdpSound>('');
   let rdpDrives = $state<Tri>('');
   let rdpPrinters = $state<Tri>('');
+  let rdpSmartCards = $state<Tri>('');
   let rdpColors = $state<'' | '16' | '24' | '32'>('');
   let rdpSpeed = $state<'' | RdpSpeed>('');
   const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
@@ -218,6 +239,7 @@
     if (same(rdpSound, i.rdpSound.value)) rdpSound = '';
     if (same(rdpDrives, i.rdpDrives.value)) rdpDrives = '';
     if (same(rdpPrinters, i.rdpPrinters.value)) rdpPrinters = '';
+    if (same(rdpSmartCards, i.rdpSmartCards.value)) rdpSmartCards = '';
     if (same(rdpColors, i.rdpColors.value)) rdpColors = '';
     if (same(rdpSpeed, i.rdpSpeed.value)) rdpSpeed = '';
     if (same(keymap, keymapValue(i.keymap.value))) keymap = '';
@@ -277,12 +299,19 @@
     sidenav ? { role: 'tabpanel', id: `host-panel-${id}`, 'aria-labelledby': `host-tab-${id}`, hidden: sec !== id } : {};
   /** Defaults: a card of the tab `v`. */
   const card = (v: DefaultsView) => (defaults ? { 'data-view': v, hidden: view !== v } : {});
+  /** A folded card opened by hand: its fields slide into view (they open below the fold). */
+  function shown(e: Event) {
+    const d = e.currentTarget as HTMLDetailsElement;
+    if (!d.open) return;
+    d.scrollIntoView({ block: 'nearest', behavior: still() ? 'auto' : 'smooth' });
+  }
   /** Shows the section (or defaults tab) holding `el`. */
   function reveal(el: Element) {
     const p = el.closest('[id^="host-panel-"]');
     if (p) sec = p.id.slice('host-panel-'.length);
     const v = el.closest<HTMLElement>('[data-view]')?.dataset.view;
     if (v) view = v as DefaultsView;
+    if (el.closest('details.more')) vtOpen = true;
   }
   /** The protocol's own default port is "no port": switching protocols must not carry it over. */
   let seen: Protocol = 'ssh';
@@ -353,6 +382,7 @@
         udk = tri(d.own.udk);
         nrcs = d.own.nrcs ?? '';
         answerback = d.own.answerback ?? '';
+        vtOpen = !!(udk || nrcs || answerback);
         legacy = tri(d.own.legacySsh);
         sshKey = d.own.sshKey ?? '';
         jump = d.own.jump ?? '';
@@ -363,6 +393,7 @@
         connectTimeout = d.own.connectTimeout;
         sshCompression = tri(d.own.sshCompression);
         loginCommands = d.own.loginCommands ?? '';
+        sshForwards = d.own.sshForwards ?? '';
         bell = d.own.bell ?? '';
         copyOnSelect = tri(d.own.copyOnSelect);
         rightClickPaste = tri(d.own.rightClickPaste);
@@ -370,6 +401,7 @@
         rdpSound = d.own.rdpSound ?? '';
         rdpDrives = tri(d.own.rdpDrives);
         rdpPrinters = tri(d.own.rdpPrinters);
+        rdpSmartCards = tri(d.own.rdpSmartCards);
         rdpColors = d.own.rdpColors ? (String(d.own.rdpColors) as '16' | '24' | '32') : '';
         rdpSpeed = d.own.rdpSpeed ?? '';
         userKnownHosts = tri(d.own.userKnownHosts);
@@ -386,6 +418,8 @@
       }
       loaded = true;
       baseline = snapshot();
+      sshBaseline = sshPart();
+      restBaseline = restPart();
       await tick();
       nameInput?.focus();
     } catch (e) {
@@ -402,6 +436,12 @@
       if (invalid) reveal(invalid);
       await tick();
       form.reportValidity();
+      return;
+    }
+    // A rule typed but not added yet is added now, or saving stops at it.
+    if (forwardsEditor && !forwardsEditor.flush()) {
+      const field = document.getElementById('f-forwards');
+      if (field) reveal(field);
       return;
     }
     const connect = (e.submitter as HTMLButtonElement | null)?.value === 'connect';
@@ -429,7 +469,13 @@
       clearPassword = false;
       name = shown;
       baseline = snapshot();
+      sshBaseline = sshPart();
+      restBaseline = restPart();
       done = t('host.saved');
+      if (stay) {
+        savedPulse = true;
+        setTimeout(() => (savedPulse = false), 800);
+      }
       ondone(true, t(folder ? 'host.saved.folder' : 'host.saved.host', { name: shown }), connect && !folder ? id : undefined);
     } catch (err) {
       // A refused value comes with the id of its field (`SaveError`); other errors are text.
@@ -477,6 +523,7 @@
       connectTimeout: num(connectTimeout),
       sshCompression: fromTri(sshCompression),
       loginCommands: loginCommands.trim() ? loginCommands : null,
+      sshForwards: sshForwards.trim() ? sshForwards : null,
       bell: bell || null,
       copyOnSelect: fromTri(copyOnSelect),
       rightClickPaste: fromTri(rightClickPaste),
@@ -484,6 +531,7 @@
       rdpSound: rdpSound || null,
       rdpDrives: fromTri(rdpDrives),
       rdpPrinters: fromTri(rdpPrinters),
+      rdpSmartCards: fromTri(rdpSmartCards),
       rdpColors: rdpColors ? Number(rdpColors) : null,
       rdpSpeed: rdpSpeed || null,
       userKnownHosts: fromTri(userKnownHosts),
@@ -499,7 +547,8 @@
         scrollback: scrollback ?? null,
         lineHeight: lineHeight || null,
         boldBright: fromTri(boldBright),
-        tabColor: tabColor || null,
+        // The defaults have no tab colour any more (only a host sets one); saving them drops an old one.
+        tabColor: defaults ? null : tabColor || null,
       } satisfies Appearance,
       udk: fromTri(udk),
       nrcs: nrcs || null,
@@ -513,8 +562,17 @@
   let parent = $state<string | null>(untrack(() => at));
   const snapshot = () => JSON.stringify([name, address, notes, parent, input()]);
   const changed = $derived(loaded && snapshot() !== baseline);
+  /** Defaults: what the SSH tab shows; the rest of the terminals' form is on the Terminal tab. */
+  const SSH_VIEW: readonly string[] = ['sshKey', 'jump', 'sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands'];
+  const sshPart = () => JSON.stringify(Object.entries(input()).filter(([k]) => SSH_VIEW.includes(k)));
+  const restPart = () => JSON.stringify([name, address, notes, parent, Object.entries(input()).filter(([k]) => !SSH_VIEW.includes(k))]);
+  let sshBaseline = $state('');
+  let restBaseline = $state('');
   $effect(() => {
     dirty = changed;
+    const ssh = loaded && sshPart() !== sshBaseline;
+    const rest = loaded && restPart() !== restBaseline;
+    dirtyViews = [...(rest ? [group === 'rdp' ? 'rdp' : 'terminal'] : []), ...(ssh ? ['ssh'] : [])] as DefaultsView[];
   });
 
   /** Cancel, Esc: asks first when something typed would be lost. */
@@ -606,6 +664,13 @@
   <label for="f-login-commands">{t('host.loginCommands')}</label>
   <textarea id="f-login-commands" bind:value={loginCommands} rows="3" maxlength="1024" use:validate={maxBytes(1024)} spellcheck="false" class="mono"
     placeholder={inherited!.loginCommands ? inh(inherited!.loginCommands.value.split('\n')[0]) : t('host.loginCommands.placeholder')}></textarea>
+{/snippet}
+
+<!-- A host's own: the defaults would open the same tunnel on every server (refused there). -->
+{#snippet forwardsCard()}
+  <section class="card"><h3>{t('host.forwards')}</h3>
+    <ForwardsEditor bind:this={forwardsEditor} bind:value={sshForwards} />
+  </section>
 {/snippet}
 
 <!-- RDP: only own maps that have RDP key swaps (the built-in terminal maps have none). -->
@@ -725,9 +790,9 @@
     <p class="warn wide" role="status">
       {t('host.font.missing', { font: missingFont })}
     </p>
-  {:else if fontNeedsRestart}
+  {:else if fontUnreadable}
     <p class="warn wide" role="status">
-      {t('host.font.restart', { font: previewFont })}
+      {t('host.font.unreadable', { font: previewFont })}
     </p>
   {/if}
 
@@ -781,8 +846,7 @@
 
   <div class="preview wide" aria-label={t('host.preview')} style:background={p.background} style:color={p.foreground}
     style:font-size="{effSize}px" style:line-height={effLine / 100} style:--cursor={p.cursor}
-    style:font-family={fontStack(previewFont || null, 'var(--font-mono)')}
-    style:border-color={(tabColor ? TAB_COLORS[tabColor].css : inherited?.look.tabColor ? TAB_COLORS[inherited.look.tabColor.value].css : null) ?? 'var(--border)'}>
+    style:font-family={fontStack(previewFont || null, 'var(--font-mono)')}>
     <div>root@aix01:/home/root$ ls -l <b style:color={(boldBright ? boldBright === 'true' : inherited?.look.boldBright.value) ? p.ansi[15] : p.foreground}>{t('host.preview.bold')}</b> <span style:background={p.selection}>{t('host.preview.selected')}</span><span class="cur {effCursor}" class:blink={effBlink}>&nbsp;</span></div>
     <div>{t('host.preview.icons')} <span aria-label={t('host.preview.iconsLabel')}>{'     '}</span></div>
     <div class="colors">{#each p.ansi as c, i (i)}<span style:background={c} title="ANSI {i}"></span>{/each}</div>
@@ -813,12 +877,20 @@
   {/if}
 {/snippet}
 
+<!-- Windows' own clients exist only on Windows: elsewhere the choice is not shown, unless a host
+     (or the defaults, e.g. from a file synced with Windows) asks for one; then it stays to switch
+     back to the built-in client, which is the only other choice listed. -->
 {#snippet rdpClient()}
-  <label for="f-rdp-backend">{t('host.rdpClient')}</label>
-  <select id="f-rdp-backend" bind:value={rdpBackend} title={t('host.rdpClient.title')}>
-    <option value="">{inh(RDP_BACKENDS[inherited!.rdpBackend.value])}</option>
-    {#each Object.entries(RDP_BACKENDS) as [value, label] (value)}{#if !twin(value, inherited!.rdpBackend.value)}<option {value}>{label}</option>{/if}{/each}
-  </select>
+  {#if WINDOWS || (rdpBackend && rdpBackend !== 'builtin') || inherited!.rdpBackend.value !== 'builtin'}
+    <label for="f-rdp-backend">{t('host.rdpClient')}</label>
+    <select id="f-rdp-backend" bind:value={rdpBackend} title={t('host.rdpClient.title')}>
+      <option value="">{inh(RDP_BACKENDS[inherited!.rdpBackend.value])}</option>
+      {#each Object.entries(RDP_BACKENDS) as [value, label] (value)}
+        {#if !twin(value, inherited!.rdpBackend.value) && (WINDOWS || value === 'builtin' || value === rdpBackend)}<option {value}>{label}</option>{/if}
+      {/each}
+    </select>
+    {#if !WINDOWS}<p class="hint wide">{t('host.rdpClient.notHere')}</p>{/if}
+  {/if}
 {/snippet}
 
 {#snippet desktopFields()}
@@ -844,9 +916,16 @@
     <p class="hint wide">{t('host.files.hint')}</p>
     {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
   {/if}
+  <!-- Sound in every client (the built-in one plays it here or not at all); drives, printers and smart
+       cards reach the server only through Windows' own client: shown only where that client is used. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
-  {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
-  {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
+  {#if !windowsClient}<p class="hint wide">{t('host.sound.builtinHint')}</p>{/if}
+  {#if windowsClient}
+    {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
+    {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
+    {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}
+    <p class="hint wide">{t('host.smartCards.hint')}</p>
+  {/if}
 {/snippet}
 
 <!-- The click comes from nowhere: sections and tabs are buttons. -->
@@ -864,6 +943,20 @@
         <option value={null}>{t('host.topLevel')}</option>
         {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
       </select>
+      <!-- The one thing a folder passes down: its hosts' tabs take the colour. -->
+      <label for="f-tab-color">{t('host.folderColor')}</label>
+      <div class="stack-tight">
+        <div class="color-pick">
+          <select id="f-tab-color" bind:value={tabColor} aria-describedby="f-tab-color-hint">
+            <!-- No colour of its own: the folder passes on the one from above, if any. -->
+            <option value="">{inherited?.look.tabColor ? inh(TAB_COLORS[inherited.look.tabColor.value].label.toLowerCase()) : cap(t('host.none'))}</option>
+            {#each Object.entries(TAB_COLORS) as [k, v] (k)}{#if k !== 'none'}<option value={k}>{v.label}</option>{/if}{/each}
+          </select>
+          <span class="swatch" aria-hidden="true"
+            style:background={TAB_COLORS[tabColor || inherited?.look.tabColor?.value || 'none'].css}></span>
+        </div>
+        <p class="hint" id="f-tab-color-hint">{t('host.folderColor.hint')}</p>
+      </div>
     </div>
   {:else if loaded && defaults && part === 'look'}
     <section class="card"><h3>Terminal</h3><p class="hint">{t('host.look.hint')}</p><div class="grid">{@render lookFields()}</div></section>
@@ -872,21 +965,25 @@
     {#if group === 'terminal'}
       <section class="card" {...card('terminal')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
       <section class="card" {...card('terminal')}><h3>{t('host.card.screen')}</h3><div class="grid">{@render terminalFields()}</div></section>
-      <section class="card" {...card('terminal')}><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
-      <section class="card" {...card('terminal')}><h3>{t('host.card.vt')}</h3><div class="grid">{@render vtFields()}</div></section>
+      <!-- Rarely changed: folded until asked for (open when it holds own values or a refused field). -->
+      <details class="card more" {...card('terminal')} bind:open={vtOpen} ontoggle={shown}>
+        <summary><h3>{t('host.card.vt')}</h3><span class="hint">{t('host.card.vt.hint')}</span></summary>
+        <div class="grid">{@render vtFields()}</div>
+      </details>
       <section class="card" {...card('ssh')}><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
       <section class="card" {...card('ssh')}><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
       <section class="card" {...card('ssh')}><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
     {:else}
       <section class="card" {...card('rdp')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
-      <section class="card" {...card('rdp')}><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}{@render tabField()}</div></section>
+      <section class="card" {...card('rdp')}><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}</div></section>
       <section class="card" {...card('rdp')}><h3>{t('common.section.zasoby')}</h3><div class="grid">{@render resourceFields()}</div></section>
     {/if}
   {:else if loaded}
     <!-- Protocol: the fields of the others stay hidden, their values are kept. -->
     <div class="proto" role="radiogroup" aria-labelledby="proto-label">
       <span id="proto-label">{t('host.protocol')}</span>
-      <div class="seg">
+      <!-- One highlight slides to the chosen protocol (`slideMark`). -->
+      <div class="seg" use:slideMark={{ pick: 'label.on', deps: protocol }}>
         {#each Object.entries(PROTOCOLS) as [v, pr] (v)}
           <label class:on={protocol === v}>
             <input type="radio" name="protocol" id={v === 'ssh' ? 'f-protocol' : undefined} bind:group={protocol} value={v} onchange={protocolChosen} />{pr.label}
@@ -945,7 +1042,12 @@
           </div>
         </div>
         <!-- Every section in the same boxes (a lone box needs no title: the section list names it). -->
-        <div {...panel('wyglad')}><div class="card"><div class="grid">{@render lookFields()}</div></div></div>
+        <div {...panel('wyglad')}>
+          <div class="stack">
+            <section class="card"><h3>Terminal</h3><div class="grid">{@render lookFields()}</div></section>
+            <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
+          </div>
+        </div>
       {:else}
         <div {...panel('pulpit')}><div class="card"><div class="grid">{@render desktopFields()}</div></div></div>
         <div {...panel('zasoby')}><div class="card"><div class="grid">{@render resourceFields()}</div></div></div>
@@ -956,13 +1058,17 @@
           <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
           {#if protocol === 'ssh'}
             <section class="card"><h3>SSH</h3><div class="grid">{@render sshOptions()}</div></section>
+            {@render forwardsCard()}
           {/if}
           {#if protocol === 'rdp'}
             <section class="card"><h3>{t('host.card.keys')}</h3><div class="grid">{@render keymapField(true)}</div></section>
           {:else}
             <section class="card"><h3>{t('host.card.vtTerminal')}</h3><div class="grid">{@render vtFields()}</div></section>
           {/if}
-          <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
+          {#if protocol === 'rdp'}
+            <!-- RDP has no Appearance section: its tab colour stays here. -->
+            <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
+          {/if}
         </div>
       </div>
     </div>
@@ -992,7 +1098,7 @@
       <button type="submit" class={folder ? 'primary' : ''} disabled={!loaded || busy}>{t('host.add')}</button>
       {#if !folder}<button type="submit" value="connect" class="primary" disabled={!loaded || busy}>{t('host.addConnect')}</button>{/if}
     {:else}
-      <button type="submit" class="primary" disabled={!loaded || busy || !changed}>{t('host.save')}</button>
+      <button type="submit" class="primary" class:saved={savedPulse} disabled={!loaded || busy || !changed}>{t('host.save')}</button>
     {/if}
   </div>
 </form>
@@ -1039,25 +1145,53 @@
   .panels.stacked > .secs :global(.tabs) { flex-wrap: nowrap; overflow-x: auto; }
 
   /* Each group of settings in its own box, its title above the fields. */
-  .card, form.folder .grid {
+  .stack-tight { display: grid; gap: var(--space-1); }
+  .stack-tight .hint { margin: 0; }
+  .color-pick { display: flex; align-items: center; gap: var(--space-2); }
+  .color-pick select { flex: 1; min-width: 0; }
+  .swatch { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--border); }
+  .card {
     margin: 0; padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--group);
   }
   .card { display: grid; gap: var(--space-3); }
   .card h3 { margin: 0; font-size: var(--text-md); font-weight: 500; }
+  /* A folded card: the whole title row opens it, with a chevron that turns. */
+  details.more > summary {
+    display: flex; align-items: baseline; gap: var(--space-2); cursor: pointer; list-style: none;
+    margin: calc(-1 * var(--space-1)); padding: var(--space-1); border-radius: var(--radius);
+  }
+  details.more > summary::-webkit-details-marker { display: none; }
+  details.more > summary::before {
+    content: ''; align-self: center; width: 6px; height: 6px; margin: 0 2px;
+    border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted);
+    transform: rotate(-45deg); transition: transform var(--dur-pop) var(--ease-move);
+  }
+  details.more[open] > summary::before { transform: rotate(45deg); }
+  details.more > summary:hover h3 { color: var(--fg); }
+  details.more > summary .hint { font-size: var(--text-sm); }
+  details.more:not([open]) { gap: 0; }
   .card > .hint { margin: calc(-1 * var(--space-2)) 0 0; font-size: var(--text-sm); }
   form.defaults { gap: var(--space-4); }
 
   /* Protocol switch. */
   .proto { display: flex; align-items: center; gap: var(--space-3); }
   .proto > span { font-weight: 500; }
-  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; position: relative; }
+  /* The chosen protocol's highlight, one piece that slides between them. */
+  .seg:global([data-mark])::before {
+    content: ''; position: absolute; inset: 0 auto 0 0; width: var(--mw); transform: translateX(var(--mx));
+    background: var(--selection); box-shadow: inset 0 -2px 0 var(--accent); pointer-events: none;
+  }
+  .seg:global([data-mark='glide'])::before { transition: transform var(--dur-pop) var(--ease-move), width var(--dur-pop) var(--ease-move); }
   .seg label {
     display: grid; place-items: center; height: calc(var(--control-h) - 2px); padding: 0 var(--space-4); cursor: pointer; font-weight: 400; position: relative;
     color: var(--fg-muted);
   }
   .seg label + label { border-left: 1px solid var(--border); }
-  .seg label:hover { background: var(--muted); color: var(--fg); }
-  .seg label.on { background: var(--selection); color: var(--fg); font-weight: 500; box-shadow: inset 0 -2px 0 var(--accent); }
+  .seg label:not(.on):hover { background: var(--muted); color: var(--fg); }
+  .seg label.on { color: var(--fg); font-weight: 500; }
+  /* Until the highlight is measured, the chosen one is marked by itself. */
+  .seg:not([data-mark]) label.on { background: var(--selection); box-shadow: inset 0 -2px 0 var(--accent); }
   .seg input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
   .seg label:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
 
@@ -1120,7 +1254,9 @@
   }
   form.defaults .actions { --bleed: var(--space-5); }
   form.side .actions { margin-bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
-  form:not(.side, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  /* Here the form itself scrolls, and sticking counts from inside its padding: without the matching
+     `bottom` the buttons sat 20 px too high, over the fields, with an empty strip below them. */
+  form:not(.side, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
   .state { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--fg-muted); }
   .state .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .done { margin: 0; color: var(--accent); }

@@ -34,6 +34,12 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Three workspaces, each with its own lock and target directory.
+          workspaces: |
+            . -> target
+            crates/rdp -> target
+            crates/rdp-testserver -> target
 
       - run: npm ci
       - run: npm run check
@@ -43,14 +49,17 @@ jobs:
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
       # The RDP process is its own workspace (IronRDP and russh pin incompatible crates).
       - run: cargo fmt --manifest-path crates/rdp/Cargo.toml --check
       - run: cargo clippy --manifest-path crates/rdp/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo test --manifest-path crates/rdp/Cargo.toml --locked
+      # Its tests start the RDP test server, a third workspace kept out of the release.
+      - run: cargo test --manifest-path crates/rdp/Cargo.toml --locked --no-fail-fast
+      - run: cargo fmt --manifest-path crates/rdp-testserver/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/rdp-testserver/Cargo.toml --all-targets --locked -- -D warnings
 
-  # Known vulnerabilities, licenses and sources of all dependencies (deny.toml), both workspaces.
+  # Known vulnerabilities, licenses and sources of all dependencies (deny.toml), all three workspaces.
   audit:
     runs-on: ubuntu-24.04
     steps:
@@ -60,10 +69,12 @@ jobs:
           tool: cargo-deny,cargo-audit
       - run: cargo deny check
       - run: cargo deny --manifest-path crates/rdp/Cargo.toml --config deny.toml check
+      - run: cargo deny --manifest-path crates/rdp-testserver/Cargo.toml --config deny.toml check
       # cargo audit also lists unmaintained/unsound transitive crates (warnings only).
-      # The RDP ignores are the ones in deny.toml, where the reasons are.
+      # The ignores are the ones in deny.toml, where the reasons are.
       - run: cargo audit --file Cargo.lock
-      - run: cargo audit --file crates/rdp/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
+      - run: cargo audit --file crates/rdp/Cargo.lock --ignore RUSTSEC-2023-0071
+      - run: cargo audit --file crates/rdp-testserver/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: lts/*

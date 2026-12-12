@@ -2,7 +2,6 @@
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
   import { geometry } from './layout';
-  import { TAB_COLORS } from './vt';
   import { t } from './i18n';
   import type { BarItem, Tab, TabsState } from './tabsState.svelte';
 
@@ -25,7 +24,6 @@
     ondrop: (e: DragEvent) => void;
   } = $props();
 
-  const red = TAB_COLORS.red.css;
 </script>
 
 {#if 'tab' in item}
@@ -41,7 +39,6 @@
     <button role="tab" aria-selected={on} class="tab-title" title={about(tab)} aria-label={about(tab)}
       onclick={() => tabs.select(tab.key)}>
       <SessionState status={tab.status} rdp={tab.rdp} />
-      {#if tab.color === red}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}
       <span class="name">{tab.title}</span>
       <!-- Watching for quiet outranks "new data": that data is what is being waited out. -->
       {#if tab.activity === 'bell'}<span class="act" aria-hidden="true"><Icon name="bell" size={13} /></span>
@@ -69,7 +66,6 @@
           <span style:left="{l * 100}%" style:top="{top * 100}%" style:width="{(r - l) * 100}%" style:height="{(b - top) * 100}%"></span>
         {/each}
       </span>
-      {#if item.tabs.some((t) => t.color === red)}<span class="danger-mark" aria-hidden="true"><Icon name="alert" size={13} /></span>{/if}
       <span class="group-names">{names}</span>
       {#if waitingIn}<SessionState status="waiting" />
       {:else if item.tabs.some((t) => t.activity)}<span class="act-dot" aria-hidden="true"></span>{/if}
@@ -80,6 +76,9 @@
 {/if}
 
 <style>
+  /* A new tab grows into the bar (app.css: motion). */
+  .tab { animation: tab-in var(--dur-pop) var(--ease-move); }
+  @keyframes tab-in { from { opacity: 0; transform: scale(0.92); } }
   .tab {
     position: relative; flex: 0 0 auto; display: flex; align-items: center; height: 36px; min-width: 120px; margin-bottom: 4px;
     border-radius: var(--radius); color: var(--fg-muted);
@@ -120,7 +119,6 @@
     border: 0; border-radius: var(--radius-sm); background: none; color: var(--fg-muted);
   }
   .tab-close:hover:not(:disabled) { color: var(--fg); background: var(--muted); }
-  .danger-mark { color: var(--danger); display: grid; }
   .tab-warn { display: grid; color: var(--warn); }
   .act { display: grid; color: var(--accent); }
   .act.watching { color: var(--fg-muted); }

@@ -3,10 +3,14 @@ target/
 node_modules/
 /ui/dist/
 crates/app/binaries/
-# Collected release packages (packaging/wydanie.sh).
+# Collected release packages (scripts/build-*.sh).
 wydanie/
 # Windows cross-build from macOS (scripts/windows-env.sh): the MSVC CRT/SDK cache of xwin.
 .xwin-cache/
+# Local build and release scripts (one Mac builds every package); they stay out of the repository.
+# scripts/sidecar.mjs and packaging/ stay: the Tauri bundle config and CI use them.
+/scripts/build-*.sh
+/scripts/windows-env.sh
 
 # Hosts files and their copies: encrypted, but never in the repository.
 *.mrmv
@@ -30,15 +34,16 @@ desktop.ini
 *.swp
 *~
 
-# Python caches (skill scripts in .claude/skills, scripts/gen-charsets.py).
+# Python caches (scripts/gen-charsets.py).
 __pycache__/
 *.pyc
 .venv/
 
-# Claude Code: personal settings and worktrees; the shared skills and agents stay.
-.claude/settings.local.json
-.claude/worktrees/
+# Claude Code: agents, skills, instructions and settings stay on this computer.
+/.claude/
+/CLAUDE.md
 CLAUDE.local.md
+/.graphifyignore
 
 # Output of the agent tools: graphify's code graph (rebuilt on demand), unslop's page copies
 # and story videos, ui-ux-pro-max design-system exports.

@@ -1,0 +1,2 @@
+# The same line endings everywhere: Windows CI must not turn test fixtures and scripts into CRLF.
+* text=auto eol=lf

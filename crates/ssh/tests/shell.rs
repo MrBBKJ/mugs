@@ -10,7 +10,7 @@ use russh::server::{
     self, Auth, ChannelOpenHandle, Msg, Session as ServerSession, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, Preferred, cipher, kex, mac};
-use ssh::{Error, Hop, HopError, KeyFile, Options, Output, Session, Target};
+use ssh::{Error, Forward, Hop, HopError, KeyFile, Options, Output, Session, Target};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -26,6 +26,10 @@ struct EchoShell {
     /// Tunnel opens to [`STALL`] kept unanswered (a bastion that never replies).
     stalled: Vec<ChannelOpenHandle>,
 }
+
+/// What the client said when this server opened a forwarded-tcpip channel on a port nobody
+/// asked for: `Some(true)` refused. Only the forwarding test asks for `-R`.
+static FOREIGN_REFUSED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 
 /// A tunnel target the test bastion never answers for.
 const STALL: &str = "stall.test";
@@ -138,6 +142,47 @@ impl server::Handler for EchoShell {
             let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut tcp).await;
         });
         Ok(())
+    }
+
+    /// `-R`: listens on 127.0.0.1 and hands each connection to the client.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut ServerSession,
+    ) -> Result<bool, Self::Error> {
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", *port as u16)).await else {
+            return Ok(false);
+        };
+        let (handle, address, port) = (session.handle(), address.to_string(), *port);
+        // A hostile server: tries a port the client never asked for (it must refuse).
+        let probe = handle.clone();
+        tokio::spawn(async move {
+            let opened = probe
+                .channel_open_forwarded_tcpip("localhost", port + 1, "10.0.0.9", 4000)
+                .await;
+            *FOREIGN_REFUSED.lock().unwrap() = Some(opened.is_err());
+        });
+        tokio::spawn(async move {
+            while let Ok((mut tcp, peer)) = listener.accept().await {
+                let Ok(channel) = handle
+                    .channel_open_forwarded_tcpip(
+                        address.clone(),
+                        port,
+                        peer.ip().to_string(),
+                        u32::from(peer.port()),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut tcp).await;
+                });
+            }
+        });
+        Ok(true)
     }
 
     async fn pty_request(
@@ -305,6 +350,7 @@ fn opts(known_hosts: &std::path::Path) -> Options {
         cols: 80,
         rows: 24,
         term: ssh::DEFAULT_TERM.into(),
+        forwards: Vec::new(),
     }
 }
 
@@ -884,5 +930,115 @@ async fn a_key_learned_for_one_tree_host_is_not_used_for_another_with_the_same_a
         other.err(),
         err(0, unknown(fp)),
         "same address, another host in the tree: asked again, not accepted"
+    );
+}
+
+async fn echo_server() -> u16 {
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn ping(port: u16) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+        .await
+        .expect("no answer through the forward")
+        .unwrap();
+    assert_eq!(&buf, b"ping");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let echo = echo_server().await;
+    let fp = match connect(vec![hop(port, Some("secret"))], opts(&kh)).await {
+        Err(HopError {
+            error: Error::UnknownHostKey { fingerprint, .. },
+            ..
+        }) => fingerprint,
+        _ => panic!("first use asks for the key"),
+    };
+    let (local, remote) = (free_port(), free_port());
+    // Held on every address by a local service, so the third rule (127.0.0.1) cannot listen
+    // there either: no taking over its loopback port (SO_REUSEADDR would allow it on macOS).
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let busy = taken.local_addr().unwrap().port();
+    let rule = |remote, bind_port| Forward {
+        remote,
+        bind: None,
+        bind_port,
+        host: "127.0.0.1".into(),
+        port: echo,
+    };
+    let o = Options {
+        forwards: vec![rule(false, local), rule(true, remote), rule(false, busy)],
+        ..opts(&kh)
+    };
+    let mut s = connect(vec![trusting(hop(port, Some("secret")), &fp)], o)
+        .await
+        .unwrap();
+    let notes = read_until(&mut s.output, &format!("-L 127.0.0.1:{busy}")).await;
+    assert!(
+        notes.contains(&format!("-L 127.0.0.1:{local} -> 127.0.0.1:{echo}]")),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(&format!("-R localhost:{remote} -> 127.0.0.1:{echo}]")),
+        "{notes}"
+    );
+    let failed = notes.split(&format!("-L 127.0.0.1:{busy}")).nth(1).unwrap();
+    assert!(
+        failed.starts_with(&format!(" -> 127.0.0.1:{echo} ")),
+        "{notes}"
+    );
+    ping(local).await;
+    ping(remote).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(r) = *FOREIGN_REFUSED.lock().unwrap() {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server's own channel was never answered");
+    assert!(
+        refused,
+        "a forwarded-tcpip channel for a port not asked for must be refused"
+    );
+
+    // Closing the session stops listening here.
+    s.input.close().await;
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .is_err()
     );
 }

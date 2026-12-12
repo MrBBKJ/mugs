@@ -2,7 +2,7 @@ import { api, type OpenError } from './api';
 import { dropPassword, forget, remember, takeAll, type PendingSave } from './loginSave';
 import { t } from './i18n';
 
-export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
+export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
 
 /** The backend's words, in either language, for a connection that went away by itself
  *  (`sessions::dropped()`). */
@@ -21,6 +21,8 @@ export class Connection {
   /** `saveLogin` failed after a good connect (a short text, never the password). */
   saveError = $state('');
   readonly trust: Record<string, string> = {};
+  /** The answer to what the host wants to run by itself; only `'skip'` is kept for this view's reconnects. */
+  approve: string | undefined;
   /** Set when the view is gone; a session that connects afterwards must be closed. */
   destroyed = false;
   readonly passwords: Record<string, string> = {};
@@ -51,7 +53,7 @@ export class Connection {
   private set(s: Stage) {
     this.stage = s;
     // Waiting for the user's decision (key, password) is not an error.
-    const waiting = s === 'trust' || s === 'password' || s === 'passphrase' || s === 'user';
+    const waiting = s === 'trust' || s === 'confirm' || s === 'password' || s === 'passphrase' || s === 'user';
     this.onstatus(s === 'open' || s === 'closed' ? s : s === 'changed' || s === 'error' ? 'error' : waiting ? 'waiting' : 'connecting');
   }
 
@@ -63,6 +65,8 @@ export class Connection {
     try {
       await this.attempt();
       this.retries = 0;
+      // Approved and remembered by now: sent again on a later reconnect, it would undo a newer approval.
+      if (this.approve !== 'skip') this.approve = undefined;
       this.set('open');
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
       for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
@@ -70,6 +74,7 @@ export class Connection {
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
       if (err.kind === 'unknownHostKey') this.set('trust');
+      else if (err.kind === 'confirmRun') this.set('confirm');
       else if (err.kind === 'hostKeyChanged') this.set('changed');
       else if (err.kind === 'authFailed') {
         if (err.triedPassword) dropPassword(this.pending, err.hostId);
@@ -87,6 +92,12 @@ export class Connection {
 
   trustAndRetry() {
     if (this.problem?.kind === 'unknownHostKey') this.trust[this.problem.hostId] = this.problem.fingerprint;
+    this.connect();
+  }
+
+  /** `allow`: approved on this computer; otherwise this view connects without it. */
+  approveAndRetry(allow: boolean) {
+    if (this.problem?.kind === 'confirmRun') this.approve = allow ? this.problem.digest : 'skip';
     this.connect();
   }
 

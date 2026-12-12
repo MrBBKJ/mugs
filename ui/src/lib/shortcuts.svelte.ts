@@ -7,13 +7,15 @@ import { t } from './i18n';
 export { MAC, comboOf, shown, usable, type Combo };
 
 export type ActionId =
-  | 'search' | 'newHost' | 'settings' | 'lock' | 'closeTab' | 'duplicate' | 'nextTab' | 'prevTab'
+  | 'search' | 'find' | 'newHost' | 'settings' | 'lock' | 'closeTab' | 'duplicate' | 'nextTab' | 'prevTab'
   | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'nextPane' | 'prevPane' | 'broadcast' | 'sidebar';
 
 
 /** The actions, in the order Settings lists them; their names come from `actionLabel`. */
 export const ACTIONS: { id: ActionId; keys: Combo[] }[] = [
-  { id: 'search', keys: ['Ctrl+KeyK', 'Ctrl+KeyF'] },
+  { id: 'search', keys: ['Ctrl+KeyK'] },
+  // A terminal tab only. Ctrl+F is the server's there (readline), so Windows/Linux use Ctrl+Shift+F; ⌘F is free on a Mac.
+  { id: 'find', keys: [MAC ? 'Ctrl+KeyF' : 'Ctrl+Shift+KeyF'] },
   { id: 'newHost', keys: ['Ctrl+KeyN'] },
   { id: 'settings', keys: ['Ctrl+Comma'] },
   { id: 'lock', keys: ['Ctrl+Shift+KeyL'] },

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { slideIn } from './motion';
   import { api, type SftpListing, type SftpProgress } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
@@ -93,7 +94,7 @@
   }
 </script>
 
-<aside class="files" aria-label={t('session.sftp')}>
+<aside class="files" aria-label={t('session.sftp')} transition:slideIn>
   <div class="bar">
     <button type="button" class="icon" title={t('session.sftp.up')} aria-label={t('session.sftp.up')} disabled={busy || !listing?.parent}
       onclick={() => load(listing!.parent)}><Icon name="arrowUp" size={16} /></button>

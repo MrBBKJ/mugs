@@ -84,6 +84,7 @@ export interface EffectiveView {
   connectTimeout: Val<number>;
   sshCompression: Val<boolean>;
   loginCommands: Val<string> | null;
+  sshForwards: Val<string> | null;
   bell: Val<Bell>;
   copyOnSelect: Val<boolean>;
   rightClickPaste: Val<boolean>;
@@ -91,6 +92,7 @@ export interface EffectiveView {
   rdpSound: Val<RdpSound>;
   rdpDrives: Val<boolean>;
   rdpPrinters: Val<boolean>;
+  rdpSmartCards: Val<boolean>;
   rdpColors: Val<number>;
   rdpSpeed: Val<RdpSpeed>;
   /** `null`: the protocol's default (SSH xterm-256color, Telnet XTERM). */
@@ -154,6 +156,7 @@ export interface Details extends Inherits {
     connectTimeout: number | null;
     sshCompression: boolean | null;
     loginCommands: string | null;
+    sshForwards: string | null;
     bell: Bell | null;
     copyOnSelect: boolean | null;
     rightClickPaste: boolean | null;
@@ -161,6 +164,7 @@ export interface Details extends Inherits {
     rdpSound: RdpSound | null;
     rdpDrives: boolean | null;
     rdpPrinters: boolean | null;
+    rdpSmartCards: boolean | null;
     rdpColors: number | null;
     rdpSpeed: RdpSpeed | null;
     terminalType: string | null;
@@ -197,6 +201,8 @@ export interface SettingsInput {
   connectTimeout?: number | null;
   sshCompression?: boolean | null;
   loginCommands?: string | null;
+  /** SSH port forwarding, one `-L`/`-R` rule per line. */
+  sshForwards?: string | null;
   bell?: Bell | null;
   copyOnSelect?: boolean | null;
   rightClickPaste?: boolean | null;
@@ -204,6 +210,7 @@ export interface SettingsInput {
   rdpSound?: RdpSound | null;
   rdpDrives?: boolean | null;
   rdpPrinters?: boolean | null;
+  rdpSmartCards?: boolean | null;
   rdpColors?: number | null;
   rdpSpeed?: RdpSpeed | null;
   terminalType: string | null;
@@ -271,6 +278,10 @@ export type OpenError =
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
+  /** What the host does by itself when it connects (port forwarding, commands after login) is not
+   *  approved on this computer: show it, then open again with `approve` = `digest`, or `'skip'`
+   *  (this connect without it). */
+  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
   | { kind: 'cancelled' };
@@ -284,6 +295,8 @@ export interface OpenOptions {
   passphrases?: Record<string, string>;
   /** User names typed for hosts without one (this connect only). */
   users?: Record<string, string>;
+  /** The answer to `confirmRun`: its digest, or `'skip'`. */
+  approve?: string;
   /** Terminal: columns/rows. RDP: physical pixels. */
   cols: number;
   rows: number;
@@ -425,6 +438,8 @@ export const api = {
   save: (input: NodeInput) => call<string>('node_save', { input }),
   /** Refuses protocol, port, user name and password (`SaveError` at their field). */
   saveDefaults: (group: Group, settings: SettingsInput) => call<void>('defaults_save', { group, settings }),
+  /** Only the RDP defaults' client (the first-start question on Windows). */
+  setDefaultRdpBackend: (backend: RdpBackend) => call<void>('defaults_set_rdp_backend', { backend }),
   /** "Zapisz w hoście": only after the login worked, for the host that was asked (`hostId`).
    *  `null` leaves that field as it is (a password is never cleared here). */
   saveLogin: (id: string, username: string | null, password: string | null) =>
@@ -438,6 +453,9 @@ export const api = {
   duplicate: (id: string) => call<string>('node_duplicate', { id }),
   /** Monospace fonts installed on this computer (Nerd Fonts first). */
   systemFonts: () => call<string[]>('system_fonts'),
+  /** The files of an installed font that `fontFaceData` hands over (for fonts the WebView cannot see). */
+  fontFaces: (family: string) => call<{ n: number; weight: number; italic: boolean }[]>('font_faces', { family }),
+  fontFaceData: (family: string, n: number) => call<ArrayBuffer>('font_face_data', { family, n }),
   /** Opens the system's file dialog in ~/.ssh; `null`: cancelled. */
   pickSshKey: () => call<string | null>('pick_ssh_key'),
 
@@ -448,7 +466,7 @@ export const api = {
     const output = channel<ArrayBuffer | number[]>((m) => onData(bytes(m)));
     const closed = channel<string>(onClosed);
     return call<Opened>('session_open', {
-      host, ...o, passphrases: o.passphrases ?? {}, users: o.users ?? {}, scale: o.scale ?? null, attempt: o.attempt ?? null,
+      host, ...o, passphrases: o.passphrases ?? {}, users: o.users ?? {}, approve: o.approve ?? null, scale: o.scale ?? null, attempt: o.attempt ?? null,
       output, closed,
     });
   },

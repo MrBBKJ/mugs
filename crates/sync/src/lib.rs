@@ -83,12 +83,13 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
 
 struct Flat<'a> {
     path: String,
-    /// name, address, notes, settings, parent: everything that makes a node differ.
+    /// name, address, notes, settings, folder colour, parent: everything that makes a node differ.
     record: (
         &'a str,
         Option<&'a str>,
         &'a str,
         &'a Settings,
+        Option<model::TabColor>,
         Option<Uuid>,
     ),
 }
@@ -113,6 +114,7 @@ fn flatten(doc: &Document) -> HashMap<Uuid, Flat<'_>> {
                 address,
                 n.notes.as_str(),
                 &n.settings,
+                n.color,
                 parent.map(|p| p.0),
             );
             if let Kind::Folder { children } = &n.kind {
@@ -213,6 +215,11 @@ mod tests {
             target: None,
         });
         assert_eq!(diff(&ours, &theirs).changed, ["Polecenia", "DC/web"]);
+
+        // A folder's colour too.
+        let mut theirs = ours.clone();
+        theirs.node_mut(dc).unwrap().color = Some(model::TabColor::Green);
+        assert_eq!(diff(&ours, &theirs).changed, ["DC"]);
 
         // The RDP defaults are defaults too.
         let mut theirs = ours.clone();

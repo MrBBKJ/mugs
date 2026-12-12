@@ -74,7 +74,8 @@ export function customVars(c: CustomTheme): Record<string, string> {
     '--on-accent': luminance(c.accent) > 0.35 ? '#0b0b0b' : '#ffffff',
     '--danger': dark ? '#f87171' : '#b91c1c', '--warn': dark ? '#f2b84b' : '#b45309', '--warn-bg': dark ? '#422006' : '#fef3c7', '--warn-fg': dark ? '#fde68a' : '#78350f',
     '--shadow-pop': dark ? '0 8px 24px rgb(0 0 0 / 0.35)' : '0 8px 24px rgb(0 0 0 / 0.08)',
-    '--shadow-modal': dark ? '0 24px 64px rgb(0 0 0 / 0.4)' : '0 16px 48px rgb(0 0 0 / 0.14)',
+    '--shadow-modal': dark ? '0 16px 40px rgb(0 0 0 / 0.3)' : '0 16px 48px rgb(0 0 0 / 0.14)',
+    '--scrim-strong': dark ? 'rgb(6 10 14 / 0.72)' : `color-mix(in srgb, ${c.bg} 84%, transparent)`,
     'color-scheme': dark ? 'dark' : 'light',
   };
 }

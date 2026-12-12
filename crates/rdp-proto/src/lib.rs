@@ -97,6 +97,9 @@ pub struct Connect {
     pub colors: u8,
     /// Visual effects off for slower links (RDP performance flags).
     pub performance_flags: u32,
+    /// Play the server's sound here (the RDPSND channel); `false`: the channel is not offered
+    /// and the server plays nothing for this session.
+    pub sound: bool,
 }
 
 impl Drop for Connect {
@@ -202,7 +205,18 @@ pub enum Event {
     /// An image the server put on its clipboard (PNG made by the RDP process from the server's
     /// bitmap, at most [`image::MAX_CLIPBOARD_IMAGE_BYTES`]). Last, so earlier ones keep their numbers.
     ClipboardImage(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Sound from the server: 16-bit little-endian PCM, `channels` interleaved, at `rate` Hz
+    /// (at most [`MAX_AUDIO_BYTES`]). Last, so earlier ones keep their numbers.
+    Audio {
+        rate: u32,
+        channels: u16,
+        #[serde(with = "serde_bytes")]
+        pcm: Vec<u8>,
+    },
 }
+
+/// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
+pub const MAX_AUDIO_BYTES: usize = 256 * 1024;
 
 /// Whether an `Event::Error` message means the credentials were rejected (so the app
 /// can ask for a password instead of just showing the error).
@@ -263,7 +277,7 @@ impl Wipe for Request {
 impl Wipe for Event {
     fn wipe(&self) -> bool {
         match self {
-            Event::Frame { .. } | Event::Pointer(_) => false,
+            Event::Frame { .. } | Event::Pointer(_) | Event::Audio { .. } => false,
             Event::UnknownCertificate { .. }
             | Event::CertificateChanged { .. }
             | Event::Connected { .. }
@@ -408,6 +422,7 @@ mod tests {
             connect_timeout: 20,
             colors: 16,
             performance_flags: 1,
+            sound: true,
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -450,7 +465,7 @@ mod tests {
     /// older RDP process (or app) must still be understood.
     #[test]
     fn byte_fields_keep_their_wire_format() {
-        let cases: [(Event, &[u8]); 4] = [
+        let cases: [(Event, &[u8]); 5] = [
             (
                 Event::Frame {
                     x: 1,
@@ -484,6 +499,14 @@ mod tests {
                     data: None,
                 },
                 &[8, 3, 0],
+            ),
+            (
+                Event::Audio {
+                    rate: 44100,
+                    channels: 2,
+                    pcm: vec![1, 2],
+                },
+                &[13, 196, 216, 2, 2, 2, 1, 2],
             ),
         ];
         for (event, bytes) in cases {
@@ -529,6 +552,7 @@ mod tests {
             connect_timeout: 20,
             colors: 32,
             performance_flags: 0,
+            sound: false,
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }

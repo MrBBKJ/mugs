@@ -19,6 +19,8 @@ pub const POINTER_DEFAULT: u8 = 3;
 pub const POINTER_HIDDEN: u8 = 4;
 /// The server copied files: the payload is their list as JSON (`[{name, size}]`, safe names).
 pub const FILES: u8 = 5;
+/// Sound: x/y = the rate in Hz (low, high 16 bits), w = channels, then 16-bit LE PCM.
+pub const AUDIO: u8 = 6;
 /// Largest desktop side the webview will size a canvas for (as in the RDP process).
 const MAX_SIDE: u16 = 8192;
 
@@ -353,6 +355,20 @@ pub async fn next(
                 let shown = files.set_remote(list);
                 let json = serde_json::to_vec(&shown).unwrap_or_default();
                 return Some(frame(FILES, 0, 0, 0, 0, &json));
+            }
+            // Checked again before the webview builds audio buffers from it.
+            Event::Audio {
+                rate,
+                channels,
+                pcm,
+            } if (8_000..=48_000).contains(&rate)
+                && (1..=2).contains(&channels)
+                && !pcm.is_empty()
+                && pcm.len() <= rdp_proto::MAX_AUDIO_BYTES
+                && pcm.len().is_multiple_of(usize::from(channels) * 2) =>
+            {
+                let (lo, hi) = ((rate & 0xffff) as u16, (rate >> 16) as u16);
+                return Some(frame(AUDIO, lo, hi, channels, 0, &pcm));
             }
             Event::FileChunk { index, data } => files.piece((index, data)),
             Event::FileRead {

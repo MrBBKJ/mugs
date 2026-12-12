@@ -3,6 +3,7 @@
   import Icon from './Icon.svelte';
   import type { IconName } from './icons';
   import { t } from './i18n';
+  import { slideMark } from './motion';
   /**
    * A row of tabs (WAI-ARIA tabs pattern). The panels belong to the parent: give each
    * `id="{prefix}-panel-{tab}" role="tabpanel" aria-labelledby="{prefix}-tab-{tab}"` and
@@ -59,7 +60,8 @@
 </script>
 
 <div class="tabs" class:vertical={column} class:compact={column && compact} role="tablist" aria-label={label} aria-orientation={column ? 'vertical' : 'horizontal'}
-  bind:this={list} tabindex="-1" onkeydown={key}>
+  bind:this={list} tabindex="-1" onkeydown={key} use:slideMark={{ pick: `#${prefix}-tab-${active}`, deps: [tabs, column] }}>
+  <span class="ind" aria-hidden="true"></span>
   {#each tabs as tab (tab.id)}
     <button type="button" role="tab" id="{prefix}-tab-{tab.id}" aria-controls="{prefix}-panel-{tab.id}"
       title={column && compact ? tab.label : undefined} aria-selected={active === tab.id} tabindex={active === tab.id ? 0 : -1} onclick={() => (active = tab.id)}>
@@ -69,7 +71,18 @@
 </div>
 
 <style>
-  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; scrollbar-width: thin; }
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; scrollbar-width: thin; position: relative; }
+  /* The sliding highlight (`slideMark`): an underline in a row, a surface step in a list. */
+  .ind { display: none; position: absolute; left: 0; top: 0; pointer-events: none; }
+  .tabs:global([data-mark]) .ind {
+    display: block; width: var(--mw); height: 2px; background: var(--accent);
+    transform: translate(var(--mx), calc(var(--my) + var(--mh) - 2px));
+  }
+  .tabs.vertical:global([data-mark]) .ind { height: var(--mh); background: var(--muted); border-radius: var(--radius); transform: translate(var(--mx), var(--my)); }
+  .tabs:global([data-mark='glide']) .ind {
+    transition: transform var(--dur-pop) var(--ease-move), width var(--dur-pop) var(--ease-move), height var(--dur-pop) var(--ease-move);
+  }
+  button { position: relative; }
   .tabs:focus { outline: none; }
   button {
     display: inline-flex; align-items: center; gap: 8px;
@@ -78,7 +91,9 @@
   }
   button:focus-visible { outline-offset: -2px; }
   button:hover { color: var(--fg); background: var(--muted); }
-  button[aria-selected='true'] { color: var(--fg); font-weight: 500; box-shadow: inset 0 -2px 0 var(--accent); }
+  button[aria-selected='true'] { color: var(--fg); font-weight: 500; }
+  /* Until the highlight is placed, the picked tab marks itself. */
+  .tabs:not([data-mark]) button[aria-selected='true'] { box-shadow: inset 0 -2px 0 var(--accent); }
   .mark { margin-left: 4px; color: var(--danger); font-weight: 600; }
   .note { margin-left: auto; padding-left: 8px; color: var(--accent); font-size: var(--text-sm); font-weight: 400; white-space: nowrap; }
   .vertical { flex-direction: column; border-bottom: 0; gap: 2px; overflow: visible; }
@@ -91,6 +106,8 @@
   .compact .lbl, .compact .note { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .compact button { position: relative; justify-content: center; }
   .compact .mark { position: absolute; top: 2px; right: 4px; margin: 0; }
-  .vertical button[aria-selected='true'] { background: var(--muted); font-weight: 500; }
+  .vertical button[aria-selected='true'] { font-weight: 500; }
+  .tabs.vertical:not([data-mark]) button[aria-selected='true'] { background: var(--muted); }
+  .tabs:global([data-mark]) button[aria-selected='true']:hover { background: none; }
   .vertical button[aria-selected='true'] :global(svg) { color: var(--accent); }
 </style>

@@ -81,6 +81,16 @@ impl Decoder {
     }
 }
 
+/// Whether `text` reaches the server as it reads: in some encodings the bytes of other
+/// characters hold ASCII ones (Shift_JIS `ポ` ends in `|`), and a missing character turns
+/// into `?`, so a command would not be the one shown.
+pub fn sent_as_shown(charset: Charset, text: &str) -> bool {
+    encode(charset, text)
+        .into_iter()
+        .filter(u8::is_ascii)
+        .eq(text.bytes().filter(u8::is_ascii))
+}
+
 /// Keyboard text to server bytes. Characters the encoding cannot represent become `?`.
 pub fn encode(charset: Charset, text: &str) -> Vec<u8> {
     let encoding = match charset {
@@ -128,6 +138,22 @@ pub fn encode(charset: Charset, text: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use encoding_rs::{GBK, ISO_8859_2};
+
+    #[test]
+    fn text_whose_bytes_would_read_as_other_characters_is_told() {
+        let sent = |label, text| sent_as_shown(Charset::for_label(label).unwrap(), text);
+        for (label, text) in [
+            ("shift_jis", "echo \u{30dd}sh"), // ends in 0x7c: a pipe
+            ("euc-jp", "echo \u{a5}"),        // a backslash
+            ("iso-2022-jp", "echo \u{745e}"), // escape sequences
+            ("iso-8859-2", "echo \u{20ac}"),  // missing: `?`
+        ] {
+            assert!(!sent(label, text), "{label}");
+            assert!(sent(label, "sudo -i\n\techo a|b"), "{label}: plain ASCII");
+        }
+        assert!(sent("iso-8859-2", "echo zażółć"));
+        assert!(sent("utf-8", "echo zażółć \u{20ac}"));
+    }
 
     #[test]
     fn polish_letters_round_trip_through_iso_8859_2() {

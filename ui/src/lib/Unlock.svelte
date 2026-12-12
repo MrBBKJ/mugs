@@ -222,6 +222,10 @@
 
 <style>
   .unlock { height: 100%; display: grid; place-items: center; padding: var(--space-4); overflow: auto; }
+  /* The lock screen's card rises into place; the logo settles a moment later. */
+  .box { animation: rise-in var(--dur-enter) var(--ease-move); }
+  .logo { animation: logo-in var(--dur-enter) var(--ease-move) 60ms both; }
+  @keyframes logo-in { from { opacity: 0; transform: scale(0.85); } }
   .box { width: min(400px, 100%); display: flex; flex-direction: column; align-items: center; gap: var(--space-6); }
   .logo { width: 56px; height: 56px; display: grid; place-items: center; border-radius: var(--radius-xl); background: var(--accent); color: var(--on-accent); }
   h1 { margin: -8px 0 0; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; text-align: center; }

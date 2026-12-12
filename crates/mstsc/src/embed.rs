@@ -558,9 +558,15 @@ mod imp {
             put(&adv, "AuthenticationLevel", 2u32)?;
             put(&adv, "RedirectClipboard", s.clipboard)?;
             put(&adv, "SmartSizing", false)?;
-            // Drives, printers and effects as the host says; a control without one still connects.
+            // Drives, printers, smart cards and effects as the host says; a control without one
+            // still connects.
             let _ = put(&adv, "RedirectDrives", s.extras.drives);
             let _ = put(&adv, "RedirectPrinters", s.extras.printers);
+            // Cards off must stay off: if the control refuses, its own default could pass them.
+            let cards = put(&adv, "RedirectSmartCards", s.extras.smart_cards);
+            if !s.extras.smart_cards {
+                cards?;
+            }
             let _ = put(&adv, "PerformanceFlags", s.extras.performance_flags as i32);
             // The control's own keepalive (milliseconds, at least 10 s), so firewalls and NAT
             // keep an idle desktop; an older control without it still connects.

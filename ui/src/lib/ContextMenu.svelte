@@ -11,6 +11,8 @@
         /** A line icon before the label (items without one keep the column when others have it). */ icon?: IconName;
         /** Destructive: shown in the danger colour. */ danger?: boolean;
       }
+    /** Opens more items beside it (hover, click, Enter or →; ← or Esc goes back). */
+    | { label: string; submenu: MenuItem[]; icon?: IconName; disabled?: boolean }
     | 'separator'
     /** A caption over the items that follow (not focusable). */
     | { heading: string };
@@ -19,15 +21,23 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
+  import Self from './ContextMenu.svelte';
 
   /** A right-click menu at (x, y). Arrow keys move, Enter picks, Esc or a click outside closes. */
-  let { x, y, items, label, onclose }: {
+  let { x, y, items, label, onclose, sub = null }: {
     x: number;
     y: number;
     items: MenuItem[];
     label: string;
+    /** Closes the whole menu (a submenu: its parent too). */
     onclose: () => void;
+    /** Only for a submenu: `back` closes just it (← or Esc); `flip` is where it goes when there
+     *  is no room on the right (the parent's left edge); `focus` moves focus into it at once. */
+    sub?: { back: () => void; flip: number; focus: boolean } | null;
   } = $props();
+
+  /** The open submenu: which item, and where. */
+  let open = $state<{ i: number; x: number; y: number; flip: number; focus: boolean } | null>(null);
 
   let menu: HTMLDivElement;
   let left = $state(0);
@@ -44,29 +54,55 @@
     await tick();
     // Keep the whole menu on screen.
     const r = menu.getBoundingClientRect();
-    left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4));
+    const fits = x + r.width + 4 <= window.innerWidth;
+    left = Math.max(4, sub && !fits ? sub.flip - r.width : Math.min(x, window.innerWidth - r.width - 4));
     top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4));
     origin = `${Math.min(Math.max(x - left, 0), r.width)}px ${Math.min(Math.max(y - top, 0), r.height)}px`;
     placed = true;
     await tick();
-    buttons()[0]?.focus();
+    if (!sub || sub.focus) buttons()[0]?.focus();
   });
 
   /** Some entry has an icon: the others keep its column, so the labels line up. */
   const withIcons = $derived(items.some((i) => typeof i === 'object' && 'icon' in i && i.icon));
-  const buttons = () => [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+  // Only this menu's own entries, not those of an open submenu inside it.
+  const buttons = () => [...menu.querySelectorAll<HTMLButtonElement>(':scope > button:not(:disabled)')];
 
   function key(e: KeyboardEvent) {
+    // A submenu sits inside its parent: its keys must not move the parent too.
+    e.stopPropagation();
     const list = buttons();
     const i = list.indexOf(document.activeElement as HTMLButtonElement);
     const next = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: list.length - 1 }[e.key];
-    if (e.key === 'Escape' || e.key === 'Tab') {
+    if (sub && (e.key === 'Escape' || e.key === 'ArrowLeft')) {
+      e.preventDefault();
+      sub.back();
+    } else if (e.key === 'Escape' || e.key === 'Tab') {
       e.preventDefault();
       onclose();
+    } else if (e.key === 'ArrowRight' && document.activeElement?.getAttribute('aria-haspopup')) {
+      e.preventDefault();
+      (document.activeElement as HTMLButtonElement).click();
     } else if (next !== undefined) {
       e.preventDefault();
+      open = null;
       list[(next + list.length) % list.length]?.focus();
     }
+  }
+
+  /** Opens item `i`'s submenu next to its button; `focus`: from the keyboard or a click. */
+  function show(i: number, button: HTMLElement, focus: boolean) {
+    if (open?.i === i && !focus) return;
+    const r = button.getBoundingClientRect();
+    const m = menu.getBoundingClientRect();
+    open = { i, x: m.right - 2, y: r.top - 5, flip: m.left + 2, focus };
+  }
+
+  /** Back from a submenu: focus returns to the item that opened it. */
+  function back() {
+    const i = open?.i;
+    open = null;
+    tick().then(() => menu.querySelector<HTMLButtonElement>(`[data-sub="${i}"]`)?.focus());
   }
 
   function pick(item: { action: () => void }) {
@@ -75,7 +111,8 @@
   }
 </script>
 
-<svelte:window onpointerdowncapture={(e) => { if (!menu.contains(e.target as Node)) onclose(); }} onblur={onclose} />
+<!-- A submenu sits inside its parent's box: the parent alone watches for clicks outside. -->
+<svelte:window onpointerdowncapture={(e) => { if (!sub && !menu.contains(e.target as Node)) onclose(); }} onblur={() => { if (!sub) onclose(); }} />
 
 <div class="menu" role="menu" aria-label={label} tabindex="-1" bind:this={menu} class:placed style:left="{left}px" style:top="{top}px" style:transform-origin={origin} onkeydown={key}>
   {#each items as item, i (i)}
@@ -83,6 +120,17 @@
       <div class="sep" role="separator"></div>
     {:else if 'heading' in item}
       <div class="heading" role="presentation">{item.heading}</div>
+    {:else if 'submenu' in item}
+      <button type="button" role="menuitem" class="plain" class:on={open?.i === i} aria-haspopup="menu" aria-expanded={open?.i === i}
+        data-sub={i} disabled={item.disabled}
+        onpointerenter={(e) => show(i, e.currentTarget, false)} onclick={(e) => show(i, e.currentTarget, true)}>
+        {#if item.icon}<Icon name={item.icon} />{:else if withIcons}<span class="icon-gap"></span>{/if}
+        <span class="grow">{item.label}</span><Icon name="chevron" size={14} />
+      </button>
+      {#if open?.i === i}
+        <Self x={open.x} y={open.y} items={item.submenu} label={item.label} {onclose}
+          sub={{ back, flip: open.flip, focus: open.focus }} />
+      {/if}
     {:else if item.help || item.panes}
       <button type="button" role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked}
         class="rich" class:checked={item.checked} disabled={item.disabled} aria-label={item.name} onclick={() => pick(item)}>
@@ -95,7 +143,8 @@
         {#if item.keys}<kbd aria-hidden="true">{item.keys}</kbd>{/if}
       </button>
     {:else}
-      <button type="button" role="menuitem" class="plain" class:indent={item.indent} class:danger={item.danger} disabled={item.disabled} aria-label={item.name} onclick={() => pick(item)}>
+      <button type="button" role="menuitem" class="plain" class:indent={item.indent && !withIcons} class:danger={item.danger} disabled={item.disabled} aria-label={item.name}
+        onpointerenter={() => (open = null)} onclick={() => pick(item)}>
         {#if item.icon}<Icon name={item.icon} />{:else if withIcons}<span class="icon-gap"></span>{/if}
         <span class="grow">{item.label}</span>{#if item.keys}<kbd aria-hidden="true">{item.keys}</kbd>{/if}</button>
     {/if}
@@ -109,21 +158,25 @@
     max-height: calc(100vh - 8px); overflow-y: auto; overscroll-behavior: contain;
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg);
     box-shadow: var(--shadow-pop);
-    visibility: hidden;
+    visibility: hidden; opacity: 0; transform: scale(0.88);
   }
-  /* Grows out of the point it was opened at (the click, or its button). */
-  .menu.placed { visibility: visible; animation: grow var(--dur-pop) var(--ease); }
-  @keyframes grow { from { opacity: 0; transform: scale(0.94); } }
+  /* Grows out of the point it was opened at (the click, or its button); a transition, so a menu
+     dismissed half-way goes at once (app.css). */
+  .menu.placed {
+    visibility: visible; opacity: 1; transform: none;
+    transition: opacity var(--dur-pop) var(--ease), transform var(--dur-pop) var(--ease-move);
+  }
   .menu:focus { outline: none; }
   button {
     height: 32px; padding: 0 var(--space-3); border: 0; border-radius: var(--radius); background: none;
     color: var(--fg); text-align: left; white-space: nowrap; font: inherit;
   }
   button { transition: background-color var(--dur-fast) var(--ease); }
-  button:hover:not(:disabled), button:focus-visible { background: var(--selection); outline: none; }
+  button:hover:not(:disabled), button:focus-visible, button.on { background: var(--selection); outline: none; }
   button:disabled { color: var(--fg-muted); }
   .sep { height: 1px; margin: 4px 2px; background: var(--line); }
   .heading { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
+  /* Under a heading in a menu without icons; with icons the empty icon column already sets them in line. */
   .indent { padding-left: calc(var(--space-3) + 12px); }
   .rich { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 12px; white-space: normal; }
   .rich.checked { background: var(--selection); }

@@ -62,7 +62,7 @@
   }
   .cap:hover { border-color: var(--fg-muted); }
   .top {
-    font-weight: 500; overflow: hidden; white-space: nowrap; letter-spacing: -0.02em;
+    font-weight: 500; overflow: hidden; white-space: nowrap;
   }
   .sub {
     align-self: end; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

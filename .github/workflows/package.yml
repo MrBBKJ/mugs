@@ -2,7 +2,7 @@ name: Package
 
 # Installers for every system. Manual (packages as workflow artifacts only), or on a version tag
 # (v*), which also publishes them as a GitHub release. Unsigned (no code signing yet): Windows
-# shows SmartScreen, macOS needs "Open" from the context menu the first time.
+# shows SmartScreen, macOS needs "Open Anyway" in System Settings the first time.
 on:
   workflow_dispatch:
   push:
@@ -29,7 +29,7 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "Mugs ${TAG#v}" --notes-file - <<'EOF'
-          SSH, Telnet and RDP session manager. The program's interface is in Polish.
+          SSH, Telnet and RDP session manager. The interface is in English and Polish.
 
           | System | File |
           |---|---|
@@ -39,8 +39,8 @@ jobs:
           | Linux (Debian, Ubuntu) | `mugs_*_amd64.deb` |
           | Linux (any) | `mugs_*_amd64.AppImage` |
 
-          The packages are not code-signed. **macOS:** drag Mugs to Applications, then the first
-          time right-click it and choose *Open*. Allow *Local Network* access when asked, or
+          The packages are not code-signed. **macOS:** drag Mugs to Applications and try to open it
+          once, then choose *Open Anyway* in System Settings, Privacy & Security. Allow *Local Network* access when asked, or
           SSH to machines on your network fails with "No route to host". **Windows:**
           SmartScreen: *More info* → *Run anyway*.
 

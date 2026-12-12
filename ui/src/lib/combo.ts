@@ -7,6 +7,8 @@ export type Combo = string;
 
 /** The program runs on macOS: keys are written the Mac way (⌘ ⌥ ⇧ ⌃), elsewhere as Ctrl Alt Shift. */
 export const MAC = typeof navigator !== 'undefined' && /^Mac/.test(navigator.platform ?? '');
+/** Windows: where Windows' own RDP clients (mstsc, embedded) exist. */
+export const WINDOWS = typeof navigator !== 'undefined' && /^Win/.test(navigator.platform ?? '');
 
 const MODIFIERS = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight']);
 

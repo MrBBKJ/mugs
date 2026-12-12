@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate lang;
 
+mod approvals;
 mod charsets;
 mod codec;
 #[cfg(target_os = "linux")]
@@ -80,12 +81,15 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             store::node_save,
             store::defaults_get,
             store::defaults_save,
+            store::defaults_set_rdp_backend,
             store::node_save_login,
             store::node_delete,
             store::node_move,
             store::node_sort,
             store::node_duplicate,
             fonts::system_fonts,
+            fonts::font_faces,
+            fonts::font_face_data,
             sessions::pick_ssh_key,
             sessions::session_open,
             sessions::session_write,
@@ -481,12 +485,16 @@ mod ipc_tests {
                 json!({ "loginCommands": "x".repeat(2000) }),
                 "f-login-commands",
             ),
+            (
+                json!({ "sshForwards": "-L 8080:db:5432\n-D 1080" }),
+                "f-forwards",
+            ),
         ] {
             assert_eq!(save(bad.clone()).unwrap_err()["field"], field, "{bad}");
         }
         let id = save(json!({ "connectTimeout": 60, "autoReconnect": true, "sshCompression": true,
-            "loginCommands": "uptime\r\nwho", "bell": "visual", "copyOnSelect": true, "rightClickPaste": true,
-            "autoLog": true, "rdpSound": "off", "rdpDrives": true, "rdpPrinters": false, "rdpColors": 16,
+            "loginCommands": "uptime\r\nwho", "sshForwards": "-L 8080:db:5432\r\n-R 9000:localhost:3000", "bell": "visual", "copyOnSelect": true, "rightClickPaste": true,
+            "autoLog": true, "rdpSound": "off", "rdpDrives": true, "rdpPrinters": false, "rdpSmartCards": true, "rdpColors": 16,
             "rdpSpeed": "modem" }))
         .unwrap();
         let d = call(&w, "node_details", json!({ "id": id })).unwrap();
@@ -494,11 +502,20 @@ mod ipc_tests {
         assert_eq!(own["connectTimeout"], 60);
         assert_eq!(own["loginCommands"], "uptime\nwho", "line ends made plain");
         assert_eq!(
+            own["sshForwards"],
+            "-L 8080:db:5432\n-R 9000:localhost:3000"
+        );
+        assert_eq!(
             (own["bell"].as_str(), own["rdpSpeed"].as_str()),
             (Some("visual"), Some("modem"))
         );
         assert_eq!(d["inheritedTerminal"]["connectTimeout"]["value"], 20);
         assert_eq!(d["inheritedTerminal"]["rdpSound"]["value"], "local");
+        assert_eq!(own["rdpSmartCards"], true);
+        assert_eq!(
+            d["inheritedRdp"]["rdpSmartCards"]["value"], false,
+            "off unless asked"
+        );
     }
 
     #[test]
@@ -1041,6 +1058,59 @@ mod ipc_tests {
         assert!(open(json!({})).contains("needUser"));
         assert!(open(json!({ nu.as_str().unwrap(): " " })).contains("needUser"));
         assert!(open(json!({ nu.as_str().unwrap(): "ala" })).contains("klucz SSH"));
+
+        // Port forwarding and login commands from the file run only once approved on this
+        // computer, asked before any connection; a change to either asks again.
+        let fw = host(
+            json!(null),
+            json!({ "sshKey": "/nie/ma/klucza", "username": "ala",
+                "sshForwards": "-R 9000:localhost:3000" }),
+        )
+        .unwrap();
+        let open = |answer: Value| {
+            call(
+                &w,
+                "session_open",
+                json!({ "host": fw, "trust": {}, "passwords": {}, "approve": answer,
+                    "cols": 80, "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10" }),
+            )
+            .unwrap_err()
+        };
+        let asked = open(Value::Null);
+        assert_eq!(asked["kind"], "confirmRun", "{asked}");
+        assert_eq!(asked["rules"], json!(["-R 9000:localhost:3000"]));
+        assert_eq!(asked["commands"], Value::Null);
+        let digest = asked["digest"].clone();
+        assert_eq!(
+            open(json!("0".repeat(64)))["kind"],
+            "confirmRun",
+            "another digest approves nothing"
+        );
+        assert!(
+            open(json!("skip")).to_string().contains("klucz SSH"),
+            "this once without them"
+        );
+        assert_eq!(
+            open(Value::Null)["kind"],
+            "confirmRun",
+            "skipping approves nothing"
+        );
+        assert!(open(digest).to_string().contains("klucz SSH"));
+        assert!(
+            open(Value::Null).to_string().contains("klucz SSH"),
+            "remembered"
+        );
+        call(
+            &w,
+            "node_save",
+            json!({ "input": { "id": fw, "parent": null, "folder": false, "name": "h",
+                "address": "127.0.0.1", "settings": { "protocol": "ssh", "port": null,
+                "username": "ala", "password": { "action": "keep" }, "encoding": null,
+                "keymap": null, "legacySsh": null, "jump": null, "sshKey": "/nie/ma/klucza",
+                "sshForwards": "-R 9000:localhost:3000", "loginCommands": "sudo -i\nuptime" } } }),
+        )
+        .unwrap();
+        assert_eq!(open(Value::Null)["kind"], "confirmRun", "commands added");
 
         // Schema 5: "no bastion" (nil id), "no tab colour", the RDP clipboard switch.
         let none = uuid::Uuid::nil().to_string();
@@ -1592,6 +1662,7 @@ mod ipc_tests {
                 "password",
                 json!({ "action": "set", "value": "pw-aix" }),
             ),
+            ("f-forwards", "sshForwards", json!("-R 2222:127.0.0.1:22")),
         ] {
             let mut s = keep.clone();
             s[key] = value;
@@ -1642,6 +1713,11 @@ mod ipc_tests {
         assert!(call(&w, "inherited_for_new", nowhere).is_err());
         let defaults = call(&w, "defaults_get", json!({ "group": "terminal" })).unwrap();
         assert_eq!(defaults["own"]["encoding"], "ISO-8859-2");
+        assert_eq!(
+            defaults["own"]["appearance"]["tabColor"],
+            Value::Null,
+            "a colour is a host's or a folder's"
+        );
         assert_eq!(defaults["own"]["protocol"], Value::Null);
         assert_eq!(
             defaults["inheritedTerminal"]["encoding"]["value"], "UTF-8",
@@ -1653,12 +1729,51 @@ mod ipc_tests {
             rdp_defaults["inheritedRdp"]["protocol"],
             json!({ "value": "rdp" })
         );
+        // The first-start question on Windows: unanswered while the defaults have no client.
+        assert_eq!(rdp_defaults["own"]["rdpBackend"], Value::Null);
+        call(
+            &w,
+            "defaults_set_rdp_backend",
+            json!({ "backend": "embedded" }),
+        )
+        .unwrap();
+        let rdp_defaults = call(&w, "defaults_get", json!({ "group": "rdp" })).unwrap();
+        assert_eq!(rdp_defaults["own"]["rdpBackend"], "embedded");
+        assert_eq!(
+            rdp_defaults["own"]["rdpColors"], 16,
+            "the other defaults stay"
+        );
+        let term_defaults = call(&w, "defaults_get", json!({ "group": "terminal" })).unwrap();
+        assert_eq!(
+            term_defaults["own"]["rdpBackend"],
+            Value::Null,
+            "only the RDP defaults"
+        );
+        assert!(
+            call(
+                &w,
+                "defaults_set_rdp_backend",
+                json!({ "backend": "mstsc" })
+            )
+            .is_err()
+        );
 
         let tree = call(&w, "tree", json!({})).unwrap();
         assert_eq!(tree[0]["children"][0]["protocol"], "ssh");
 
-        // The colour by each host in the tree: its own or its group's defaults', none for "no
-        // colour", never on a folder.
+        // The colour by each host in the tree: its own, else its folder's; none for "no colour".
+        let mut green = keep.clone();
+        green["appearance"] = json!({ "tabColor": "green" });
+        call(&w, "node_save", json!({ "input": {
+            "id": folder, "parent": null, "folder": true, "name": "AIX", "address": null, "settings": green } }))
+        .unwrap();
+        let f = call(&w, "node_details", json!({ "id": folder })).unwrap();
+        assert_eq!(f["own"]["appearance"]["tabColor"], "green");
+        let new_child = call(&w, "inherited_for_new", json!({ "parent": folder })).unwrap();
+        assert_eq!(
+            new_child["inheritedRdp"]["look"]["tabColor"]["value"],
+            "green"
+        );
         let mut plain = keep.clone();
         plain["appearance"] = json!({ "tabColor": "none" });
         plain["legacySsh"] = json!(true);
@@ -1680,7 +1795,12 @@ mod ipc_tests {
                 &c[1]["tabColor"],
                 &c[2]["tabColor"]
             ),
-            (&Value::Null, &json!("red"), &Value::Null, &json!("blue"))
+            (
+                &json!("green"),
+                &json!("green"),
+                &Value::Null,
+                &json!("green")
+            )
         );
         // The weak-crypto mark: an SSH host's own legacySsh, else the terminal defaults'; never
         // on RDP (even with its own set) or a folder.

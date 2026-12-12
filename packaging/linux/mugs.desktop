@@ -1,6 +1,7 @@
 [Desktop Entry]
 Categories=Network;RemoteAccess;
 Comment={{comment}}
+Comment[pl]=Menedżer sesji SSH, Telnet i RDP
 Exec={{exec}}
 StartupWMClass={{exec}}
 Icon={{icon}}

@@ -44,11 +44,15 @@
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.08);
   --shadow-modal: 0 16px 48px rgb(0 0 0 / 0.14);
   --scrim: rgb(6 10 14 / 0.6);
-  --scrim-strong: rgb(6 10 14 / 0.72);
+  /* Behind a question in a session pane: the page's own colour in light themes, a dark veil in dark ones. */
+  --scrim-strong: color-mix(in srgb, var(--bg) 84%, transparent);
   /* Motion: one curve; short for feedback, a little longer for what enters. */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  /* For movement (windows, menus, folding): --ease ends most of its way in the first quarter, so
+     a move on it reads as a jump; this one (ease-out cubic) spreads it over the whole time. */
+  --ease-move: cubic-bezier(0.33, 1, 0.68, 1);
   --dur-fast: 120ms;
-  --dur-pop: 180ms;
+  --dur-pop: 240ms;
   --dur-enter: 300ms;
 }
 /* Themes (Settings → Wygląd programu): `data-theme` on <html>. Light is the base above;
@@ -75,7 +79,8 @@
     --warn-bg: #3a2a0c;
     --warn-fg: #f6d58e;
     --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
-    --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+    --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
+    --scrim-strong: rgb(6 10 14 / 0.72);
     color-scheme: dark;
   }
 }
@@ -98,7 +103,8 @@
   --warn-bg: #3a2a0c;
   --warn-fg: #f6d58e;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
-  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
+    --scrim-strong: rgb(6 10 14 / 0.72);
   color-scheme: dark;
 }
 [data-theme='light'] { color-scheme: light; }
@@ -121,7 +127,8 @@
   --warn-bg: #4a4030;
   --warn-fg: #f1fa8c;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
-  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
+    --scrim-strong: rgb(6 10 14 / 0.72);
   color-scheme: dark;
 }
 [data-theme='graphite'] {
@@ -143,7 +150,8 @@
   --warn-bg: #422006;
   --warn-fg: #fde68a;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
-  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.4);
+  --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
+    --scrim-strong: rgb(6 10 14 / 0.72);
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -155,7 +163,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button {
   height: 30px; padding: 0 var(--space-3); border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); cursor: pointer; font-weight: 500;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 button:active:not(:disabled) { transform: scale(0.98); }
 button:hover:not(:disabled) { background: var(--muted); }
@@ -192,14 +200,47 @@ dialog::backdrop { background: var(--scrim); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
 /* Windows fade in and rise a few pixels; menus grow out of where they were opened (ContextMenu).
-   Only opacity and transform move. */
-dialog[open] { animation: enter var(--dur-pop) var(--ease); }
-dialog[open]::backdrop { animation: fade var(--dur-pop) var(--ease); }
-@keyframes enter { from { opacity: 0; transform: translateY(4px); } }
-@keyframes fade { from { opacity: 0; } }
+   Only opacity and transform move, as transitions rather than keyframes: a window closed (or a
+   menu dismissed) half-way stops at once, and one reopened half-way turns back from where it is.
+   Where @starting-style is unknown (older WebKitGTK) windows just appear. A window turns opaque
+   in --dur-pop (mostly in its first third), well before it has settled: a large
+   half-transparent window shows the screen under it through its text. */
+dialog[open] { transition: opacity var(--dur-pop) var(--ease), transform var(--dur-enter) var(--ease-move); }
+dialog[open]::backdrop { transition: opacity var(--dur-enter) var(--ease); }
+@starting-style {
+  dialog[open] { opacity: 0; transform: translateY(16px) scale(0.96); }
+  dialog[open]::backdrop { opacity: 0; }
+}
+/* Saved: one crisp ring leaves the save button. The button is disabled right after (nothing left
+   to save), so it keeps full strength while the ring runs. */
+button.saved { animation: saved 700ms var(--ease-move); }
+button.saved:disabled { opacity: 1; }
+@keyframes saved {
+  from { outline: 2px solid var(--accent); outline-offset: 0; }
+  to { outline: 2px solid transparent; outline-offset: 10px; }
+}
+/* Things that turn up arrive softly, so nothing on screen jumps:
+   - a panel shown by its tab (settings, a host's sections, the defaults views) fades in;
+   - a message (an error, a warning, "saved") fades in from a few pixels above;
+   - a new session tab grows into the tab bar.
+   Opacity and transform only, nothing that changes a size (terminals keep theirs). Elements that
+   come and go in code use the helpers in lib/motion.ts. */
+[role='tabpanel']:not([hidden]), [data-view]:not([hidden]) { animation: panel-in var(--dur-pop) var(--ease); }
+@keyframes panel-in { from { opacity: 0; transform: translateY(4px); } }
+[role='alert'], .warn[role='status'], .done[role='status'], .done:not(:empty) { animation: appear var(--dur-pop) var(--ease-move); }
+@keyframes appear { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes fade-in { from { opacity: 0; } }
+/* A <details> opened: its content slides down a little into place. */
+details[open] > :not(summary) { animation: unfold var(--dur-enter) var(--ease-move); }
+@keyframes unfold { from { opacity: 0; transform: translateY(-8px); } }
+@keyframes rise-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }
+/* Less motion asked for: every animation and transition ends at once (the final state is kept). */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; }
-  dialog[open], dialog[open]::backdrop, .menu { animation: none !important; }
+  *, *::before, *::after {
+    transition: none !important;
+    animation-duration: 1ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important;
+  }
+  .spin { animation: none !important; }
   button:active:not(:disabled) { transform: none; }
 }
 

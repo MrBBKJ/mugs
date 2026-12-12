@@ -1,7 +1,5 @@
 <script lang="ts">
-  import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
-  import { TAB_COLORS } from './vt';
   import { t } from './i18n';
   import type { Tab } from './tabsState.svelte';
 
@@ -27,7 +25,6 @@
   onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
   onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(); } }}
   title={t('main.pane.dragTip')}>
-  {#if tab.color === TAB_COLORS.red.css}<span class="danger-mark" title={t('main.pane.red')}><Icon name="alert" size={13} /></span>{/if}
   <SessionState status={tab.status} rdp={tab.rdp} />
   <strong title="{tab.title}, {tab.address}">{tab.title}</strong>
   <span class="where">{tab.address}{tab.via.length ? t('main.pane.via', { hosts: tab.via.join(t('main.pane.and')) }) : ''}</span>
@@ -60,7 +57,6 @@
   .pane-head.on { color: var(--fg-muted); }
   .spacer { flex: 1 1 0; min-width: 0; }
   .term-info { font-size: 12px; }
-  .danger-mark { color: var(--danger); display: grid; }
   .join { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
   .join.on { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
   .join input { margin: 0; }

@@ -2,18 +2,19 @@
 // Mirrors the JSON shapes of crates/app/src/store.rs; not used in Tauri or release builds.
 import { fontInstalled } from './vt';
 import { passwordOk } from './validate';
+import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
 import { MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
 import type {
   Appearance, Bell, Binding, EffectiveView, Group, Inherits, KeyMap, KeyMapDef, LookValues, NodeInput, Nrcs, Protocol, RdpBackend, RdpSound, RdpSpeed, Resolved,
-  Screen, SettingsInput, Snippet, Template, TreeNode,
+  Screen, SettingsInput, Snippet, TabColor, Template, TreeNode,
 } from './api';
 
 interface S {
   protocol?: Protocol; port?: number; username?: string; password?: string;
   encoding?: string; keymap?: KeyMap; legacySsh?: boolean; userKnownHosts?: boolean; sshKey?: string; jump?: string; rdpBackend?: RdpBackend; rdpClipboard?: boolean; keepalive?: number;
-  autoReconnect?: boolean; connectTimeout?: number; sshCompression?: boolean; loginCommands?: string; bell?: Bell;
+  autoReconnect?: boolean; connectTimeout?: number; sshCompression?: boolean; loginCommands?: string; sshForwards?: string; bell?: Bell;
   copyOnSelect?: boolean; rightClickPaste?: boolean; autoLog?: boolean; rdpSound?: RdpSound; rdpDrives?: boolean;
-  rdpPrinters?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
+  rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
   terminalType?: string; screen?: Screen; columnSwitch?: boolean;
   appearance?: Appearance; udk?: boolean; nrcs?: Nrcs; answerback?: string;
 }
@@ -94,7 +95,7 @@ function resolve(k: KeyMap): Resolved {
 let logStopped: { onmessage: (why: string) => void } | null = null;
 /** Dev: `__logStopped('…')` stops logging as the size limit or a disk error would. */
 (window as any).__logStopped = (why: string) => { logStopped?.onmessage(why); logStopped = null; };
-interface N { id: string; name: string; folder: boolean; address?: string; notes?: string; settings: S; children: N[] }
+interface N { id: string; name: string; folder: boolean; address?: string; notes?: string; settings: S; children: N[]; color?: TabColor }
 
 let unlocked = false;
 // Vault file (M6): where it is, auto-lock, a simulated conflict and the event channel.
@@ -107,6 +108,82 @@ const now = () => Math.floor(Date.now() / 1000);
 /** Dev helpers: `__conflict()` simulates another computer's edit, `__fileEvent(e)` any event. */
 (window as any).__fileEvent = (e: unknown) => fileEvents?.onmessage(e);
 let conflict: unknown = null;
+// `__demo()`: a host tree and shells with believable output, for the README screenshots.
+(window as any).__demo = () => {
+  const host = (name: string, address: string, protocol: 'ssh' | 'telnet' | 'rdp', username?: string): N =>
+    ({ id: crypto.randomUUID(), name, folder: false, address, settings: { protocol, username }, children: [] });
+  const folder = (name: string, children: N[]): N => ({ id: crypto.randomUUID(), name, folder: true, settings: {}, children });
+  roots.length = 0;
+  roots.push(
+    folder('Produkcja', [host('web-01', '10.20.1.11', 'ssh', 'deploy'), host('web-02', '10.20.1.12', 'ssh', 'deploy'), host('db-01', '10.20.2.21', 'ssh', 'postgres')]),
+    folder('AIX', [host('aix-erp-01', '10.30.0.5', 'ssh', 'root'), host('aix-erp-02', '10.30.0.6', 'ssh', 'root'), host('aix-old-41', '10.30.0.41', 'telnet', 'root')]),
+    folder('Windows', [host('ts-01', '10.40.0.10', 'rdp', 'admin'), host('dc-01', '10.40.0.2', 'rdp', 'admin')]),
+    folder('Sieć', [host('core-sw-1', '10.0.0.2', 'ssh', 'netops')]),
+    host('backup-nas', '10.50.0.8', 'ssh', 'admin'),
+  );
+  (window as any).__demoShell = true;
+};
+
+/** Believable output for the demo shell (`__demo()`): Linux by default, AIX for `aix-*` hosts. */
+function demoShell(name: string, user: string): { banner: string; prompt: string; commands: Record<string, string> } {
+  const g = (t: string) => `\x1b[32m${t}\x1b[0m`, b = (t: string) => `\x1b[1;34m${t}\x1b[0m`, y = (t: string) => `\x1b[33m${t}\x1b[0m`;
+  const lines = (...l: string[]) => l.join('\r\n') + '\r\n';
+  if (name.startsWith('aix')) {
+    return {
+      banner: lines('AIX Version 7.3', 'Last login: Mon Dec  7 22:41:08 CET 2026 on ssh from 10.10.5.23', ''),
+      prompt: `${user}@${name}:/ # `,
+      commands: {
+        'oslevel -s': lines('7300-02-01-2346'),
+        lspv: lines(
+          'hdisk0      00c8a1b2d4e5f601      rootvg      active',
+          'hdisk1      00c8a1b2d4e60a17      datavg      active',
+          'hdisk2      00c8a1b2d4e61b33      datavg      active',
+        ),
+        'df -g /erp/data /erp/logs': lines(
+          'Filesystem    GB blocks      Free %Used Mounted on',
+          '/dev/fslv00      512.00    140.37   73% /erp/data',
+          '/dev/fslv01      128.00     91.20   29% /erp/logs',
+        ),
+        'errpt | head -4': lines(
+          'IDENTIFIER TIMESTAMP  T C RESOURCE_NAME  DESCRIPTION',
+          'A924A5FC   1207221526 P S SYSPROC        SOFTWARE PROGRAM ABN',
+          'D1E21BA3   1206031226 T H ent0           ETHERNET RECOVERY',
+          '4B436A3D   1205130026 T H fscsi1         LINK ERROR',
+        ),
+      },
+    };
+  }
+  return {
+    banner: lines('Debian GNU/Linux 12 (bookworm)', 'Last login: Tue Dec  8 08:12:44 2026 from 10.10.5.23', ''),
+    prompt: `${g(`${user}@${name}`)}:${b('~')}$ `,
+    commands: {
+      uptime: lines(' 22:47:13 up 87 days,  4:12,  2 users,  load: 0.42, 0.37, 0.31'),
+      'df -h': lines(
+        'Filesystem      Size  Used Avail Use% Mounted on',
+        '/dev/sda1        40G   17G   21G  45% /',
+        '/dev/sdb1       200G  122G   69G  64% /srv',
+        'tmpfs           3.9G     0  3.9G   0% /dev/shm',
+      ),
+      'systemctl status nginx': lines(
+        `${g('●')} nginx.service - nginx web server`,
+        '     Loaded: loaded (/lib/systemd/system/nginx.service)',
+        `     Active: ${g('active (running)')} since Sat 2026-09-12; 2 months ago`,
+        '   Main PID: 812 (nginx)',
+        '     Memory: 21.4M',
+        '     CGroup: /system.slice/nginx.service',
+        '             ├─812 "nginx: master process"',
+        '             ├─813 "nginx: worker process"',
+        '             └─814 "nginx: worker process"',
+      ),
+      'tail -n 3 /var/log/syslog': lines(
+        `Dec  8 22:46:51 ${name} CRON[40122]: (root) CMD (backup.sh)`,
+        `Dec  8 22:47:02 ${name} systemd[1]: Started logrotate.service`,
+        `Dec  8 22:47:09 ${name} kernel: ${y('eth0: link up, 1000 Mbps')}`,
+      ),
+    },
+  };
+}
+
 (window as any).__conflict = (older = false) => {
   conflict = {
     older, olderDate: false, copy: null,
@@ -135,6 +212,17 @@ function path(id: string, nodes = roots, acc: N[] = []): N[] | null {
 
 /** A host: own, then its group's defaults. No host: that group's defaults (or, with
  *  `skipOwn`, the built-in values under them). */
+/** As `model::folder_color`: the innermost folder on `nodes` with a colour. */
+const folderColor = (nodes: N[]): TabColor | undefined =>
+  [...nodes].reverse().find((n) => n.folder && n.color && n.color !== 'none')?.color;
+/** As `Document::color_in`: what a host in `folder` takes from its folders. */
+const colorIn = (folder: string | null) => (folder ? folderColor(path(folder) ?? []) : undefined);
+/** The colour of the folders around a node, over what it inherits (as `store::inherits_in`). */
+function withColor(i: Inherits, c: TabColor | undefined): Inherits {
+  if (c) for (const v of [i.inheritedTerminal, i.inheritedRdp]) v.look.tabColor = { value: c };
+  return i;
+}
+
 function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal'): EffectiveView {
   const chain: [string, S][] = [];
   if (id) {
@@ -169,6 +257,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     connectTimeout: val('connectTimeout', 20),
     sshCompression: val('sshCompression', false),
     loginCommands: (val('loginCommands', '') as { value: string }).value ? val('loginCommands', '') : null,
+    sshForwards: (val('sshForwards', '') as { value: string }).value ? val('sshForwards', '') : null,
     bell: val('bell', 'none'),
     copyOnSelect: val('copyOnSelect', false),
     rightClickPaste: val('rightClickPaste', false),
@@ -176,6 +265,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     rdpSound: val('rdpSound', 'local'),
     rdpDrives: val('rdpDrives', false),
     rdpPrinters: val('rdpPrinters', false),
+    rdpSmartCards: val('rdpSmartCards', false),
     rdpColors: val('rdpColors', 32),
     rdpSpeed: val('rdpSpeed', 'lan'),
     terminalType: pick('terminalType') ? val('terminalType', '') as { value: string } : null,
@@ -184,7 +274,15 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     udk: val('udk', false) as { value: boolean },
     nrcs: pick('nrcs') ? (val('nrcs', 'german') as { value: Nrcs }) : null,
     answerback: pick('answerback') ? (val('answerback', '') as { value: string }) : null,
-    look: lookView(chain),
+    look: (() => {
+      const l = lookView(chain);
+      // The tab colour: the host's own, else the nearest folder's, else the defaults'.
+      const p = id ? path(id) : null;
+      const above = p ? folderColor(p.slice(0, -1)) : undefined;
+      const own = id && !skipOwn ? p?.at(-1)?.settings.appearance?.tabColor : undefined;
+      if (above && own == null) l.tabColor = { value: above };
+      return l;
+    })(),
     jump: jump ? { value: { id: jump[1].jump!, name: path(jump[1].jump!)?.at(-1)?.name ?? '?' } } : null,
     protocol,
     port: { value: port ? port[1].port! : { ssh: 22, telnet: 23, rdp: 3389 }[protocol.value] },
@@ -250,12 +348,19 @@ function apply(s: S, i: SettingsInput) {
   if (i.loginCommands && (new TextEncoder().encode(i.loginCommands).length > 1024 || /[^\P{Cc}\n\t]/u.test(i.loginCommands))) {
     throw { message: 'Polecenia po zalogowaniu: najwyżej 1024 bajtów, bez znaków sterujących.', field: 'f-login-commands' };
   }
+  if (i.sshForwards) {
+    const rules = parseForwards(i.sshForwards);
+    const key = (r: Rule) => `${r.remote}:${listenPort(r.src)}`;
+    const bad = rules.findIndex((r, n) => r.raw || n >= MAX_FORWARDS || rules.slice(0, n).some((o) => key(o) === key(r)));
+    if (bad >= 0) throw { message: `Przekierowanie portów, wiersz ${bad + 1}: zapisz jako -L [adres:]port:host:port albo -R [adres:]port:host:port (najwyżej 16 reguł).`, field: 'f-forwards' };
+  }
   const key = i.sshKey?.trim();
   if (key && ([...key].length > 1024 || /\p{Cc}/u.test(key))) {
     throw { message: 'Ścieżka do klucza SSH: najwyżej 1024 znaków, bez znaków sterujących.', field: 'f-ssh-key' };
   }
   if (ap.scrollback != null && ap.scrollback > 100000) throw { message: 'Historia: najwyżej 100000 wierszy.', field: 'f-scrollback' };
   s.loginCommands = i.loginCommands?.trim() ? i.loginCommands : undefined;
+  s.sshForwards = i.sshForwards?.trim() ? i.sshForwards : undefined;
   s.bell = i.bell ?? undefined;
   s.copyOnSelect = i.copyOnSelect ?? undefined;
   s.rightClickPaste = i.rightClickPaste ?? undefined;
@@ -263,6 +368,7 @@ function apply(s: S, i: SettingsInput) {
   s.rdpSound = i.rdpSound ?? undefined;
   s.rdpDrives = i.rdpDrives ?? undefined;
   s.rdpPrinters = i.rdpPrinters ?? undefined;
+  s.rdpSmartCards = i.rdpSmartCards ?? undefined;
   s.rdpColors = i.rdpColors ?? undefined;
   s.rdpSpeed = i.rdpSpeed ?? undefined;
   const t = i.terminalType?.trim().toLowerCase();
@@ -276,15 +382,16 @@ function apply(s: S, i: SettingsInput) {
   s.columnSwitch = i.columnSwitch ?? undefined;
 }
 
-function view(nodes: N[]): TreeNode[] {
+function view(nodes: N[], above?: TabColor): TreeNode[] {
   return nodes
     .map((n) => ({
       id: n.id, name: n.name, folder: n.folder, address: n.address ?? null,
       protocol: n.folder ? null : (n.settings.protocol ?? 'ssh'),
-      tabColor: n.folder ? null : ((c) => (c && c !== 'none' ? c : null))(n.settings.appearance?.tabColor ?? defaultsOf(groupOf(n.settings.protocol)).appearance?.tabColor),
+      tabColor: n.folder ? (n.color && n.color !== 'none' ? n.color : null)
+        : ((c) => (c && c !== 'none' ? c : null))(n.settings.appearance?.tabColor ?? above),
       legacySsh: !n.folder && (n.settings.protocol ?? 'ssh') === 'ssh' && (n.settings.legacySsh ?? defaultsOf('terminal').legacySsh ?? false),
       hasNotes: !!n.notes,
-      children: view(n.children),
+      children: view(n.children, (n.color !== 'none' ? n.color : undefined) ?? above),
     }));
 }
 const inherits = (builtinOnly: boolean): Inherits => ({
@@ -293,7 +400,7 @@ const inherits = (builtinOnly: boolean): Inherits => ({
 const ownView = (s: S) => ({
   protocol: s.protocol ?? null, port: s.port ?? null, username: s.username ?? null, hasPassword: !!s.password,
   encoding: s.encoding ?? null, keymap: s.keymap ?? null, legacySsh: s.legacySsh ?? null, userKnownHosts: s.userKnownHosts ?? null, sshKey: s.sshKey ?? null, jump: s.jump ?? null,
-  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
+  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
   terminalType: s.terminalType ?? null, screen: s.screen ?? null, columnSwitch: s.columnSwitch ?? null,
   appearance: s.appearance ?? {}, udk: s.udk ?? null, nrcs: s.nrcs ?? null, answerback: s.answerback ?? null,
 });
@@ -314,6 +421,8 @@ function siblings(parent: string | null): N[] {
 
 // Fake shell: the first connection to a host asks to trust its key, then echoes input.
 const trusted = new Set<string>();
+/** What hosts may do by themselves on "this computer", by host (the backend keeps a digest). */
+const approvals = new Map<string, string>();
 const shells = new Map<number, (s: string) => void>();
 let nextSession = 1;
 const enc = new TextEncoder();
@@ -349,6 +458,16 @@ function openSession(a: Record<string, any>): unknown {
   if (!host || host.folder) throw { kind: 'failed', message: 'Połączyć można się tylko z hostem.' };
   const e = effective(a.host, false);
   if (e.protocol.value === 'rdp') return openRdp(a, host, e);
+  // As the backend: forwarding rules and login commands run once approved, asked before connecting.
+  const rules = e.protocol.value === 'ssh' ? (host.settings.sshForwards ?? '').split('\n').map((l: string) => l.trim()).filter(Boolean) : [];
+  const typed: string | null = e.protocol.value === 'ssh' ? (e.loginCommands?.value ?? null) : null;
+  if ((rules.length || typed) && a.approve !== 'skip') {
+    const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed]);
+    if (a.approve === digest) approvals.set(a.host, digest);
+    else if (approvals.get(a.host) !== digest) {
+      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, digest };
+    }
+  }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
   // As the backend: only hosts whose server checked the password (a key file logs in without it).
   const passwordUsed: string[] = [];
@@ -391,6 +510,7 @@ function openSession(a: Record<string, any>): unknown {
   };
   let line = '';
   const w = window as any;
+  const demo = w.__demoShell ? demoShell(host.name, e.username?.value || 'admin') : null;
   w.__writes = [];
   // `__drop(id)`: the connection breaks by itself (what the backend reports as dropped).
   (w.__dropped ??= new Map()).set(id, () => { shells.delete(id); a.closed.onmessage('Połączenie zostało zerwane.'); });
@@ -400,6 +520,12 @@ function openSession(a: Record<string, any>): unknown {
     if (s.startsWith('\x1b[?') || !/^[ -~\r\x7f\x08]*$/.test(s)) return; // replies and key sequences, not typing
     for (const ch of s) {
       if (ch === '\r') {
+        if (demo) {
+          const c = demo.commands[line.trim()];
+          line = '';
+          out('\r\n' + (c ?? '') + demo.prompt);
+          continue;
+        }
         const c = commands[line.trim()];
         line = '';
         out('\r\n' + (c ?? '') + (c && c.startsWith('\x1b') ? '' : '\r\n') + 'mock$ ');
@@ -410,14 +536,15 @@ function openSession(a: Record<string, any>): unknown {
     }
   });
   const via = hops.slice(0, -1).map((h) => path(h)!.at(-1)!.name);
-  setTimeout(() => out(`Połączono z ${host.address} (${e.protocol.value}${via.length ? ' przez ' + via.join(' → ') : ''}, ${e.encoding.value}, TERM=${terminalType}, ${cols}x${rows})\r\nPolecenia: 132, 80, da, ruler, udk, enq, colors\r\nmock$ `), 50);
+  if (demo) setTimeout(() => out(demo.banner + demo.prompt), 50);
+  else setTimeout(() => out(`Połączono z ${host.address} (${e.protocol.value}${via.length ? ' przez ' + via.join(' → ') : ''}, ${e.encoding.value}, TERM=${terminalType}, ${cols}x${rows})\r\nPolecenia: 132, 80, da, ruler, udk, enq, colors\r\nmock$ `), 50);
   return {
     id, protocol: e.protocol.value, keys: resolve(e.keymap.value), look: lookValues(e.look), udk: e.udk.value,
     nrcs: e.nrcs?.value ?? null, answerback: e.answerback?.value ?? null,
     legacySsh: e.legacySsh.value && e.protocol.value === 'ssh', via,
     width: null, height: null, external: false, embed: null,
     terminalType, screen: sc.mode !== 'fit' ? { cols: sc.cols, rows: sc.rows, mode: sc.mode } : null, columnSwitch: e.columnSwitch.value,
-    autoReconnect: e.autoReconnect.value, loginCommands: e.protocol.value === 'ssh' ? (e.loginCommands?.value ?? null) : null,
+    autoReconnect: e.autoReconnect.value, loginCommands: a.approve === 'skip' ? null : typed,
     bell: e.bell.value, copyOnSelect: e.copyOnSelect.value, rightClickPaste: e.rightClickPaste.value, autoLog: e.autoLog.value,
     passwordUsed,
   };
@@ -493,6 +620,10 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: null, height: null, external: true, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e) };
   }
   if (!e.username) throw { kind: 'failed', message: `Ustaw nazwę użytkownika dla „${host.name}”.` };
+  // For trying the screens: `__rdpFail = 'message'` refuses the next connection, `__rdpPaintDelay`
+  // (ms) holds the first picture back (the "waiting for the desktop" screen).
+  const fail = (window as any).__rdpFail as string | undefined;
+  if (fail) { (window as any).__rdpFail = undefined; throw { kind: 'failed', message: fail }; }
   const fp = 'SHA256:mockcert' + host.address;
   if (!trusted.has(fp)) {
     if (a.trust[a.host] !== fp) throw { kind: 'unknownHostKey', host: host.name, hostId: a.host, fingerprint: fp, keyType: 'Certyfikat', address: addressPort(host.address!, e.port.value) };
@@ -509,7 +640,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     // A 12x12 green pointer with its click point in the middle.
     const p = new Uint8Array(12 * 12 * 4).map((_, k) => [40, 200, 90, 255][k % 4]);
     d.out(msg(2, 6, 6, 12, 12, p));
-  }, 30);
+  }, (window as any).__rdpPaintDelay ?? 30);
   return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host] };
 }
 
@@ -529,7 +660,7 @@ function rdpInput(id: number, input: any[]) {
 export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.5.2-dev';
+    case 'app_version': return '0.5.3-dev';
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
@@ -837,7 +968,9 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       need();
       const n = path(a.id)?.at(-1);
       if (!n) throw 'Element nie istnieje.';
-      return { name: n.name, folder: n.folder, address: n.address ?? null, notes: n.notes ?? '', own: ownView(n.settings), ...inherits(false) };
+      const own = ownView(n.settings);
+      if (n.folder) own.appearance.tabColor = n.color ?? null; // a folder's only setting
+      return { name: n.name, folder: n.folder, address: n.address ?? null, notes: n.notes ?? '', own, ...withColor(inherits(false), folderColor(path(a.id)!.slice(0, -1))) };
     }
     case 'defaults_get':
       need();
@@ -846,7 +979,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       need();
       // Folders carry no settings: a new node gets its group's defaults, wherever it goes.
       if (a.parent && !path(a.parent)) throw 'Folder nie istnieje.';
-      return inherits(false);
+      return withColor(inherits(false), colorIn(a.parent ?? null));
     }
     case 'node_save': {
       need();
@@ -866,7 +999,10 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       n.name = i.name.trim();
       n.notes = (i.notes ?? '').replace(/\r\n?/g, '\n');
       if (!i.folder) n.address = i.address!.trim();
-      if (n.folder) n.settings = {}; // folders only group hosts
+      if (n.folder) {
+        n.settings = {}; // folders only group hosts, with a colour
+        n.color = i.settings.appearance?.tabColor && i.settings.appearance.tabColor !== 'none' ? i.settings.appearance.tabColor : undefined;
+      }
       else {
         apply(n.settings, i.settings);
         n.settings.protocol ??= 'ssh'; // every host has its protocol
@@ -881,8 +1017,14 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       const field = i.protocol ? 'f-protocol' : i.port ? 'f-port' : i.username?.trim() ? 'f-user' : i.password?.action === 'set' ? 'f-password' : null;
       if (field) throw { message: 'Protokół, port, użytkownika i hasło ustawia się przy hoście, nie w ustawieniach domyślnych.', field };
       apply(defaultsOf(g), i);
+      delete defaultsOf(g).appearance?.tabColor; // as `strip_host_only`: a host's or a folder's
       return;
     }
+    case 'defaults_set_rdp_backend':
+      need();
+      if (!['builtin', 'system', 'embedded'].includes(a.backend)) throw `unknown variant \`${a.backend}\``;
+      defaultsOf('rdp').rdpBackend = a.backend;
+      return;
     // "Zapisz w hoście": the user name and/or password only, nothing comes back.
     case 'node_save_login': {
       need();
@@ -904,6 +1046,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       list.splice(list.indexOf(p.at(-1)!), 1); return;
     }
     case 'pick_ssh_key': return '/home/ja/.ssh/id_ed25519';
+    case 'font_faces': return []; // the browser sees installed fonts itself
     case 'system_fonts':
       // The browser cannot list fonts: the usual ones that this computer has.
       return ['AtkynsonMono Nerd Font Mono', 'JetBrainsMono Nerd Font Mono', 'FiraCode Nerd Font Mono', 'DejaVu Sans Mono',

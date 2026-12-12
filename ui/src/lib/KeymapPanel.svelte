@@ -2,10 +2,11 @@
   import { onMount } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, TEMPLATES, type Action, type Binding, type KeyMapDef, type Keymaps, type Template } from './api';
-  import { bytesPreview, formatSend, keyLabel as vtLabel, parseSend, vtKeyLabel } from './vt';
+  import { bytesPreview, formatSend, keyLabel as vtLabel, parseSend, VT_KEY_GROUPS, vtKeyGroup, vtKeyLabel } from './vt';
   import { MAC } from './combo';
   import { changeCount, effective, KIND_LABELS, noLayer, same, type Layer } from './keymapView';
   import Icon from './Icon.svelte';
+  import { drawer } from './motion';
   import KeyboardView, { type CapInfo } from './KeyboardView.svelte';
   import { extent, MODIFIER_CAPS, PC, vtKeyboard, type Cap } from './keyboards';
   import { t } from './i18n';
@@ -274,6 +275,8 @@
     capture = null;
   }
 
+  /** Just saved: the save button pulses once (app.css). */
+  let savedPulse = $state(false);
   async function save() {
     if (!draft) return;
     if (sendErrors.size) {
@@ -286,6 +289,8 @@
       const id = await api.keymapSave(draft);
       onchanged();
       await load(id);
+      savedPulse = true;
+      setTimeout(() => (savedPulse = false), 800);
     } catch (e) {
       error = String(e);
     } finally {
@@ -320,7 +325,15 @@
     </select>
     {#if h.action.kind === 'terminal'}
       <select aria-label={t('settings.km.vtKeyFor', { name })} class="vtkey" bind:value={h.action.key} onchange={touch}>
-        {#each data?.vtKeys ?? [] as k (k)}<option value={k}>{vtKeyLabel(k)}</option>{/each}
+        <!-- 73 keys: in groups, short names (the group says what UDK is). -->
+        {#each VT_KEY_GROUPS as g (g)}
+          {@const keys = (data?.vtKeys ?? []).filter((k) => vtKeyGroup(k) === g)}
+          {#if keys.length}
+            <optgroup label={t(`settings.km.group.${g}`)}>
+              {#each keys as k (k)}<option value={k}>{g === 'udk' ? vtKeyLabel(k).replace(/ \(.*\)$/, '') : vtKeyLabel(k)}</option>{/each}
+            </optgroup>
+          {/if}
+        {/each}
       </select>
     {:else if h.action.kind === 'send'}
       <input class="send" aria-label={t('settings.km.textFor', { name })} spellcheck="false" value={sendSource(h.action)}
@@ -346,7 +359,7 @@
       <span class="group-label" id="km-from-template">{t('settings.km.fromTemplate')}</span>
       {#each Object.entries(TEMPLATES) as [tm, label] (tm)}
         <button type="button" class="map" title={t('settings.km.fromTemplateOf', { template: label })} onclick={() => newMap(tm as Template)}>
-          <span class="name">{label}</span>
+          <span class="name">{tm === 'xterm' ? t('settings.km.templateStandard') : label}</span>
         </button>
       {/each}
     </div>
@@ -401,10 +414,11 @@
             {/each}
           </div>
           <div class="group-head">
-            <button type="button" class="fold group-label" aria-expanded={showInherited} aria-controls="km-inherited" onclick={() => (showInherited = !showInherited)}>
+            <button type="button" class="fold group-label" aria-expanded={showInherited} aria-controls={showInherited ? 'km-inherited' : undefined} onclick={() => (showInherited = !showInherited)}>
               <Icon name="chevronDown" />{t('settings.km.templateCount', { n: inherited.length })}</button>
           </div>
-          <div class="table" role="table" id="km-inherited" aria-label={t('settings.km.templateBindings')} hidden={!showInherited}>
+          {#if showInherited}
+          <div class="table" role="table" id="km-inherited" aria-label={t('settings.km.templateBindings')} transition:drawer>
             {#each inherited as b (keyLabel(b))}
               <div class="row inherited" role="row">
                 <span class="key" role="cell">{keyLabel(b)}</span>
@@ -413,6 +427,7 @@
               </div>
             {/each}
           </div>
+          {/if}
 
           <dialog class="kbd" bind:this={kbdDialog} aria-labelledby="km-kbd-title"
             onclose={() => { if (capture?.kind === 'select') capture = null; }}>
@@ -517,10 +532,19 @@
         </div>
       {/if}
     {:else}
-      <p class="muted">{t(data?.maps.length ? 'settings.km.noMap' : 'settings.km.noMaps')}</p>
+      <div class="empty">
+        {#if data?.maps.length}
+          <p class="muted">{t('settings.km.noMap')}</p>
+        {:else}
+          <h3>{t('settings.km.noMaps')}</h3>
+          <p class="muted">{t('settings.km.noMaps.hint')}</p>
+          <button type="button" class="primary" onclick={() => newMap()}><Icon name="plus" />{t('settings.km.newMap')}</button>
+        {/if}
+      </div>
     {/if}
   </section>
 
+  {#if draft || error}
   <footer>
     {#if draft?.id}
       <button type="button" class="danger quiet" onclick={remove}>{t(confirmDelete ? 'settings.km.deleteSure' : 'settings.km.deleteMap')}</button>
@@ -529,8 +553,9 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <span class="spacer"></span>
     {#if dirty}<button type="button" onclick={() => (draft?.id ? pick(data!.maps.find((m) => m.id === draft!.id)!) : pick(data?.maps[0] ?? null))}>{t('settings.km.discard')}</button>{/if}
-    {#if draft}<button type="button" class="primary" disabled={!dirty || busy} onclick={save}>{t('settings.save')}</button>{/if}
+    {#if draft}<button type="button" class="primary" class:saved={savedPulse} disabled={!dirty || busy} onclick={save}>{t('settings.save')}</button>{/if}
   </footer>
+  {/if}
 </div>
 
 <style>
@@ -544,8 +569,8 @@
   .group-head { display: flex; align-items: center; gap: var(--space-2); }
   .group-head .group-label { padding: 0; }
   .fold { display: inline-flex; align-items: center; gap: var(--space-1); border: 0; background: none; height: 32px; }
+  .fold :global(svg) { transition: transform var(--dur-pop) var(--ease-move); }
   .fold[aria-expanded='false'] :global(svg) { transform: rotate(-90deg); }
-  .table[hidden] { display: none; }
   .builtin { display: flex; flex-direction: column; gap: 2px; margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line); }
   .map {
     height: 36px !important; display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border-color: transparent;
@@ -607,6 +632,11 @@
   }
   .arrow { color: var(--fg-muted); display: inline-flex; }
   .muted { color: var(--fg-muted); margin: 0; }
+  /* Nothing to edit yet: what a map is and the one way in, in the middle of the empty pane. */
+  .empty { display: grid; justify-items: center; align-content: center; gap: var(--space-3); min-height: 100%; text-align: center; }
+  .empty h3 { margin: 0; font-size: var(--text-lg); font-weight: 500; }
+  .empty .muted { max-width: 44ch; }
+  .empty button { display: inline-flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
   .table { display: grid; gap: 2px; }
   .row { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; padding: 2px 0; }
   .row.inherited { color: var(--fg-muted); }

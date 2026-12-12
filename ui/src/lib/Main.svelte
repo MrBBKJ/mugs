@@ -1,14 +1,17 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import TreeItem from './TreeItem.svelte';
+  import { ms, still } from './motion';
   import { filterTree, hostsOf } from './treeFilter';
   import Editor, { type EditorMode } from './Editor.svelte';
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
-  import { api, PROTOCOLS, type Snippet, type SortBy, type TreeNode } from './api';
+  import { api, PROTOCOLS, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
-  import { untrack } from 'svelte';
+  import RdpClientDialog from './RdpClientDialog.svelte';
+  import { onMount, untrack } from 'svelte';
+  import { WINDOWS } from './combo';
   import ConflictDialog from './ConflictDialog.svelte';
   import SettingsDialog, { type SettingsTab } from './SettingsDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
@@ -42,12 +45,39 @@
       settings = null;
       importing = false;
       menu = null;
+      askRdpClient = false;
       wasLocked = true;
     } else if (wasLocked) {
       wasLocked = false;
       untrack(reload);
+      untrack(checkRdpClient);
     }
   });
+
+  /** Windows, and the hosts file's RDP defaults pick no client yet: which one (asked until
+   *  answered; "later" asks again at the next start). Elsewhere only the built-in one runs. */
+  let askRdpClient = $state(false);
+  async function checkRdpClient() {
+    if (!WINDOWS) return;
+    try {
+      askRdpClient = (await api.defaults('rdp')).own.rdpBackend === null;
+    } catch {
+      // The file is not open (locked meanwhile): asked after unlocking.
+    }
+  }
+  onMount(checkRdpClient);
+  async function answerRdpClient(backend: RdpBackend | null) {
+    askRdpClient = false;
+    if (!backend) return;
+    try {
+      await api.setDefaultRdpBackend(backend);
+      settingsRevision.n++;
+      say(t('main.rdpClient.saved', { client: t(backend === 'embedded' ? 'main.rdpClient.embedded' : 'main.rdpClient.builtin') }));
+    } catch (e) {
+      const m = (e as { message?: string } | null)?.message;
+      error = m ?? String(e);
+    }
+  }
 
   let nodes = $state<TreeNode[]>([]);
   let error = $state('');
@@ -152,7 +182,20 @@
       return true;
     }
   }
+  /** The panel slides in and out (the column narrows); meanwhile terminals keep their size and
+   *  fit once at the end (`data-sliding`, Terminal), so the server gets one resize, not twenty. */
+  let sliding = $state(false);
+  let slideTimer: ReturnType<typeof setTimeout> | undefined;
   function toggleSidebar() {
+    const wait = still() ? 0 : ms(document.documentElement) + 40;
+    sliding = true;
+    document.documentElement.dataset.sliding = '';
+    clearTimeout(slideTimer);
+    slideTimer = setTimeout(() => {
+      sliding = false;
+      delete document.documentElement.dataset.sliding;
+      window.dispatchEvent(new Event('mugs-relayout'));
+    }, wait);
     sidebarOpen = !sidebarOpen;
     try {
       localStorage.setItem('sidebar', sidebarOpen ? 'open' : 'closed');
@@ -237,13 +280,16 @@
     run(() => api.move(id, parent, before));
   }
 
-  /** The sort entries of the whole tree (every option with all subfolders). */
-  function sortItems(disabled: boolean): MenuItem[] {
-    const by = (key: Key, s: SortBy): MenuItem => {
-      const label = t(key);
-      return { label, name: t('main.sortOf', { how: `${label[0].toLowerCase()}${label.slice(1)}` }), disabled, indent: true, action: () => run(() => api.sort(null, s, true)) };
+  /** "Sort" with its ways in a submenu: the whole tree (`folder` null) or one folder, with all
+   *  the subfolders in it. */
+  function sortItem(folder: TreeNode | null, disabled: boolean): MenuItem {
+    const by = (key: Key, s: SortBy): MenuItem => ({ label: t(key), action: () => run(() => api.sort(folder?.id ?? null, s, true)) });
+    return {
+      label: t(folder ? 'main.sortFolder' : 'main.sort'),
+      icon: 'arrowUpDown',
+      disabled,
+      submenu: [by('main.sort.name', 'name'), by('main.sort.nameDesc', 'name-desc'), by('main.sort.address', 'address'), by('main.sort.protocol', 'protocol')],
     };
-    return [{ heading: t('main.sort') }, by('main.sort.name', 'name'), by('main.sort.nameDesc', 'name-desc'), by('main.sort.address', 'address'), by('main.sort.protocol', 'protocol')];
   }
 
   /** What the "⋯" button and the empty area share: import, sort, open and close every folder. */
@@ -251,7 +297,7 @@
     return [
       { label: t('main.importHosts'), icon: 'download', action: () => (importing = true) },
       'separator',
-      ...sortItems(!nodes.length),
+      sortItem(null, !nodes.length),
       'separator',
       { label: t('main.expandAll'), icon: 'expandAll', action: () => expandAll(true) },
       { label: t('main.collapseAll'), icon: 'collapseAll', action: () => expandAll(false) },
@@ -282,6 +328,7 @@
             'separator',
             { ...fixed(t('main.rename'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
+            sortItem(node, !node.children?.length),
             'separator',
             { ...fixed(t('main.remove'), TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ]
@@ -348,6 +395,29 @@
 
   /** Arrows, Home and End move between the tab bar's entries (Enter or Space then opens one). */
   let tabStrip: HTMLDivElement | undefined;
+  /** The New host label's own width, so it slides out exactly that far (in any language). */
+  let newHostLabel = $state<HTMLElement>();
+  $effect(() => {
+    void t('main.newHost');
+    newHostLabel?.parentElement?.style.setProperty('--label-w', `${newHostLabel.scrollWidth}px`);
+  });
+  /** A tab closed (or moved): the others glide to their new places instead of jumping (FLIP:
+   *  where each was before the change, then from there to where it is). */
+  let tabLefts = new Map<Element, number>();
+  $effect.pre(() => {
+    void tabs.bar.length; void tabs.bar.map((i) => ('tab' in i ? i.tab.key : i.group));
+    if (tabStrip) tabLefts = new Map([...tabStrip.children].map((el) => [el, el.getBoundingClientRect().left]));
+  });
+  $effect(() => {
+    void tabs.bar.length; void tabs.bar.map((i) => ('tab' in i ? i.tab.key : i.group));
+    if (!tabStrip || still()) return;
+    const duration = ms(tabStrip);
+    for (const el of tabStrip.children) {
+      const was = tabLefts.get(el);
+      const dx = was === undefined ? 0 : was - el.getBoundingClientRect().left;
+      if (Math.abs(dx) > 1) el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }], { duration, easing: 'cubic-bezier(0.33, 1, 0.68, 1)' });
+    }
+  });
   /** The wheel scrolls the (scrollbar-less) tab strip sideways. */
   function tabWheel(e: WheelEvent) {
     if (tabStrip && e.deltaX === 0 && e.deltaY !== 0) tabStrip.scrollLeft += e.deltaY;
@@ -770,6 +840,7 @@
         if (!sidebarOpen) toggleSidebar();
         queueMicrotask(() => { search?.focus(); search?.select(); });
       },
+      find: () => {}, // a terminal tab's own (Terminal.svelte)
       newHost: () => create(false),
       settings: () => (settings ??= 'hosty'),
       lock: () => lock(),
@@ -812,8 +883,8 @@
 
 <svelte:window {onkeydown} onfocusin={focusIn} onfocusout={() => (sessionFocus = null)} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
 
-<div class="shell" class:collapsed={!sidebarOpen} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
-  <aside class="sidebar" id="sidebar" hidden={!sidebarOpen}>
+<div class="shell" class:collapsed={!sidebarOpen} class:sliding style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
+  <aside class="sidebar" id="sidebar" inert={!sidebarOpen} aria-hidden={!sidebarOpen}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
       aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title={t('main.sidebar.widthTip')}
@@ -827,18 +898,21 @@
       <button class="icon" title={t('main.sidebar.moreTip')} aria-label={t('main.menu.tree')} aria-haspopup="menu"
         aria-expanded={menu?.label === t('main.menu.tree')} onclick={moreMenu}><Icon name="more" /></button>
     </div>
-    <button class="primary new-host" onclick={() => create(false)}><Icon name="plus" size={15} /> {t('main.newHost')}</button>
-
-    <div class="search">
-      <Icon name="search" size={14} />
-      <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
-        aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
-        spellcheck="false" onkeydown={searchKey} />
-      {#if !tree.filter && shortcuts.label('search')}<kbd aria-hidden="true">{shortcuts.label('search')}</kbd>{/if}
-      {#if tree.filter}
-        <button class="icon" type="button" title={t('main.search.all')} aria-label={t('main.search.clear')}
-          onclick={endSearch}><Icon name="x" size={14} /></button>
-      {/if}
+    <div class="find-row">
+      <div class="search">
+        <Icon name="search" size={14} />
+        <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
+          aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
+          spellcheck="false" onkeydown={searchKey} />
+        {#if !tree.filter && shortcuts.label('search')}<kbd aria-hidden="true">{shortcuts.label('search')}</kbd>{/if}
+        {#if tree.filter}
+          <button class="icon" type="button" title={t('main.search.all')} aria-label={t('main.search.clear')}
+            onclick={endSearch}><Icon name="x" size={14} /></button>
+        {/if}
+      </div>
+      <!-- The main action, small until wanted: the label slides out on hover or keyboard focus. -->
+      <button class="primary new-host" title={withKeys(t('main.newHost'), 'newHost')} onclick={() => create(false)}>
+        <Icon name="plus" size={16} /><span class="label" bind:this={newHostLabel}>{t('main.newHost')}</span></button>
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1047,6 +1121,10 @@
   <ConfirmDialog title={ask.title} text={ask.text} ok={ask.ok} onanswer={(yes) => { const a = ask; ask = null; if (yes) a?.action(); }} />
 {/if}
 
+{#if askRdpClient && !ask && !settings && !editor}
+  <RdpClientDialog onanswer={answerRdpClient} />
+{/if}
+
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} label={menu.label} onclose={closeMenu} />
 {/if}
@@ -1084,8 +1162,14 @@
   .shell {
     display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: 1fr auto; height: 100%;
   }
-  .shell.collapsed { grid-template-columns: 1fr; }
-  .sidebar[hidden] { display: none; }
+  /* Collapsed, the panel's column is 0 wide; the panel keeps its width and is pushed out to the
+     left (its right edge follows the column's), so it slides away instead of squeezing its tree.
+     The slide runs only on the toggle, not while its edge is dragged. */
+  .shell.collapsed { grid-template-columns: 0px minmax(0, 1fr); }
+  .shell.sliding { transition: grid-template-columns var(--dur-pop) var(--ease-move); }
+  .shell > .sidebar { width: var(--sidebar-w, 300px); justify-self: end; }
+  .shell.collapsed > .sidebar { visibility: hidden; }
+  .shell.sliding.collapsed > .sidebar { transition: visibility 0s linear var(--dur-pop); }
   .side-toggle {
     flex: none; align-self: center; width: 32px; height: 32px; margin: 0 4px; padding: 0; display: grid; place-items: center;
     border: 0; border-radius: var(--radius); background: none; color: var(--fg-muted);
@@ -1095,7 +1179,7 @@
   .link { min-height: 24px; height: auto; padding: 0 var(--space-1); border: 0; background: none; color: var(--accent); text-decoration: underline; cursor: pointer; }
   .error-text { color: var(--danger); }
   .sidebar {
-    display: grid; grid-template-rows: auto auto auto 1fr auto auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
+    display: grid; grid-template-rows: auto auto 1fr auto auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
     background: var(--surface); border-right: 1px solid var(--line); position: relative;
   }
   /* Same look as the session dividers: a wide grip, a line on hover and focus. */
@@ -1111,9 +1195,19 @@
     background: var(--accent); color: var(--on-accent);
   }
   .app-name { flex: 1; min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .find-row { display: flex; align-items: center; gap: 8px; margin: 12px 16px 8px; }
+  .find-row .search { flex: 1; min-width: 0; margin: 0; }
   .new-host {
-    display: flex; align-items: center; justify-content: center; gap: 8px; height: 36px; margin: 0 16px;
+    flex: none; display: flex; align-items: center; height: 34px; min-width: 34px; padding: 0 8px;
+    transition: padding var(--dur-pop) var(--ease-move), filter var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
   }
+  .new-host .label {
+    max-width: 0; overflow: hidden; white-space: nowrap; opacity: 0; padding-left: 0;
+    transition: max-width var(--dur-pop) var(--ease-move), padding var(--dur-pop) var(--ease-move), opacity var(--dur-fast) var(--ease);
+  }
+  /* Opens after a moment, so a pointer passing over it does not make the search box twitch. */
+  .new-host:is(:hover, :focus-visible) { padding: 0 12px 0 9px; transition-delay: 60ms; }
+  .new-host:is(:hover, :focus-visible) .label { max-width: calc(var(--label-w, 7em) + 6px); opacity: 1; padding-left: 6px; transition-delay: 60ms; }
   .side-foot { display: flex; align-items: center; gap: 4px; padding: 12px 16px; border-top: 1px solid var(--line); }
   .side-foot button:not(.icon) { display: flex; align-items: center; gap: 8px; background: none; }
   .search {
@@ -1160,7 +1254,7 @@
   .slot.off { visibility: hidden; pointer-events: none; }
   /* The pane with the keyboard: framed in its host's colour (the accent when it has none). */
   /* Only while the keyboard is inside this pane (the tab shows it too). */
-  .slot.focus { outline: 1px solid var(--tab-color, var(--accent)); outline-offset: -1px; z-index: 1; }
+  .slot.focus { outline: 1px solid var(--accent); outline-offset: -1px; z-index: 1; }
   .btn-short { display: none; }
   .layout-button.pressed { border-color: var(--accent); }
   /* A narrow window: the tabs keep the room, the buttons show icons (their names stay for screen readers). */

@@ -1,39 +1,91 @@
-# Mugs
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">
+    <img src="docs/banner.png" width="480" alt="Mugs">
+  </picture>
+</h1>
+
+<img src="https://img.shields.io/badge/version-0.5.3-3cc8b4" alt="version 0.5.3">
+<img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
+<img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
+<img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
 
 Menedżer sesji SSH, Telnet i RDP dla administratorów, którzy pracują na wielu serwerach, także
 starszych (np. IBM AIX). Po lewej drzewo hostów w folderach, po prawej sesje w kartach. Napisany
 w Rust, Tauri 2 i Svelte 5.
 
-Nazwa to skrót od „Menedżer Uniwersalny Graficzny Sesji”.
+Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustawieniach.
+[English](README.md)
 
-[English](README.md) · Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany
-w Ustawieniach.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
+  <img src="docs/screenshots/main-light.png" alt="Mugs: po lewej drzewo hostów, po prawej dwie sesje SSH obok siebie, AIX i Debian">
+</picture>
 
 ## Co potrafi
 
-- **SSH:** plik klucza, agent SSH albo hasło; bastiony; włączany świadomie tryb starych
-  algorytmów dla dawnych serwerów; panel plików SFTP obok sesji.
+- **SSH:** plik klucza, agent SSH albo hasło; bastiony; włączany świadomie tryb starych algorytmów
+  dla dawnych serwerów; panel plików SFTP obok sesji; przekierowanie portów dla hosta, lokalne
+  (`-L`) i zdalne (`-R`); samoczynne ponowne łączenie.
 - **Telnet:** własny klient RFC 854 z negocjacją typu terminala i rozmiaru okna, z widocznym
   ostrzeżeniem.
-- **RDP:** wbudowany klient (IronRDP) w osobnym procesie, ze schowkiem tekstu, obrazków i plików
-  oraz zmianą rozdzielczości razem z oknem. Na Windows także systemowy klient (`mstsc`), osobno
-  albo w karcie.
-- **Terminal:** xterm.js; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z edytorem na obrazku
-  klawiatury; klawisze programowane przez serwer (UDK); kodowania np. ISO-8859-2, CP852, CP1250;
-  dwie sesje obok siebie.
+- **RDP:** wbudowany klient (IronRDP) w osobnym procesie, z dźwiękiem z serwera, schowkiem tekstu,
+  obrazków i plików oraz zmianą rozdzielczości razem z oknem. Pliki skopiowane na serwerze trafiają
+  od razu do schowka tego komputera albo czekają, aż je zapiszesz. Na Windows także systemowy
+  klient (`mstsc`), osobno albo w karcie; może też przekazać serwerowi kartę inteligentną albo
+  YubiKeya (PIV).
+- **Terminal:** xterm.js; szukanie w treści; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z
+  edytorem na obrazku klawiatury; klawisze programowane przez serwer (UDK); kodowania np.
+  ISO-8859-2, CP852, CP1250.
+- **Praca na wielu sesjach:** podział karty obok siebie albo jedna pod drugą, siatka do 16 sesji;
+  pisanie do kilku naraz; zapisane polecenia; powiadomienie, gdy długie polecenie się skończy;
+  zapis sesji do folderu.
 - **Plik z hostami:** jeden plik szyfrowany hasłem głównym (Argon2id + XChaCha20-Poly1305),
   automatyczna blokada, opcjonalne odblokowanie YubiKeyem.
 - **Synchronizacja:** plik może leżeć we wspólnym folderze; gdy dwie kopie się różnią, wybierasz
   wersję.
 - **Import:** z mRemoteNG (z hasłami) i z `~/.ssh/config`.
+- **Wygląd i klawisze:** motywy jasne, ciemne i własny, osobny wygląd terminala dla hosta, kolor
+  karty dla hosta albo folderu, skróty do zmiany. Przełączanie kart i paneli działa też w sesji.
+  Na macOS skróty pokazują klawisze Maca (⌘ ⌥ ⇧).
+
+To, co host robi sam po zalogowaniu (jego polecenia i przekierowanie portów), działa na danym
+komputerze dopiero, gdy na to zezwolisz. Po każdej zmianie Mugs pyta znowu.
 
 Hasła nigdy nie trafiają do interfejsu ani do dziennika. Dane z serwerów (schowek RDP, Telnet,
 synchronizowane pliki) są traktowane jako niezaufane i mają limity.
 
+Edytor map klawiszy pokazuje, który klawisz PC wysyła który klawisz VT220.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/keymap-dark.png">
+  <img src="docs/screenshots/keymap-light.png" alt="Edytor map klawiszy: klawiatura VT220 nad klawiaturą PC, F1 przypisany do PF1">
+</picture>
+
+Motywy programu i domyślny wygląd terminala, który hosty dziedziczą.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/appearance-dark.png">
+  <img src="docs/screenshots/appearance-light.png" alt="Ustawienia, Wygląd: sześć motywów programu i domyślny wygląd terminala">
+</picture>
+
+## Pobierz
+
+Paczki każdej wersji są na stronie [Releases](../../releases), razem z sumami SHA-256:
+
+- **Linux:** `.deb` i `.AppImage` (`PKGBUILD` dla Arch Linux jest w `packaging/arch`)
+- **Windows:** instalator `.exe`
+- **macOS:** `.dmg` dla Apple Silicon i Intel
+
+Paczki nie są podpisane, więc przy pierwszym uruchomieniu system ostrzega. Na Windows wybierz
+„Więcej informacji”, potem „Uruchom mimo to”. Na macOS spróbuj raz otworzyć program,
+potem wybierz „Otwórz mimo to” w Ustawieniach systemowych, Prywatność i ochrona.
+
 ## Stan
 
-Wersja 0.5.2. Główna platforma to Linux. Paczki dla Windows są budowane, ale rzadziej testowane
-na prawdziwym Windows; wersja dla macOS jest próbna.
+Wersja 0.5.3. Linux, Windows i macOS są wspierane tak samo.
+
+Problem z bezpieczeństwem zgłoś prywatnie, jak opisuje [SECURITY.md](SECURITY.md).
 
 ## Budowanie
 
@@ -65,21 +117,8 @@ Na macOS najpierw aplikacja, potem obraz dysku przez
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
 ```
 
-Wszystkie paczki z jednego Maca (Apple Silicon), do `wydanie/<wersja>/{macos,windows,linux}/`:
-
-```bash
-scripts/build-all.sh
-```
-
-Albo po kolei: `scripts/build-mac.sh [arm64|x64|all]` (spakowany `Mugs.app` i `.dmg`, gdy jest
-dmgbuild), `scripts/build-windows.sh` (instalator NSIS i wersja przenośna w zipie, budowane
-krzyżowo; potrzebne `brew install llvm makensis` oraz MSVC CRT i SDK z
-`xwin --accept-license splat --output ~/.xwin`), `scripts/build-linux.sh [x64|arm64]` (`.deb`
-i `.AppImage` w kontenerze Podmana z `packaging/linux/Containerfile`).
-
 `.github/workflows/package.yml` buduje paczki dla Linuksa, Windows i macOS (Apple Silicon i Intel)
 ręcznie, a po tagu `v*` publikuje je też z sumami kontrolnymi jako wydanie na GitHubie.
-Paczki nie są podpisane.
 
 ### Sprawdzenie (to samo co w CI)
 
@@ -88,7 +127,8 @@ npm run check && npm run test:ui && npm run build && cargo fmt --all --check && 
 ```
 
 Proces RDP to osobny workspace Cargo (`crates/rdp`), bo IronRDP i russh potrzebują niezgodnych
-wersji zależności:
+wersji zależności. Jego testy uruchamiają testowy serwer RDP, trzeci workspace
+(`crates/rdp-testserver`), który nigdy nie trafia do wydania:
 
 ```bash
 cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target

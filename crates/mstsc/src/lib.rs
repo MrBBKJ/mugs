@@ -37,6 +37,8 @@ pub struct Extras {
     pub drives: bool,
     /// This computer's printers on the server.
     pub printers: bool,
+    /// This computer's smart cards on the server (a YubiKey's PIV card too).
+    pub smart_cards: bool,
     /// 16, 24 or 32 bits.
     pub colors: u8,
     /// RDP performance flags (wallpaper, animations, themes; see `model::RdpSpeed::flags`).
@@ -49,6 +51,7 @@ impl Default for Extras {
             sound: 0,
             drives: false,
             printers: false,
+            smart_cards: false,
             colors: 32,
             performance_flags: 0x180,
         }
@@ -99,6 +102,7 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
          redirectdrives:i:{drives}\r\n\
          drivestoredirect:s:{all}\r\n\
          redirectprinters:i:{printers}\r\n\
+         redirectsmartcards:i:{cards}\r\n\
          session bpp:i:{bpp}\r\n\
          disable wallpaper:i:{nowall}\r\n\
          disable full window drag:i:{nodrag}\r\n\
@@ -111,6 +115,7 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
         drives = u8::from(l.extras.drives),
         all = if l.extras.drives { "*" } else { "" },
         printers = u8::from(l.extras.printers),
+        cards = u8::from(l.extras.smart_cards),
         bpp = if matches!(l.extras.colors, 16 | 24 | 32) {
             l.extras.colors
         } else {
@@ -701,13 +706,15 @@ mod tests {
                 .unwrap()
                 .contains("redirectclipboard:i:0\r\n")
         );
-        // Drives, printers, sound and effects as set; nothing redirected unless asked.
+        // Drives, printers, smart cards, sound and effects as set; nothing redirected unless asked.
         assert!(f.contains("redirectdrives:i:0\r\n") && f.contains("drivestoredirect:s:\r\n"));
+        assert!(f.contains("redirectsmartcards:i:0\r\n"));
         let slow = Launch {
             extras: Extras {
                 sound: 2,
                 drives: true,
                 printers: true,
+                smart_cards: true,
                 colors: 16,
                 performance_flags: 0x2f,
             },
@@ -719,6 +726,7 @@ mod tests {
             "redirectdrives:i:1",
             "drivestoredirect:s:*",
             "redirectprinters:i:1",
+            "redirectsmartcards:i:1",
             "session bpp:i:16",
             "disable wallpaper:i:1",
             "disable themes:i:1",

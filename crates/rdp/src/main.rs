@@ -9,6 +9,7 @@ extern crate lang;
 
 mod clipboard;
 mod dib;
+mod sound;
 mod tls;
 
 use std::time::Duration;
@@ -158,6 +159,7 @@ async fn run(
     // Survives reconnects: the clipboard text offered to the server and the backend's notes.
     let local = clipboard::Local::default();
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
+    let (sound_tx, mut sound) = mpsc::channel(sound::QUEUE);
     let mut reconnecting = false;
     loop {
         let backend = clipboard::TextClipboard {
@@ -165,7 +167,7 @@ async fn run(
             local: local.clone(),
             pending: None,
         };
-        let connected = match connect(&c, size, backend).await {
+        let connected = match connect(&c, size, backend, &sound_tx).await {
             Ok(Connected::Ok(result, _, _))
                 if result.desktop_size.width > MAX_SIDE
                     || result.desktop_size.height > MAX_SIDE =>
@@ -221,6 +223,7 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
+            &mut sound,
             events,
         )
         .await
@@ -270,7 +273,7 @@ impl NetworkClient for NoNetwork {
 fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, String> {
     let codecs = client_codecs_capabilities(&[]).map_err(|e| format!("codecs: {e}"))?;
     Ok(ironrdp_connector::Config {
-        // shortcut: ironrdp-connector 0.10 (and 0.12) keeps `Credentials` (and sspi its copies)
+        // shortcut: ironrdp-connector 0.12 keeps `Credentials` (and sspi its copies)
         // in plain Strings it never wipes, so the password stays in this process's freed
         // memory for the session; upgrade when IronRDP zeroizes credentials.
         credentials: Credentials::UsernamePassword {
@@ -280,13 +283,23 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         domain: c.domain.clone(),
         enable_tls: true,
         enable_credssp: true,
-        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: size,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        // None sends 100, as the connector did before it was a setting.
+        device_scale_factor: None,
+        relative_mouse_input: false,
+        // What the connector sent before it was a setting.
+        connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
         // Windows accepts 100..=500 %; it scales its UI instead of drawing tiny text on HiDPI.
         desktop_scale_factor: c.scale.clamp(100, 500),
         bitmap: Some(ironrdp_connector::BitmapConfig {
@@ -306,7 +319,9 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         license_cache: None,
         enable_server_pointer: true,
         autologon: false,
-        enable_audio_playback: false,
+        // Off: the server is told not to play sound for this session at all.
+        enable_audio_playback: c.sound,
+        enable_audio_capture: false,
         request_data: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
@@ -315,6 +330,9 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        support_dyn_vc_gfx_protocol: false,
     })
 }
 
@@ -330,6 +348,7 @@ async fn connect(
     c: &Connect,
     size: DesktopSize,
     clipboard: clipboard::TextClipboard,
+    sound: &mpsc::Sender<sound::Block>,
 ) -> Result<Connected, String> {
     let stream = tokio::time::timeout(
         Duration::from_secs(c.connect_timeout.clamp(5, 300).into()),
@@ -359,6 +378,10 @@ async fn connect(
         connector = connector.with_static_channel(SafeCliprdr(
             ironrdp_cliprdr::CliprdrClient::new(Box::new(clipboard)),
         ));
+    }
+    // Sound off for this host: no RDPSND channel (and the client info says no playback).
+    if c.sound {
+        connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone()));
     }
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -414,23 +437,22 @@ async fn connect(
     )
     .await
     .map_err(|e| e.to_string())?;
-    Ok(Connected::Ok(Box::new(result), framed, fp))
+    match result {
+        ironrdp_connector::ConnectionOutcome::Connected(result) => {
+            Ok(Connected::Ok(Box::new(result), framed, fp))
+        }
+        // A broker sending us to another host (load balancing): not followed, as before.
+        ironrdp_connector::ConnectionOutcome::Redirected(_) => Err(trs!(
+            "serwer przekierowuje połączenie do innego komputera; tego Mugs nie obsługuje",
+            "the server redirects the connection to another computer; Mugs does not support that"
+        )
+        .into()),
+    }
 }
 
 enum Flow {
     Reconnect(u16, u16, u32),
     Ended(String),
-}
-
-/// A bulk decompressor for the negotiated compression (`ActiveStageBuilder` makes the first).
-fn decompressor(compression: Option<CompressionType>) -> Option<ironrdp_bulk::BulkCompressor> {
-    let kind = match compression? {
-        CompressionType::K8 => ironrdp_bulk::CompressionType::Rdp4,
-        CompressionType::K64 => ironrdp_bulk::CompressionType::Rdp5,
-        CompressionType::Rdp6 => ironrdp_bulk::CompressionType::Rdp6,
-        CompressionType::Rdp61 => ironrdp_bulk::CompressionType::Rdp61,
-    };
-    ironrdp_bulk::BulkCompressor::new(kind).ok()
 }
 
 /// Largest static-channel message (a clipboard bitmap and its header, with room to spare).
@@ -440,8 +462,8 @@ const MAX_CHANNEL_MESSAGE: usize = clipboard::MAX_DIB_BYTES + 64 * 1024;
 const MAX_DYNAMIC_MESSAGE: u32 = 1024 * 1024;
 
 /// What IronRDP holds while joining channel messages, counted before it sees each piece:
-/// `ironrdp-svc` appends pieces until one marked last, and `ironrdp-dvc` trusts the total a
-/// DataFirst announces (up to 4 GiB), both without a limit of their own.
+/// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB), and
+/// `ironrdp-dvc` trusts the total a DataFirst announces, neither with a limit of its own.
 struct ChannelGuard {
     io: u16,
     message: Option<u16>,
@@ -569,7 +591,12 @@ async fn reactivation_step<R: ironrdp_tokio::FramedRead>(
                     return Ok(Step::Channel(Vec::new()));
                 }
                 let frames = stage
-                    .process(image, ironrdp_pdu::Action::X224, &pdu)?
+                    .process(
+                        image,
+                        ironrdp_pdu::Action::X224,
+                        &pdu,
+                        reader.last_read_at(),
+                    )?
                     .into_iter()
                     .filter_map(|o| match o {
                         ActiveStageOutput::ResponseFrame(f) => Some(f),
@@ -578,7 +605,7 @@ async fn reactivation_step<R: ironrdp_tokio::FramedRead>(
                     .collect();
                 return Ok(Step::Channel(frames));
             }
-            seq.step(&pdu, buf)
+            seq.step(&pdu, reader.last_read_at(), buf)
         }
         None => seq.step_no_input(buf),
     };
@@ -785,13 +812,13 @@ async fn session(
         &mut mpsc::UnboundedReceiver<clipboard::Note>,
     ),
     local: &clipboard::Local,
+    sound: &mut mpsc::Receiver<sound::Block>,
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let size = result.desktop_size;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
     let activation = result.activation_factory;
-    let compression = result.compression_type;
     // What the fast-path processor was built for (see the reactivation below).
     let mut built_for = (
         result.io_channel_id,
@@ -843,13 +870,15 @@ async fn session(
 
     let reason = 'outer: loop {
         let outputs = if let Some(payload) = held.pop_front() {
-            stage.process(&mut image, ironrdp_pdu::Action::FastPath, &payload)?
+            // Held during a reactivation; its arrival time is not kept (IronRDP uses it only for
+            // the server's network autodetection, which runs on X.224 frames, not fast-path).
+            stage.process(&mut image, ironrdp_pdu::Action::FastPath, &payload, None)?
         } else {
             tokio::select! {
                 frame = reader.read_pdu() => {
                     let (action, payload) = frame.map_err(|e| ironrdp_session::custom_err!("read frame", e))?;
                     if guard.check(action, &payload)? {
-                        stage.process(&mut image, action, &payload)?
+                        stage.process(&mut image, action, &payload, reader.last_read_at())?
                     } else {
                         Vec::new()
                     }
@@ -969,6 +998,11 @@ async fn session(
                     }
                     Request::Connect(_) => Vec::new(),
                 },
+                // Never `None`: `run` keeps a sender for the next connection.
+                Some(block) = sound.recv() => {
+                    let _ = events.send(Event::Audio { rate: block.rate, channels: block.channels, pcm: block.pcm }).await;
+                    Vec::new()
+                }
                 note = notes.recv() => match note {
                     Some(clipboard::Note::Cliprdr(m)) => cliprdr(&mut stage, m)?,
                     Some(clipboard::Note::RemoteText(text)) => {
@@ -1098,11 +1132,24 @@ async fn session(
                                 ironrdp_session::custom_err!("reactivation write", e)
                             })?;
                         }
+                        // A broker sending the session to another host: not followed (as when
+                        // connecting); said plainly instead of IronRDP's "consumed" error.
+                        if matches!(
+                            seq.connection_activation_state(),
+                            ConnectionActivationState::Redirected { .. }
+                        ) {
+                            return Err(ironrdp_session::general_err!(trs!(
+                                "serwer przekierowuje sesję do innego komputera; tego Mugs nie obsługuje",
+                                "the server redirects the session to another computer; Mugs does not support that"
+                            )));
+                        }
                         if let ConnectionActivationState::Finalized {
                             desktop_size,
                             share_id,
+                            static_channel_chunk_size,
                             enable_server_pointer,
                             pointer_software_rendering,
+                            ..
                         } = seq.connection_activation_state()
                         {
                             if desktop_size.width > MAX_SIDE || desktop_size.height > MAX_SIDE {
@@ -1115,10 +1162,10 @@ async fn session(
                                 desktop_size.width,
                                 desktop_size.height,
                             );
-                            // Windows goes on with the same compression history (and pointer
-                            // cache) after a resize: a new processor would decode its next
-                            // compressed update wrong and end the session. So it is kept, and
-                            // replaced only when what it was built for changed.
+                            // Windows goes on with the same pointer cache after a resize, and a
+                            // new processor starts with an empty one: it is kept, and replaced
+                            // only when what it was built for changed. (The compression history
+                            // lives in the stage and always carries over.)
                             let now = (
                                 seq.io_channel_id(),
                                 seq.user_channel_id(),
@@ -1135,10 +1182,14 @@ async fn session(
                                         share_id,
                                         enable_server_pointer,
                                         pointer_software_rendering,
-                                        bulk_decompressor: decompressor(compression),
                                     }
                                     .build(),
                                 );
+                            }
+                            if !stage.set_static_channel_chunk_size(static_channel_chunk_size) {
+                                return Err(ironrdp_session::general_err!(
+                                    "invalid channel chunk size from the server"
+                                ));
                             }
                             stage.set_share_id(share_id);
                             stage.set_enable_server_pointer(enable_server_pointer);

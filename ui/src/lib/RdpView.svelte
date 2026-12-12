@@ -4,6 +4,8 @@
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
   import { SCANCODES } from './scancodes';
+  import Icon from './Icon.svelte';
+  import { RdpAudio } from './rdpAudio';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
   import { DEFAULT_LIMITS, barSummary } from './fmt';
@@ -37,6 +39,10 @@
   let drives = $state(false);
   /** Windows' own client draws the desktop in a native window over this tab (its handle). */
   let embed = $state<number | null>(null);
+  /** The server's sound (only when the host plays it here; otherwise none arrives). */
+  const audio = new RdpAudio();
+  /** The first picture of the desktop arrived; until then the tab says it is waiting for it. */
+  let painted = $state(false);
   /** The host's key map: physical key `from` acts as key `to` (e.g. Caps Lock as Ctrl). */
   let remap = new Map<string, string>();
   const dpr = () => window.devicePixelRatio || 1;
@@ -45,12 +51,14 @@
   const scale = () => Math.max(100, Math.min(500, Math.round(dpr() * 100)));
 
   const conn = new Connection((s) => onstatus(s), async () => {
+    painted = false;
     const o = await api.openSession(
       host,
       { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, attempt: conn.attemptId, cols: physical().w, rows: physical().h, scale: scale() },
       draw,
       (reason) => {
         release();
+        audio.close();
         id = null;
         acks.stop();
         external = false;
@@ -152,11 +160,13 @@
     const pixels = () => new Uint8ClampedArray(bytes.buffer as ArrayBuffer, bytes.byteOffset + 12, w * h * 4);
     const complete = w && h && bytes.byteLength >= 12 + w * h * 4;
     switch (bytes[0]) {
-      case 0: if (complete) ctx.putImageData(new ImageData(pixels(), w, h), x, y); break;
+      case 0: if (complete) { ctx.putImageData(new ImageData(pixels(), w, h), x, y); painted = true; } break;
       case 1: resizeCanvas(w, h); break;
       case 2: if (complete) setPointer(pixels(), w, h, x, y); break;
       case 3: cursor = 'default'; break;
       case 4: cursor = 'none'; break;
+      // Sound: the rate in x (low) and y (high), channels in w.
+      case 6: audio.play(x | (y << 16), w, bytes.subarray(12)); break;
       case 5: {
         // The server copied files: their list (JSON). Nothing is saved until asked.
         try {
@@ -309,6 +319,7 @@
     acks.stop();
     // A focused canvas going away fires no blur: stop capturing system keys explicitly.
     release();
+    audio.close();
     clearTimeout(resizeTimer);
     clearTimeout(timer);
     if (id !== null) api.closeSession(id);
@@ -351,11 +362,11 @@
       style:height="{size.height}px"
       style:cursor={cursor}
       onmousemove={(e) => queue({ MouseMove: pos(e) })}
-      onmousedown={(e) => { canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
+      onmousedown={(e) => { audio.wake(); canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
       onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
       oncontextmenu={(e) => e.preventDefault()}
       onwheel={wheel}
-      onkeydown={(e) => key(e, true)}
+      onkeydown={(e) => { audio.wake(); key(e, true); }}
       onkeyup={(e) => key(e, false)}
       onblur={blurred}
       onfocus={focused}
@@ -372,6 +383,14 @@
       <RdpFilesBar files={remoteFiles} note={filesNote} {saving} {limits} {auto} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
     {/key}
   {/if}
+  {#if conn.stage === 'open' && !painted && !external && embed === null}
+    <div class="waiting" role="status">
+      <span class="spin" aria-hidden="true"><Icon name="loader" size={20} /></span>
+      <p><strong>{t('session.rdp.waiting')}</strong></p>
+      <p class="hint">{t('session.rdp.waitingHint')}</p>
+      {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
+    </div>
+  {/if}
   <SessionOverlay {conn} cert {ongiveup} />
 </div>
 
@@ -380,6 +399,15 @@
   .hidden { visibility: hidden; }
   .screen { position: relative; flex: 1; min-height: 0; overflow: auto; }
   canvas { display: block; outline: none; cursor: default; }
+  /* Before the first picture: a quiet note (it waits a moment, so a quick desktop shows no flash). */
+  .waiting {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: var(--space-2); padding: var(--space-6); text-align: center; color: var(--fg); background: var(--term-bg);
+    animation: fade-in var(--dur-pop) var(--ease) 250ms both;
+  }
+  .waiting p { margin: 0; max-width: 46ch; }
+  .waiting .hint { color: var(--fg-muted); font-size: var(--text-help); }
+  .waiting button { margin-top: var(--space-2); height: var(--control-h); padding: 0 14px; }
   .external { position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px;
     background: var(--bg); color: var(--fg); text-align: center; }
   .external p { margin: 0; max-width: 46ch; }

@@ -1,129 +1,24 @@
-//! Drives the real `mugs-rdp` binary over rdp-proto against an in-process
-//! IronRDP server with TLS + NLA. The TLS key in tests/fixtures is test-only.
+//! Drives the real `mugs-rdp` binary over rdp-proto against an IronRDP server with TLS + NLA:
+//! `mugs-rdp-testserver` from crates/rdp-testserver, its own workspace (it runs on
+//! ironrdp-server, which can lag behind the IronRDP crates the client uses), built here on
+//! first use and run as a process per test. The TLS key in tests/fixtures is test-only.
 
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat,
-    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, TlsIdentityCtx,
-};
 use rdp_proto::{Connect, Event, Input, Request};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
-/// BGRA as the server sends it; the client must deliver RGBA.
-const BGRA: [u8; 4] = [0x40, 0x80, 0xC0, 0xFF];
+#[path = "support/image.rs"]
+mod image;
 
-/// Input as the server saw it (`Debug` text: the server's event types have no `PartialEq`).
+/// Input as the server saw it (the `Debug` text of its event types).
 type Seen = String;
 
-struct Input_(mpsc::UnboundedSender<Seen>);
-
-impl RdpServerInputHandler for Input_ {
-    fn keyboard(&mut self, event: KeyboardEvent) {
-        let _ = self.0.send(format!("{event:?}"));
-    }
-    fn mouse(&mut self, event: MouseEvent) {
-        let _ = self.0.send(format!("{event:?}"));
-    }
-}
-
-/// Takes the size the client asks for (display control) as the new desktop size.
-struct Display {
-    size: DesktopSize,
-    layouts: mpsc::UnboundedSender<DesktopSize>,
-    resized: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
-}
-
-impl Display {
-    fn new() -> Self {
-        let (layouts, resized) = mpsc::unbounded_channel();
-        Self {
-            size: DesktopSize {
-                width: 640,
-                height: 480,
-            },
-            layouts,
-            resized: std::sync::Arc::new(tokio::sync::Mutex::new(resized)),
-        }
-    }
-}
-
-/// Sends one bitmap, then one pointer shape, then a resize when the client asks for one
-/// (after which the server reactivates and starts a new `OneUpdate`).
-struct OneUpdate(
-    u8,
-    std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
-);
-
-#[async_trait::async_trait]
-impl RdpServerDisplayUpdates for OneUpdate {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
-        self.0 += 1;
-        if self.0 == 2 {
-            // 16x16 opaque red pointer, click point (3, 4).
-            return Ok(Some(DisplayUpdate::RGBAPointer(
-                ironrdp_server::RGBAPointer {
-                    cache_index: 0,
-                    width: 16,
-                    height: 16,
-                    hot_x: 3,
-                    hot_y: 4,
-                    // Despite the type's name the server puts these bytes into the 32 bpp RDP
-                    // pointer as-is, and RDP's byte order there is BGRA: this is red.
-                    data: [0x20u8, 0x20, 0xE0, 0xFF].repeat(16 * 16),
-                },
-            )));
-        }
-        if self.0 > 2 {
-            return Ok(self.1.lock().await.recv().await.map(DisplayUpdate::Resize));
-        }
-        let (w, h) = (64u16, 48u16);
-        let data: Vec<u8> = BGRA
-            .iter()
-            .copied()
-            .cycle()
-            .take(usize::from(w) * usize::from(h) * 4)
-            .collect();
-        Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
-            x: 10,
-            y: 20,
-            width: NonZeroU16::new(w).unwrap(),
-            height: NonZeroU16::new(h).unwrap(),
-            format: PixelFormat::BgrA32,
-            data: data.into(),
-            stride: NonZeroUsize::new(usize::from(w) * 4).unwrap(),
-        })))
-    }
-}
-
-#[async_trait::async_trait]
-impl RdpServerDisplay for Display {
-    async fn size(&mut self) -> DesktopSize {
-        self.size
-    }
-    // As real servers do: the desktop the client asks for.
-    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
-        self.size = client_size;
-        client_size
-    }
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(OneUpdate(0, self.resized.clone())))
-    }
-    fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
-        if let Some(m) = layout.monitors().first() {
-            let (width, height) = m.dimensions();
-            let _ = self.layouts.send(DesktopSize {
-                width: width as u16,
-                height: height as u16,
-            });
-        }
-    }
-}
-
-/// The file the test server puts on its clipboard.
-const SERVER_FILE: &[u8] = b"zawartosc pliku z serwera\n";
+use image::{SERVER_FILE, SERVER_SOUND};
 
 /// What the test server puts on its clipboard when ready.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,13 +27,9 @@ enum Offer {
     Image,
 }
 
-/// The test image: odd width, over 1 MiB as RGBA, every pixel different (a flipped row or a
-/// swapped channel shows), opaque.
+/// The test image (tests/support/image.rs, which the server sends and expects as well).
 fn test_image() -> rdp_proto::image::Rgba {
-    let (width, height) = (401u32, 701u32);
-    let pixels = (0..width * height)
-        .flat_map(|i| [(i * 3) as u8, (i * 5 + 1) as u8, (i / 7) as u8, 255])
-        .collect();
+    let (width, height, pixels) = image::rgba();
     rdp_proto::image::Rgba {
         width,
         height,
@@ -146,278 +37,102 @@ fn test_image() -> rdp_proto::image::Rgba {
     }
 }
 
-/// The test image as a DIB: `bits` 24 (rows padded to 4 bytes) or 32, bottom-up.
-fn test_dib(bits: u16) -> Vec<u8> {
-    let img = test_image();
-    let (w, h) = (img.width as usize, img.height as usize);
-    let px = usize::from(bits / 8);
-    let stride = (w * px + 3) & !3;
-    let mut d = Vec::new();
-    d.extend_from_slice(&40u32.to_le_bytes());
-    d.extend_from_slice(&(w as i32).to_le_bytes());
-    d.extend_from_slice(&(h as i32).to_le_bytes());
-    d.extend_from_slice(&1u16.to_le_bytes());
-    d.extend_from_slice(&bits.to_le_bytes());
-    d.extend_from_slice(&0u32.to_le_bytes());
-    d.extend_from_slice(&((stride * h) as u32).to_le_bytes());
-    d.extend_from_slice(&[0; 16]);
-    for y in (0..h).rev() {
-        let start = d.len();
-        for p in img.pixels[y * w * 4..(y + 1) * w * 4].chunks(4) {
-            d.extend_from_slice(&[p[2], p[1], p[0]]);
-            if bits == 32 {
-                d.push(0);
-            }
-        }
-        d.resize(start + stride, 0);
-    }
-    d
+/// The test server's binary, built once per test run with its own lock file and target dir
+/// (never the one this test runs from: cargo holds that one while the tests run).
+fn server_binary() -> &'static std::path::Path {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rdp-testserver");
+        let target = dir.join("target");
+        let status = std::process::Command::new(env!("CARGO"))
+            .args(["build", "--locked", "--quiet", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "building crates/rdp-testserver failed");
+        target.join("debug").join(format!(
+            "mugs-rdp-testserver{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    })
 }
 
-/// The test server's clipboard: offers one file when ready, serves its contents, and fetches
-/// the first file the client offers (what it gets goes to `seen`).
-#[derive(Debug)]
-struct ServerClip {
-    events: Option<mpsc::UnboundedSender<ironrdp_server::ServerEvent>>,
-    seen: std::sync::mpsc::Sender<String>,
-    offer: Offer,
+/// A running test server; it ends with this value.
+struct Server {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    _child: tokio::process::Child,
 }
 
-ironrdp_core::impl_as_any!(ServerClip);
-
-impl ServerClip {
-    fn send(&self, m: ironrdp_cliprdr::backend::ClipboardMessage) {
-        if let Some(e) = &self.events {
-            let _ = e.send(ironrdp_server::ServerEvent::Clipboard(m));
-        }
+impl Server {
+    /// Connections it accepted so far.
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 }
 
-impl ironrdp_cliprdr::backend::CliprdrBackend for ServerClip {
-    fn temporary_directory(&self) -> &str {
-        ""
-    }
-    fn client_capabilities(&self) -> ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags {
-        use ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags as F;
-        F::USE_LONG_FORMAT_NAMES
-            | F::STREAM_FILECLIP_ENABLED
-            | F::FILECLIP_NO_FILE_PATHS
-            | F::CAN_LOCK_CLIPDATA
-    }
-    fn on_ready(&mut self) {}
-    fn on_request_format_list(&mut self) {}
-    fn on_process_negotiated_capabilities(
-        &mut self,
-        _: ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags,
-    ) {
-        if self.offer == Offer::Image {
-            self.send(
-                ironrdp_cliprdr::backend::ClipboardMessage::SendInitiateCopy(vec![
-                    ironrdp_cliprdr::pdu::ClipboardFormat::new(
-                        ironrdp_cliprdr::pdu::ClipboardFormatId::CF_DIB,
-                    ),
-                ]),
-            );
-            return;
-        }
-        self.send(
-            // A folder first: the client shows only the file, but must ask for it by its
-            // index on this list (1), not on the shown one (0).
-            ironrdp_cliprdr::backend::ClipboardMessage::SendInitiateFileCopy(vec![
-                ironrdp_cliprdr::pdu::FileDescriptor::new("katalog")
-                    .with_attributes(ironrdp_cliprdr::pdu::ClipboardFileAttributes::DIRECTORY),
-                ironrdp_cliprdr::pdu::FileDescriptor::new("raport.txt")
-                    .with_file_size(SERVER_FILE.len() as u64),
-            ]),
-        );
-    }
-    fn on_remote_copy(&mut self, formats: &[ironrdp_cliprdr::pdu::ClipboardFormat]) {
-        use ironrdp_cliprdr::pdu::ClipboardFormatName;
-        let _ = self.seen.send(format!("copy {}", formats.len()));
-        if formats
-            .iter()
-            .any(|f| f.id == ironrdp_cliprdr::pdu::ClipboardFormatId::CF_DIB)
-        {
-            self.send(
-                ironrdp_cliprdr::backend::ClipboardMessage::SendInitiatePaste(
-                    ironrdp_cliprdr::pdu::ClipboardFormatId::CF_DIB,
-                ),
-            );
-            return;
-        }
-        if let Some(f) = formats
-            .iter()
-            .find(|f| f.name.as_ref() == Some(&ClipboardFormatName::FILE_LIST))
-        {
-            self.send(ironrdp_cliprdr::backend::ClipboardMessage::SendInitiatePaste(f.id));
-        }
-    }
-    fn on_remote_file_list(
-        &mut self,
-        files: &[ironrdp_cliprdr::pdu::FileDescriptor],
-        clip: Option<u32>,
-    ) {
-        let _ = self.seen.send(format!(
-            "list {}",
-            files
-                .iter()
-                .map(|f| f.name.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-        self.send(
-            ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsRequest(
-                ironrdp_cliprdr::pdu::FileContentsRequest {
-                    stream_id: 77,
-                    index: 0,
-                    flags: ironrdp_cliprdr::pdu::FileContentsFlags::RANGE,
-                    position: 0,
-                    // Not past the end: the library refuses that (and the server would drop us).
-                    requested_size: files.first().and_then(|f| f.file_size).unwrap_or(0) as u32,
-                    data_id: clip,
-                },
-            ),
-        );
-    }
-    fn on_format_data_request(&mut self, r: ironrdp_cliprdr::pdu::FormatDataRequest) {
-        use ironrdp_cliprdr::pdu::OwnedFormatDataResponse as R;
-        let response = if self.offer == Offer::Image
-            && r.format == ironrdp_cliprdr::pdu::ClipboardFormatId::CF_DIB
-        {
-            R::new_data(test_dib(24))
-        } else {
-            R::new_error()
-        };
-        self.send(ironrdp_cliprdr::backend::ClipboardMessage::SendFormatData(
-            response,
-        ));
-    }
-    fn on_format_data_response(&mut self, r: ironrdp_cliprdr::pdu::FormatDataResponse<'_>) {
-        let _ = self.seen.send(if r.data() == test_dib(32).as_slice() {
-            "dib ok".to_string()
-        } else {
-            format!("dib other ({} B)", r.data().len())
-        });
-    }
-    fn on_file_contents_request(&mut self, r: ironrdp_cliprdr::pdu::FileContentsRequest) {
-        use ironrdp_cliprdr::pdu::FileContentsResponse as R;
-        if r.index != 1 {
-            self.send(
-                ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(
-                    R::new_data_response(r.stream_id, b"not this one".to_vec()),
-                ),
-            );
-            return;
-        }
-        let from = (r.position as usize).min(SERVER_FILE.len());
-        let to = (from + r.requested_size as usize).min(SERVER_FILE.len());
-        self.send(
-            ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(
-                R::new_data_response(r.stream_id, SERVER_FILE[from..to].to_vec()),
-            ),
-        );
-    }
-    fn on_file_contents_response(&mut self, r: ironrdp_cliprdr::pdu::FileContentsResponse<'_>) {
-        let _ = self
-            .seen
-            .send(format!("got {}", String::from_utf8_lossy(r.data())));
-    }
-    fn on_lock(&mut self, _: ironrdp_cliprdr::pdu::LockDataId) {}
-    fn on_unlock(&mut self, _: ironrdp_cliprdr::pdu::LockDataId) {}
+/// Starts a TLS+NLA server (user `admin` / `secret`); returns it and the input it sees.
+async fn server() -> (Server, mpsc::UnboundedReceiver<Seen>) {
+    let (server, rx, _) = server_with(None).await;
+    (server, rx)
 }
 
-struct ClipFactory {
-    events: Option<mpsc::UnboundedSender<ironrdp_server::ServerEvent>>,
-    seen: std::sync::mpsc::Sender<String>,
-    offer: Offer,
-}
-
-impl ironrdp_cliprdr::backend::CliprdrBackendFactory for ClipFactory {
-    fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
-        Box::new(ServerClip {
-            events: self.events.clone(),
-            seen: self.seen.clone(),
-            offer: self.offer,
-        })
-    }
-}
-
-impl ironrdp_server::ServerEventSender for ClipFactory {
-    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ironrdp_server::ServerEvent>) {
-        self.events = Some(sender);
-    }
-}
-
-impl ironrdp_server::CliprdrServerFactory for ClipFactory {}
-
-/// Connections each test server (by port) accepted.
-static ACCEPTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u16, usize>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn accepted(port: u16) -> usize {
-    ACCEPTED.lock().unwrap().get(&port).copied().unwrap_or(0)
-}
-
-/// Starts a TLS+NLA server (user `admin` / `secret`); returns its port and the input it sees.
-/// The server future is not `Send`, so it runs on its own single-threaded runtime.
-async fn server() -> (u16, mpsc::UnboundedReceiver<Seen>) {
-    let (port, rx, _) = server_with(None).await;
-    (port, rx)
-}
-
-/// The same with a clipboard (files), whose doings come out of the third value.
+/// The same with a clipboard, whose doings come out of the third value.
 async fn server_with(
     clip: Option<Offer>,
 ) -> (
-    u16,
+    Server,
     mpsc::UnboundedReceiver<Seen>,
     std::sync::mpsc::Receiver<String>,
 ) {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    std_listener.set_nonblocking(true).unwrap();
-    let port = std_listener.local_addr().unwrap().port();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (seen_tx, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-            let cert = std::path::PathBuf::from(format!("{dir}/cert.pem"));
-            let key = std::path::PathBuf::from(format!("{dir}/key.pem"));
-            let identity = TlsIdentityCtx::init_from_paths(&cert, &key).unwrap();
-            let acceptor = identity.make_acceptor().unwrap();
-            let mut server = RdpServer::builder()
-                .with_addr(([127, 0, 0, 1], port))
-                .with_hybrid(acceptor, identity.pub_key)
-                .with_input_handler(Input_(tx))
-                .with_display_handler(Display::new())
-                .with_honor_client_desktop_size(true)
-                .with_cliprdr_factory(clip.map(|offer| {
-                    Box::new(ClipFactory {
-                        events: None,
-                        seen: seen_tx,
-                        offer,
-                    }) as Box<dyn ironrdp_server::CliprdrServerFactory>
-                }))
-                .build();
-            server.set_credentials(Some(Credentials {
-                username: "admin".into(),
-                password: "secret".into(),
-                domain: None,
-            }));
-            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
-            // One connection at a time is enough for these tests.
-            while let Ok((stream, _)) = listener.accept().await {
-                *ACCEPTED.lock().unwrap().entry(port).or_default() += 1;
-                let _ = server.run_connection(stream).await;
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let mut command = Command::new(server_binary());
+    command.arg(fixtures);
+    match clip {
+        Some(Offer::Files) => command.arg("files"),
+        Some(Offer::Image) => command.arg("image"),
+        None => &mut command,
+    };
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the test server starts");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("the test server says its port")
+        .unwrap()
+        .expect("the test server ended");
+    let port = first
+        .strip_prefix("port ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("not a port line: {first}"));
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (input_tx, input) = mpsc::unbounded_channel();
+    let (clip_tx, clip) = std::sync::mpsc::channel();
+    let counter = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line == "accepted" {
+                counter.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(i) = line.strip_prefix("input ") {
+                let _ = input_tx.send(i.to_string());
+            } else if let Some(c) = line.strip_prefix("clip ") {
+                let _ = clip_tx.send(c.to_string());
             }
-        });
+        }
     });
-    (port, rx, seen)
+    let server = Server {
+        port,
+        accepted,
+        _child: child,
+    };
+    (server, input, clip)
 }
 
 struct Proc {
@@ -476,12 +191,14 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         connect_timeout: 20,
         colors: 32,
         performance_flags: 0,
+        sound: false,
     })
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn certificate_is_pinned_then_screen_and_input_flow() {
-    let (port, mut seen) = server().await;
+    let (srv, mut seen) = server().await;
+    let port = srv.port;
 
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
@@ -587,7 +304,8 @@ async fn certificate_is_pinned_then_screen_and_input_flow() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_and_changed_certificate_are_refused() {
-    let (port, _seen) = server().await;
+    let (srv, _seen) = server().await;
+    let port = srv.port;
 
     // Learn the real fingerprint first.
     let mut p = spawn();
@@ -655,7 +373,8 @@ async fn messages_come_in_the_language_the_app_passes() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_process_runs_under_a_memory_ceiling() {
-    let (port, _seen) = server().await;
+    let (srv, _seen) = server().await;
+    let port = srv.port;
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
     let Event::UnknownCertificate { fingerprint } = p.next().await else {
@@ -693,7 +412,8 @@ async fn the_process_runs_under_a_memory_ceiling() {
 /// only when asked; the client's file is read only when the server asks for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_move_through_the_clipboard_only_when_asked() {
-    let (port, _seen, clip) = server_with(Some(Offer::Files)).await;
+    let (srv, _seen, clip) = server_with(Some(Offer::Files)).await;
+    let port = srv.port;
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
     let Event::UnknownCertificate { fingerprint } = p.next().await else {
@@ -793,7 +513,8 @@ async fn files_move_through_the_clipboard_only_when_asked() {
 /// is not an image ends the offer instead of being sent cut or broken.
 #[tokio::test(flavor = "multi_thread")]
 async fn images_move_through_the_clipboard_both_ways() {
-    let (port, _seen, clip) = server_with(Some(Offer::Image)).await;
+    let (srv, _seen, clip) = server_with(Some(Offer::Image)).await;
+    let port = srv.port;
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
     let Event::UnknownCertificate { fingerprint } = p.next().await else {
@@ -854,6 +575,35 @@ async fn connected(port: u16) -> Proc {
     p
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_from_the_server_arrives_as_pcm_when_asked() {
+    let (srv, _seen) = server().await;
+    let port = srv.port;
+    let mut p = spawn();
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    let mut p = spawn();
+    let Request::Connect(mut c) = connect(port, "secret", None, Some(fingerprint)) else {
+        unreachable!()
+    };
+    c.sound = true;
+    p.send(Request::Connect(c)).await;
+    assert!(matches!(p.next().await, Event::Connected { .. }));
+    loop {
+        if let Event::Audio {
+            rate,
+            channels,
+            pcm,
+        } = p.next().await
+        {
+            assert_eq!((rate, channels, pcm.as_slice()), (44_100, 2, SERVER_SOUND));
+            break;
+        }
+    }
+}
+
 /// After a resize the session goes on at the new size: a `Resized` (never a second
 /// `Connected`, which the app does not expect), then frames and input as before.
 async fn resized_and_alive(p: &mut Proc, seen: &mut mpsc::UnboundedReceiver<Seen>, w: u16, h: u16) {
@@ -884,7 +634,8 @@ async fn resized_and_alive(p: &mut Proc, seen: &mut mpsc::UnboundedReceiver<Seen
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_desktop_follows_the_window_size() {
-    let (port, mut seen) = server().await;
+    let (srv, mut seen) = server().await;
+    let port = srv.port;
     let mut p = connected(port).await;
     // Live, on the same connection (the server reactivates).
     for (w, h) in [(1024, 768), (1280, 720), (802, 601)] {
@@ -898,7 +649,7 @@ async fn the_desktop_follows_the_window_size() {
         let w = w & !1;
         resized_and_alive(&mut p, &mut seen, w, h).await;
     }
-    assert_eq!(accepted(port), 2, "the certificate probe and one session");
+    assert_eq!(srv.accepted(), 2, "the certificate probe and one session");
     p.send(Request::Close).await;
     loop {
         if let Event::Closed { .. } = p.next().await {
@@ -909,7 +660,8 @@ async fn the_desktop_follows_the_window_size() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resize_before_display_control_reconnects_at_the_new_size() {
-    let (port, mut seen) = server().await;
+    let (srv, mut seen) = server().await;
+    let port = srv.port;
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
     let Event::UnknownCertificate { fingerprint } = p.next().await else {
@@ -919,7 +671,7 @@ async fn a_resize_before_display_control_reconnects_at_the_new_size() {
     // the process reconnects); sometimes the channel wins and it is live. Try until it
     // reconnects.
     for _ in 0..10 {
-        let before = accepted(port);
+        let before = srv.accepted();
         let mut p = spawn();
         p.send(connect(port, "secret", None, Some(fingerprint.clone())))
             .await;
@@ -931,7 +683,7 @@ async fn a_resize_before_display_control_reconnects_at_the_new_size() {
         .await;
         assert!(matches!(p.next().await, Event::Connected { .. }));
         resized_and_alive(&mut p, &mut seen, 1000, 700).await;
-        if accepted(port) - before == 2 {
+        if srv.accepted() - before == 2 {
             return;
         }
     }

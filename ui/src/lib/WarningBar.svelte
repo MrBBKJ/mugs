@@ -29,6 +29,7 @@
 {/if}
 
 <style>
+  .bar { animation: fade-in var(--dur-pop) var(--ease); transition: background-color var(--dur-pop) var(--ease), color var(--dur-pop) var(--ease); }
   .bar {
     flex: none; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-1) var(--space-3); min-height: 28px;
     font-size: var(--text-sm); color: var(--fg-muted); background: var(--surface); border-bottom: 1px solid var(--line);
