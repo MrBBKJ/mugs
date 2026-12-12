@@ -1,28 +1,31 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { barSummary, sizeText, type ClipFile, type Limits } from './fmt';
+  import { MAX_FILES, barSummary, clipItems, sizeText, type ClipFile, type Limits } from './fmt';
   import { t } from './i18n';
 
-  /** Files the server copied to its clipboard: names and sizes first, nothing is saved until asked. */
+  /** Files and folders the server copied to its clipboard: names and sizes first, nothing is saved until asked. */
   let { files, note, saving, limits, auto, onsave, onhide }: {
     files: ClipFile[] | null; note: string; saving: boolean; limits: Limits; /** Copied to the clipboard by itself: no save button (until that fails). */ auto: boolean; onsave: () => void; onhide: () => void;
   } = $props();
 
   const sum = $derived(files ? barSummary(files, limits) : null);
+  const items = $derived(files ? clipItems(files) : []);
   // Several files: the list starts hidden (it takes a lot of room); "Pokaż pliki" opens it.
   let shown = $state(false);
 </script>
 
 <div class="bar" role="status">
-  <span class="ic"><Icon name="file" size={16} /></span>
+  <span class="ic"><Icon name={items[0]?.isDir ? 'folder' : 'file'} size={16} /></span>
   {#if sum && files}
-    <span class="what" class:wrap={files.length === 1}><span class="first" title={files.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
-    {#if sum.tooBig}
+    <span class="what" class:wrap={items.length === 1}><span class="first" title={items.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
+    {#if sum.tooMany}
+      <span class="muted big">{t('session.rdp.tooMany', { n: MAX_FILES })}</span>
+    {:else if sum.tooBig}
       <span class="muted big">{t('session.rdp.tooBig', { file: limits.fileGb, total: limits.totalGb })}</span>
     {:else if !auto}
       <button type="button" class="primary save" disabled={saving} onclick={onsave}>{t('session.rdp.save')}</button>
     {/if}
-    {#if files.length > 1}
+    {#if items.length > 1}
       <button type="button" class="quiet toggle" aria-expanded={shown} aria-controls="clip-files" onclick={() => (shown = !shown)}>
         <Icon name={shown ? 'chevronDown' : 'chevron'} size={14} />{t(shown ? 'session.rdp.hideFiles' : 'session.rdp.showFiles')}</button>
     {/if}
@@ -30,9 +33,9 @@
   {#if note}<span class="muted">{note}</span>{/if}
   <button type="button" class="icon x" aria-label={t('session.rdp.hide')} title={t('session.rdp.hide')} onclick={onhide}><Icon name="x" size={16} /></button>
 </div>
-{#if files && files.length > 1 && shown}
+{#if items.length > 1 && shown}
   <ul id="clip-files" aria-label={t('session.rdp.list')}>
-    {#each files as f, i (i)}<li><span class="nm">{f.name}</span><span class="muted">{sizeText(f.size, limits)}</span></li>{/each}
+    {#each items as f, i (i)}<li><Icon name={f.isDir ? 'folder' : 'file'} size={16} /><span class="nm">{f.name}</span><span class="muted">{f.isDir ? `${t('session.rdp.inFolder', { n: f.files })} · ` : ''}{sizeText(f.size, limits)}</span></li>{/each}
   </ul>
 {/if}
 

@@ -8,16 +8,20 @@
   import { RdpAudio } from './rdpAudio';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
-  import { DEFAULT_LIMITS, barSummary } from './fmt';
+  import { DEFAULT_LIMITS, barSummary, type ClipFile } from './fmt';
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, onopened, ongiveup }: {
+  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
     /** Has the keyboard (in a split, only one of the shown panes). */
     keyboard?: boolean;
+    /** The server's sound is not played. */
+    muted?: boolean;
+    /** The server's sound started or stopped being heard (also told while muted). */
+    onsound?: (playing: boolean) => void;
     onstatus: (s: TabStatus) => void;
     /** Cancel in a connect question: the parent closes the tab. */
     ongiveup?: () => void;
@@ -40,13 +44,16 @@
   /** Windows' own client draws the desktop in a native window over this tab (its handle). */
   let embed = $state<number | null>(null);
   /** The server's sound (only when the host plays it here; otherwise none arrives). */
-  const audio = new RdpAudio();
+  const audio = new RdpAudio((on) => onsound?.(on));
+  $effect(() => audio.mute(muted));
   /** The first picture of the desktop arrived; until then the tab says it is waiting for it. */
   let painted = $state(false);
   /** The host's key map: physical key `from` acts as key `to` (e.g. Caps Lock as Ctrl). */
   let remap = new Map<string, string>();
   const dpr = () => window.devicePixelRatio || 1;
-  const physical = () => ({ w: Math.round(box.clientWidth * dpr()), h: Math.round(box.clientHeight * dpr()) });
+  /** With the scrollbars: they show only until the desktop has shrunk to the window, and without
+      them it would be resized twice. */
+  const physical = () => ({ w: Math.round(box.offsetWidth * dpr()), h: Math.round(box.offsetHeight * dpr()) });
   /** Windows scales its UI by this (100..500 %) instead of drawing tiny text. */
   const scale = () => Math.max(100, Math.min(500, Math.round(dpr() * 100)));
 
@@ -111,8 +118,11 @@
   }
 
   /** Files the server copied to its clipboard (names, sizes); shown in a bar until saved. */
-  let remoteFiles = $state<{ name: string; size: number }[] | null>(null);
+  let remoteFiles = $state<ClipFile[] | null>(null);
   let filesNote = $state('');
+  /** Why files copied here are not offered to the server; hidden with the bar, it stays so until an offer succeeds. */
+  let offerNote = $state('');
+  let offerHidden = '';
   let saving = $state(false);
   let limits = $state(DEFAULT_LIMITS);
   /** Mode "straight to the clipboard": waits for this tab to be the one in view, falls back to the button on an error. */
@@ -170,7 +180,7 @@
       case 5: {
         // The server copied files: their list (JSON). Nothing is saved until asked.
         try {
-          const list = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as { name: string; size: number }[];
+          const list = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as ClipFile[];
           remoteFiles = list.length ? list : null;
           filesNote = '';
           auto = false;
@@ -178,8 +188,9 @@
           const n = ++announced;
           if (list.length) void api.fileSettings().then((c) => {
             limits = { fileGb: c.rdpMaxFileGb, totalGb: c.rdpMaxTotalGb };
-            // Too big: the bar says so and nothing is downloaded.
-            if (c.rdpFilesClipboard && announced === n && !barSummary(list, limits).tooBig) {
+            // Too big or too many: the bar says so and nothing is downloaded.
+            const sum = barSummary(list, limits);
+            if (c.rdpFilesClipboard && announced === n && !sum.tooBig && !sum.tooMany) {
               auto = true;
               clipPending = true;
             }
@@ -222,7 +233,10 @@
   function focused() {
     // An mstsc tab has no desktop here: nothing to send keys or the clipboard to.
     if (id === null || external || embed !== null) return;
-    api.rdpClipboardSync(id);
+    // A folder copied here that cannot be offered: said in the bar, next to the server's files if any.
+    api.rdpClipboardSync(id).then(() => {
+      offerNote = offerHidden = '';
+    }, (e) => { if (conn.stage === 'open' && String(e) !== offerHidden) offerNote = String(e); });
     api.rdpKeygrab(id);
     grabbing = true;
   }
@@ -378,9 +392,10 @@
       </div>
     {/if}
   </div>
-  {#if remoteFiles || filesNote}
+  {#if remoteFiles || filesNote || offerNote}
     {#key remoteFiles}
-      <RdpFilesBar files={remoteFiles} note={filesNote} {saving} {limits} {auto} onsave={saveFiles} onhide={() => { remoteFiles = null; filesNote = ''; }} />
+      <RdpFilesBar files={remoteFiles} note={[filesNote, offerNote].filter(Boolean).join(' · ')} {saving} {limits} {auto} onsave={saveFiles}
+        onhide={() => { remoteFiles = null; filesNote = ''; if (offerNote) offerHidden = offerNote; offerNote = ''; }} />
     {/key}
   {/if}
   {#if conn.stage === 'open' && !painted && !external && embed === null}

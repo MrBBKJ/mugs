@@ -12,6 +12,7 @@
     "linux": {
       "deb": {
         "depends": [],
+        "recommends": ["pcscd"],
         "conflicts": ["multiremotemanager"],
         "replaces": ["multiremotemanager"],
         "files": {

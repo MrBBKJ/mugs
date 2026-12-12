@@ -24,16 +24,37 @@ pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 /// Largest piece of a file moved through the clipboard in one message.
 pub const FILE_CHUNK: u32 = 1024 * 1024;
-/// Most files in one clipboard copy, either way.
-pub const MAX_CLIPBOARD_FILES: usize = 100;
-/// Longest file name accepted from either side (characters, as the protocol allows).
+/// Most files and folders in one clipboard copy, either way (a longer list is refused whole,
+/// never cut). A list this long stays well below [`MAX_MESSAGE`]: a path has at most
+/// [`MAX_FILE_NAME`] characters.
+pub const MAX_CLIPBOARD_FILES: usize = 5000;
+/// Longest file name, its folders included, accepted from either side (characters, as the
+/// protocol allows).
 pub const MAX_FILE_NAME: usize = 259;
 
-/// A file on a clipboard: its name (no directories) and size in bytes.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+/// A file or folder on a clipboard. A copied folder comes as itself and then everything in it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipFile {
+    /// Its own name, no directories.
     pub name: String,
+    /// Bytes (0 for a folder).
     pub size: u64,
+    /// The folders it is in, from the copied one down; empty: it was copied itself.
+    pub folder: Vec<String>,
+    pub is_dir: bool,
+}
+
+impl ClipFile {
+    /// Length of its path as the protocol sends it, in UTF-16 units.
+    pub fn path_len(&self) -> usize {
+        self.folder.len()
+            + self
+                .folder
+                .iter()
+                .chain([&self.name])
+                .map(|n| n.encode_utf16().count())
+                .sum::<usize>()
+    }
 }
 
 /// App -> RDP process.
@@ -50,7 +71,12 @@ pub enum Request {
     /// The local clipboard text, offered to the server (sent when the session gets focus).
     ClipboardText(String),
     /// Local files offered to the server instead (names and sizes; contents only on request).
-    ClipboardFiles(Vec<ClipFile>),
+    /// `offer` numbers the lists: the same one again changes nothing, and [`Event::FileRead`]
+    /// says which list its index is on. An empty list ends the offer.
+    ClipboardFiles {
+        offer: u32,
+        files: Vec<ClipFile>,
+    },
     /// Get one piece (at most [`FILE_CHUNK`] bytes) of the server's file `index`, from `position`.
     FileChunkWanted {
         index: u32,
@@ -100,6 +126,9 @@ pub struct Connect {
     /// Play the server's sound here (the RDPSND channel); `false`: the channel is not offered
     /// and the server plays nothing for this session.
     pub sound: bool,
+    /// Let the server use this computer's smart cards (the RDPDR channel); `false`: the channel
+    /// is not offered.
+    pub smart_cards: bool,
 }
 
 impl Drop for Connect {
@@ -191,6 +220,7 @@ pub enum Event {
     /// The server wants bytes of a local file the app offered; answer with [`Request::FileData`].
     FileRead {
         stream_id: u32,
+        offer: u32,
         index: u32,
         position: u64,
         size: u32,
@@ -264,7 +294,7 @@ impl Wipe for Request {
             Request::Connect(_)
             | Request::Input(_)
             | Request::ClipboardText(_)
-            | Request::ClipboardFiles(_)
+            | Request::ClipboardFiles { .. }
             | Request::FileData { .. }
             | Request::Resize { .. }
             | Request::FileChunkWanted { .. }
@@ -423,6 +453,7 @@ mod tests {
             colors: 16,
             performance_flags: 1,
             sound: true,
+            smart_cards: false,
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -553,6 +584,7 @@ mod tests {
             colors: 32,
             performance_flags: 0,
             sound: false,
+            smart_cards: false,
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }

@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.5.3-3cc8b4" alt="version 0.5.3">
+<img src="https://img.shields.io/badge/version-0.5.4-3cc8b4" alt="version 0.5.4">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -30,9 +30,10 @@ Settings. [Polski opis](README.pl.md)
 - **Telnet:** own RFC 854 client with terminal type and window size negotiation, shown with a
   warning.
 - **RDP:** built-in client (IronRDP) in a separate process, with the server's sound, text, image
-  and file clipboard, and resizing with the window. Files copied on the server go straight to this
-  computer's clipboard or wait until you save them. On Windows also the system client (`mstsc`),
-  standalone or inside a tab, which can also pass a smart card or a YubiKey (PIV) to the server.
+  and file clipboard (whole folders too), and resizing with the window. Files copied on the server
+  go straight to this computer's clipboard or wait until you save them. A host can be allowed to use
+  this computer's smart cards and YubiKey (PIV). On Windows also the system client (`mstsc`),
+  standalone or inside a tab.
 - **Terminal:** xterm.js; search in the output; key maps for VT100, VT220, VT320, aixterm and SCO
   with a visual editor; user-defined keys (UDK); character sets such as ISO-8859-2, CP852 and
   CP1250.
@@ -81,7 +82,7 @@ choose "Open Anyway" in System Settings, Privacy & Security.
 
 ## Status
 
-Version 0.5.3. Linux, Windows and macOS are supported alike.
+Version 0.5.4. Linux, Windows and macOS are supported alike.
 
 Found a security problem? Please report it privately, see [SECURITY.md](SECURITY.md).
 
@@ -140,11 +141,13 @@ cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
 | `crates/vault` | encrypted host file |
 | `crates/model` | host tree, inheritance, key maps |
 | `crates/ssh`, `crates/telnet` | protocol clients |
+| `crates/tcp` | connecting, shared by SSH, Telnet and RDP |
 | `crates/rdp`, `crates/rdp-proto` | RDP process and its protocol |
 | `crates/rdp-testserver` | RDP server for the RDP tests (not shipped) |
 | `crates/sync` | change and conflict detection for synced files |
 | `crates/mstsc`, `crates/keygrab` | Windows system RDP client and key capture |
 | `crates/yubikey` | YubiKey unlock |
+| `crates/scard` | smart cards (PC/SC) for RDP sessions |
 | `crates/lang` | Polish and English texts of the backend |
 | `ui/` | Svelte frontend |
 | `packaging/` | Linux (deb, AppImage, Arch Linux) and macOS disk image packaging |

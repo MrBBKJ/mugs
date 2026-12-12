@@ -333,7 +333,7 @@ impl client::Handler for Client {
         };
         reply.accept().await;
         tokio::spawn(async move {
-            let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+            let connect = tcp::connect(&host, port);
             if let Ok(Ok(mut local)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
                 let mut remote = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
@@ -810,7 +810,10 @@ async fn connect_hop(
     });
     let connecting = async {
         match via {
-            None => client::connect(config, (t.host.as_str(), t.port), handler).await,
+            None => {
+                let stream = tcp::connect(&t.host, t.port).await?;
+                client::connect_stream(config, stream, handler).await
+            }
             Some(bastion) => {
                 let tunnel = bastion
                     .channel_open_direct_tcpip(t.host.as_str(), t.port.into(), "127.0.0.1", 0)

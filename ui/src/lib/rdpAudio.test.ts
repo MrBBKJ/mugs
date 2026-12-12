@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LEAD, MAX_AHEAD, RdpAudio, deinterleave, startAt } from './rdpAudio.ts';
+import { LEAD, MAX_AHEAD, QUIET_AFTER, RdpAudio, deinterleave, startAt } from './rdpAudio.ts';
 
 test('blocks follow each other, a dry or overlong queue starts over', () => {
   assert.equal(startAt(10, 0), 10 + LEAD, 'first block');
@@ -18,8 +18,8 @@ test('interleaved 16-bit samples split into channels', () => {
   assert.deepEqual([...deinterleave(new Uint8Array([0x00, 0x40]), 1)[0]], [0.5]);
 });
 
-test('a server sending faster than real time never keeps more than about MAX_AHEAD queued', () => {
-  // A stand-in for WebAudio whose clock never moves: every block arrives "at once".
+/** A stand-in for WebAudio whose clock never moves: every block arrives "at once". */
+function fakeAudio() {
   let playing = 0;
   let latest = 0;
   class Ctx {
@@ -40,10 +40,43 @@ test('a server sending faster than real time never keeps more than about MAX_AHE
     close() { return Promise.resolve(); }
   }
   (globalThis as { AudioContext?: unknown }).AudioContext = Ctx;
+  return { playing: () => playing, latest: () => latest, remove: () => delete (globalThis as { AudioContext?: unknown }).AudioContext };
+}
+
+test('a server sending faster than real time never keeps more than about MAX_AHEAD queued', () => {
+  const fake = fakeAudio();
   const audio = new RdpAudio();
   const block = new Uint8Array(4410 * 4); // 0.1 s of 44.1 kHz stereo
   for (let i = 0; i < 200; i++) audio.play(44_100, 2, block); // 20 s of sound
-  assert.ok(playing <= Math.ceil(MAX_AHEAD / 0.1) + 2, `${playing} blocks still queued`);
-  assert.ok(latest <= MAX_AHEAD + 0.2, `queued up to ${latest} s ahead`);
-  delete (globalThis as { AudioContext?: unknown }).AudioContext;
+  assert.ok(fake.playing() <= Math.ceil(MAX_AHEAD / 0.1) + 2, `${fake.playing()} blocks still queued`);
+  assert.ok(fake.latest() <= MAX_AHEAD + 0.2, `queued up to ${fake.latest()} s ahead`);
+  fake.remove();
+});
+
+test('the tab hears of sound, not of silence, and a muted session plays nothing', (ctx) => {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const fake = fakeAudio();
+  const told: boolean[] = [];
+  const audio = new RdpAudio((on) => told.push(on));
+  const silence = new Uint8Array(400);
+  const loud = new Uint8Array(400).fill(0x40);
+  audio.play(44_100, 2, silence);
+  assert.deepEqual(told, [], 'silence is not sound');
+  audio.play(44_100, 2, loud);
+  ctx.mock.timers.tick(QUIET_AFTER - 1);
+  audio.play(44_100, 2, loud);
+  ctx.mock.timers.tick(QUIET_AFTER - 1);
+  assert.deepEqual(told, [true], 'a short pause is not the end');
+  audio.mute(true);
+  assert.equal(fake.playing(), 0, 'what was queued stops');
+  audio.play(44_100, 2, loud);
+  assert.equal(fake.playing(), 0);
+  ctx.mock.timers.tick(QUIET_AFTER);
+  assert.deepEqual(told, [true, false]);
+  audio.mute(false);
+  audio.play(44_100, 2, loud);
+  assert.equal(fake.playing(), 1);
+  audio.close();
+  assert.deepEqual(told, [true, false, true, false], 'the session ended');
+  fake.remove();
 });

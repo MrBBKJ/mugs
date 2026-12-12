@@ -53,7 +53,10 @@ impl Transport for Box<dyn Transport + Send> {
 pub enum Error {
     /// No YubiKey with an OTP interface is connected.
     NotFound,
-    /// The device exists but may not be opened (Linux: no udev rule for this user).
+    /// A Yubico key is connected, but its OTP interface is off (or it has none: a Security Key).
+    NoOtp,
+    /// The device exists but may not be opened (Linux: no udev rule for this user; macOS: no
+    /// Input Monitoring permission, needed because the OTP interface is a keyboard).
     NoAccess(String),
     /// Nobody touched the key in time.
     TouchTimeout,
@@ -71,9 +74,21 @@ impl std::fmt::Display for Error {
                 "nie znaleziono YubiKeya (podłącz klucz)",
                 "no YubiKey found (plug in the key)"
             )),
+            Error::NoOtp => f.write_str(trs!(
+                "klucz jest podłączony, ale nie ma włączonego interfejsu OTP (włącz go w Yubico Authenticator; modele „Security Key” go nie mają)",
+                "the key is connected, but its OTP interface is off (turn it on in Yubico Authenticator; “Security Key” models do not have it)"
+            )),
+            Error::NoAccess(_) if cfg!(target_os = "macos") => f.write_str(trs!(
+                "macOS nie pozwala użyć klucza, bo widzi go jako klawiaturę. Włącz Mugs w Ustawieniach systemowych: Prywatność i ochrona, Monitorowanie wejścia. Jeśli już jest włączony (po aktualizacji), usuń go z listy przyciskiem − i dodaj ponownie. Potem uruchom Mugs ponownie",
+                "macOS does not allow using the key, which it sees as a keyboard. Turn on Mugs in System Settings: Privacy & Security, Input Monitoring. If it is already on (after an update), remove it from the list with − and add it again. Then start Mugs again"
+            )),
+            Error::NoAccess(e) if cfg!(target_os = "linux") => f.write_str(&tr!(
+                "brak dostępu do YubiKeya ({e}); potrzebna jest reguła udev dla urządzeń Yubico",
+                "no access to the YubiKey ({e}); it needs a udev rule for Yubico devices"
+            )),
             Error::NoAccess(e) => f.write_str(&tr!(
-                "brak dostępu do YubiKeya ({e}); na Linuksie potrzebna jest reguła udev dla urządzeń Yubico",
-                "no access to the YubiKey ({e}); on Linux it needs a udev rule for Yubico devices"
+                "brak dostępu do YubiKeya ({e})",
+                "no access to the YubiKey ({e})"
             )),
             Error::TouchTimeout => f.write_str(trs!(
                 "nie dotknięto klucza na czas",
@@ -258,6 +273,17 @@ fn reset(t: &mut impl Transport) {
     let _ = t.set(&report);
 }
 
+/// What a failed report means. macOS opens the key without the Input Monitoring permission and
+/// only refuses the first report, with kIOReturnNotPermitted.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn device_error(e: String) -> Error {
+    if e.contains("0xE00002E2") {
+        Error::NoAccess(e)
+    } else {
+        Error::Io(e)
+    }
+}
+
 /// A connected YubiKey's OTP interface over HID.
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub struct Device(hidapi::HidDevice);
@@ -267,10 +293,15 @@ impl Device {
     /// The first YubiKey with an OTP (keyboard) interface.
     pub fn open() -> Result<Device, Error> {
         let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
+        let mut missing = Error::NotFound;
         let info = api
             .device_list()
-            .find(|d| d.vendor_id() == VENDOR && d.usage_page() == 1 && d.usage() == 6)
-            .ok_or(Error::NotFound)?;
+            .filter(|d| d.vendor_id() == VENDOR)
+            .inspect(|_| missing = Error::NoOtp)
+            .find(|d| d.usage_page() == 1 && d.usage() == 6);
+        let Some(info) = info else {
+            return Err(missing);
+        };
         info.open_device(&api)
             .map(Device)
             .map_err(|e| Error::NoAccess(e.to_string()))
@@ -284,7 +315,7 @@ impl Transport for Device {
         let n = self
             .0
             .get_feature_report(&mut buf)
-            .map_err(|e| Error::Io(e.to_string()))?;
+            .map_err(|e| device_error(e.to_string()))?;
         // With the report id first (hidapi's convention), or without it on some systems.
         let mut r = [0u8; 8];
         match n {
@@ -300,7 +331,7 @@ impl Transport for Device {
         buf[1..].copy_from_slice(report);
         self.0
             .send_feature_report(&buf[..])
-            .map_err(|e| Error::Io(e.to_string()))
+            .map_err(|e| device_error(e.to_string()))
     }
 }
 
@@ -402,6 +433,16 @@ pub mod sim {
 mod tests {
     use super::sim::SimKey;
     use super::*;
+
+    /// By hand, with a key plugged in (no touch needed):
+    /// `cargo test -p yubikey -- --ignored a_connected_key`.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    #[ignore = "needs a YubiKey"]
+    fn a_connected_key_gives_its_serial() {
+        let mut key = Device::open().unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(serial(&mut key).unwrap_or_else(|e| panic!("{e}")), 0);
+    }
     use hmac::{Hmac, KeyInit, Mac};
 
     fn hmac_rfc2202(data: &[u8]) -> [u8; 20] {
@@ -443,6 +484,17 @@ mod tests {
             challenge_response(&mut key, &[1; 64], &mut || {}).unwrap_err(),
             Error::Rejected
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    #[test]
+    fn a_report_macos_refuses_is_a_missing_permission() {
+        let refused =
+            "hidapi error: IOHIDDeviceGetReport failed: (0xE00002E2) (iokit/common) not permitted";
+        assert!(matches!(device_error(refused.into()), Error::NoAccess(_)));
+        let gone =
+            "hidapi error: IOHIDDeviceGetReport failed: (0xE00002C0) (iokit/common) no such device";
+        assert!(matches!(device_error(gone.into()), Error::Io(_)));
     }
 
     #[test]

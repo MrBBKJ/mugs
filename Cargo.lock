@@ -723,7 +723,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2434,14 +2434,14 @@ dependencies = [
 
 [[package]]
 name = "keygrab"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lang"
-version = "0.5.3"
+version = "0.5.4"
 
 [[package]]
 name = "libappindicator"
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "lang",
  "serde",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "mstsc"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "lang",
  "windows",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "mugs"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -3108,7 +3108,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3603,7 +3603,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rdp-proto"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "png",
  "postcard",
@@ -3959,6 +3959,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "scard"
+version = "0.5.4"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]
@@ -4430,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "data-encoding",
  "hmac",
@@ -4438,6 +4445,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "sha1",
+ "tcp",
  "tempfile",
  "tokio",
  "zeroize",
@@ -4587,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "lang",
  "model",
@@ -4965,10 +4973,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp"
+version = "0.5.4"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "telnet"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "socket2",
+ "tcp",
  "tokio",
 ]
 
@@ -4979,7 +4995,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5382,7 +5398,7 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -6194,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "yubikey"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "hidapi",
  "hmac",

@@ -192,6 +192,8 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         colors: 32,
         performance_flags: 0,
         sound: false,
+        // Offered in every test: the test server has no such channel and must not mind.
+        smart_cards: true,
     })
 }
 
@@ -432,24 +434,41 @@ async fn files_move_through_the_clipboard_only_when_asked() {
     };
     assert_eq!(
         files,
-        vec![rdp_proto::ClipFile {
-            name: "raport.txt".into(),
-            size: SERVER_FILE.len() as u64
-        }]
+        vec![
+            rdp_proto::ClipFile {
+                name: "katalog".into(),
+                is_dir: true,
+                ..Default::default()
+            },
+            rdp_proto::ClipFile {
+                name: "pusty.txt".into(),
+                folder: vec!["katalog".into(), "2026".into()],
+                ..Default::default()
+            },
+            rdp_proto::ClipFile {
+                name: "raport.txt".into(),
+                size: SERVER_FILE.len() as u64,
+                folder: vec!["katalog".into()],
+                ..Default::default()
+            }
+        ]
     );
 
-    p.send(Request::FileChunkWanted {
-        index: 0,
-        position: 0,
-    })
-    .await;
-    let chunk = loop {
-        let e = p.next().await;
-        if let Event::FileChunk { index, data } = e {
-            break (index, data);
-        }
-    };
-    assert_eq!(chunk, (0, Some(SERVER_FILE.to_vec())));
+    // An empty file ends at once, without asking the server (which would answer with bytes).
+    for (wanted, contents) in [(1, &b""[..]), (2, SERVER_FILE)] {
+        p.send(Request::FileChunkWanted {
+            index: wanted,
+            position: 0,
+        })
+        .await;
+        let chunk = loop {
+            let e = p.next().await;
+            if let Event::FileChunk { index, data } = e {
+                break (index, data);
+            }
+        };
+        assert_eq!(chunk, (wanted, Some(contents.to_vec())));
+    }
     p.send(Request::FileChunkWanted {
         index: 5,
         position: 0,
@@ -462,26 +481,40 @@ async fn files_move_through_the_clipboard_only_when_asked() {
     };
     assert_eq!(refused, (5, None), "no such file on the server's list");
 
-    // The client offers a file; the server pastes it and asks for the contents.
-    p.send(Request::ClipboardFiles(vec![rdp_proto::ClipFile {
-        name: "z-klienta.txt".into(),
-        size: 11,
-    }]))
+    // The client offers a folder with a file; the server pastes it and asks for the contents.
+    p.send(Request::ClipboardFiles {
+        offer: 3,
+        files: vec![
+            rdp_proto::ClipFile {
+                name: "moje".into(),
+                is_dir: true,
+                ..Default::default()
+            },
+            rdp_proto::ClipFile {
+                name: "z-klienta.txt".into(),
+                size: 11,
+                folder: vec!["moje".into()],
+                ..Default::default()
+            },
+        ],
+    })
     .await;
     let (stream_id, index, position) = loop {
         let e = p.next().await;
         if let Event::FileRead {
             stream_id,
+            offer,
             index,
             position,
             size,
         } = e
         {
+            assert_eq!(offer, 3);
             assert!(size <= rdp_proto::FILE_CHUNK);
             break (stream_id, index, position);
         }
     };
-    assert_eq!((index, position), (0, 0));
+    assert_eq!((index, position), (1, 0));
     p.send(Request::FileData {
         stream_id,
         data: Some(b"hello world".to_vec()),
@@ -494,13 +527,24 @@ async fn files_move_through_the_clipboard_only_when_asked() {
             break;
         }
     }
-    assert!(got.contains(&"list z-klienta.txt".to_string()), "{got:?}");
+    assert!(
+        got.contains(&"list moje,moje\\z-klienta.txt".to_string()),
+        "{got:?}"
+    );
     assert!(got.contains(&"got hello world".to_string()), "{got:?}");
 
     // Ending the offer (focus gone): the server's clipboard is emptied once; a second
     // end has nothing to end and leaves the server's clipboard alone.
-    p.send(Request::ClipboardFiles(Vec::new())).await;
-    p.send(Request::ClipboardFiles(Vec::new())).await;
+    p.send(Request::ClipboardFiles {
+        offer: 0,
+        files: Vec::new(),
+    })
+    .await;
+    p.send(Request::ClipboardFiles {
+        offer: 0,
+        files: Vec::new(),
+    })
+    .await;
     let mut copies = Vec::new();
     while let Ok(m) = clip.recv_timeout(Duration::from_secs(2)) {
         copies.push(m);
@@ -602,6 +646,28 @@ async fn sound_from_the_server_arrives_as_pcm_when_asked() {
             break;
         }
     }
+    // A resize while it plays: Windows would go silent after a live one, so it connects again at
+    // the new size (by now this server could do it live), and the sound goes on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(srv.accepted(), 2);
+    p.send(Request::Resize {
+        width: 1000,
+        height: 700,
+        scale: 100,
+    })
+    .await;
+    let mut resized = false;
+    loop {
+        match p.next().await {
+            Event::Resized { width, height } => {
+                assert_eq!((width, height), (1000, 700));
+                resized = true;
+            }
+            Event::Audio { .. } if resized => break,
+            _ => {}
+        }
+    }
+    assert_eq!(srv.accepted(), 3);
 }
 
 /// After a resize the session goes on at the new size: a `Resized` (never a second

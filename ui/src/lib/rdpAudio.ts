@@ -27,11 +27,25 @@ export function deinterleave(pcm: Uint8Array, channels: number): Float32Array<Ar
  *  memory of blocks waiting to play keeps growing. */
 export const tooFarAhead = (now: number, queuedUntil: number) => queuedUntil > now + MAX_AHEAD;
 
+/** Silence this long, and nothing is being heard any more (ms): a pause between words is not the end. */
+export const QUIET_AFTER = 1500;
+/** Windows also sends blocks of silence: only something louder counts as sound. */
+const heard = (channels: Float32Array[]) => channels.some((c) => c.some((s) => Math.abs(s) > 0.001));
+
 export class RdpAudio {
   private ctx: AudioContext | null = null;
   private queuedUntil = 0;
   /** Scheduled and not yet ended. */
   private live = new Set<AudioBufferSourceNode>();
+  private muted = false;
+  /** Runs while something is being heard. */
+  private quiet: ReturnType<typeof setTimeout> | undefined;
+  private readonly onplaying: (on: boolean) => void;
+
+  /** `onplaying`: the server's sound started or stopped (muted or not). */
+  constructor(onplaying: (on: boolean) => void = () => {}) {
+    this.onplaying = onplaying;
+  }
 
   play(rate: number, channels: number, pcm: Uint8Array) {
     if (typeof AudioContext === 'undefined') return;
@@ -44,14 +58,19 @@ export class RdpAudio {
     if (this.ctx.state !== 'running') return;
     const data = deinterleave(pcm, channels);
     if (!data[0].length) return;
+    if (heard(data)) {
+      if (this.quiet === undefined) this.onplaying(true);
+      clearTimeout(this.quiet);
+      this.quiet = setTimeout(() => this.silent(), QUIET_AFTER);
+    }
+    if (this.muted) return;
     const buffer = this.ctx.createBuffer(channels, data[0].length, rate);
     data.forEach((d, c) => buffer.copyToChannel(d, c));
     const source = this.ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(this.ctx.destination);
     if (tooFarAhead(this.ctx.currentTime, this.queuedUntil)) {
-      for (const s of this.live) s.stop();
-      this.live.clear();
+      this.drop();
     }
     const at = startAt(this.ctx.currentTime, this.queuedUntil);
     this.live.add(source);
@@ -60,12 +79,35 @@ export class RdpAudio {
     this.queuedUntil = at + buffer.duration;
   }
 
+  /** What is queued is not played. */
+  private drop() {
+    for (const s of this.live) s.stop();
+    this.live.clear();
+  }
+
+  private silent() {
+    if (this.quiet === undefined) return;
+    clearTimeout(this.quiet);
+    this.quiet = undefined;
+    this.onplaying(false);
+  }
+
+  /** Muted blocks are thrown away: after unmuting, the sound goes on from now. */
+  mute(on: boolean) {
+    this.muted = on;
+    if (on) {
+      this.drop();
+      this.queuedUntil = 0;
+    }
+  }
+
   /** A click in the session: lets a webview that held the sound back start it. */
   wake() {
     if (this.ctx?.state === 'suspended') void this.ctx.resume().catch(() => {});
   }
 
   close() {
+    this.silent();
     void this.ctx?.close().catch(() => {});
     this.ctx = null;
     this.queuedUntil = 0;

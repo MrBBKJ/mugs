@@ -7,6 +7,7 @@
 #[macro_use]
 extern crate lang;
 
+mod cards;
 mod clipboard;
 mod dib;
 mod sound;
@@ -33,7 +34,6 @@ use ironrdp_tokio::{FramedWrite as _, NetworkClient, split_tokio_framed};
 use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Request};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
@@ -160,14 +160,21 @@ async fn run(
     let local = clipboard::Local::default();
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let (sound_tx, mut sound) = mpsc::channel(sound::QUEUE);
+    // Smart cards only for a host where the user turned them on.
+    let cards = c.smart_cards.then(scard::open).flatten();
+    let cards_ready = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut reconnecting = false;
     loop {
         let backend = clipboard::TextClipboard {
             notes: notes_tx.clone(),
             local: local.clone(),
             pending: None,
+            locks: std::collections::HashMap::new(),
         };
-        let connected = match connect(&c, size, backend, &sound_tx).await {
+        let cards = cards
+            .clone()
+            .map(|service| cards::SafeRdpdr::new(service, cards_ready.clone()));
+        let connected = match connect(&c, size, backend, &sound_tx, cards).await {
             Ok(Connected::Ok(result, _, _))
                 if result.desktop_size.width > MAX_SIDE
                     || result.desktop_size.height > MAX_SIDE =>
@@ -223,7 +230,7 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
-            &mut sound,
+            (&mut sound, &cards_ready),
             events,
         )
         .await
@@ -252,10 +259,28 @@ async fn run(
     }
 }
 
+/// Blocks come about five times a second: one this recent and sound is playing.
+const PLAYING: std::time::Duration = std::time::Duration::from_secs(1);
+
 enum Connected {
     Ok(Box<ConnectionResult>, Framed, String),
     /// Certificate unknown or changed: reported, nothing sent to the server.
     Rejected(Event),
+}
+
+/// The dynamic channels offered to the server: resizing, and sound if it plays here.
+fn dynamic_channels(sound: Option<&mpsc::Sender<sound::Block>>) -> ironrdp_dvc::DrdynvcClient {
+    let channels = ironrdp_dvc::DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let Some(sound) = sound.cloned() else {
+        eprintln!("sound: off for this host");
+        return channels;
+    };
+    eprintln!("sound: on");
+    // A new one for each opening: one registered channel would be refused while it is open.
+    channels.with_dynamic_channel_factory(ironrdp_rdpsnd::client::DVC_CHANNEL_NAME, move || {
+        sound::SafeRdpsndDvc::new(sound.clone())
+    })
 }
 
 /// Kerberos (KDC over HTTP) is not supported; NTLM works without network calls.
@@ -349,10 +374,11 @@ async fn connect(
     size: DesktopSize,
     clipboard: clipboard::TextClipboard,
     sound: &mpsc::Sender<sound::Block>,
+    cards: Option<cards::SafeRdpdr>,
 ) -> Result<Connected, String> {
     let stream = tokio::time::timeout(
         Duration::from_secs(c.connect_timeout.clamp(5, 300).into()),
-        TcpStream::connect((c.host.as_str(), c.port)),
+        tcp::connect(&c.host, c.port),
     )
     .await
     .map_err(|_| trs!("przekroczono czas łączenia", "connection timed out").to_string())?
@@ -369,8 +395,7 @@ async fn connect(
     }
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
-    let drdynvc = ironrdp_dvc::DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let drdynvc = dynamic_channels(c.sound.then_some(sound));
     let mut connector =
         ClientConnector::new(config(c, size)?, client_addr).with_static_channel(drdynvc);
     // Clipboard off for this host: no CLIPRDR channel, so the server can neither read nor set it.
@@ -379,9 +404,21 @@ async fn connect(
             ironrdp_cliprdr::CliprdrClient::new(Box::new(clipboard)),
         ));
     }
-    // Sound off for this host: no RDPSND channel (and the client info says no playback).
+    // Sound off for this host: no RDPSND channel (and the client info says no playback). But
+    // a server talks on RDPDR only with RDPSND there too (MS-RDPEFS, Appendix A <1>): with
+    // smart cards it is there, and what comes on it is dropped.
     if c.sound {
         connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone()));
+    } else if cards.is_some() {
+        let (nowhere, _) = mpsc::channel(1);
+        connector = connector.with_static_channel(sound::SafeRdpsnd::new(nowhere));
+    }
+
+    // Without an RDPDR channel some Windows servers send no sound either: their Remote Audio is
+    // there, but nothing comes on any sound channel. With smart cards off for this host (or no
+    // PC/SC here) it offers no device.
+    if let Some(devices) = cards.or_else(|| c.sound.then(cards::SafeRdpdr::empty)) {
+        connector = connector.with_static_channel(devices);
     }
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -812,7 +849,8 @@ async fn session(
         &mut mpsc::UnboundedReceiver<clipboard::Note>,
     ),
     local: &clipboard::Local,
-    sound: &mut mpsc::Receiver<sound::Block>,
+    // What comes off this loop besides notes: sound to play, smart card answers to send.
+    (sound, cards_ready): (&mut mpsc::Receiver<sound::Block>, &tokio::sync::Notify),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
     let (mut reader, mut writer) = split_tokio_framed(framed);
@@ -855,8 +893,8 @@ async fn session(
     // Server files on offer: the lock to fetch them with, and the pieces asked for (stream ->
     // file index); one at a time, the app asks for the next after the last arrived.
     let mut remote_lock: Option<u32> = None;
-    // Per file shown to the app: its index on the server's list and its size (0: not given).
-    let mut remote: Vec<(u32, u64)> = Vec::new();
+    // The size of each file on the server's list, if given.
+    let mut remote: Vec<Option<u64>> = Vec::new();
     let mut wanted: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut next_stream: u32 = 1;
     // Image conversions, one at a time each way (a flood keeps only the newest image).
@@ -868,6 +906,8 @@ async fn session(
     // Fast-path updates that came during a reactivation, for the new screen.
     let mut held: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
 
+    // When the last block of sound came.
+    let mut heard: Option<std::time::Instant> = None;
     let reason = 'outer: loop {
         let outputs = if let Some(payload) = held.pop_front() {
             // Held during a reactivation; its arrival time is not kept (IronRDP uses it only for
@@ -891,6 +931,11 @@ async fn session(
                     Request::Resize { width, height, scale } => {
                         let (w, h) = MonitorLayoutEntry::adjust_display_size(width.into(), height.into());
                         let scale = scale.clamp(100, 500);
+                        // Windows sends no more sound after a live resize that came while it
+                        // was playing, until the next connection: connect again at once.
+                        if heard.is_some_and(|t| t.elapsed() < PLAYING) {
+                            return Ok(Flow::Reconnect(w as u16, h as u16, scale));
+                        }
                         match stage.encode_resize(w, h, Some(scale), None) {
                             Some(Ok(frame)) => {
                                 asked = Some((w as u16, h as u16, scale));
@@ -923,24 +968,28 @@ async fn session(
                             Vec::new()
                         }
                     }
-                    Request::ClipboardFiles(files) => {
+                    Request::ClipboardFiles { offer, files } => {
                         let mut l = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         // An empty list only ends our own offer: the server's clipboard (copied
                         // there since) stays as it is.
                         if files.is_empty() && l.files.is_empty() {
                             l.offer += 1; // as for empty text
                             Vec::new()
+                        } else if !files.is_empty() && !l.files.is_empty() && l.files_offer == offer {
+                            // The same list as before, still on offer: a paste may be under way.
+                            Vec::new()
                         } else {
                             l.renew();
+                            l.files_offer = offer;
                             l.files = files.into_iter().take(rdp_proto::MAX_CLIPBOARD_FILES).collect();
                             drop(l);
                             cliprdr(&mut stage, clipboard::TextClipboard::advertise(local))?
                         }
                     }
-                    // At the end of a file of known size: an empty piece, without asking the server
-                    // (which refuses a range past the end).
+                    // At the end of a file of known size (an empty one too): an empty piece, without
+                    // asking the server (which refuses a range past the end).
                     Request::FileChunkWanted { index, position }
-                        if remote.get(index as usize).is_some_and(|&(_, s)| s > 0 && position >= s) =>
+                        if remote.get(index as usize).is_some_and(|s| s.is_some_and(|s| position >= s)) =>
                     {
                         let _ = events.send(Event::FileChunk { index, data: Some(Vec::new()) }).await;
                         Vec::new()
@@ -949,15 +998,15 @@ async fn session(
                         // The app asks one piece at a time: an older piece still waited for is
                         // given up (a server that never answers does not block the next file).
                         wanted.clear();
-                        let (lindex, size) = remote[index as usize];
-                        // Not past the end of a file of known size (0: size not given).
-                        let requested = if size > 0 { (size - position).min(rdp_proto::FILE_CHUNK.into()) as u32 } else { rdp_proto::FILE_CHUNK };
+                        let size = remote[index as usize];
+                        // Not past the end of a file of known size.
+                        let requested = size.map_or(rdp_proto::FILE_CHUNK, |s| (s - position).min(rdp_proto::FILE_CHUNK.into()) as u32);
                         let stream_id = next_stream;
                         next_stream = next_stream.wrapping_add(1).max(1);
                         let out = cliprdr(&mut stage, ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsRequest(
                             ironrdp_cliprdr::pdu::FileContentsRequest {
                                 stream_id,
-                                index: i32::try_from(lindex).unwrap_or(i32::MAX),
+                                index: i32::try_from(index).unwrap_or(i32::MAX),
                                 flags: ironrdp_cliprdr::pdu::FileContentsFlags::RANGE,
                                 position,
                                 requested_size: requested,
@@ -1000,9 +1049,11 @@ async fn session(
                 },
                 // Never `None`: `run` keeps a sender for the next connection.
                 Some(block) = sound.recv() => {
+                    heard = Some(std::time::Instant::now());
                     let _ = events.send(Event::Audio { rate: block.rate, channels: block.channels, pcm: block.pcm }).await;
                     Vec::new()
                 }
+                () = cards_ready.notified() => cards::replies(&mut stage)?,
                 note = notes.recv() => match note {
                     Some(clipboard::Note::Cliprdr(m)) => cliprdr(&mut stage, m)?,
                     Some(clipboard::Note::RemoteText(text)) => {
@@ -1041,9 +1092,9 @@ async fn session(
                     }
                     Some(clipboard::Note::RemoteFiles(files, lock)) => {
                         remote_lock = lock;
-                        remote = files.iter().map(|(i, f)| (*i, f.size)).collect();
+                        remote = files.iter().map(|(_, size)| *size).collect();
                         wanted.clear();
-                        let _ = events.send(Event::RemoteFiles(files.into_iter().map(|(_, f)| f).collect())).await;
+                        let _ = events.send(Event::RemoteFiles(files.into_iter().map(|(f, _)| f).collect())).await;
                         Vec::new()
                     }
                     Some(clipboard::Note::FileChunk { stream_id, data }) => {
@@ -1053,8 +1104,8 @@ async fn session(
                         }
                         Vec::new()
                     }
-                    Some(clipboard::Note::FileRead { stream_id, index, position, size }) => {
-                        let _ = events.send(Event::FileRead { stream_id, index, position, size }).await;
+                    Some(clipboard::Note::FileRead { stream_id, offer, index, position, size }) => {
+                        let _ = events.send(Event::FileRead { stream_id, offer, index, position, size }).await;
                         Vec::new()
                     }
                     None => Vec::new(),
@@ -1233,6 +1284,28 @@ async fn session(
 mod tests {
     use ironrdp_svc::SvcProcessor as _;
 
+    /// Windows may open the sound channel anew (the desktop changed its size) before it closes
+    /// the old one: refused, the session stayed silent until the next connection.
+    #[test]
+    fn the_sound_channel_can_be_opened_again_while_open() {
+        use ironrdp_svc::SvcProcessor as _;
+        let (tx, _rx) = mpsc::channel(sound::QUEUE);
+        let mut channels = dynamic_channels(Some(&tx));
+        let open = |channels: &mut ironrdp_dvc::DrdynvcClient, id: u8| {
+            let request = [&[0x10, id][..], b"AUDIO_PLAYBACK_DVC\0"].concat();
+            let sent = channels.process(&request).unwrap();
+            let answer = sent.last().unwrap().encode_unframed_pdu().unwrap();
+            assert_eq!(answer[..2], [0x10, id]);
+            answer[2..6] == [0; 4]
+        };
+        assert!(open(&mut channels, 3), "opened");
+        assert!(open(&mut channels, 4), "opened again");
+        channels.process(&[0x40, 3]).unwrap(); // the old one closes
+        assert!(open(&mut channels, 3), "and again");
+        // Sound off: refused.
+        assert!(!open(&mut dynamic_channels(None), 3));
+    }
+
     #[test]
     fn malformed_cliprdr_pdu_is_skipped() {
         let mut c = super::SafeCliprdr(ironrdp_cliprdr::CliprdrClient::new(Box::new(
@@ -1240,6 +1313,7 @@ mod tests {
                 notes: mpsc::unbounded_channel().0,
                 local: Default::default(),
                 pending: None,
+                locks: std::collections::HashMap::new(),
             },
         )));
         // Unknown message type, then a truncated header: both must not error.

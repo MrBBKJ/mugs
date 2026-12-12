@@ -1,9 +1,10 @@
 //! CLIPRDR backend for text, files and images. The app owns the OS clipboard and the disk; this
 //! side only moves data. Server data is untrusted: text is size-limited; of a server's file copy
-//! only the list is fetched by itself (names cut, at most `MAX_CLIPBOARD_FILES`, no folders),
-//! the contents only when the app asks, one limited piece at a time; an image comes as a
+//! only the list is fetched by itself (folders included, names cut, its length limited), the
+//! contents only when the app asks, one limited piece at a time; an image comes as a
 //! bitmap (CF_DIB, size-limited, parsed in `dib`), never in a format the app would decode.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
@@ -37,8 +38,8 @@ pub enum Note {
     /// The server asked for our image: the session loop sends it (copied only then, once).
     ServeImage,
     /// The server copied files: their list, and the lock id to fetch them with.
-    /// The server's files: index on its own list (folders included) and the file.
-    RemoteFiles(Vec<(u32, ClipFile)>, Option<u32>),
+    /// Each with its size, if the server gave one.
+    RemoteFiles(Vec<(ClipFile, Option<u64>)>, Option<u32>),
     /// A piece of a server file (`None`: refused, or more than was asked for).
     FileChunk {
         stream_id: u32,
@@ -47,6 +48,7 @@ pub enum Note {
     /// The server wants bytes of a local file.
     FileRead {
         stream_id: u32,
+        offer: u32,
         index: u32,
         position: u64,
         size: u32,
@@ -60,6 +62,8 @@ pub enum Note {
 pub struct LocalClip {
     pub text: Option<String>,
     pub files: Vec<ClipFile>,
+    /// The app's number of the list in `files`.
+    pub files_offer: u32,
     /// As the server gets it (DIB).
     pub image: Option<Vec<u8>>,
     pub offer: u64,
@@ -87,6 +91,9 @@ pub struct TextClipboard {
     pub local: Local,
     /// The format asked for last: a data response does not say which format it holds.
     pub pending: Option<ClipboardFormatId>,
+    /// Which of our lists each lock of the server's holds: during a paste it goes on asking by
+    /// the index on that list, also after something else was copied here.
+    pub locks: HashMap<u32, u32>,
 }
 
 impl_as_any!(TextClipboard);
@@ -104,9 +111,14 @@ impl TextClipboard {
                 l.files
                     .iter()
                     .map(|f| {
-                        FileDescriptor::new(f.name.clone())
-                            .with_file_size(f.size)
-                            .with_attributes(ClipboardFileAttributes::NORMAL)
+                        let d = FileDescriptor::new(f.name.clone())
+                            .with_relative_path(f.folder.join("\\"));
+                        if f.is_dir {
+                            d.with_attributes(ClipboardFileAttributes::DIRECTORY)
+                        } else {
+                            d.with_file_size(f.size)
+                                .with_attributes(ClipboardFileAttributes::NORMAL)
+                        }
                     })
                     .collect(),
             );
@@ -219,35 +231,31 @@ impl CliprdrBackend for TextClipboard {
     }
 
     fn on_file_contents_request(&mut self, r: FileContentsRequest) {
-        // The library already checked the index against the list we offered.
+        // The library already checked the index against the list the server means.
         let index = u32::try_from(r.index).unwrap_or(u32::MAX);
+        let (offer, size) = {
+            let l = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            let locked = r.data_id.and_then(|id| self.locks.get(&id));
+            // Another list, or no files on offer now: an error, never another file's bytes.
+            let file = locked
+                .is_none_or(|&o| o == l.files_offer)
+                .then(|| l.files.get(index as usize))
+                .flatten();
+            (l.files_offer, file.map(|f| f.size))
+        };
         if r.flags.contains(FileContentsFlags::SIZE) {
-            let size = self
-                .local
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .files
-                .get(index as usize)
-                .map(|f| f.size);
             self.send(ClipboardMessage::SendFileContentsResponse(match size {
                 Some(size) => FileContentsResponse::new_size_response(r.stream_id, size),
                 None => FileContentsResponse::new_error(r.stream_id),
             }));
-        } else if (index as usize)
-            >= self
-                .local
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .files
-                .len()
-        {
-            // Not a file on offer now (e.g. text was copied since): refused here already.
+        } else if size.is_none() {
             self.send(ClipboardMessage::SendFileContentsResponse(
                 FileContentsResponse::new_error(r.stream_id),
             ));
         } else {
             let _ = self.notes.send(Note::FileRead {
                 stream_id: r.stream_id,
+                offer,
                 index,
                 position: r.position,
                 size: r.requested_size.min(FILE_CHUNK),
@@ -263,35 +271,46 @@ impl CliprdrBackend for TextClipboard {
         });
     }
 
-    fn on_lock(&mut self, _: LockDataId) {}
+    fn on_lock(&mut self, id: LockDataId) {
+        let l = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        // The library limits the locks it holds (and unlocks the oldest one here).
+        if l.files.is_empty() {
+            self.locks.remove(&id.0);
+        } else {
+            self.locks.insert(id.0, l.files_offer);
+        }
+    }
 
-    fn on_unlock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, id: LockDataId) {
+        self.locks.remove(&id.0);
+    }
 }
 
-/// The server's file list as passed to the app: files only (no folders or paths), at most
-/// `MAX_CLIPBOARD_FILES`, names cut to `MAX_FILE_NAME` characters, each with its index on the
-/// server's own list (what a request for its contents names). The app checks names again
-/// before writing anything.
-pub fn remote_files(files: &[FileDescriptor]) -> Vec<(u32, ClipFile)> {
+/// The server's list as passed to the app: files and folders with the folders they are in
+/// (the library already took `..`, drives and leading slashes out of the paths), names cut to
+/// `MAX_FILE_NAME` characters. One more than `MAX_CLIPBOARD_FILES` at most: the app then sees
+/// the list is too long and refuses it whole. The app checks names again before writing.
+pub fn remote_files(files: &[FileDescriptor]) -> Vec<(ClipFile, Option<u64>)> {
+    let cut = |name: &str| name.chars().take(MAX_FILE_NAME).collect::<String>();
     files
         .iter()
-        .enumerate()
-        .filter_map(|(i, f)| Some((u32::try_from(i).ok()?, f)))
-        .filter(|(_, f)| {
-            f.relative_path.as_deref().is_none_or(str::is_empty)
-                && !f
-                    .attributes
-                    .is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY))
-        })
-        .take(MAX_CLIPBOARD_FILES)
-        .map(|(i, f)| {
-            (
-                i,
-                ClipFile {
-                    name: f.name.chars().take(MAX_FILE_NAME).collect(),
-                    size: f.file_size.unwrap_or(0),
-                },
-            )
+        .take(MAX_CLIPBOARD_FILES + 1)
+        .map(|f| {
+            let is_dir = f
+                .attributes
+                .is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY));
+            let size = f.file_size.filter(|_| !is_dir);
+            let file = ClipFile {
+                name: cut(&f.name),
+                size: size.unwrap_or(0),
+                folder: cut(f.relative_path.as_deref().unwrap_or_default())
+                    .split('\\')
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                is_dir,
+            };
+            (file, size)
         })
         .collect()
 }
@@ -308,6 +327,7 @@ mod tests {
                 notes,
                 local: Local::default(),
                 pending: None,
+                locks: HashMap::new(),
             },
             rx,
         )
@@ -325,6 +345,65 @@ mod tests {
         );
         b.on_format_data_response(FormatDataResponse::new_unicode_string("zażółć"));
         assert!(matches!(rx.try_recv(), Ok(Note::RemoteText(t)) if t == "zażółć"));
+    }
+
+    #[test]
+    fn a_paste_under_way_never_gets_bytes_of_files_copied_later() {
+        let (mut b, mut rx) = backend();
+        let offer = |b: &TextClipboard, offer, names: &[&str]| {
+            let mut l = b.local.lock().unwrap();
+            l.renew();
+            l.files_offer = offer;
+            l.files = names
+                .iter()
+                .map(|n| ClipFile {
+                    name: (*n).into(),
+                    size: 5,
+                    ..Default::default()
+                })
+                .collect();
+        };
+        let ask = |b: &mut TextClipboard, data_id, flags| {
+            b.on_file_contents_request(FileContentsRequest {
+                stream_id: 1,
+                index: 1,
+                flags,
+                position: 0,
+                requested_size: 5,
+                data_id,
+            });
+        };
+        let (range, size) = (FileContentsFlags::RANGE, FileContentsFlags::SIZE);
+        let refused = |n| matches!(n, Ok(Note::Cliprdr(ClipboardMessage::SendFileContentsResponse(r))) if r.is_error());
+        offer(&b, 1, &["a", "b"]);
+        b.on_lock(LockDataId(7));
+        ask(&mut b, Some(7), range);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Note::FileRead {
+                offer: 1,
+                index: 1,
+                ..
+            })
+        ));
+        offer(&b, 2, &["c", "d"]);
+        for flags in [range, size] {
+            ask(&mut b, Some(7), flags);
+            assert!(refused(rx.try_recv()), "the old list");
+        }
+        for lock in [None, Some(8)] {
+            if let Some(id) = lock {
+                b.on_lock(LockDataId(id));
+            }
+            ask(&mut b, lock, range);
+            assert!(matches!(rx.try_recv(), Ok(Note::FileRead { offer: 2, .. })));
+        }
+        b.on_unlock(LockDataId(7));
+        assert_eq!(b.locks.len(), 1);
+        // Text was copied since: no files at all.
+        b.local.lock().unwrap().renew();
+        ask(&mut b, Some(8), range);
+        assert!(refused(rx.try_recv()));
     }
 
     #[test]

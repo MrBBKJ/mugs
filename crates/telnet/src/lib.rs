@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
@@ -285,7 +284,7 @@ pub async fn connect(
     keepalive: Option<Duration>,
     timeout: Duration,
 ) -> Result<Session, Error> {
-    let stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
+    let stream = tokio::time::timeout(timeout, tcp::connect(host, port))
         .await
         .map_err(|_| Error::Network("connection timed out".into()))?
         .map_err(|e| Error::Network(e.to_string()))?;

@@ -12,7 +12,7 @@ workspace = true
 # Same versions as russh uses (hashed known_hosts names).
 data-encoding = "2.11.1"
 hmac = "0.13.0"
-lang = { version = "0.5.3", path = "../lang" }
+lang = { version = "0.5.4", path = "../lang" }
 sha1 = "0.11.0"
 # Since 0.66 every algorithm family is a feature: these are the ones 0.65 always had, plus the
 # old ones (DH, SHA-1, CBC, 3DES, DSA) the legacy mode for old servers needs. No ML-DSA keys or
@@ -24,6 +24,7 @@ russh = { version = "0.66.1", default-features = false, features = [
     "key-rsa", "key-ecdsa", "key-dsa", "key-encryption",
     "hash-sha1",
 ] }
+tcp = { version = "0.5.4", path = "../tcp" }
 tokio = { version = "1.54.1", features = ["time", "net", "macros", "rt"] }
 zeroize = "1.9.2"
 

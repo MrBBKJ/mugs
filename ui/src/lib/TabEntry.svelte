@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
+  import SoundButton from './SoundButton.svelte';
   import { geometry } from './layout';
   import { t } from './i18n';
   import type { BarItem, Tab, TabsState } from './tabsState.svelte';
@@ -47,6 +48,7 @@
       {:else if tab.activity === 'output'}<span class="act-dot" aria-hidden="true"></span>{/if}
       {#if tab.warning}<span class="tab-warn" title={tab.warning} aria-label={tab.warning}><Icon name="alert" size={14} /></span>{/if}
     </button>
+    <SoundButton tabs={[tab]} name={tab.title} />
     <button class="tab-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.close')} onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
   </div>
 {:else}
@@ -70,6 +72,7 @@
       {#if waitingIn}<SessionState status="waiting" />
       {:else if item.tabs.some((t) => t.activity)}<span class="act-dot" aria-hidden="true"></span>{/if}
     </button>
+    <SoundButton tabs={item.tabs} name={names} />
     <button class="tab-close" aria-label={t('main.group.ungroup')} title={t('main.ungroup')}
       onclick={() => tabs.ungroup(item.group)}><Icon name="ungroup" size={14} /></button>
   </div>

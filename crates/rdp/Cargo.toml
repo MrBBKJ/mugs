@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,8 +13,10 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-lang = { version = "0.5.3", path = "../lang" }
-rdp-proto = { version = "0.5.3", path = "../rdp-proto" }
+lang = { version = "0.5.4", path = "../lang" }
+rdp-proto = { version = "0.5.4", path = "../rdp-proto" }
+scard = { version = "0.5.4", path = "../scard" }
+tcp = { version = "0.5.4", path = "../tcp" }
 socket2 = "0.6.5"
 # One IronRDP release line (connector 0.12, session 0.14); bump them together.
 ironrdp-connector = "0.12"
@@ -38,6 +40,7 @@ zeroize = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ironrdp-cliprdr = "0.9"
 ironrdp-rdpsnd = "0.11"
+ironrdp-rdpdr = "0.9"
 
 # setrlimit without unsafe code here (memory ceiling for this process, Linux and macOS).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

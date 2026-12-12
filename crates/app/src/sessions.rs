@@ -1061,6 +1061,7 @@ async fn open(
                 speed: conn.rdp_speed,
                 // Only "play here" reaches the built-in client; "on the server" it cannot ask for.
                 sound: conn.rdp_sound == model::RdpSound::Local,
+                smart_cards: conn.rdp_smart_cards,
             };
             let (conn_w, out, size) = open_rdp(sessions, target, rdp, &output, &rdp_files).await?;
             desktop = Some(size);
@@ -1333,6 +1334,7 @@ struct Rdp {
     colors: u8,
     speed: model::RdpSpeed,
     sound: bool,
+    smart_cards: bool,
 }
 
 /// The built-in RDP client (always directly: RDP never goes through a bastion); also returns
@@ -1389,6 +1391,7 @@ async fn open_rdp(
         colors: rdp.colors,
         performance_flags: rdp.speed.flags(),
         sound: rdp.sound,
+        smart_cards: rdp.smart_cards,
     };
     match rdp::open(connect).await.map_err(failed)? {
         Outcome::Connected {
@@ -2122,6 +2125,9 @@ const OFFER_AFTER_BLUR: Duration = Duration::from_secs(10);
 /// server can no longer read them at any later time.
 fn end_offer_when_idle(live: Map, target: Arc<Mutex<Option<u64>>>, id: u64) {
     let left = std::time::Instant::now();
+    if let Some(files) = lock(&live).get(&id).and_then(|l| l.files.clone()) {
+        files.left.fetch_add(1, Ordering::AcqRel);
+    }
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(OFFER_AFTER_BLUR).await;
@@ -2138,8 +2144,8 @@ fn end_offer_when_idle(live: Map, target: Arc<Mutex<Option<u64>>>, id: u64) {
                 continue;
             }
             if files.end_offer() {
-                let end = rdp_proto::Request::ClipboardFiles(Vec::new());
-                let _ = push(&live, id, &l, Command::Request(end));
+                let end = Command::Request(crate::rdp_files::NO_FILES);
+                let _ = push(&live, id, &l, end);
             }
             return;
         }
@@ -2167,23 +2173,38 @@ pub fn rdp_clipboard_sync(
     if !live.clipboard {
         return Ok(());
     }
-    // Files copied here (built-in client): offered by name and size; read only on request.
+    // Files and folders copied here (built-in client): offered by name and size; read only on
+    // request.
     // Anything else copied since ends the offer: the server can no longer read those files.
     if let Some(files) = &live.files {
-        let (paths, list) = crate::rdp_files::local_offer(crate::os_clipboard::files());
+        let left = files.left.load(Ordering::Acquire);
+        let (paths, list) = match crate::rdp_files::local_offer(crate::os_clipboard::files()) {
+            Ok(offer) => offer,
+            // Nothing is offered, also nothing copied before (empty text ends any offer).
+            Err(e) => {
+                files.end_offer();
+                sessions.send(id, Command::Clipboard(String::new()))?;
+                return Err(e);
+            }
+        };
         let mut offered = files.offered.lock().unwrap_or_else(PoisonError::into_inner);
         // Checked again under the offer's lock: a lock meanwhile ended offers (`end_offer_now`
         // takes this lock), and none may start after it.
         store.require_unlocked()?;
         if !list.is_empty() {
-            *offered = paths;
+            // Listing a large folder took a while and the user is elsewhere by now.
+            if files.left.load(Ordering::Acquire) != left {
+                return Ok(());
+            }
+            let offer = offered.set(paths);
             drop(offered);
+            let files = list;
             return sessions.send(
                 id,
-                Command::Request(rdp_proto::Request::ClipboardFiles(list)),
+                Command::Request(rdp_proto::Request::ClipboardFiles { offer, files }),
             );
         }
-        offered.clear();
+        offered.set(Vec::new());
     }
     // Then text, then an image (as PNG: a screenshot is larger than a message), else nothing:
     // empty text ends an earlier offer (the RDP process ignores it when nothing is on offer).
@@ -2239,6 +2260,13 @@ fn remote_files(
         )
         .into());
     }
+    if crate::rdp_files::too_many(&list) {
+        return Err(tr!(
+            "Za dużo plików i folderów naraz: najwyżej {}. Spakuj je na serwerze do archiwum.",
+            "Too many files and folders at once: at most {}. Pack them into an archive on the server.",
+            rdp_proto::MAX_CLIPBOARD_FILES
+        ));
+    }
     let limits = crate::file::Config::load(&store.data).rdp_limits();
     Ok((files, list, limits))
 }
@@ -2259,7 +2287,7 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
     // for (e.g. `known_hosts` with its own keys).
     crate::rdp_files::check_save_folder(&store, &dir)?;
     let claim = claim_download(&files)?;
-    let made =
+    let saved =
         download(&files, &list, &dir, limits, claim)
             .await
             .map_err(|(e, saved)| match saved {
@@ -2270,7 +2298,7 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
                 ),
             })?;
     Ok(Some(SavedFiles {
-        count: made.len(),
+        count: saved.files,
         folder: dir.display().to_string(),
     }))
 }
@@ -2320,7 +2348,7 @@ async fn download(
     dir: &std::path::Path,
     limits: crate::rdp_files::Limits,
     (own, mut pieces): Claim,
-) -> Result<Vec<std::path::PathBuf>, (String, usize)> {
+) -> Result<crate::rdp_files::Saved, (String, usize)> {
     let ask = |index, position| {
         files
             .requests
@@ -2367,12 +2395,8 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         .into());
     }
     let (files, list, limits) = remote_files(&sessions, &store, id)?;
-    if !crate::rdp_files::auto_ok(&list) {
-        return Err(trs!(
-            "Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…",
-            "Files without a given size or over 2 GB: use Save…"
-        )
-        .into());
+    if !limits.auto().fit(&list) {
+        return Err(trs!("Ponad 2 GB: użyj Zapisz…", "Over 2 GB: use Save…").into());
     }
     let shown: Vec<_> = list.iter().map(|(_, f)| f.clone()).collect();
     let (text, held) = (crate::os_clipboard::text(), crate::os_clipboard::files());
@@ -2395,7 +2419,7 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
             ));
         }
     };
-    let made = match download(&files, &list, &dir, limits, claim).await {
+    let saved = match download(&files, &list, &dir, limits.auto(), claim).await {
         // The user copied something here meanwhile: theirs stays.
         Ok(_) if (crate::os_clipboard::text(), crate::os_clipboard::files()) != (text, held) => {
             Err(trs!(
@@ -2404,13 +2428,13 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
             )
             .to_string())
         }
-        Ok(made) => crate::os_clipboard::set_files(&made).map(|()| made),
+        Ok(saved) => crate::os_clipboard::set_files(&saved.top).map(|()| saved),
         Err((e, _)) => Err(e),
     };
-    match made {
-        Ok(made) => {
-            let n = made.len();
-            crate::rdp_files::staging_on_clipboard(dir, shown, made);
+    match saved {
+        Ok(saved) => {
+            let n = saved.files;
+            crate::rdp_files::staging_on_clipboard(dir, shown, saved);
             Ok(n)
         }
         Err(e) => {

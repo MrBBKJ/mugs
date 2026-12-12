@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 socket2 = "0.6.5"
+tcp = { version = "0.5.4", path = "../tcp" }
 tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 
 [dev-dependencies]

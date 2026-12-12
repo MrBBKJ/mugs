@@ -3,15 +3,17 @@
 //! are offered on focus and read only when the server asks, one piece at a time.
 //!
 //! Server data is untrusted: names are cut down to a plain file name, nothing is overwritten
-//! (`create_new`, 0600), sizes are capped, and a file that did not finish is removed.
+//! (`create_new`, 0600), sizes are capped, and a file that did not finish is removed. A folder
+//! is made new under a free name, so what is in it never lands in a folder that was there.
 
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rdp_proto::{ClipFile, FILE_CHUNK, MAX_CLIPBOARD_FILES, Request};
+use rdp_proto::{ClipFile, FILE_CHUNK, MAX_CLIPBOARD_FILES, MAX_FILE_NAME, Request};
 use tokio::sync::mpsc;
 
 const GB: u64 = 1 << 30;
@@ -37,6 +39,12 @@ impl Limits {
         })
     }
 
+    /// Whether the sizes the server gave are within the limits.
+    pub(crate) fn fit(self, files: &[(u32, ClipFile)]) -> bool {
+        let sizes = files.iter().map(|(_, f)| f.size);
+        sizes.clone().all(|s| s <= self.file) && sizes.fold(0, u64::saturating_add) <= self.total
+    }
+
     fn too_big(self) -> String {
         tr!(
             "Za duże do zapisu: najwyżej {} GB na plik i {} GB razem.",
@@ -53,10 +61,41 @@ const PIECE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A piece of a server file: the file's index on the server's list and its bytes.
 pub type Piece = (u32, Option<Vec<u8>>);
 
+/// A local file or folder offered to a server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    path: PathBuf,
+    size: u64,
+    /// The copied folder it is in, links followed (`None`: copied itself).
+    inside: Option<PathBuf>,
+}
+
+/// What is offered now, in the order sent.
+#[derive(Debug, Default)]
+pub struct Offer {
+    /// Changes with the list, so that an index is never taken on another one.
+    id: u32,
+    files: Vec<Offered>,
+}
+
+impl Offer {
+    /// Offers `files` (none: ends the offer); returns the number of the offer, the same as
+    /// before for the same files.
+    pub fn set(&mut self, files: Vec<Offered>) -> u32 {
+        if self.files != files {
+            self.id = self.id.wrapping_add(1);
+            self.files = files;
+        }
+        self.id
+    }
+}
+
 /// Per RDP session (built-in client only).
 pub struct RdpFiles {
-    /// Local files offered to the server, in the order sent.
-    pub offered: Mutex<Vec<PathBuf>>,
+    /// Local files and folders offered to the server.
+    pub offered: Mutex<Offer>,
+    /// How many times the session lost focus: files still being listed then are not offered.
+    pub left: AtomicUsize,
     /// The server's files: index on its list, safe name, size (0: not given).
     pub remote: Mutex<Vec<(u32, ClipFile)>>,
     /// Where pieces go while a save runs (one at a time).
@@ -69,6 +108,12 @@ pub struct RdpFiles {
     /// When the server last asked for a piece of a local file.
     last_read: Mutex<Option<Instant>>,
 }
+
+/// Ends the offer of local files.
+pub const NO_FILES: Request = Request::ClipboardFiles {
+    offer: 0,
+    files: Vec::new(),
+};
 
 /// Most reads of local files for a server at once; more requests are refused at once.
 const MAX_READS: usize = 4;
@@ -89,6 +134,7 @@ impl RdpFiles {
             remote: Mutex::default(),
             pieces: Mutex::default(),
             requests,
+            left: AtomicUsize::default(),
             reads: Arc::default(),
             last_read: Mutex::default(),
         }
@@ -105,28 +151,25 @@ impl RdpFiles {
     /// Ends the offer of local files; `true` if there was one.
     pub fn end_offer(&self) -> bool {
         let mut offered = lock(&self.offered);
-        let had = !offered.is_empty();
-        offered.clear();
+        let had = !offered.files.is_empty();
+        offered.set(Vec::new());
         had
     }
 
     /// Ends the offer now (the file was locked) and tells the server so.
     pub fn end_offer_now(&self) {
         if self.end_offer() {
-            let _ = self.requests.send(Request::ClipboardFiles(Vec::new()));
+            let _ = self.requests.send(NO_FILES);
         }
     }
 
-    /// The server's new list; returns what the UI shows (names it can save).
+    /// The server's new list; returns what the UI shows (names it can save). A list over
+    /// `MAX_CLIPBOARD_FILES` stays over it (by one), so that it is refused and not cut.
     pub fn set_remote(&self, files: Vec<ClipFile>) -> Vec<ClipFile> {
-        let safe: Vec<(u32, ClipFile)> = files
-            .into_iter()
-            .enumerate()
-            .take(MAX_CLIPBOARD_FILES)
-            .filter_map(|(i, f)| {
-                let name = incoming_name(&f.name)?;
-                Some((i as u32, ClipFile { name, size: f.size }))
-            })
+        let safe: Vec<(u32, ClipFile)> = (0u32..)
+            .zip(files)
+            .take(MAX_CLIPBOARD_FILES + 1)
+            .map(|(i, f)| (i, incoming(f)))
             .collect();
         let shown = safe.iter().map(|(_, f)| f.clone()).collect();
         *lock(&self.remote) = safe;
@@ -142,15 +185,25 @@ impl RdpFiles {
         }
     }
 
-    /// The server asks for bytes of an offered local file: read off the async threads and
+    /// The server asks for bytes of an offered local file (`offer`, index on it): read off the async threads and
     /// answer (an error answer if it cannot be read).
-    pub fn read_for_server(&self, stream_id: u32, index: u32, position: u64, size: u32) {
+    pub fn read_for_server(
+        &self,
+        stream_id: u32,
+        (offer, index): (u32, u32),
+        position: u64,
+        size: u32,
+    ) {
         *lock(&self.last_read) = Some(Instant::now());
-        let path = lock(&self.offered).get(index as usize).cloned();
+        let offered = {
+            let now = lock(&self.offered);
+            let file = now.files.get(index as usize);
+            file.filter(|_| now.id == offer).cloned()
+        };
         let requests = self.requests.clone();
         // A flood of requests does not turn into as many disk reads: a few at a time.
-        if path.is_none() || self.reads.fetch_add(1, Ordering::AcqRel) >= MAX_READS {
-            if path.is_some() {
+        if offered.is_none() || self.reads.fetch_add(1, Ordering::AcqRel) >= MAX_READS {
+            if offered.is_some() {
                 self.reads.fetch_sub(1, Ordering::AcqRel);
             }
             let _ = requests.send(Request::FileData {
@@ -161,7 +214,7 @@ impl RdpFiles {
         }
         let reads = self.reads.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let data = path.and_then(|p| read_piece(&p, position, size.min(FILE_CHUNK)).ok());
+            let data = offered.and_then(|o| read_piece(&o, position, size.min(FILE_CHUNK)).ok());
             let _ = requests.send(Request::FileData { stream_id, data });
             reads.fetch_sub(1, Ordering::AcqRel);
         });
@@ -169,35 +222,106 @@ impl RdpFiles {
 }
 
 /// Bytes `position..position + size` of a regular file (fewer at its end).
-fn read_piece(path: &Path, position: u64, size: u32) -> std::io::Result<Vec<u8>> {
+fn read_piece(offered: &Offered, position: u64, size: u32) -> std::io::Result<Vec<u8>> {
     // The type is checked on the descriptor: a path swapped for a FIFO cannot hold a slot.
-    let mut f = vault::open_file(path)?;
+    let mut f = vault::open_file(&offered.path)?;
+    if let Some(folder) = &offered.inside {
+        stays_inside(&offered.path, folder, &f)?;
+    }
     f.seek(SeekFrom::Start(position))?;
     let mut buf = Vec::with_capacity(size as usize);
     f.take(size.into()).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
-/// Local files from the OS clipboard as offered to a server: regular files only (no folders),
-/// at most `MAX_CLIPBOARD_FILES`, with names a server may show.
-pub fn local_offer(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<ClipFile>) {
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            let meta = std::fs::metadata(&p).ok()?;
-            let name = safe_name(&p.file_name()?.to_string_lossy())?;
-            meta.is_file().then_some({
-                (
-                    p,
-                    ClipFile {
-                        name,
-                        size: meta.len(),
-                    },
-                )
-            })
-        })
-        .take(MAX_CLIPBOARD_FILES)
-        .unzip()
+/// Whether `file`, opened by `path`, is really in `folder`: someone else who can write there (a
+/// shared folder) may have put a link in its place since it was offered.
+fn stays_inside(path: &Path, folder: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    let real = path.canonicalize()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        // Compared with what was opened: the link may be gone again by now.
+        let (there, opened) = (std::fs::symlink_metadata(&real)?, file.metadata()?);
+        (there.dev(), there.ino()) == (opened.dev(), opened.ino())
+    };
+    #[cfg(not(unix))]
+    let same = {
+        let _ = file;
+        true
+    };
+    if same && real.starts_with(folder) {
+        return Ok(());
+    }
+    Err(std::io::Error::other("not in the copied folder"))
+}
+
+/// Files and folders from the OS clipboard as offered to a server: regular files, and folders
+/// with everything in them except links (one could lead out of the folder, or around in it),
+/// with names a server may show. All of it or an error: never a part of what was copied.
+pub fn local_offer(copied: Vec<PathBuf>) -> Result<(Vec<Offered>, Vec<ClipFile>), String> {
+    let mut offer = (Vec::new(), Vec::new());
+    for path in copied {
+        // What the user copied may itself be a link; what is in a folder may not.
+        if let Ok(meta) = std::fs::metadata(&path) {
+            add_to_offer(&mut offer, path, &meta, &[], None)?;
+        }
+    }
+    Ok(offer)
+}
+
+fn add_to_offer(
+    offer: &mut (Vec<Offered>, Vec<ClipFile>),
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    folder: &[String],
+    copied: Option<&Path>,
+) -> Result<(), String> {
+    let (Some(name), true) = (path.file_name(), meta.is_file() || meta.is_dir()) else {
+        return Ok(());
+    };
+    let file = ClipFile {
+        name: usable_name(&name.to_string_lossy()),
+        size: if meta.is_file() { meta.len() } else { 0 },
+        folder: folder.to_vec(),
+        is_dir: meta.is_dir(),
+    };
+    // The length of a path also ends a very deep folder.
+    if offer.1.len() >= MAX_CLIPBOARD_FILES || file.path_len() > MAX_FILE_NAME {
+        return Err(tr!(
+            "Za dużo plików, żeby wkleić je na serwerze: najwyżej {MAX_CLIPBOARD_FILES} naraz, ze ścieżkami do {MAX_FILE_NAME} znaków. Spakuj folder do archiwum.",
+            "Too many files to paste on the server: at most {MAX_CLIPBOARD_FILES} at once, with paths of up to {MAX_FILE_NAME} characters. Pack the folder into an archive."
+        ));
+    }
+    let inside: Vec<String> = folder.iter().chain([&file.name]).cloned().collect();
+    let is_dir = file.is_dir;
+    offer.0.push(Offered {
+        path: path.clone(),
+        size: file.size,
+        inside: copied.map(Path::to_path_buf),
+    });
+    offer.1.push(file);
+    if is_dir {
+        let unreadable = |e: std::io::Error| {
+            tr!(
+                "Nie można odczytać folderu „{}”: {e}",
+                "Cannot read the folder “{}”: {e}",
+                path.display()
+            )
+        };
+        let copied = match copied {
+            Some(folder) => folder.to_path_buf(),
+            None => path.canonicalize().map_err(unreadable)?,
+        };
+        for entry in std::fs::read_dir(&path).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            // Of the entry itself, links not followed.
+            if let Ok(meta) = entry.metadata() {
+                add_to_offer(offer, entry.path(), &meta, &inside, Some(&copied))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A plain file name from one a server gave: no folders (the last part of `\` or `/` paths),
@@ -251,6 +375,39 @@ pub fn incoming_name(raw: &str) -> Option<String> {
         Some(rest) => format!("_{rest}"),
         None => name,
     })
+}
+
+/// `safe_name`, or the name with `_` before it where Windows does not take it (`aux.c`): a file
+/// of a folder is never left out without a word.
+fn usable_name(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    safe_name(raw)
+        .or_else(|| safe_name(&format!("_{last}")))
+        .unwrap_or_else(|| "_".into())
+}
+
+/// A server's file or folder with names made safe.
+/// Only what lands in the folder the user picked loses its leading dot: what is inside a
+/// copied folder (`.gitignore`) stays in that new folder, where no program looks for it.
+fn incoming(f: ClipFile) -> ClipFile {
+    let name = |i: usize, n: &str| {
+        let n = usable_name(n);
+        match n.strip_prefix('.') {
+            Some(rest) if i == 0 => format!("_{rest}"),
+            _ => n,
+        }
+    };
+    ClipFile {
+        name: name(f.folder.len(), &f.name),
+        size: f.size,
+        folder: f
+            .folder
+            .iter()
+            .enumerate()
+            .map(|(i, n)| name(i, n))
+            .collect(),
+        is_dir: f.is_dir,
+    }
 }
 
 /// Whether `dir` (links followed) is inside a hidden folder such as `~/.ssh`, `~/.config` or
@@ -329,21 +486,46 @@ pub(crate) fn create_unique_own(
     name: &str,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
     let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        Some(i) if i > 0 => name.split_at(i),
         _ => (name, ""),
     };
-    for n in 0..1000 {
-        let candidate = if n == 0 {
-            name.to_string()
-        } else {
-            format!("{stem} ({n}){ext}")
-        };
-        let path = dir.join(candidate);
-        match vault::open_private(
+    unique(dir, stem, ext, |path| {
+        vault::open_private(
             std::fs::OpenOptions::new().write(true).create_new(true),
-            &path,
-        ) {
-            Ok(f) => return Ok((path, f)),
+            path,
+        )
+    })
+}
+
+/// A new folder in `dir` named `name` (or `name (1)`…), never one that was there, readable by
+/// this user only.
+fn create_unique_dir(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    unique(dir, name, "", |path| private_dir().create(path)).map(|(path, ())| path)
+}
+
+fn private_dir() -> std::fs::DirBuilder {
+    #[allow(unused_mut)]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b
+}
+
+/// The first free name of `stem` + `ext`, `stem (1)` + `ext`…, taken by `make` (which must
+/// refuse an existing one).
+fn unique<T>(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    make: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<(PathBuf, T)> {
+    for n in 0..1000 {
+        let path = dir.join(match n {
+            0 => format!("{stem}{ext}"),
+            _ => format!("{stem} ({n}){ext}"),
+        });
+        match make(&path) {
+            Ok(made) => return Ok((path, made)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -354,37 +536,126 @@ pub(crate) fn create_unique_own(
     )))
 }
 
+/// What a copy from a server left on the disk.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// What the user copied there: the files and folders themselves, not what is in a folder.
+    pub top: Vec<PathBuf>,
+    /// Files saved, those in folders too.
+    pub files: usize,
+}
+
+/// Whether a server's list is too long to save: folders count also when they are only named in
+/// a path (5000 short entries could name half a million of them).
+pub(crate) fn too_many(files: &[(u32, ClipFile)]) -> bool {
+    // A folder by its parent (0: the top) and name; the value is its own number.
+    let mut folders: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut count = 0;
+    for (_, f) in files {
+        let mut parent = 0;
+        for name in f.folder.iter().chain(f.is_dir.then_some(&f.name)) {
+            let next = folders.len() + 1;
+            parent = *folders.entry((parent, name)).or_insert(next);
+        }
+        count += usize::from(!f.is_dir);
+        if count + folders.len() > MAX_CLIPBOARD_FILES {
+            return true;
+        }
+    }
+    false
+}
+
+/// The folders of one copy made so far, each new: by the folder they are in and their name on
+/// the server's list.
+struct Folders<'a> {
+    dir: &'a Path,
+    made: HashMap<(PathBuf, String), PathBuf>,
+}
+
+impl Folders<'_> {
+    /// Where `folder` is, made now if needed (also when the server listed a file before the
+    /// folder it is in).
+    fn place(&mut self, folder: &[String], top: &mut Vec<PathBuf>) -> std::io::Result<PathBuf> {
+        let mut at = self.dir.to_path_buf();
+        for (depth, name) in folder.iter().enumerate() {
+            let key = (at, name.clone());
+            at = match self.made.get(&key) {
+                Some(known) => known.clone(),
+                None => {
+                    let new = create_unique_dir(&key.0, name)?;
+                    if depth == 0 {
+                        top.push(new.clone());
+                    }
+                    self.made.insert(key, new.clone());
+                    new
+                }
+            };
+        }
+        Ok(at)
+    }
+}
+
+fn gone() -> &'static str {
+    trs!(
+        "Serwer skopiował coś nowego albo sesja została zamknięta.",
+        "The server copied something new or the session was closed."
+    )
+}
+
 /// Saves the server's files into `dir`. `ask(index, position)` requests the next piece; pieces
 /// come on `pieces`. Stops on a short or empty piece, at the size the server gave, or at the
-/// limits; a file that did not finish is removed. Returns the paths of the saved files, or
-/// the error and how many files were saved before it.
+/// limits; a file that did not finish is removed. Returns what was saved, or the error and
+/// how many files were saved before it.
 pub async fn save_all(
     dir: &Path,
     files: &[(u32, ClipFile)],
     ask: impl Fn(u32, u64) -> bool,
     pieces: &mut mpsc::Receiver<Piece>,
     limits: Limits,
-) -> Result<Vec<PathBuf>, (String, usize)> {
+) -> Result<Saved, (String, usize)> {
     // Sizes the server gave already over the limits: nothing is downloaded.
-    let given = files
-        .iter()
-        .fold(0u64, |a, (_, f)| a.saturating_add(f.size));
-    if given > limits.total || files.iter().any(|(_, f)| f.size > limits.file) {
+    if !limits.fit(files) {
         return Err((limits.too_big(), 0));
     }
     let mut total = 0u64;
-    let mut made = Vec::new();
-    for (saved, (index, f)) in files.iter().enumerate() {
-        let (path, mut out) = create_unique(dir, &f.name).map_err(|e| {
-            (
-                tr!(
-                    "Nie można utworzyć pliku „{}”: {e}",
-                    "Cannot create the file “{}”: {e}",
-                    f.name
-                ),
-                saved,
-            )
-        })?;
+    let mut saved = Saved::default();
+    let mut folders = Folders {
+        dir,
+        made: HashMap::new(),
+    };
+    for (index, f) in files {
+        if f.is_dir {
+            // Folders wait for nothing: others get their turn here, and a new list ends this.
+            tokio::task::yield_now().await;
+            if pieces.is_closed() {
+                return Err((gone().into(), saved.files));
+            }
+            let path: Vec<String> = f.folder.iter().chain([&f.name]).cloned().collect();
+            folders.place(&path, &mut saved.top).map_err(|e| {
+                (
+                    tr!(
+                        "Nie można utworzyć folderu „{}”: {e}",
+                        "Cannot create the folder “{}”: {e}",
+                        f.name
+                    ),
+                    saved.files,
+                )
+            })?;
+            continue;
+        }
+        let (path, mut out) = folders
+            .place(&f.folder, &mut saved.top)
+            .and_then(|folder| create_unique(&folder, &f.name))
+            .map_err(|e| {
+                (
+                    tr!(
+                        "Nie można utworzyć pliku „{}”: {e}",
+                        "Cannot create the file “{}”: {e}",
+                        f.name
+                    ),
+                    saved.files,
+                )
+            })?;
         let result = async {
             let mut position = 0u64;
             loop {
@@ -402,10 +673,7 @@ pub async fn save_all(
                         )
                         .to_string()
                     })?
-                    .ok_or(trs!(
-                        "Serwer skopiował coś nowego albo sesja została zamknięta.",
-                        "The server copied something new or the session was closed."
-                    ))?;
+                    .ok_or_else(gone)?;
                 if got != *index {
                     return Err(trs!(
                         "Serwer przysłał nie ten plik.",
@@ -440,10 +708,9 @@ pub async fn save_all(
                 out.write_all(&data)
                     .map_err(|e| tr!("Zapis „{}”: {e}", "Saving “{}”: {e}", f.name))?;
                 let done = data.len() < FILE_CHUNK as usize || (f.size > 0 && position >= f.size);
+                // Not forced to the disk: with thousands of small files that takes most of the time.
                 if done {
-                    return out
-                        .sync_all()
-                        .map_err(|e| tr!("Zapis „{}”: {e}", "Saving “{}”: {e}", f.name));
+                    return Ok(());
                 }
             }
         }
@@ -451,38 +718,37 @@ pub async fn save_all(
         if let Err(e) = result {
             drop(out);
             let _ = std::fs::remove_file(&path);
-            return Err((e, saved));
+            return Err((e, saved.files));
         }
-        made.push(path);
+        saved.files += 1;
+        if f.folder.is_empty() {
+            saved.top.push(path);
+        }
     }
-    Ok(made)
+    Ok(saved)
 }
 
 /// Makes a new private subfolder in the staging folder. Never removes anything: another
 /// download's folder (or the one on the clipboard) may be in use.
 pub(crate) fn fresh_staging(root: &Path) -> std::io::Result<PathBuf> {
     let dir = root.join(uuid::Uuid::new_v4().to_string());
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(&dir)?;
+    private_dir().recursive(true).create(&dir)?;
     Ok(dir)
 }
 
 /// What a copy from the server put on the clipboard: its staging folder, the server's list
-/// and the paths. Only this folder is kept between downloads.
+/// and what was saved. Only this folder is kept between downloads.
 struct Staged {
     dir: PathBuf,
     list: Vec<ClipFile>,
-    paths: Vec<PathBuf>,
+    saved: Saved,
 }
 
 static ON_CLIPBOARD: Mutex<Option<Staged>> = Mutex::new(None);
 
-/// `paths` in `dir` are now on the clipboard: the previous staging folder is no longer needed.
-pub(crate) fn staging_on_clipboard(dir: PathBuf, list: Vec<ClipFile>, paths: Vec<PathBuf>) {
-    let new = Staged { dir, list, paths };
+/// `saved` in `dir` is now on the clipboard: the previous staging folder is no longer needed.
+pub(crate) fn staging_on_clipboard(dir: PathBuf, list: Vec<ClipFile>, saved: Saved) {
+    let new = Staged { dir, list, saved };
     if let Some(old) = lock(&ON_CLIPBOARD).replace(new) {
         let _ = std::fs::remove_dir_all(old.dir);
     }
@@ -492,16 +758,21 @@ pub(crate) fn staging_on_clipboard(dir: PathBuf, list: Vec<ClipFile>, paths: Vec
 pub(crate) fn already_on_clipboard(list: &[ClipFile], current: &[PathBuf]) -> Option<usize> {
     let on = lock(&ON_CLIPBOARD);
     let s = on.as_ref()?;
-    (s.list == list && s.paths == current).then_some(s.paths.len())
+    (s.list == list && s.saved.top == current).then_some(s.saved.files)
 }
 
-/// Automatic download (no question asked) only for lists of known sizes up to this much.
+/// Most an automatic download (no question asked) may take.
 const AUTO_MAX: u64 = 2 * GB;
 
-/// Whether `list` may be downloaded without asking: every size given, the total small.
-pub(crate) fn auto_ok(list: &[(u32, ClipFile)]) -> bool {
-    list.iter().all(|(_, f)| f.size > 0)
-        && list.iter().fold(0u64, |a, (_, f)| a.saturating_add(f.size)) <= AUTO_MAX
+impl Limits {
+    /// For an automatic download: at most `AUTO_MAX` arrives, whatever sizes the server gave
+    /// (0 is an empty file, or a size it did not give).
+    pub(crate) fn auto(self) -> Limits {
+        Limits {
+            file: self.file.min(AUTO_MAX),
+            total: self.total.min(AUTO_MAX),
+        }
+    }
 }
 
 /// Removes everything in `root` (at start and exit only); `remove_dir_all` and `remove_file`
@@ -525,6 +796,82 @@ pub(crate) fn clear_staging(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copied(path: impl Into<PathBuf>) -> Offered {
+        Offered {
+            path: path.into(),
+            ..Offered::default()
+        }
+    }
+
+    #[test]
+    fn an_index_counts_only_on_the_list_it_was_sent_with() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let files = RdpFiles::new(tx);
+        let set = |names: &[&str]| lock(&files.offered).set(names.iter().map(copied).collect());
+        let first = set(&["/a", "/b"]);
+        assert_eq!(set(&["/a", "/b"]), first, "the same files again");
+        assert_ne!(set(&["/a", "/c"]), first);
+        files.read_for_server(4, (first, 1), 0, 3);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(Request::FileData {
+                    stream_id: 4,
+                    data: None
+                })
+            ),
+            "refused at once, not read"
+        );
+    }
+
+    #[test]
+    fn folders_only_named_in_paths_count_too() {
+        let entry = |i: usize| ClipFile {
+            name: "a".into(),
+            folder: [&format!("{i}")]
+                .into_iter()
+                .cloned()
+                .chain(vec!["a".into(); 100])
+                .collect(),
+            ..ClipFile::default()
+        };
+        let list = |n| (0..).zip((0..n).map(entry)).collect::<Vec<_>>();
+        assert!(!too_many(&list(49)));
+        assert!(too_many(&list(50)), "50 files in 5050 folders");
+        // Folders shared by many files count once.
+        let mut one = list(1);
+        one = (0..4899).map(|i| (i, one[0].1.clone())).collect();
+        assert!(!too_many(&one));
+        one.extend(one.clone());
+        assert!(too_many(&one));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_in_a_copied_folder_after_the_offer_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, docs) = (dir.path().join("secret"), dir.path().join("docs"));
+        std::fs::write(&secret, "klucz").unwrap();
+        std::fs::create_dir_all(docs.join("sub")).unwrap();
+        std::fs::write(docs.join("sub/secret"), "jawne").unwrap();
+        // The copied folder may itself be a link.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&docs, &link).unwrap();
+        let (offer, _) = local_offer(vec![link]).unwrap();
+        let file = offer.last().unwrap();
+        assert_eq!(read_piece(file, 0, 10).unwrap(), b"jawne");
+        // Saved anew by an editor: still that file.
+        std::fs::remove_file(docs.join("sub/secret")).unwrap();
+        std::fs::write(docs.join("sub/secret"), "nowe").unwrap();
+        assert_eq!(read_piece(file, 0, 10).unwrap(), b"nowe");
+        std::fs::remove_file(docs.join("sub/secret")).unwrap();
+        std::os::unix::fs::symlink(&secret, docs.join("sub/secret")).unwrap();
+        assert!(read_piece(file, 0, 10).is_err(), "the file is a link");
+        std::fs::remove_dir_all(docs.join("sub")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), docs.join("sub")).unwrap();
+        assert!(read_piece(file, 0, 10).is_err(), "its folder is a link");
+    }
 
     const TEST: Limits = Limits {
         file: 4 * GB,
@@ -586,17 +933,22 @@ mod tests {
         let file = |name: &str| ClipFile {
             name: name.into(),
             size: 1,
+            ..ClipFile::default()
         };
         let shown = files.set_remote(vec![file("raport.pdf"), file(".bash_profile"), file("CON")]);
         let names: Vec<_> = shown.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["raport.pdf", "_bash_profile"]);
+        assert_eq!(names, ["raport.pdf", "_bash_profile", "_CON"]);
         let kept: Vec<_> = lock(&files.remote)
             .iter()
             .map(|(i, f)| (*i, f.name.clone()))
             .collect();
         assert_eq!(
             kept,
-            [(0, "raport.pdf".into()), (1, "_bash_profile".into())]
+            [
+                (0, "raport.pdf".into()),
+                (1, "_bash_profile".into()),
+                (2, "_CON".into())
+            ]
         );
     }
 
@@ -660,10 +1012,11 @@ mod tests {
             ClipFile {
                 name: "a.txt".into(),
                 size: 3,
+                ..ClipFile::default()
             },
         )];
         let (dir, saved) = run(files, vec![vec![7; FILE_CHUNK as usize]], None).await;
-        assert_eq!(saved.unwrap().len(), 1);
+        assert_eq!(saved.unwrap().files, 1);
         assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), vec![7; 3]);
     }
 
@@ -677,8 +1030,8 @@ mod tests {
             files.idle(quiet, now) && !files.end_offer(),
             "nothing offered, nothing read"
         );
-        *files.offered.lock().unwrap() = vec![PathBuf::from("/brak")];
-        files.read_for_server(1, 5, 0, 3); // just asked (for a file not on the list)
+        lock(&files.offered).set(vec![copied("/brak")]);
+        files.read_for_server(1, (1, 5), 0, 3); // just asked (for a file not on the list)
         assert!(!files.idle(quiet, now), "a copy may be under way");
         assert!(files.idle(Duration::ZERO, now));
         files.reads.store(1, Ordering::Release);
@@ -686,7 +1039,7 @@ mod tests {
         // A server that keeps reading cannot keep the offer past the hard limit.
         assert!(files.idle(quiet, OFFER_MAX_AFTER_BLUR));
         assert!(files.end_offer());
-        assert!(!files.end_offer() && files.offered.lock().unwrap().is_empty());
+        assert!(!files.end_offer() && files.offered.lock().unwrap().files.is_empty());
     }
 
     #[test]
@@ -695,10 +1048,12 @@ mod tests {
         let files = RdpFiles::new(tx);
         files.end_offer_now();
         assert!(rx.try_recv().is_err(), "nothing offered, nothing sent");
-        *files.offered.lock().unwrap() = vec![PathBuf::from("/a")];
+        lock(&files.offered).set(vec![copied("/a")]);
         files.end_offer_now();
-        assert!(files.offered.lock().unwrap().is_empty());
-        assert!(matches!(rx.try_recv(), Ok(Request::ClipboardFiles(l)) if l.is_empty()));
+        assert!(files.offered.lock().unwrap().files.is_empty());
+        assert!(
+            matches!(rx.try_recv(), Ok(Request::ClipboardFiles { files, .. }) if files.is_empty())
+        );
     }
 
     #[cfg(unix)]
@@ -714,10 +1069,10 @@ mod tests {
                 .success()
         );
         // Without a writer, a plain open would block here for good.
-        assert!(read_piece(&fifo, 0, 3).is_err());
+        assert!(read_piece(&copied(&fifo), 0, 3).is_err());
         let file = dir.path().join("b.txt");
         std::fs::write(&file, b"abcdef").unwrap();
-        assert_eq!(read_piece(&file, 2, 3).unwrap(), b"cde");
+        assert_eq!(read_piece(&copied(&file), 2, 3).unwrap(), b"cde");
     }
 
     #[test]
@@ -727,10 +1082,10 @@ mod tests {
         std::fs::write(&file, b"abc").unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let files = RdpFiles::new(tx);
-        *files.offered.lock().unwrap() = vec![file];
+        lock(&files.offered).set(vec![copied(file)]);
         // Reads under way: the next request is answered with a refusal at once.
         files.reads.store(MAX_READS, Ordering::Release);
-        files.read_for_server(9, 0, 0, 3);
+        files.read_for_server(9, (1, 0), 0, 3);
         assert!(matches!(
             rx.try_recv(),
             Ok(Request::FileData {
@@ -740,7 +1095,7 @@ mod tests {
         ));
         // A file that is not on offer: refused too.
         files.reads.store(0, Ordering::Release);
-        files.read_for_server(10, 5, 0, 3);
+        files.read_for_server(10, (1, 5), 0, 3);
         assert!(matches!(
             rx.try_recv(),
             Ok(Request::FileData {
@@ -775,7 +1130,7 @@ mod tests {
         files: Vec<(u32, ClipFile)>,
         contents: Vec<Vec<u8>>,
         refuse: Option<u32>,
-    ) -> (tempfile::TempDir, Result<Vec<PathBuf>, String>) {
+    ) -> (tempfile::TempDir, Result<Saved, String>) {
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let ask = |index: u32, position: u64| {
@@ -794,6 +1149,7 @@ mod tests {
         let f = |size| ClipFile {
             name: "a.bin".into(),
             size,
+            ..ClipFile::default()
         };
         for files in [
             vec![(0, f(u64::MAX)), (1, f(u64::MAX))],
@@ -831,6 +1187,7 @@ mod tests {
         let big = ClipFile {
             name: "a.bin".into(),
             size: GB + 1,
+            ..ClipFile::default()
         };
         let dir = tempfile::tempdir().unwrap();
         let (_tx, mut rx) = mpsc::channel(1);
@@ -878,6 +1235,7 @@ mod tests {
             ClipFile {
                 name: "a.bin".into(),
                 size: 10,
+                ..ClipFile::default()
             },
         )];
         let f2 = Arc::clone(&files);
@@ -900,6 +1258,7 @@ mod tests {
                 ClipFile {
                     name: "maly.txt".into(),
                     size: 3,
+                    ..ClipFile::default()
                 },
             ),
             (
@@ -907,12 +1266,13 @@ mod tests {
                 ClipFile {
                     name: "duzy.bin".into(),
                     size: big.len() as u64,
+                    ..ClipFile::default()
                 },
             ),
         ];
         let (dir, r) = run(files.clone(), vec![b"abc".to_vec(), big.clone()], None).await;
         assert_eq!(
-            r.unwrap(),
+            r.unwrap().top,
             [dir.path().join("maly.txt"), dir.path().join("duzy.bin")]
         );
         assert_eq!(std::fs::read(dir.path().join("maly.txt")).unwrap(), b"abc");
@@ -930,25 +1290,178 @@ mod tests {
         );
     }
 
+    fn entry(path: &str, size: u64, is_dir: bool) -> ClipFile {
+        let mut folder: Vec<String> = path.split('/').map(str::to_owned).collect();
+        ClipFile {
+            name: folder.pop().unwrap(),
+            size,
+            folder,
+            is_dir,
+        }
+    }
+
     #[test]
-    fn only_regular_files_are_offered() {
+    fn files_and_whole_folders_are_offered_but_no_links_inside_them() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("plik.txt");
         std::fs::write(&f, b"12345").unwrap();
-        let (paths, list) = local_offer(vec![
-            f.clone(),
-            dir.path().to_path_buf(),
-            dir.path().join("brak"),
-        ]);
-        assert_eq!(paths, vec![f]);
+        let docs = dir.path().join("dokumenty");
+        std::fs::create_dir_all(docs.join("2026/puste")).unwrap();
+        std::fs::write(docs.join("2026/umowa.txt"), b"abc").unwrap();
+        #[cfg(unix)]
+        {
+            // Windows has no such name: offered under one it takes.
+            std::fs::write(docs.join("2026/aux.c"), b"abc").unwrap();
+            std::os::unix::fs::symlink(&f, docs.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(&docs, docs.join("w-kolko")).unwrap();
+        }
+        let (paths, list) =
+            local_offer(vec![f.clone(), docs.clone(), dir.path().join("brak")]).unwrap();
+        assert_eq!(paths.len(), list.len());
+        assert_eq!(list[0], entry("plik.txt", 5, false));
+        assert_eq!(list[1], entry("dokumenty", 0, true));
         assert_eq!(
-            list,
-            vec![ClipFile {
-                name: "plik.txt".into(),
-                size: 5
-            }]
+            list[2],
+            entry("dokumenty/2026", 0, true),
+            "before what is in it"
+        );
+        let mut rest: Vec<_> = list[3..].to_vec();
+        rest.sort_by(|a, b| a.name.cmp(&b.name));
+        #[cfg(unix)]
+        assert_eq!(rest.remove(0), entry("dokumenty/2026/_aux.c", 3, false));
+        assert_eq!(
+            rest,
+            [
+                entry("dokumenty/2026/puste", 0, true),
+                entry("dokumenty/2026/umowa.txt", 3, false)
+            ]
         );
         assert_eq!(read_piece(&paths[0], 1, 3).unwrap(), b"234");
         assert_eq!(read_piece(&paths[0], 4, 10).unwrap(), b"5");
+        assert!(
+            read_piece(&paths[1], 0, 3).is_err(),
+            "a folder has no bytes"
+        );
+    }
+
+    #[test]
+    fn a_folder_too_big_or_too_deep_is_not_offered_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let many = dir.path().join("duzo");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..MAX_CLIPBOARD_FILES {
+            std::fs::write(many.join(i.to_string()), b"").unwrap();
+        }
+        assert!(
+            local_offer(vec![many.clone()]).is_err(),
+            "the folder counts"
+        );
+        std::fs::remove_file(many.join("0")).unwrap();
+        assert_eq!(
+            local_offer(vec![many]).unwrap().1.len(),
+            MAX_CLIPBOARD_FILES
+        );
+        let deep = dir.path().join("a".repeat(100));
+        std::fs::create_dir_all(deep.join("b".repeat(100)).join("c".repeat(100))).unwrap();
+        assert!(local_offer(vec![deep]).is_err());
+    }
+
+    #[test]
+    fn paths_from_a_server_are_made_safe_part_by_part() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let files = RdpFiles::new(tx);
+        let shown = files.set_remote(vec![
+            entry(".ssh", 0, true),
+            entry(".ssh/authorized_keys", 3, false),
+            entry("projekt/.gitignore", 3, false),
+            entry("projekt/CON/x.txt", 3, false),
+            entry("../x.txt", 3, false),
+            entry("projekt/a:b/c?.txt", 3, false),
+        ]);
+        assert_eq!(
+            shown,
+            [
+                entry("_ssh", 0, true),
+                entry("_ssh/authorized_keys", 3, false),
+                entry("projekt/.gitignore", 3, false),
+                entry("projekt/_CON/x.txt", 3, false),
+                entry("_/x.txt", 3, false),
+                entry("projekt/ab/c.txt", 3, false),
+            ]
+        );
+        // Too long a list is kept too long, not cut to one that could be saved.
+        // (also with names that cannot be used as they are).
+        let mut long = vec![entry("a", 1, false); MAX_CLIPBOARD_FILES + 9];
+        long[7] = entry("aux.c", 1, false);
+        let shown = files.set_remote(long);
+        assert_eq!(shown.len(), MAX_CLIPBOARD_FILES + 1);
+    }
+
+    #[tokio::test]
+    async fn folders_are_saved_as_they_were_and_never_into_one_that_is_there() {
+        let files: Vec<_> = (0..)
+            .zip([
+                entry("plan", 0, true),
+                entry("plan/a.txt", 1, false),
+                entry("plan/puste", 0, true),
+                // Its folder was not listed first.
+                entry("plan/2026/b.txt", 2, false),
+                entry("plan/pusty.txt", 0, false),
+                entry("luzem.txt", 1, false),
+            ])
+            .collect();
+        let contents: Vec<Vec<u8>> = [&b""[..], b"a", b"", b"bb", b"", b"c"]
+            .map(<[u8]>::to_vec)
+            .into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("plan")).unwrap();
+        std::fs::write(dir.path().join("plan/a.txt"), b"stary").unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let ask = |index: u32, _: u64| {
+            tx.try_send((index, Some(contents[index as usize].clone())))
+                .is_ok()
+        };
+        let saved = save_all(dir.path(), &files, ask, &mut rx, TEST)
+            .await
+            .unwrap();
+        let new = dir.path().join("plan (1)");
+        assert_eq!(
+            saved,
+            Saved {
+                top: vec![new.clone(), dir.path().join("luzem.txt")],
+                files: 4
+            }
+        );
+        assert_eq!(std::fs::read(new.join("a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(new.join("2026/b.txt")).unwrap(), b"bb");
+        assert_eq!(std::fs::read(new.join("pusty.txt")).unwrap(), b"");
+        assert!(new.join("puste").is_dir());
+        assert_eq!(
+            std::fs::read(dir.path().join("plan/a.txt")).unwrap(),
+            b"stary"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("plan")).unwrap().count(),
+            1
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&new).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn an_automatic_download_stops_at_2_gb_whatever_the_server_said() {
+        assert_eq!(
+            TEST.auto(),
+            Limits {
+                file: AUTO_MAX,
+                total: AUTO_MAX
+            }
+        );
+        let small = Limits::from_gb(1, 1).unwrap();
+        assert_eq!(small.auto(), small);
     }
 }

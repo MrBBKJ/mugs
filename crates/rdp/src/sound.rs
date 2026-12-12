@@ -1,9 +1,11 @@
-//! The server's sound (RDPSND static channel): plain PCM is asked for, so Windows converts and
-//! nothing is decoded here; the blocks go to the app, which plays them in the webview.
+//! The server's sound: plain PCM is asked for, so Windows converts and nothing is decoded here;
+//! the blocks go to the app, which plays them in the webview. Windows sends it on a dynamic
+//! channel (AUDIO_PLAYBACK_DVC), older servers on the static one (RDPSND); both are offered and
+//! the server takes one.
 
 use std::borrow::Cow;
 
-use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler, RdpsndDvc};
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
 use tokio::sync::mpsc;
 
@@ -70,24 +72,80 @@ impl RdpsndClientHandler for Speaker {
     fn close(&mut self) {}
 }
 
-/// RDPSND that drops a PDU it cannot process instead of failing the whole session.
+/// The server's list of formats (SNDC_FORMATS): starts the sound, or starts it over.
+const FORMATS_MESSAGE: u8 = 7;
+/// An empty Training message.
+const TRAINING: [u8; 8] = [6, 0, 4, 0, 0, 0, 0, 0];
+
+/// Takes the server's messages in any order and drops what cannot be processed, instead of
+/// failing the whole session. IronRDP turns the sound off until the end of the session when
+/// anything but the formats comes first, or anything but a Training after them.
 #[derive(Debug)]
-pub struct SafeRdpsnd(Rdpsnd);
+struct AnyOrder {
+    channel: &'static str,
+    /// The formats were agreed on.
+    started: bool,
+    /// Message types noted so far, a bit each.
+    seen: u32,
+}
+
+impl AnyOrder {
+    const fn new(channel: &'static str) -> Self {
+        Self {
+            channel,
+            started: false,
+            seen: 0,
+        }
+    }
+
+    /// `process`: IronRDP's own, which returns the answers to send.
+    fn take<T>(
+        &mut self,
+        payload: &[u8],
+        mut process: impl FnMut(&[u8]) -> ironrdp_pdu::PduResult<Vec<T>>,
+    ) -> Vec<T> {
+        let kind = payload.first().copied().unwrap_or_default();
+        let bit = 1u32.checked_shl(kind.into()).unwrap_or_default();
+        if self.seen & bit == 0 {
+            self.seen |= bit;
+            let (channel, len) = (self.channel, payload.len());
+            eprintln!("sound: {channel}: first message of type {kind}, {len} bytes");
+        }
+        let formats = kind == FORMATS_MESSAGE;
+        if formats && self.started {
+            eprintln!("sound: {}: the server starts over", self.channel);
+        }
+        if !self.started && !formats {
+            return Vec::new();
+        }
+        let answer = process(payload).unwrap_or_else(|e| {
+            eprintln!("sound: skipped a PDU: {}", crate::error_chain(&e));
+            Vec::new()
+        });
+        // Agreed on: a Training of our own (its answer is not sent) makes IronRDP ready for
+        // whatever comes next, the server's own Training too.
+        if formats && !answer.is_empty() {
+            self.started = true;
+            let _ = process(&TRAINING);
+        }
+        answer
+    }
+}
+
+/// The static channel.
+#[derive(Debug)]
+pub struct SafeRdpsnd(Rdpsnd, AnyOrder);
 
 impl SafeRdpsnd {
     pub fn new(blocks: mpsc::Sender<Block>) -> Self {
-        Self(Rdpsnd::new(Box::new(Speaker(blocks))))
+        Self(
+            Rdpsnd::new(Box::new(Speaker(blocks))),
+            AnyOrder::new("static"),
+        )
     }
 }
 
-impl ironrdp_core::AsAny for SafeRdpsnd {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-}
+ironrdp_core::impl_as_any!(SafeRdpsnd);
 
 impl ironrdp_svc::SvcProcessor for SafeRdpsnd {
     fn channel_name(&self) -> ironrdp_pdu::gcc::ChannelName {
@@ -100,14 +158,49 @@ impl ironrdp_svc::SvcProcessor for SafeRdpsnd {
         self.0.start()
     }
     fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<ironrdp_svc::SvcMessage>> {
-        self.0.process(payload).or_else(|e| {
-            eprintln!("rdpsnd: skipped a PDU: {}", crate::error_chain(&e));
-            Ok(Vec::new())
-        })
+        Ok(self.1.take(payload, |p| self.0.process(p)))
     }
 }
 
 impl ironrdp_svc::SvcClientProcessor for SafeRdpsnd {}
+
+/// The dynamic channel.
+pub struct SafeRdpsndDvc(RdpsndDvc, AnyOrder);
+
+impl SafeRdpsndDvc {
+    pub fn new(blocks: mpsc::Sender<Block>) -> Self {
+        Self(
+            RdpsndDvc::new(Box::new(Speaker(blocks))),
+            AnyOrder::new("dynamic"),
+        )
+    }
+}
+
+ironrdp_core::impl_as_any!(SafeRdpsndDvc);
+
+impl ironrdp_dvc::DvcProcessor for SafeRdpsndDvc {
+    fn channel_name(&self) -> &str {
+        self.0.channel_name()
+    }
+    fn start(&mut self, id: u32) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        eprintln!("sound: dynamic channel opened");
+        self.1 = AnyOrder::new("dynamic");
+        self.0.start(id)
+    }
+    fn process(
+        &mut self,
+        id: u32,
+        payload: &[u8],
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        Ok(self.1.take(payload, |p| self.0.process(id, p)))
+    }
+    fn close(&mut self, id: u32) {
+        eprintln!("sound: dynamic channel closed");
+        self.0.close(id);
+    }
+}
+
+impl ironrdp_dvc::DvcClientProcessor for SafeRdpsndDvc {}
 
 #[cfg(test)]
 mod tests {
@@ -138,6 +231,69 @@ mod tests {
             Cow::Owned(vec![0; rdp_proto::MAX_AUDIO_BYTES + 4]),
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    /// What Windows sends, as bytes: message type, body.
+    fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![kind, 0];
+        m.extend((body.len() as u16).to_le_bytes());
+        m.extend(body);
+        m
+    }
+
+    /// The server's formats: 44.1 kHz stereo PCM only, protocol version 8.
+    fn formats() -> Vec<u8> {
+        let mut b = vec![0; 14]; // flags, volume, pitch, UDP port
+        b.extend([1, 0, 0, 8, 0, 0]); // one format, last block, version, pad
+        b.extend([1, 0, 2, 0]); // PCM, stereo
+        b.extend(44_100u32.to_le_bytes());
+        b.extend(176_400u32.to_le_bytes());
+        b.extend([4, 0, 16, 0, 0, 0]);
+        message(7, &b)
+    }
+
+    /// Four bytes of sound in the first format (SNDC_WAVE2).
+    fn wave() -> Vec<u8> {
+        message(13, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4])
+    }
+
+    /// Windows told of no error and went on showing its sound device, but the session stayed
+    /// silent to its end.
+    #[test]
+    fn sound_plays_whatever_comes_before_the_training() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_svc::SvcProcessor as _;
+        let volume = message(3, &[0xff; 4]);
+        let training = message(6, &[1, 0, 0, 0]);
+        for before in [
+            vec![formats(), training.clone()],
+            vec![formats()],
+            vec![formats(), volume.clone()],
+            vec![formats(), formats(), training.clone()],
+            vec![volume, formats(), training.clone()],
+            vec![message(7, &[0; 3]), formats(), training],
+        ] {
+            let (tx, mut rx) = mpsc::channel(QUEUE);
+            let mut fixed = SafeRdpsnd::new(tx.clone());
+            let mut dynamic = SafeRdpsndDvc::new(tx);
+            // Opened, closed and opened again: the second time starts from the beginning.
+            for id in [5, 6] {
+                dynamic.start(id).unwrap();
+                for m in &before {
+                    dynamic.process(id, m).unwrap();
+                }
+                assert_eq!(dynamic.process(id, &wave()).unwrap().len(), 1, "{before:?}");
+                dynamic.close(id);
+            }
+            for m in &before {
+                fixed.process(m).unwrap();
+            }
+            assert_eq!(fixed.process(&wave()).unwrap().len(), 1, "{before:?}");
+            for _ in 0..3 {
+                let block = rx.try_recv().ok().map(|b| b.pcm);
+                assert_eq!(block, Some(vec![1, 2, 3, 4]), "{before:?}");
+            }
+        }
     }
 
     #[test]

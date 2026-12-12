@@ -10,12 +10,14 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-lang = { version = "0.5.3", path = "../lang" }
+lang = { version = "0.5.4", path = "../lang" }
 zeroize = "1.9.2"
 
 # Pure Rust HID on Linux (hidraw, no libudev) and Windows; macOS uses IOKit (built by CI).
+# macos-shared-device: without it hidapi seizes the device, and macOS lets only root seize a
+# keyboard, which is what the OTP interface is.
 [target.'cfg(any(target_os = "linux", windows, target_os = "macos"))'.dependencies]
-hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native"] }
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "macos-shared-device", "windows-native"] }
 
 [dev-dependencies]
 hmac = "0.13.0"

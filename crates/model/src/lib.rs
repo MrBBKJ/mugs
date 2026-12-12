@@ -174,7 +174,7 @@ pub struct Settings {
     /// RDP: this computer's printers on the server (Windows' own client only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_printers: Option<bool>,
-    /// RDP: this computer's smart cards, a YubiKey too, on the server (Windows' own client only).
+    /// RDP: this computer's smart cards, a YubiKey too, on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_smart_cards: Option<bool>,
     /// RDP colour depth: 16, 24 or 32 bits; see [`check_rdp_colors`].

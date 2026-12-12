@@ -916,16 +916,16 @@
     <p class="hint wide">{t('host.files.hint')}</p>
     {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
   {/if}
-  <!-- Sound in every client (the built-in one plays it here or not at all); drives, printers and smart
-       cards reach the server only through Windows' own client: shown only where that client is used. -->
+  <!-- Sound and smart cards in every client (the built-in one plays sound here or not at all); drives and
+       printers reach the server only through Windows' own client: shown only where that client is used. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
   {#if !windowsClient}<p class="hint wide">{t('host.sound.builtinHint')}</p>{/if}
   {#if windowsClient}
     {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
     {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
-    {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}
-    <p class="hint wide">{t('host.smartCards.hint')}</p>
   {/if}
+  {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}
+  <p class="hint wide">{t('host.smartCards.hint')}{#if !MAC && !WINDOWS}{' '}{t('host.smartCards.linux')}{/if}</p>
 {/snippet}
 
 <!-- The click comes from nowhere: sections and tabs are buttons. -->

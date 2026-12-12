@@ -9,6 +9,7 @@ url="https://github.com/MrBBKJ/mugs"
 license=('MIT OR Apache-2.0')
 # Shared libraries the two binaries link (checked with ldd + pacman -Qo).
 depends=(DEPENDS_PLACEHOLDER)
+optdepends=('pcsclite: smart cards and YubiKey in RDP sessions')
 # Earlier name of the program (multiremotemanager): installing this one replaces it.
 provides=('mugs')
 conflicts=('mugs' 'multiremotemanager' 'multiremotemanager-bin')

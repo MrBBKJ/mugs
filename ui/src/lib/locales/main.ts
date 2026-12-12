@@ -61,6 +61,8 @@ export const pl = {
   'main.state.closed': 'zakończona',
   'main.state.error': 'błąd',
   // Karta opisana słowami
+  'main.sound.mute': 'Wycisz',
+  'main.sound.unmute': 'Włącz dźwięk',
   'main.about.connecting': 'łączy się',
   'main.about.open': 'połączona',
   'main.about.bell': 'dzwonek',
@@ -254,6 +256,8 @@ export const en: Dict<typeof pl> = {
   'main.state.open': 'open',
   'main.state.closed': 'ended',
   'main.state.error': 'error',
+  'main.sound.mute': 'Mute',
+  'main.sound.unmute': 'Unmute',
   'main.about.connecting': 'connecting',
   'main.about.open': 'connected',
   'main.about.bell': 'bell',

@@ -1041,7 +1041,7 @@
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
+            <RdpView host={tab.host} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}

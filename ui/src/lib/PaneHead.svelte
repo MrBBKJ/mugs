@@ -1,5 +1,6 @@
 <script lang="ts">
   import SessionState from './SessionState.svelte';
+  import SoundButton from './SoundButton.svelte';
   import { t } from './i18n';
   import type { Tab } from './tabsState.svelte';
 
@@ -39,6 +40,7 @@
       <span class="join-text">{t('main.pane.join')}</span>
     </label>
   {/if}
+  <SoundButton tabs={[tab]} name={tab.title} />
   <button type="button" class="pane-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.pane.close')}
     onclick={(e) => { e.stopPropagation(); onclose(); }}>×</button>
 </div>

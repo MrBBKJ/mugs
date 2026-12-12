@@ -131,12 +131,14 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Debug builds (`tauri dev`) show the sidecar's notes, e.g. a skipped clipboard PDU, in the
-        // terminal; release builds keep it silent.
-        .stderr(if cfg!(debug_assertions) {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
+        // terminal; release builds only when asked (MUGS_RDP_NOTES), to find out what a server does.
+        .stderr(
+            if cfg!(debug_assertions) || std::env::var_os("MUGS_RDP_NOTES").is_some() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            },
+        )
         // TLS key logging (SSLKEYLOGFILE) must never apply to RDP sessions.
         .env_remove("SSLKEYLOGFILE")
         .env("MUGS_LANG", if lang::is_en() { "en" } else { "pl" })
@@ -373,10 +375,11 @@ pub async fn next(
             Event::FileChunk { index, data } => files.piece((index, data)),
             Event::FileRead {
                 stream_id,
+                offer,
                 index,
                 position,
                 size,
-            } => files.read_for_server(stream_id, index, position, size),
+            } => files.read_for_server(stream_id, (offer, index), position, size),
             // An error comes first, then `Closed` with the general reason; both are shown.
             Event::Error { message } => *ended = Some(shown_reason(&message)),
             Event::Closed { reason } => {

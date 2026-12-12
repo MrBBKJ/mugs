@@ -1,5 +1,6 @@
 // Dev-only in-memory backend for working on the UI in a browser (no Tauri IPC).
 // Mirrors the JSON shapes of crates/app/src/store.rs; not used in Tauri or release builds.
+import type { ClipFile } from './fmt';
 import { fontInstalled } from './vt';
 import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
@@ -562,7 +563,7 @@ const externals = new Map<number, { onmessage: (r: string) => void }>();
 (window as any).__keygrab = [] as unknown[];
 (window as any).__mstscExit = (id: number) => externals.get(id)?.onmessage('Połączenie zakończone.');
 /** The server copies files: every RDP tab gets their list (kind 5, JSON). */
-let serverList: { name: string; size: number }[] = [];
+let serverList: ClipFile[] = [];
 /** Counts the server's lists; a download of an older one ends (as `set_remote` does). */
 let serverGen = 0;
 let downloading = false;
@@ -579,14 +580,21 @@ function mockDownload<T>(result: T): Promise<T> {
       else resolve(result);
     }, 600));
 }
-(window as any).__serverFiles = (files = [{ name: 'raport.pdf', size: 2_400_000 }, { name: 'log.txt', size: 1200 }]) => {
+(window as any).__serverFiles = (copied: Partial<ClipFile>[] = [{ name: 'raport.pdf', size: 2_400_000 }, { name: 'log.txt', size: 1200 }]) => {
+  const files = copied.map((f) => ({ name: '', size: 0, folder: [], is_dir: false, ...f }));
   serverList = files;
   serverGen++;
   // Like the app: a hidden name from a server is not kept hidden (`incoming_name`).
-  const shown = files.map((f) => ({ ...f, name: f.name.replace(/^\./, '_') }));
+  const top = (n: string) => n.replace(/^\./, '_');
+  const shown = files.map((f) => ({ ...f, name: f.folder.length ? f.name : top(f.name), folder: f.folder.map((n, i) => (i ? n : top(n))) }));
   for (const d of desks.values()) d.out(msg(5, 0, 0, 0, 0, new TextEncoder().encode(JSON.stringify(shown))));
 };
 (window as any).__rdpInputs = [] as unknown[];
+/** The server plays a tone (44.1 kHz mono, 0.1 s) in session `id`, or in all. */
+(window as any).__sound = (id?: number) => {
+  const pcm = new Int16Array(4410).map((_, i) => 8000 * Math.sin(i / 16));
+  for (const [k, d] of desks) if (id === undefined || k === id) d.out(msg(6, 44100, 0, 1, 0, new Uint8Array(pcm.buffer)));
+};
 
 function msg(kind: number, x: number, y: number, w: number, h: number, rgba?: Uint8Array) {
   const b = new Uint8Array(12 + (rgba?.length ?? 0));
@@ -660,7 +668,7 @@ function rdpInput(id: number, input: any[]) {
 export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.5.3-dev';
+    case 'app_version': return '0.5.4-dev';
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
@@ -741,8 +749,12 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
     case 'rdp_input': return rdpInput(a.id, a.input);
     case 'rdp_save_files':
       if (!serverList.length) throw 'Serwer nie ma teraz plików w schowku.';
-      return mockDownload({ count: serverList.length, folder: '/home/test/Pobrane' });
-    case 'rdp_clipboard_sync': (window as any).__clipboardSyncs = ((window as any).__clipboardSyncs ?? 0) + 1; return;
+      return mockDownload({ count: serverList.filter((f) => !f.is_dir).length, folder: '/home/test/Pobrane' });
+    case 'rdp_clipboard_sync':
+      (window as any).__clipboardSyncs = ((window as any).__clipboardSyncs ?? 0) + 1;
+      // `window.__offerFail = 'text'`: files copied here cannot be offered.
+      if ((window as any).__offerFail) throw (window as any).__offerFail;
+      return;
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
     // Nothing is shown while the file is locked (as the backend).
     case 'rdp_embed_place': ((window as any).__embed ??= []).push([a.handle, unlocked ? a.rect : null, a.desktop, a.focus]); return;
@@ -765,11 +777,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       Object.assign(device, { rdpFilesClipboard: a.clipboard, rdpMaxFileGb: a.maxFileGb, rdpMaxTotalGb: a.maxTotalGb });
       return null;
     case 'rdp_clip_files':
-      // Only the focused session; automatic only for known sizes up to 2 GB (as the backend).
+      // Only the focused session; automatic only up to 2 GB (as the backend).
       if ((window as any).__keygrab.at(-1) !== a.id) throw 'Sesja nie ma fokusu, użyj Zapisz…';
       if (!serverList.length) throw 'Serwer nie ma teraz plików w schowku.';
-      if (serverList.some((f) => !f.size) || serverList.reduce((t, f) => t + f.size, 0) > 2 * 2 ** 30) throw 'Pliki bez podanego rozmiaru albo ponad 2 GB: użyj Zapisz…';
-      return mockDownload(serverList.length);
+      if (serverList.reduce((t, f) => t + f.size, 0) > 2 * 2 ** 30) throw 'Ponad 2 GB: użyj Zapisz…';
+      return mockDownload(serverList.filter((f) => !f.is_dir).length);
     case 'settings_confirm_quit': device.confirmQuit = a.on; return null;
     case 'app_quit': (window as any).__quit = true; return null;
     case 'session_log_auto':

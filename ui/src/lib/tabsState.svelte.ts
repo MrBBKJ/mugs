@@ -30,6 +30,9 @@ export interface Tab {
   /** Takes part in typing to several panes: only when chosen (all panes on screen when it is
    *  turned on; a pane added later stays out until its "Pisz razem" is ticked). */
   listen?: boolean;
+  /** RDP, built-in client: the server's sound is being heard here; muted by the user (kept when connecting again). */
+  playing?: boolean;
+  muted?: boolean;
   /** RDP in Windows' own client: its window takes the keyboard, the page cannot see where it is. */
   embedded?: boolean;
 }
@@ -289,7 +292,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

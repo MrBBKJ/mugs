@@ -190,12 +190,16 @@ impl CliprdrBackend for ServerClip {
             return;
         }
         self.send(
-            // A folder first: the client shows only the file, but must ask for it by its
-            // index on this list (1), not on the shown one (0).
+            // A folder with an empty file and the one that can be fetched.
             ClipboardMessage::SendInitiateFileCopy(vec![
                 clip::FileDescriptor::new("katalog")
                     .with_attributes(clip::ClipboardFileAttributes::DIRECTORY),
-                clip::FileDescriptor::new("raport.txt").with_file_size(SERVER_FILE.len() as u64),
+                clip::FileDescriptor::new("pusty.txt")
+                    .with_relative_path("katalog\\2026")
+                    .with_file_size(0),
+                clip::FileDescriptor::new("raport.txt")
+                    .with_relative_path("katalog")
+                    .with_file_size(SERVER_FILE.len() as u64),
             ]),
         );
     }
@@ -222,18 +226,28 @@ impl CliprdrBackend for ServerClip {
             "clip list {}",
             files
                 .iter()
-                .map(|f| f.name.as_str())
+                .map(|f| match &f.relative_path {
+                    Some(folder) => format!("{folder}\\{}", f.name),
+                    None => f.name.clone(),
+                })
                 .collect::<Vec<_>>()
                 .join(",")
         ));
+        // The first file (a folder has no contents).
+        let Some((index, file)) = (0..)
+            .zip(files)
+            .find(|(_, f)| f.attributes != Some(clip::ClipboardFileAttributes::DIRECTORY))
+        else {
+            return;
+        };
         self.send(ClipboardMessage::SendFileContentsRequest(
             clip::FileContentsRequest {
                 stream_id: 77,
-                index: 0,
+                index,
                 flags: clip::FileContentsFlags::RANGE,
                 position: 0,
                 // Not past the end: the library refuses that (and the server would drop us).
-                requested_size: files.first().and_then(|f| f.file_size).unwrap_or(0) as u32,
+                requested_size: file.file_size.unwrap_or(0) as u32,
                 data_id: clip,
             },
         ));
@@ -257,7 +271,7 @@ impl CliprdrBackend for ServerClip {
     }
     fn on_file_contents_request(&mut self, r: clip::FileContentsRequest) {
         use clip::FileContentsResponse as R;
-        if r.index != 1 {
+        if r.index != 2 {
             self.send(ClipboardMessage::SendFileContentsResponse(
                 R::new_data_response(r.stream_id, b"not this one".to_vec()),
             ));

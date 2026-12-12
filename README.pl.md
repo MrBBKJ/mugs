@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.5.3-3cc8b4" alt="version 0.5.3">
+<img src="https://img.shields.io/badge/version-0.5.4-3cc8b4" alt="version 0.5.4">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -30,10 +30,10 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 - **Telnet:** własny klient RFC 854 z negocjacją typu terminala i rozmiaru okna, z widocznym
   ostrzeżeniem.
 - **RDP:** wbudowany klient (IronRDP) w osobnym procesie, z dźwiękiem z serwera, schowkiem tekstu,
-  obrazków i plików oraz zmianą rozdzielczości razem z oknem. Pliki skopiowane na serwerze trafiają
-  od razu do schowka tego komputera albo czekają, aż je zapiszesz. Na Windows także systemowy
-  klient (`mstsc`), osobno albo w karcie; może też przekazać serwerowi kartę inteligentną albo
-  YubiKeya (PIV).
+  obrazków i plików (także całych folderów) oraz zmianą rozdzielczości razem z oknem. Pliki
+  skopiowane na serwerze trafiają od razu do schowka tego komputera albo czekają, aż je zapiszesz.
+  Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera.
+  Na Windows także systemowy klient (`mstsc`), osobno albo w karcie.
 - **Terminal:** xterm.js; szukanie w treści; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z
   edytorem na obrazku klawiatury; klawisze programowane przez serwer (UDK); kodowania np.
   ISO-8859-2, CP852, CP1250.
@@ -83,7 +83,7 @@ potem wybierz „Otwórz mimo to” w Ustawieniach systemowych, Prywatność i o
 
 ## Stan
 
-Wersja 0.5.3. Linux, Windows i macOS są wspierane tak samo.
+Wersja 0.5.4. Linux, Windows i macOS są wspierane tak samo.
 
 Problem z bezpieczeństwem zgłoś prywatnie, jak opisuje [SECURITY.md](SECURITY.md).
 
