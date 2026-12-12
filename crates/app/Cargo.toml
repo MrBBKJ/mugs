@@ -18,28 +18,31 @@ cbc = { version = "0.2.1", features = ["zeroize"] }
 fontdb = "0.24"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
-keygrab = { version = "0.5.4", path = "../keygrab" }
-lang = { version = "0.5.4", path = "../lang" }
+keygrab = { version = "0.6.0", path = "../keygrab" }
+lang = { version = "0.6.0", path = "../lang" }
 md5 = "0.8.1"
-model = { version = "0.5.4", path = "../model" }
-mstsc = { version = "0.5.4", path = "../mstsc" }
+model = { version = "0.6.0", path = "../model" }
+mstsc = { version = "0.6.0", path = "../mstsc" }
 pbkdf2 = "0.13.0"
-rdp-proto = { version = "0.5.4", path = "../rdp-proto" }
+rdp-proto = { version = "0.6.0", path = "../rdp-proto" }
 roxmltree = "0.20.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
-ssh = { version = "0.5.4", path = "../ssh" }
-sync = { version = "0.5.4", path = "../sync" }
+ssh = { version = "0.6.0", path = "../ssh" }
+sync = { version = "0.6.0", path = "../sync" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-telnet = { version = "0.5.4", path = "../telnet" }
+telnet = { version = "0.6.0", path = "../telnet" }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+# The new-version notice only (src/updates.rs), on ring like the SSH side: no C toolchain.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
-vault = { version = "0.5.4", path = "../vault" }
-yubikey = { version = "0.5.4", path = "../yubikey" }
+vault = { version = "0.6.0", path = "../vault" }
+yubikey = { version = "0.6.0", path = "../yubikey" }
 zeroize = "1.9.2"
 
 [lints]

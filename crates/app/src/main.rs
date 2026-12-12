@@ -23,6 +23,7 @@ mod rdp_files;
 mod sessions;
 mod sftp;
 mod store;
+mod updates;
 mod yubikey;
 
 use tauri::Manager;
@@ -137,6 +138,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             file::settings_auto_lock,
             file::settings_folder,
             file::settings_confirm_quit,
+            file::settings_update_check,
+            updates::update_check,
+            updates::update_open,
             file::settings_rdp_files,
             file::app_quit,
             sessions::session_log_auto,
@@ -1169,11 +1173,17 @@ mod ipc_tests {
         for (cmd, args) in [
             ("settings_auto_lock", json!({ "minutes": 0 })),
             ("settings_confirm_quit", json!({ "on": false })),
+            ("settings_update_check", json!({ "on": false })),
             ("settings_folder", json!({ "kind": "log", "clear": true })),
         ] {
             let e = call(&w, cmd, args).unwrap_err();
             assert!(e.to_string().contains("zablokowany"), "{cmd}: {e}");
         }
+        // New versions are looked for unless turned off.
+        assert_eq!(
+            call(&w, "settings_get", json!({})).unwrap()["updateCheck"],
+            true
+        );
         // Nothing changed: auto-lock still 15 minutes.
         assert_eq!(
             call(&w, "settings_get", json!({})).unwrap()["autoLockMinutes"],

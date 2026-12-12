@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.5.4"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,10 +13,11 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-lang = { version = "0.5.4", path = "../lang" }
-rdp-proto = { version = "0.5.4", path = "../rdp-proto" }
-scard = { version = "0.5.4", path = "../scard" }
-tcp = { version = "0.5.4", path = "../tcp" }
+h264 = { version = "0.6.0", path = "../h264" }
+lang = { version = "0.6.0", path = "../lang" }
+rdp-proto = { version = "0.6.0", path = "../rdp-proto" }
+scard = { version = "0.6.0", path = "../scard" }
+tcp = { version = "0.6.0", path = "../tcp" }
 socket2 = "0.6.5"
 # One IronRDP release line (connector 0.12, session 0.14); bump them together.
 ironrdp-connector = "0.12"
@@ -27,6 +28,7 @@ ironrdp-core = { version = "0.3", features = ["alloc"] }
 ironrdp-input = "0.9"
 ironrdp-displaycontrol = "0.11"
 ironrdp-dvc = "0.10"
+ironrdp-egfx = "0.5"
 ironrdp-svc = "0.10"
 ironrdp-tokio = "0.12"
 # Own TLS setup (src/tls.rs): ironrdp-tls skips handshake signature checks. ring: no C toolchain.
@@ -54,8 +56,11 @@ unsafe_code = "forbid"
 tokio = { version = "1", features = ["process", "io-util", "rt-multi-thread", "macros", "net", "time"] }
 
 # Same as the main workspace: smaller debug builds in the shared target/.
+# Optimized in dev too: decoding the picture is far too slow otherwise.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 3

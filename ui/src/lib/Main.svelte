@@ -21,6 +21,7 @@
   import { settingsRevision } from './revision.svelte';
   import { TAB_COLORS } from './vt';
   import { fileState } from './fileState.svelte';
+  import { update } from './update.svelte';
   import { TreeState } from './treeState.svelte';
   import { ancestors } from './treeNav';
   import { TabsState, type Tab, type Zone } from './tabsState.svelte';
@@ -66,6 +67,7 @@
     }
   }
   onMount(checkRdpClient);
+  onMount(() => update.watch());
   async function answerRdpClient(backend: RdpBackend | null) {
     askRdpClient = false;
     if (!backend) return;
@@ -1113,6 +1115,10 @@
       <button class="dismiss" aria-label={t('main.dismiss')} onclick={() => (fileState.notice = '')}>×</button>
     {/if}
     <span class="spacer"></span>
+    {#if update.version}
+      <button type="button" class="link" title={t('main.update.title')}
+        onclick={() => api.updateOpen().catch((e) => (fileState.notice = String(e)))}>{t('main.update', { version: update.version })}</button>
+    {/if}
     {#await version then v}<span>Mugs {v}</span>{/await}
   </footer>
 </div>

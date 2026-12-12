@@ -1,0 +1,18 @@
+[package]
+name = "h264"
+description = "H.264 pictures decoded by the system, on the graphics card where it can"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-video", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession"] }
+
+# Not the workspace's `forbid`: the system's decoder needs FFI. `unsafe` is allowed only in the
+# module of each system (see src/lib.rs).
+[lints.rust]
+unsafe_code = "deny"

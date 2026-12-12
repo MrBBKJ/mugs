@@ -35,7 +35,7 @@ const sftpFs: Record<string, FakeEntry[]> = {
   '/etc': [{ name: 'hosts', size: 220 }],
 };
 /** This computer's own settings (config.json). */
-const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16 };
+const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, updateCheck: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16 };
 let sftpPicked: { name: string; size: number }[] = [];
 const VT_KEYS = [
   ...Array.from({ length: 20 }, (_, i) => `f${i + 1}`), 'help', 'do',
@@ -668,7 +668,7 @@ function rdpInput(id: number, input: any[]) {
 export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.5.4-dev';
+    case 'app_version': return '0.6.0-dev';
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
@@ -783,6 +783,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       if (serverList.reduce((t, f) => t + f.size, 0) > 2 * 2 ** 30) throw 'Ponad 2 GB: użyj Zapisz…';
       return mockDownload(serverList.filter((f) => !f.is_dir).length);
     case 'settings_confirm_quit': device.confirmQuit = a.on; return null;
+    case 'settings_update_check': device.updateCheck = a.on; return null;
+    case 'update_check':
+      if ((window as any).__offline) throw 'Nie udało się sprawdzić, czy jest nowa wersja.';
+      return device.updateCheck ? ((window as any).__newVersion ?? null) : null;
+    case 'update_open': (window as any).__releasePage = true; return null;
     case 'app_quit': (window as any).__quit = true; return null;
     case 'session_log_auto':
       if (!unlocked) throw 'Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.';

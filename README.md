@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.5.4-3cc8b4" alt="version 0.5.4">
+<img src="https://img.shields.io/badge/version-0.6.0-3cc8b4" alt="version 0.6.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -76,13 +76,20 @@ Packages for each version are on the [Releases](../../releases) page, with SHA-2
 - **Windows:** installer `.exe`
 - **macOS:** `.dmg` for Apple Silicon and Intel
 
+From 0.6 on, GitHub also confirms that a package was built from this repository. To check a
+file you downloaded: `gh attestation verify <file> --repo MrBBKJ/mugs`.
+
+Mugs tells you about a new version: once a day it asks GitHub for the number of the newest release,
+sends nothing about you or your hosts, and installs nothing. To turn it off: Settings, Program and
+shortcuts, New versions.
+
 The packages are not code-signed, so the system warns on first start. On Windows choose
 "More info", then "Run anyway". On macOS try to open it once, then
 choose "Open Anyway" in System Settings, Privacy & Security.
 
 ## Status
 
-Version 0.5.4. Linux, Windows and macOS are supported alike.
+Version 0.6.0. Linux, Windows and macOS are supported alike.
 
 Found a security problem? Please report it privately, see [SECURITY.md](SECURITY.md).
 

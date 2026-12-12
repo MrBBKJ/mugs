@@ -379,6 +379,8 @@ export interface FileSettings {
   vaultPath: string; local: boolean; autoLockMinutes: number;
   /** This computer: session logs, files from servers, asking before closing. */
   logFolder: string | null; downloadFolder: string | null; confirmQuit: boolean;
+  /** Asks GitHub once a day whether there is a newer version. */
+  updateCheck: boolean;
   /** Files copied in RDP: straight to the clipboard (else asks where to save); size limits in whole GB. */
   rdpFilesClipboard: boolean; rdpMaxFileGb: number; rdpMaxTotalGb: number;
   /** The previous version's data folder, while it is there (still opens with its old password). */
@@ -545,6 +547,11 @@ export const api = {
   /** Picks (or with `clear` forgets) a folder of this computer; returns what is set now. */
   settingsFolder: (kind: 'log' | 'download', clear: boolean) => call<string | null>('settings_folder', { kind, clear }),
   setConfirmQuit: (on: boolean) => call<void>('settings_confirm_quit', { on }),
+  setUpdateCheck: (on: boolean) => call<void>('settings_update_check', { on }),
+  /** The newer version's number; `null`: none, no network, or the check is off. */
+  updateCheck: () => call<string | null>('update_check'),
+  /** The release page in the browser. */
+  updateOpen: () => call<void>('update_open'),
   appQuit: () => call<void>('app_quit'),
   /** "Zapis sesji: zawsze": into the log folder as `<name>.log`; returns the file. */
   sessionLogAuto: (id: number, name: string, onStopped: (why: string) => void) =>

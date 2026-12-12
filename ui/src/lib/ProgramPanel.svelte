@@ -3,6 +3,8 @@
   import { ACTIONS, EVERYWHERE, actionLabel, comboOf, fixedKeys, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
   import { t } from './i18n';
   import { language, type LangPref } from './language.svelte';
+  import { gpu } from './gpu.svelte';
+  import { update } from './update.svelte';
   import { api, type FileSettings } from './api';
 
   /** Settings of this computer only (config.json, never in the hosts file). */
@@ -44,6 +46,17 @@
     }
   }
 
+  async function updateCheck(on: boolean) {
+    if (!settings) return;
+    error = '';
+    try {
+      await api.setUpdateCheck(on);
+      settings.updateCheck = on;
+      update.check();
+    } catch (e) {
+      error = String(e);
+    }
+  }
 
   /** The action waiting for its new keys (the next combination pressed). */
   let recording = $state<ActionId | null>(null);
@@ -88,9 +101,18 @@
   onDestroy(() => window.removeEventListener('keydown', capture, true));
 </script>
 
+{#snippet folderRow(kind: 'log' | 'download', name: string, path: string | null | undefined, none: string)}
+  {@const pick = t(path ? 'settings.change' : 'settings.choose')}
+  <div class="set-row">
+    <span class="name">{name}<span class="sub">{path ?? (settings ? none : '')}</span></span>
+    {#if path}<button type="button" disabled={busy} onclick={() => folder(kind, true)} aria-label="{t('settings.folder.unset')}: {name}">{t('settings.folder.unset')}</button>{/if}
+    <button type="button" disabled={busy || !settings} onclick={() => folder(kind, false)} aria-label="{pick} {name}">{pick}</button>
+  </div>
+{/snippet}
+
 <div class="cards">
   <section class="set">
-    <h3>{t('settings.thisComputer')}</h3>
+    <h3>{t('settings.general')}<span class="also">{t('settings.general.about')}</span></h3>
     <div class="set-row">
       <label class="name" for="pp-lang">{t('settings.language')}</label>
       <select id="pp-lang" value={language.pref} onchange={(e) => language.set(e.currentTarget.value as LangPref)}>
@@ -100,7 +122,7 @@
       </select>
     </div>
     <div class="set-row">
-      <label class="name" for="pp-quit">{t('settings.quit')}</label>
+      <label class="name" for="pp-quit">{t('settings.quit')}<span class="sub">{t('settings.quit.about')}</span></label>
       <select id="pp-quit" disabled={!settings} value={settings?.confirmQuit ?? true ? 'ask' : 'now'}
         onchange={(e) => confirmQuit(e.currentTarget.value === 'ask')}>
         <option value="ask">{t('settings.quit.ask')}</option>
@@ -108,15 +130,26 @@
       </select>
     </div>
     <div class="set-row">
-      <span class="name">{t('settings.logs')}<span class="sub">{settings?.logFolder ?? t('settings.logs.none')}</span></span>
-      {#if settings?.logFolder}<button type="button" disabled={busy} onclick={() => folder('log', true)}>{t('settings.clear')}</button>{/if}
-      <button type="button" disabled={busy || !settings} onclick={() => folder('log', false)}>{t(settings?.logFolder ? 'settings.change' : 'settings.choose')}</button>
+      <label class="name" for="pp-update">{t('settings.update')}<span class="sub">{t('settings.update.about')}</span></label>
+      <select id="pp-update" disabled={!settings} value={settings?.updateCheck ? 'on' : 'off'}
+        onchange={(e) => updateCheck(e.currentTarget.value === 'on')}>
+        <option value="on">{t('settings.update.on')}</option>
+        <option value="off">{t('settings.update.off')}</option>
+      </select>
     </div>
     <div class="set-row">
-      <span class="name">{t('settings.downloads')}<span class="sub">{settings?.downloadFolder ?? t('settings.downloads.none')}</span></span>
-      {#if settings?.downloadFolder}<button type="button" disabled={busy} onclick={() => folder('download', true)}>{t('settings.clear')}</button>{/if}
-      <button type="button" disabled={busy || !settings} onclick={() => folder('download', false)}>{t(settings?.downloadFolder ? 'settings.change' : 'settings.choose')}</button>
+      <label class="name" for="pp-gpu">{t('settings.gpu')}<span class="sub">{t('settings.gpu.about')}</span></label>
+      <select id="pp-gpu" value={gpu.on ? 'on' : 'off'} onchange={(e) => gpu.set(e.currentTarget.value === 'on')}>
+        <option value="on">{t('settings.gpu.on')}</option>
+        <option value="off">{t('settings.gpu.off')}</option>
+      </select>
     </div>
+  </section>
+
+  <section class="set">
+    <h3>{t('settings.folders')}</h3>
+    {@render folderRow('log', t('settings.logs'), settings?.logFolder, t('settings.logs.none'))}
+    {@render folderRow('download', t('settings.downloads'), settings?.downloadFolder, t('settings.downloads.none'))}
   </section>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 

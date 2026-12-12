@@ -10,6 +10,7 @@ extern crate lang;
 mod cards;
 mod clipboard;
 mod dib;
+mod graphics;
 mod sound;
 mod tls;
 
@@ -49,8 +50,8 @@ type Framed = ironrdp_tokio::TokioFramed<Box<dyn Stream>>;
 /// [`ChannelGuard`], this is the ceiling for anything else: a hostile server then makes this
 /// process fail an allocation and end, instead of taking the computer's memory. The largest desktop (8192 x 8192 RGBA,
 /// 256 MiB) fits a few times over; a 640x480 session measured 30 MiB (see the test).
-/// macOS gets the same call; whether XNU enforces `RLIMIT_DATA` for mmap'd memory is
-/// unverified (a refused call is ignored). Windows: the app's Job Object (`mstsc::contain`).
+/// macOS refuses the call (seen on macOS 26, arm64), so there only the limits in the code hold.
+/// Windows: the app's Job Object (`mstsc::contain`).
 pub const MAX_DATA: u64 = 1536 * 1024 * 1024;
 
 fn limit_memory() {
@@ -268,18 +269,40 @@ enum Connected {
     Rejected(Event),
 }
 
-/// The dynamic channels offered to the server: resizing, and sound if it plays here.
-fn dynamic_channels(sound: Option<&mpsc::Sender<sound::Block>>) -> ironrdp_dvc::DrdynvcClient {
-    let channels = ironrdp_dvc::DrdynvcClient::new()
+/// Whether the newer graphics channel is offered: it works in 32-bit colour only. A server that
+/// does not know it goes on the older way. `MUGS_RDP_GFX=0` turns it off, to compare.
+fn newer_graphics(c: &Connect) -> bool {
+    !matches!(c.colors, 16 | 24) && std::env::var_os("MUGS_RDP_GFX").is_none_or(|v| v != "0")
+}
+
+/// Whether the picture comes on the newer graphics channel now.
+fn on_newer_graphics(stage: &ironrdp_session::ActiveStage) -> bool {
+    stage
+        .get_dvc::<ironrdp_egfx::client::GraphicsPipelineClient>()
+        .is_some_and(|g| g.processor().is_active())
+}
+
+/// The dynamic channels offered to the server: resizing, the newer graphics, and sound if it
+/// plays here.
+fn dynamic_channels(
+    sound: Option<&mpsc::Sender<sound::Block>>,
+    graphics: bool,
+) -> ironrdp_dvc::DrdynvcClient {
+    let mut channels = ironrdp_dvc::DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    if graphics {
+        // One only, opened again after it closes: each may hold 256 MiB of pictures.
+        channels = channels.with_dynamic_channel(graphics::client());
+    }
     let Some(sound) = sound.cloned() else {
         eprintln!("sound: off for this host");
         return channels;
     };
     eprintln!("sound: on");
     // A new one for each opening: one registered channel would be refused while it is open.
+    let open = std::sync::Arc::new(());
     channels.with_dynamic_channel_factory(ironrdp_rdpsnd::client::DVC_CHANNEL_NAME, move || {
-        sound::SafeRdpsndDvc::new(sound.clone())
+        sound::SafeRdpsndDvc::new(sound.clone(), open.clone())
     })
 }
 
@@ -357,7 +380,7 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         work_dir: String::new(),
         remote_application_mode: false,
         rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: newer_graphics(c),
     })
 }
 
@@ -395,7 +418,7 @@ async fn connect(
     }
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
-    let drdynvc = dynamic_channels(c.sound.then_some(sound));
+    let drdynvc = dynamic_channels(c.sound.then_some(sound), newer_graphics(c));
     let mut connector =
         ClientConnector::new(config(c, size)?, client_addr).with_static_channel(drdynvc);
     // Clipboard off for this host: no CLIPRDR channel, so the server can neither read nor set it.
@@ -494,9 +517,9 @@ enum Flow {
 
 /// Largest static-channel message (a clipboard bitmap and its header, with room to spare).
 const MAX_CHANNEL_MESSAGE: usize = clipboard::MAX_DIB_BYTES + 64 * 1024;
-/// Largest dynamic-channel message a server may announce; display control (the only dynamic
-/// channel here) sends a few hundred bytes.
-const MAX_DYNAMIC_MESSAGE: u32 = 1024 * 1024;
+/// Largest dynamic-channel message a server may announce: a part of the picture on the graphics
+/// channel, compressed (the largest desktop is 256 MB uncompressed).
+const MAX_DYNAMIC_MESSAGE: u32 = 32 * 1024 * 1024;
 
 /// What IronRDP holds while joining channel messages, counted before it sees each piece:
 /// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB), and
@@ -856,6 +879,8 @@ async fn session(
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let size = result.desktop_size;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
+    // The size the app was told.
+    let mut shown = (size.width, size.height);
     let activation = result.activation_factory;
     // What the fast-path processor was built for (see the reactivation below).
     let mut built_for = (
@@ -933,7 +958,8 @@ async fn session(
                         let scale = scale.clamp(100, 500);
                         // Windows sends no more sound after a live resize that came while it
                         // was playing, until the next connection: connect again at once.
-                        if heard.is_some_and(|t| t.elapsed() < PLAYING) {
+                        // On the newer graphics channel a resize does not stop the session.
+                        if !on_newer_graphics(&stage) && heard.is_some_and(|t| t.elapsed() < PLAYING) {
                             return Ok(Flow::Reconnect(w as u16, h as u16, scale));
                         }
                         match stage.encode_resize(w, h, Some(scale), None) {
@@ -1113,6 +1139,18 @@ async fn session(
             }
         };
 
+        // Resized on the newer graphics channel: the image has its new size already.
+        if (image.width(), image.height()) != shown {
+            shown = (image.width(), image.height());
+            let (width, height) = shown;
+            if width > MAX_SIDE || height > MAX_SIDE {
+                return Err(ironrdp_session::general_err!(
+                    "desktop size from the server is too large"
+                ));
+            }
+            let _ = events.send(Event::Resized { width, height }).await;
+        }
+
         for out in outputs {
             match out {
                 ActiveStageOutput::ResponseFrame(frame) => writer
@@ -1208,11 +1246,18 @@ async fn session(
                                     "desktop size from the server is too large"
                                 ));
                             }
-                            image = DecodedImage::new(
-                                PixelFormat::RgbA32,
-                                desktop_size.width,
-                                desktop_size.height,
-                            );
+                            // On the newer graphics channel the picture may have come already,
+                            // during the sequence: it is kept, and shown below.
+                            let kept = on_newer_graphics(&stage)
+                                && (image.width(), image.height())
+                                    == (desktop_size.width, desktop_size.height);
+                            if !kept {
+                                image = DecodedImage::new(
+                                    PixelFormat::RgbA32,
+                                    desktop_size.width,
+                                    desktop_size.height,
+                                );
+                            }
                             // Windows goes on with the same pointer cache after a resize, and a
                             // new processor starts with an empty one: it is kept, and replaced
                             // only when what it was built for changed. (The compression history
@@ -1244,12 +1289,22 @@ async fn session(
                             }
                             stage.set_share_id(share_id);
                             stage.set_enable_server_pointer(enable_server_pointer);
+                            shown = (desktop_size.width, desktop_size.height);
                             let _ = events
                                 .send(Event::Resized {
                                     width: desktop_size.width,
                                     height: desktop_size.height,
                                 })
                                 .await;
+                            if kept {
+                                let all = InclusiveRectangle {
+                                    left: 0,
+                                    top: 0,
+                                    right: image.width() - 1,
+                                    bottom: image.height() - 1,
+                                };
+                                send_rect(&image, &all, events).await;
+                            }
                             break;
                         }
                     }
@@ -1290,7 +1345,7 @@ mod tests {
     fn the_sound_channel_can_be_opened_again_while_open() {
         use ironrdp_svc::SvcProcessor as _;
         let (tx, _rx) = mpsc::channel(sound::QUEUE);
-        let mut channels = dynamic_channels(Some(&tx));
+        let mut channels = dynamic_channels(Some(&tx), true);
         let open = |channels: &mut ironrdp_dvc::DrdynvcClient, id: u8| {
             let request = [&[0x10, id][..], b"AUDIO_PLAYBACK_DVC\0"].concat();
             let sent = channels.process(&request).unwrap();
@@ -1302,8 +1357,32 @@ mod tests {
         assert!(open(&mut channels, 4), "opened again");
         channels.process(&[0x40, 3]).unwrap(); // the old one closes
         assert!(open(&mut channels, 3), "and again");
+        // But not without end: each holds memory.
+        assert!(open(&mut channels, 5) && open(&mut channels, 6));
+        assert!(!open(&mut channels, 7), "a fifth one is refused");
+        channels.process(&[0x40, 5]).unwrap();
+        assert!(open(&mut channels, 7));
         // Sound off: refused.
-        assert!(!open(&mut dynamic_channels(None), 3));
+        assert!(!open(&mut dynamic_channels(None, true), 3));
+    }
+
+    #[test]
+    fn the_graphics_channel_is_open_once_at_a_time() {
+        use ironrdp_svc::SvcProcessor as _;
+        let mut channels = dynamic_channels(None, true);
+        let open = |channels: &mut ironrdp_dvc::DrdynvcClient, id: u8| {
+            let request = [&[0x10, id][..], ironrdp_egfx::CHANNEL_NAME.as_bytes(), &[0]].concat();
+            let sent = channels.process(&request).unwrap();
+            sent.iter().any(|m| {
+                let m = m.encode_unframed_pdu().unwrap();
+                m[..2] == [0x10, id] && m[2..6] == [0; 4]
+            })
+        };
+        assert!(open(&mut channels, 3));
+        assert!(!open(&mut channels, 4), "refused while open");
+        channels.process(&[0x40, 3]).unwrap();
+        assert!(open(&mut channels, 5), "opened again after it closed");
+        assert!(!open(&mut dynamic_channels(None, false), 3), "turned off");
     }
 
     #[test]

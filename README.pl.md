@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.5.4-3cc8b4" alt="version 0.5.4">
+<img src="https://img.shields.io/badge/version-0.6.0-3cc8b4" alt="version 0.6.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -77,13 +77,20 @@ Paczki każdej wersji są na stronie [Releases](../../releases), razem z sumami 
 - **Windows:** instalator `.exe`
 - **macOS:** `.dmg` dla Apple Silicon i Intel
 
+Od wersji 0.6 GitHub potwierdza też, że paczka powstała z tego repozytorium. Pobrany plik
+sprawdzisz tak: `gh attestation verify <plik> --repo MrBBKJ/mugs`.
+
+Mugs powiadamia o nowej wersji: raz dziennie pyta GitHuba o numer najnowszego wydania. Nie wysyła
+nic o Tobie ani o hostach i niczego nie instaluje. Wyłączysz to w Ustawieniach: Program i skróty,
+Nowe wersje programu.
+
 Paczki nie są podpisane, więc przy pierwszym uruchomieniu system ostrzega. Na Windows wybierz
 „Więcej informacji”, potem „Uruchom mimo to”. Na macOS spróbuj raz otworzyć program,
 potem wybierz „Otwórz mimo to” w Ustawieniach systemowych, Prywatność i ochrona.
 
 ## Stan
 
-Wersja 0.5.4. Linux, Windows i macOS są wspierane tak samo.
+Wersja 0.6.0. Linux, Windows i macOS są wspierane tak samo.
 
 Problem z bezpieczeństwem zgłoś prywatnie, jak opisuje [SECURITY.md](SECURITY.md).
 

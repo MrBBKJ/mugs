@@ -1,9 +1,33 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { api } from './api';
   import { t } from './i18n';
+  import { update } from './update.svelte';
 
   const version = api.version().catch(() => '?');
+
+  /** Whether new versions are looked for; `null` until the check is over. */
+  let checked = $state<boolean | null>(null);
+  let error = $state('');
+
+  onMount(async () => {
+    try {
+      const on = (await api.fileSettings()).updateCheck;
+      await update.check();
+      checked = on;
+    } catch (e) {
+      error = String(e);
+    }
+  });
+
+  const news = $derived(
+    error ? error
+    : checked === null ? t('settings.about.checking')
+    : !checked ? t('settings.about.unchecked')
+    : update.version ? t('settings.about.newer', { version: update.version })
+    : update.error || t('settings.about.newest'),
+  );
 </script>
 
 <div class="cards">
@@ -16,7 +40,13 @@
   </div>
 
   <section class="set" aria-label={t('settings.about.info')}>
-    <div class="set-row"><span class="name">{t('settings.about.version')}</span><span class="value">{#await version}…{:then v}{v}{/await}</span></div>
+    <div class="set-row">
+      <span class="name">{t('settings.about.version')}<span class="sub" role="status">{news}</span></span>
+      <span class="value">{#await version}…{:then v}{v}{/await}</span>
+      {#if checked && update.version}
+        <button type="button" title={t('main.update.title')} onclick={() => api.updateOpen().catch((e) => (error = String(e)))}>{t('settings.about.open')}</button>
+      {/if}
+    </div>
     <div class="set-row"><span class="name">{t('settings.about.author')}</span><span class="value">Bartosz Kosmowski</span></div>
     <div class="set-row"><span class="name">{t('settings.about.license')}</span><span class="value">{t('settings.about.licenses')}</span></div>
   </section>

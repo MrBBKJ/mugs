@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-lang = { version = "0.5.4", path = "../lang" }
+lang = { version = "0.6.0", path = "../lang" }
 zeroize = "1.9.2"
 
 # Pure Rust HID on Linux (hidraw, no libudev) and Windows; macOS uses IOKit (built by CI).

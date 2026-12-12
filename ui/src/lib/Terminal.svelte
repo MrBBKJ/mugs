@@ -11,6 +11,7 @@
   } from './vt';
   import { Connection, type TabStatus } from './connection.svelte';
   import { loadFont } from './fonts';
+  import { drawWithGpu, gpu } from './gpu.svelte';
   import { Acks } from './acks';
   import { settingsRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
@@ -247,6 +248,16 @@
     if (id !== null) api.closeSession(id);
     term?.dispose();
     conn.wipe();
+  });
+
+  // The graphics card draws only the terminals on screen (a page gets few WebGL contexts).
+  // Before the size below: the cells differ a little between the two ways of drawing.
+  $effect(() => {
+    if (!active || !gpu.on || !term) return;
+    const stop = drawWithGpu(term, () => layout());
+    if (!stop) return;
+    untrack(layout);
+    return stop;
   });
 
   // A tab that becomes visible again needs its size recomputed.
@@ -592,7 +603,8 @@
   .main { position: relative; flex: 1; min-height: 0; display: flex; }
   /* Visual bell: a short brightening of the terminal. */
   .term.flash { filter: brightness(1.8); }
-  .term { position: relative; flex: 1; min-width: 0; min-height: 0; margin: 8px 0 0 8px; overflow: hidden; }
+  /* isolate: the layers of the graphics-card drawing (z-index) stay under the questions and the search. */
+  .term { position: relative; flex: 1; min-width: 0; min-height: 0; margin: 8px 0 0 8px; overflow: hidden; isolation: isolate; }
   .toolbar {
     flex: none; display: flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2);
     background: var(--surface); border-bottom: 1px solid var(--border); font-size: var(--text-sm);

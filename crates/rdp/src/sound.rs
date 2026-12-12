@@ -165,13 +165,18 @@ impl ironrdp_svc::SvcProcessor for SafeRdpsnd {
 impl ironrdp_svc::SvcClientProcessor for SafeRdpsnd {}
 
 /// The dynamic channel.
-pub struct SafeRdpsndDvc(RdpsndDvc, AnyOrder);
+pub struct SafeRdpsndDvc(RdpsndDvc, AnyOrder, std::sync::Arc<()>);
+
+/// Sound channels open at once: Windows opens the next one before it closes the old one.
+const MAX_OPEN: usize = 4;
 
 impl SafeRdpsndDvc {
-    pub fn new(blocks: mpsc::Sender<Block>) -> Self {
+    /// `open`: shared by the channels of one session, to count them.
+    pub fn new(blocks: mpsc::Sender<Block>, open: std::sync::Arc<()>) -> Self {
         Self(
             RdpsndDvc::new(Box::new(Speaker(blocks))),
             AnyOrder::new("dynamic"),
+            open,
         )
     }
 }
@@ -182,7 +187,15 @@ impl ironrdp_dvc::DvcProcessor for SafeRdpsndDvc {
     fn channel_name(&self) -> &str {
         self.0.channel_name()
     }
+    /// Far above a block of sound; a longer message closes the channel.
+    fn max_message_size(&self) -> Option<usize> {
+        Some(1024 * 1024)
+    }
     fn start(&mut self, id: u32) -> ironrdp_pdu::PduResult<Vec<ironrdp_dvc::DvcMessage>> {
+        // One more is held by whoever makes the channels.
+        if std::sync::Arc::strong_count(&self.2) > MAX_OPEN + 1 {
+            return Err(ironrdp_pdu::pdu_other_err!("too many sound channels"));
+        }
         eprintln!("sound: dynamic channel opened");
         self.1 = AnyOrder::new("dynamic");
         self.0.start(id)
@@ -275,7 +288,7 @@ mod tests {
         ] {
             let (tx, mut rx) = mpsc::channel(QUEUE);
             let mut fixed = SafeRdpsnd::new(tx.clone());
-            let mut dynamic = SafeRdpsndDvc::new(tx);
+            let mut dynamic = SafeRdpsndDvc::new(tx, Default::default());
             // Opened, closed and opened again: the second time starts from the beginning.
             for id in [5, 6] {
                 dynamic.start(id).unwrap();

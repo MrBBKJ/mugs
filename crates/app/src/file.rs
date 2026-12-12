@@ -76,6 +76,9 @@ pub struct Config {
     /// Ask before the program closes while sessions are open.
     #[serde(default = "yes")]
     pub confirm_quit: bool,
+    /// Ask GitHub once a day whether there is a newer version (on unless turned off).
+    #[serde(default = "yes")]
+    pub update_check: bool,
     /// Files copied in an RDP session: ask where to save, or straight to this computer's clipboard.
     #[serde(default)]
     pub rdp_files_clipboard: bool,
@@ -120,6 +123,7 @@ impl Default for Config {
             log_folder: None,
             download_folder: None,
             confirm_quit: true,
+            update_check: true,
             rdp_files_clipboard: false,
             rdp_max_file_gb: default_max_file(),
             rdp_max_total_gb: default_max_total(),
@@ -1208,6 +1212,7 @@ pub struct SettingsView {
     log_folder: Option<String>,
     download_folder: Option<String>,
     confirm_quit: bool,
+    update_check: bool,
     rdp_files_clipboard: bool,
     rdp_max_file_gb: u32,
     rdp_max_total_gb: u32,
@@ -1228,6 +1233,7 @@ pub fn settings_get(store: State<'_, Store>) -> SettingsView {
         log_folder: config.log_folder.map(|p| p.display().to_string()),
         download_folder: config.download_folder.map(|p| p.display().to_string()),
         confirm_quit: config.confirm_quit,
+        update_check: config.update_check,
         rdp_files_clipboard: config.rdp_files_clipboard,
         rdp_max_file_gb: (limits.file >> 30) as u32,
         rdp_max_total_gb: (limits.total >> 30) as u32,
@@ -1306,6 +1312,14 @@ pub fn settings_confirm_quit(store: State<'_, Store>, on: bool) -> Res<()> {
     store.require_unlocked()?;
     let mut config = Config::load(&store.data);
     config.confirm_quit = on;
+    config.save(&store.data)
+}
+
+#[tauri::command]
+pub fn settings_update_check(store: State<'_, Store>, on: bool) -> Res<()> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    config.update_check = on;
     config.save(&store.data)
 }
 
