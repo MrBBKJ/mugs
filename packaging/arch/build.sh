@@ -6,8 +6,11 @@ set -euo pipefail
 [ -f Cargo.toml ] && [ -d crates/app ] || { echo "run from the Mugs project root"; exit 2; }
 
 ver=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' crates/app/tauri.conf.json | head -1)
-deb=$(ls target/release/bundle/deb/*_"${ver}"_amd64.deb 2>/dev/null | head -1)
-[ -n "$deb" ] && [ -f "$deb" ] || { echo "missing $deb: build it first (npm run package -- --bundles deb,appimage)"; exit 1; }
+deb=
+for d in target/release/bundle/deb "wydanie/$ver/linux"; do
+  for f in "$d"/*_"${ver}"_amd64.deb; do [ -f "$f" ] && deb=$f; done
+done
+[ -n "$deb" ] || { echo "no .deb of $ver: build it first (npm run package -- --bundles deb,appimage)" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -30,6 +33,7 @@ sed -i "s|DEPENDS_PLACEHOLDER|'glibc' 'gcc-libs' ${deps}|; s|SHA256_PLACEHOLDER|
 
 (cd "$work" && makepkg -f --nodeps --noconfirm >/dev/null)
 pkg=$(ls "$work"/*.pkg.tar.zst)
+mkdir -p target/release/bundle
 cp "$pkg" target/release/bundle/
 cp "$work/PKGBUILD" target/release/bundle/PKGBUILD.arch
 echo "built: target/release/bundle/$(basename "$pkg")"

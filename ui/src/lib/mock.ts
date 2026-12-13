@@ -15,7 +15,7 @@ interface S {
   encoding?: string; keymap?: KeyMap; legacySsh?: boolean; userKnownHosts?: boolean; sshKey?: string; jump?: string; rdpBackend?: RdpBackend; rdpClipboard?: boolean; keepalive?: number;
   autoReconnect?: boolean; connectTimeout?: number; sshCompression?: boolean; loginCommands?: string; sshForwards?: string; bell?: Bell;
   copyOnSelect?: boolean; rightClickPaste?: boolean; autoLog?: boolean; rdpSound?: RdpSound; rdpDrives?: boolean;
-  rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
+  rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpSecurityKeys?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
   terminalType?: string; screen?: Screen; columnSwitch?: boolean;
   appearance?: Appearance; udk?: boolean; nrcs?: Nrcs; answerback?: string;
 }
@@ -267,6 +267,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     rdpDrives: val('rdpDrives', false),
     rdpPrinters: val('rdpPrinters', false),
     rdpSmartCards: val('rdpSmartCards', false),
+    rdpSecurityKeys: val('rdpSecurityKeys', true),
     rdpColors: val('rdpColors', 32),
     rdpSpeed: val('rdpSpeed', 'lan'),
     terminalType: pick('terminalType') ? val('terminalType', '') as { value: string } : null,
@@ -370,6 +371,7 @@ function apply(s: S, i: SettingsInput) {
   s.rdpDrives = i.rdpDrives ?? undefined;
   s.rdpPrinters = i.rdpPrinters ?? undefined;
   s.rdpSmartCards = i.rdpSmartCards ?? undefined;
+  s.rdpSecurityKeys = i.rdpSecurityKeys ?? undefined;
   s.rdpColors = i.rdpColors ?? undefined;
   s.rdpSpeed = i.rdpSpeed ?? undefined;
   const t = i.terminalType?.trim().toLowerCase();
@@ -401,7 +403,7 @@ const inherits = (builtinOnly: boolean): Inherits => ({
 const ownView = (s: S) => ({
   protocol: s.protocol ?? null, port: s.port ?? null, username: s.username ?? null, hasPassword: !!s.password,
   encoding: s.encoding ?? null, keymap: s.keymap ?? null, legacySsh: s.legacySsh ?? null, userKnownHosts: s.userKnownHosts ?? null, sshKey: s.sshKey ?? null, jump: s.jump ?? null,
-  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
+  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpSecurityKeys: s.rdpSecurityKeys ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
   terminalType: s.terminalType ?? null, screen: s.screen ?? null, columnSwitch: s.columnSwitch ?? null,
   appearance: s.appearance ?? {}, udk: s.udk ?? null, nrcs: s.nrcs ?? null, answerback: s.answerback ?? null,
 });
@@ -595,6 +597,13 @@ function mockDownload<T>(result: T): Promise<T> {
   const pcm = new Int16Array(4410).map((_, i) => 8000 * Math.sin(i / 16));
   for (const [k, d] of desks) if (id === undefined || k === id) d.out(msg(6, 44100, 0, 1, 0, new Uint8Array(pcm.buffer)));
 };
+/** The question about a security key, e.g. `__key({ step: 'pin', left: 8, wrong: false })`; `null` takes it away. */
+let keyTurn = 0;
+(window as any).__key = (step: object | null = { step: 'insert' }) => {
+  const prompt = step && { turn: ++keyTurn, register: false, site: 'login.example.com', server: 'srv-01', account: null, ...step };
+  for (const d of desks.values()) d.out(msg(8, 0, 0, 0, 0, new TextEncoder().encode(JSON.stringify(prompt))));
+};
+(window as any).__keyReplies = [] as unknown[];
 
 function msg(kind: number, x: number, y: number, w: number, h: number, rgba?: Uint8Array) {
   const b = new Uint8Array(12 + (rgba?.length ?? 0));
@@ -648,6 +657,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     // A 12x12 green pointer with its click point in the middle.
     const p = new Uint8Array(12 * 12 * 4).map((_, k) => [40, 200, 90, 255][k % 4]);
     d.out(msg(2, 6, 6, 12, 12, p));
+    if (navigator.platform.startsWith('Linux')) d.out(msg(7, 0, 0, 0, 0, new TextEncoder().encode('gstreamer1.0-plugins-bad')));
   }, (window as any).__rdpPaintDelay ?? 30);
   return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host] };
 }
@@ -754,6 +764,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       (window as any).__clipboardSyncs = ((window as any).__clipboardSyncs ?? 0) + 1;
       // `window.__offerFail = 'text'`: files copied here cannot be offered.
       if ((window as any).__offerFail) throw (window as any).__offerFail;
+      return;
+    case 'rdp_security_key':
+      need();
+      if (a.turn !== keyTurn) return;
+      (window as any).__keyReplies.push(a.reply);
+      if (a.reply === 'cancel') (window as any).__key(null);
+      // As a key with PIN 1234.
+      else if (a.reply.pin) (window as any).__key(a.reply.pin === '1234' ? { step: 'touch' } : { step: 'pin', left: 7, wrong: true });
+      else (window as any).__key({ step: 'touch' });
       return;
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
     // Nothing is shown while the file is locked (as the backend).

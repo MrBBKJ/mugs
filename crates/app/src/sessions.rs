@@ -58,6 +58,8 @@ struct Live {
     clipboard: bool,
     /// Built-in RDP: files through the clipboard.
     files: Option<Arc<crate::rdp_files::RdpFiles>>,
+    /// Built-in RDP: a security key for programs on the server.
+    security_keys: Option<Arc<crate::security_key::SecurityKeys>>,
     /// Terminal output being saved to a file (shared with the output task).
     log: Arc<Mutex<Option<Logger>>>,
     /// Windows' own client (mstsc window or the control in the tab): its input never
@@ -210,6 +212,7 @@ fn windows_extras(conn: &crate::store::Connection) -> mstsc::Extras {
         drives: conn.rdp_drives,
         printers: conn.rdp_printers,
         smart_cards: conn.rdp_smart_cards,
+        security_keys: conn.rdp_security_keys,
         colors: conn.rdp_colors,
         performance_flags: conn.rdp_speed.flags(),
     }
@@ -369,6 +372,7 @@ impl Sessions {
                 swaps: Vec::new(),
                 clipboard: false,
                 files: None,
+                security_keys: None,
                 log: Arc::default(),
                 windows_client,
                 sftp: Arc::default(),
@@ -420,6 +424,10 @@ impl Sessions {
             }
             if let Some(files) = &l.files {
                 files.end_offer_now();
+            }
+            // Its question is behind the lock screen now.
+            if let Some(keys) = &l.security_keys {
+                keys.cancel();
             }
         }
     }
@@ -511,6 +519,7 @@ enum Out {
     Rdp(
         tokio::process::ChildStdout,
         Arc<crate::rdp_files::RdpFiles>,
+        Arc<crate::security_key::SecurityKeys>,
         Option<String>,
     ),
     /// No output; fires with the reason when Windows' own client has ended.
@@ -518,12 +527,15 @@ enum Out {
 }
 
 impl Out {
-    /// `focused`: the session has keyboard focus (only then may it set the local clipboard).
-    async fn next(&mut self, focused: &Focused) -> Option<Vec<u8>> {
+    /// `focused`: the session has keyboard focus and may set the local clipboard; `seen`: it has
+    /// the focus.
+    async fn next(&mut self, focused: &Focused, seen: &Focused) -> Option<Vec<u8>> {
         match self {
             Out::Ssh(o) => o.next().await,
             Out::Telnet(o) => o.next().await,
-            Out::Rdp(o, files, reason) => rdp::next(o, focused, files, reason).await,
+            Out::Rdp(o, files, keys, reason) => {
+                rdp::next(o, (focused, seen), (files, keys), reason).await
+            }
             Out::External(exited, reason) => {
                 *reason = exited.await.ok();
                 None
@@ -534,7 +546,7 @@ impl Out {
     /// Why the session ended, when the client said (Windows' own client).
     fn reason(&mut self) -> Option<String> {
         match self {
-            Out::External(_, reason) | Out::Rdp(_, _, reason) => reason.take(),
+            Out::External(_, reason) | Out::Rdp(_, _, _, reason) => reason.take(),
             Out::Ssh(o) if o.dropped() => Some(dropped().into()),
             Out::Telnet(o) if o.dropped() => Some(dropped().into()),
             _ => None,
@@ -1022,8 +1034,23 @@ async fn open(
     let external = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::System;
     let embedded = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::Embedded;
     let mut embed = None;
-    // Files through the RDP clipboard: requests from the output side to the RDP process.
+    // Files through the RDP clipboard and answers of a security key: requests from the output
+    // side to the RDP process.
     let (file_tx, file_requests) = mpsc::unbounded_channel();
+    let security_keys = {
+        let output = output.clone();
+        // The RDP process is not trusted to keep to the host's setting.
+        let (on, unlocked) = (conn.rdp_security_keys, store.is_unlocked());
+        crate::security_key::SecurityKeys::new(
+            target.name.clone(),
+            file_tx.clone(),
+            move |prompt| {
+                let message = rdp::frame(rdp::SECURITY_KEY, 0, 0, 0, 0, prompt);
+                let _ = output.send(InvokeResponseBody::Raw(message));
+            },
+            move || on && unlocked(),
+        )
+    };
     let rdp_files = Arc::new(crate::rdp_files::RdpFiles::new(file_tx));
     // Per hop in `ids` order: the server accepted our password (see `Opened::password_used`).
     let mut used = Vec::new();
@@ -1062,8 +1089,12 @@ async fn open(
                 // Only "play here" reaches the built-in client; "on the server" it cannot ask for.
                 sound: conn.rdp_sound == model::RdpSound::Local,
                 smart_cards: conn.rdp_smart_cards,
+                // Windows lets only its own WebAuthn service talk to these keys; its own client
+                // passes them.
+                security_keys: conn.rdp_security_keys,
             };
-            let (conn_w, out, size) = open_rdp(sessions, target, rdp, &output, &rdp_files).await?;
+            let (conn_w, out, size) =
+                open_rdp(sessions, target, rdp, &output, (&rdp_files, &security_keys)).await?;
             desktop = Some(size);
             // NLA (always on): the server checked the password before the desktop came.
             used = vec![true];
@@ -1099,6 +1130,7 @@ async fn open(
 
     let session = Session {
         files: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&rdp_files)),
+        security_keys: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&security_keys)),
         conn: conn_w,
         out,
         rdp: protocol == Protocol::Rdp && !external && !embedded,
@@ -1335,6 +1367,7 @@ struct Rdp {
     speed: model::RdpSpeed,
     sound: bool,
     smart_cards: bool,
+    security_keys: bool,
 }
 
 /// The built-in RDP client (always directly: RDP never goes through a bastion); also returns
@@ -1344,7 +1377,10 @@ async fn open_rdp(
     target: Hop,
     rdp: Rdp,
     output: &Channel<InvokeResponseBody>,
-    rdp_files: &Arc<crate::rdp_files::RdpFiles>,
+    (rdp_files, security_keys): (
+        &Arc<crate::rdp_files::RdpFiles>,
+        &Arc<crate::security_key::SecurityKeys>,
+    ),
 ) -> Result<(Conn, Out, (u16, u16)), OpenError> {
     let (host, (cols, rows, scale)) = (rdp.host, rdp.size);
     let target_name = target.name.clone();
@@ -1392,6 +1428,7 @@ async fn open_rdp(
         performance_flags: rdp.speed.flags(),
         sound: rdp.sound,
         smart_cards: rdp.smart_cards,
+        security_keys: rdp.security_keys,
     };
     match rdp::open(connect).await.map_err(failed)? {
         Outcome::Connected {
@@ -1431,7 +1468,12 @@ async fn open_rdp(
             )));
             Ok((
                 Conn::Rdp(proc.stdin, Box::new(proc.child)),
-                Out::Rdp(proc.stdout, Arc::clone(rdp_files), None),
+                Out::Rdp(
+                    proc.stdout,
+                    Arc::clone(rdp_files),
+                    Arc::clone(security_keys),
+                    None,
+                ),
                 (width, height),
             ))
         }
@@ -1511,6 +1553,7 @@ struct Session {
     binary: bool,
     clipboard: bool,
     files: Option<Arc<crate::rdp_files::RdpFiles>>,
+    security_keys: Option<Arc<crate::security_key::SecurityKeys>>,
     encoding: codec::Charset,
     /// Telnet: IAC NOP this often (`None`: off).
     keepalive: Option<Duration>,
@@ -1559,6 +1602,7 @@ async fn start(
                 swaps: new.swaps,
                 clipboard,
                 files: new.files,
+                security_keys: new.security_keys.clone(),
                 log: log.clone(),
                 windows_client,
                 sftp: Arc::new(match conn_w {
@@ -1614,13 +1658,14 @@ async fn start(
     let target = sessions.grab_target.clone();
     // Server clipboard text reaches the local clipboard only from the focused session, and
     // never from a host with the clipboard off.
-    let focused: Focused = Arc::new(move || {
-        clipboard && *target.lock().unwrap_or_else(PoisonError::into_inner) == Some(id)
-    });
+    let seen: Focused =
+        Arc::new(move || *target.lock().unwrap_or_else(PoisonError::into_inner) == Some(id));
+    let in_front = Arc::clone(&seen);
+    let focused: Focused = Arc::new(move || clipboard && in_front());
     tauri::async_runtime::spawn(async move {
         let reason: Cow<'static, str> = 'session: loop {
             let chunk = tokio::select! {
-                chunk = out.next(&focused) => chunk,
+                chunk = out.next(&focused, &seen) => chunk,
                 _ = ended.changed() => break 'session trs!("Sesja zamknięta.", "Session closed.").into(),
             };
             let Some(chunk) = chunk else {
@@ -1654,6 +1699,9 @@ async fn start(
         };
         // Dropping the entry (if still there) also stops the writer and closes the connection.
         lock(&map).remove(&id);
+        if let Some(keys) = &new.security_keys {
+            keys.cancel();
+        }
         let reason = if flow.stuck.load(Ordering::Acquire) {
             stuck().into()
         } else {
@@ -2220,6 +2268,22 @@ pub fn rdp_clipboard_sync(
     } else {
         sessions.send(id, Command::Clipboard(String::new()))
     }
+}
+
+/// The user's answer to the question about a security key (`turn`: which one).
+#[tauri::command]
+pub fn rdp_security_key(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    turn: u32,
+    reply: crate::security_key::Reply,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    if let Some(keys) = &sessions.get(id)?.security_keys {
+        keys.reply(turn, reply);
+    }
+    Ok(())
 }
 
 /// Saved files: how many, and where.

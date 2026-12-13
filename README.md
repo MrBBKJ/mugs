@@ -32,7 +32,8 @@ Settings. [Polski opis](README.pl.md)
 - **RDP:** built-in client (IronRDP) in a separate process, with the server's sound, text, image
   and file clipboard (whole folders too), and resizing with the window. Files copied on the server
   go straight to this computer's clipboard or wait until you save them. A host can be allowed to use
-  this computer's smart cards and YubiKey (PIV). On Windows also the system client (`mstsc`),
+  this computer's smart cards and YubiKey (PIV), and a browser on the server can sign in with a FIDO2
+  key plugged in here, each time with your consent. On Windows also the system client (`mstsc`),
   standalone or inside a tab.
 - **Terminal:** xterm.js; search in the output; key maps for VT100, VT220, VT320, aixterm and SCO
   with a visual editor; user-defined keys (UDK); character sets such as ISO-8859-2, CP852 and
@@ -72,7 +73,9 @@ Themes for the program, and the default terminal look that hosts inherit.
 
 Packages for each version are on the [Releases](../../releases) page, with SHA-256 checksums:
 
-- **Linux:** `.deb` and `.AppImage` (an Arch Linux `PKGBUILD` is in `packaging/arch`)
+- **Linux:** `.deb` and `.AppImage` (an Arch Linux `PKGBUILD` is in `packaging/arch`). For RDP video
+  on the graphics card install `gstreamer1.0-plugins-bad` (Mugs names the package if it is missing);
+  without it the processor does the work
 - **Windows:** installer `.exe`
 - **macOS:** `.dmg` for Apple Silicon and Intel
 
@@ -151,9 +154,10 @@ cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
 | `crates/tcp` | connecting, shared by SSH, Telnet and RDP |
 | `crates/rdp`, `crates/rdp-proto` | RDP process and its protocol |
 | `crates/rdp-testserver` | RDP server for the RDP tests (not shipped) |
+| `crates/h264` | H.264 video of RDP sessions, decoded by the system |
 | `crates/sync` | change and conflict detection for synced files |
 | `crates/mstsc`, `crates/keygrab` | Windows system RDP client and key capture |
-| `crates/yubikey` | YubiKey unlock |
+| `crates/yubikey` | YubiKey unlock, FIDO2 security keys |
 | `crates/scard` | smart cards (PC/SC) for RDP sessions |
 | `crates/lang` | Polish and English texts of the backend |
 | `ui/` | Svelte frontend |
@@ -167,6 +171,9 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+The fonts that come with it, Inter and JetBrains Mono, are under the SIL Open Font License 1.1
+([LICENSE-FONTS](LICENSE-FONTS)).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
 the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without

@@ -32,8 +32,9 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 - **RDP:** wbudowany klient (IronRDP) w osobnym procesie, z dźwiękiem z serwera, schowkiem tekstu,
   obrazków i plików (także całych folderów) oraz zmianą rozdzielczości razem z oknem. Pliki
   skopiowane na serwerze trafiają od razu do schowka tego komputera albo czekają, aż je zapiszesz.
-  Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera.
-  Na Windows także systemowy klient (`mstsc`), osobno albo w karcie.
+  Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera,
+  a przeglądarka na serwerze może logować się kluczem FIDO2 podłączonym tutaj, za każdym razem za
+  Twoją zgodą. Na Windows także systemowy klient (`mstsc`), osobno albo w karcie.
 - **Terminal:** xterm.js; szukanie w treści; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z
   edytorem na obrazku klawiatury; klawisze programowane przez serwer (UDK); kodowania np.
   ISO-8859-2, CP852, CP1250.
@@ -73,7 +74,9 @@ Motywy programu i domyślny wygląd terminala, który hosty dziedziczą.
 
 Paczki każdej wersji są na stronie [Releases](../../releases), razem z sumami SHA-256:
 
-- **Linux:** `.deb` i `.AppImage` (`PKGBUILD` dla Arch Linux jest w `packaging/arch`)
+- **Linux:** `.deb` i `.AppImage` (`PKGBUILD` dla Arch Linux jest w `packaging/arch`). Żeby obraz RDP
+  liczyła karta graficzna, doinstaluj `gstreamer1.0-plugins-bad` (gdy go brakuje, Mugs poda nazwę
+  pakietu); bez tego liczy go procesor
 - **Windows:** instalator `.exe`
 - **macOS:** `.dmg` dla Apple Silicon i Intel
 
@@ -144,4 +147,5 @@ cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
 ## Licencja
 
 Do wyboru: Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) albo MIT
-([LICENSE-MIT](LICENSE-MIT)).
+([LICENSE-MIT](LICENSE-MIT)). Dołączone czcionki Inter i JetBrains Mono: SIL Open Font License 1.1
+([LICENSE-FONTS](LICENSE-FONTS)).

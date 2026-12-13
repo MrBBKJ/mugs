@@ -13,6 +13,7 @@ mod dib;
 mod graphics;
 mod sound;
 mod tls;
+mod webauthn;
 
 use std::time::Duration;
 
@@ -164,8 +165,11 @@ async fn run(
     // Smart cards only for a host where the user turned them on.
     let cards = c.smart_cards.then(scard::open).flatten();
     let cards_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut keys = webauthn::Keys::new();
     let mut reconnecting = false;
     loop {
+        // The channel only for a host where security keys are on: else the server is refused.
+        let security_keys = c.security_keys.then(|| keys.listener());
         let backend = clipboard::TextClipboard {
             notes: notes_tx.clone(),
             local: local.clone(),
@@ -175,7 +179,7 @@ async fn run(
         let cards = cards
             .clone()
             .map(|service| cards::SafeRdpdr::new(service, cards_ready.clone()));
-        let connected = match connect(&c, size, backend, &sound_tx, cards).await {
+        let connected = match connect(&c, size, backend, &sound_tx, (cards, security_keys)).await {
             Ok(Connected::Ok(result, _, _))
                 if result.desktop_size.width > MAX_SIDE
                     || result.desktop_size.height > MAX_SIDE =>
@@ -231,7 +235,7 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
-            (&mut sound, &cards_ready),
+            (&mut sound, &cards_ready, &mut keys),
             events,
         )
         .await
@@ -397,7 +401,7 @@ async fn connect(
     size: DesktopSize,
     clipboard: clipboard::TextClipboard,
     sound: &mpsc::Sender<sound::Block>,
-    cards: Option<cards::SafeRdpdr>,
+    (cards, security_keys): (Option<cards::SafeRdpdr>, Option<webauthn::Listener>),
 ) -> Result<Connected, String> {
     let stream = tokio::time::timeout(
         Duration::from_secs(c.connect_timeout.clamp(5, 300).into()),
@@ -418,7 +422,10 @@ async fn connect(
     }
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
-    let drdynvc = dynamic_channels(c.sound.then_some(sound), newer_graphics(c));
+    let mut drdynvc = dynamic_channels(c.sound.then_some(sound), newer_graphics(c));
+    if let Some(listener) = security_keys {
+        drdynvc = drdynvc.with_listener(listener);
+    }
     let mut connector =
         ClientConnector::new(config(c, size)?, client_addr).with_static_channel(drdynvc);
     // Clipboard off for this host: no CLIPRDR channel, so the server can neither read nor set it.
@@ -872,8 +879,13 @@ async fn session(
         &mut mpsc::UnboundedReceiver<clipboard::Note>,
     ),
     local: &clipboard::Local,
-    // What comes off this loop besides notes: sound to play, smart card answers to send.
-    (sound, cards_ready): (&mut mpsc::Receiver<sound::Block>, &tokio::sync::Notify),
+    // What comes off this loop besides notes: sound to play, smart card answers to send, and
+    // requests for a security key.
+    (sound, cards_ready, keys): (
+        &mut mpsc::Receiver<sound::Block>,
+        &tokio::sync::Notify,
+        &mut webauthn::Keys,
+    ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
     let (mut reader, mut writer) = split_tokio_framed(framed);
@@ -931,6 +943,8 @@ async fn session(
     // Fast-path updates that came during a reactivation, for the new screen.
     let mut held: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
 
+    // The app was told what the newer graphics channel lacks here, if anything.
+    let mut told = false;
     // When the last block of sound came.
     let mut heard: Option<std::time::Instant> = None;
     let reason = 'outer: loop {
@@ -1071,8 +1085,34 @@ async fn session(
                         });
                         Vec::new()
                     }
+                    Request::SecurityKey { id, answer } => {
+                        let messages = keys.answer(id, answer);
+                        if messages.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![ActiveStageOutput::ResponseFrame(stage.encode_dvc_messages(messages)?)]
+                        }
+                    }
+                    Request::SecurityKeyBySystem(id) => {
+                        keys.pass_on(id);
+                        Vec::new()
+                    }
                     Request::Connect(_) => Vec::new(),
                 },
+                // Never `None`: `keys` holds a sender.
+                Some((id, response)) = keys.done.recv() => {
+                    let messages = keys.send(id, response);
+                    if messages.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![ActiveStageOutput::ResponseFrame(stage.encode_dvc_messages(messages)?)]
+                    }
+                }
+                // Never `None`: `keys` holds a sender.
+                Some(event) = keys.events.recv() => {
+                    let _ = events.send(event).await;
+                    Vec::new()
+                }
                 // Never `None`: `run` keeps a sender for the next connection.
                 Some(block) = sound.recv() => {
                     heard = Some(std::time::Instant::now());
@@ -1149,6 +1189,13 @@ async fn session(
                 ));
             }
             let _ = events.send(Event::Resized { width, height }).await;
+        }
+
+        if !told && on_newer_graphics(&stage) {
+            told = true;
+            if let Some(missing) = graphics::missing_plugin() {
+                let _ = events.send(missing).await;
+            }
         }
 
         for out in outputs {

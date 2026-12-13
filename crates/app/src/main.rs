@@ -20,6 +20,7 @@ mod migrate;
 mod os_clipboard;
 mod rdp;
 mod rdp_files;
+mod security_key;
 mod sessions;
 mod sftp;
 mod store;
@@ -128,6 +129,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sessions::rdp_clipboard_sync,
             sessions::rdp_save_files,
             sessions::rdp_clip_files,
+            sessions::rdp_security_key,
             sessions::rdp_keygrab,
             embed::rdp_embed_place,
             file::vault_events,
@@ -498,7 +500,7 @@ mod ipc_tests {
         }
         let id = save(json!({ "connectTimeout": 60, "autoReconnect": true, "sshCompression": true,
             "loginCommands": "uptime\r\nwho", "sshForwards": "-L 8080:db:5432\r\n-R 9000:localhost:3000", "bell": "visual", "copyOnSelect": true, "rightClickPaste": true,
-            "autoLog": true, "rdpSound": "off", "rdpDrives": true, "rdpPrinters": false, "rdpSmartCards": true, "rdpColors": 16,
+            "autoLog": true, "rdpSound": "off", "rdpDrives": true, "rdpPrinters": false, "rdpSmartCards": true, "rdpSecurityKeys": false, "rdpColors": 16,
             "rdpSpeed": "modem" }))
         .unwrap();
         let d = call(&w, "node_details", json!({ "id": id })).unwrap();
@@ -516,6 +518,7 @@ mod ipc_tests {
         assert_eq!(d["inheritedTerminal"]["connectTimeout"]["value"], 20);
         assert_eq!(d["inheritedTerminal"]["rdpSound"]["value"], "local");
         assert_eq!(own["rdpSmartCards"], true);
+        assert_eq!(own["rdpSecurityKeys"], false);
         assert_eq!(
             d["inheritedRdp"]["rdpSmartCards"]["value"], false,
             "off unless asked"

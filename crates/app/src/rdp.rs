@@ -21,6 +21,10 @@ pub const POINTER_HIDDEN: u8 = 4;
 pub const FILES: u8 = 5;
 /// Sound: x/y = the rate in Hz (low, high 16 bits), w = channels, then 16-bit LE PCM.
 pub const AUDIO: u8 = 6;
+/// Linux: a GStreamer plugin for RDP video is missing; the payload is its package's name.
+pub const PLUGIN: u8 = 7;
+/// The question about a security key as JSON (`security_key::Prompt`), or `null`: none.
+pub const SECURITY_KEY: u8 = 8;
 /// Largest desktop side the webview will size a canvas for (as in the RDP process).
 const MAX_SIDE: u16 = 8192;
 
@@ -125,9 +129,17 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// `CREATE_NO_WINDOW` of the Windows API.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Starts the process and connects. The password travels only over the child's stdin.
 pub async fn open(c: Connect) -> Result<Outcome, String> {
-    let mut child = Command::new(exe()?)
+    let mut command = Command::new(exe()?);
+    // Windows opens a console window for a console program started by one without a console.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Debug builds (`tauri dev`) show the sidecar's notes, e.g. a skipped clipboard PDU, in the
@@ -304,11 +316,14 @@ pub fn frame(kind: u8, x: u16, y: u16, w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
 
 /// Next webview message from the process, or `None` when the session is over (with the
 /// process's reason in `ended`, when it gave one). Server clipboard text reaches the local
-/// clipboard only while `focused()`.
+/// clipboard only while `focused()`; `seen()`: the user works in this session now.
 pub async fn next(
     stdout: &mut ChildStdout,
-    focused: &crate::sessions::Focused,
-    files: &crate::rdp_files::RdpFiles,
+    (focused, seen): (&crate::sessions::Focused, &crate::sessions::Focused),
+    (files, keys): (
+        &crate::rdp_files::RdpFiles,
+        &std::sync::Arc<crate::security_key::SecurityKeys>,
+    ),
     ended: &mut Option<String>,
 ) -> Option<Vec<u8>> {
     loop {
@@ -372,6 +387,11 @@ pub async fn next(
                 let (lo, hi) = ((rate & 0xffff) as u16, (rate >> 16) as u16);
                 return Some(frame(AUDIO, lo, hi, channels, 0, &pcm));
             }
+            Event::MissingPlugin { nvidia } => {
+                let system = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+                let package = plugin_package(&system, nvidia);
+                return Some(frame(PLUGIN, 0, 0, 0, 0, package.as_bytes()));
+            }
             Event::FileChunk { index, data } => files.piece((index, data)),
             Event::FileRead {
                 stream_id,
@@ -380,6 +400,9 @@ pub async fn next(
                 position,
                 size,
             } => files.read_for_server(stream_id, (offer, index), position, size),
+            Event::SecurityKey(request) => keys.asked(request, seen()),
+            Event::SecurityKeyStopped(id) => keys.stopped(id),
+            Event::SecurityKeyDone(id) => keys.done(id),
             // An error comes first, then `Closed` with the general reason; both are shown.
             Event::Error { message } => *ended = Some(shown_reason(&message)),
             Event::Closed { reason } => {
@@ -392,6 +415,34 @@ pub async fn next(
             }
             _ => {}
         }
+    }
+}
+
+/// The package with GStreamer's plugin for an NVIDIA card, or for an Intel or AMD one, in the
+/// distribution this `os-release` describes. Chosen here: the RDP process parses untrusted data,
+/// so it must not name what the user is told to install.
+fn plugin_package(os_release: &str, nvidia: bool) -> &'static str {
+    let like = |names: &[&str]| {
+        os_release
+            .lines()
+            .filter_map(|l| l.strip_prefix("ID=").or(l.strip_prefix("ID_LIKE=")))
+            .flat_map(|ids| ids.trim_matches(['"', '\'']).split_whitespace())
+            .any(|id| names.contains(&id))
+    };
+    if like(&["arch"]) {
+        if nvidia {
+            "gst-plugins-bad-libs"
+        } else {
+            "gst-plugin-va"
+        }
+    } else if like(&["debian", "ubuntu"]) {
+        "gstreamer1.0-plugins-bad"
+    } else if like(&["fedora", "rhel"]) {
+        "gstreamer1-plugins-bad-free"
+    } else if like(&["suse", "opensuse"]) {
+        "gstreamer-plugins-bad"
+    } else {
+        "gst-plugins-bad"
     }
 }
 
@@ -417,6 +468,31 @@ pub async fn close(stdin: &mut ChildStdin, child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plugin_package_follows_the_distribution() {
+        for (system, nvidia, package) in [
+            ("NAME=x\nID=arch\n", false, "gst-plugin-va"),
+            ("ID=arch", true, "gst-plugins-bad-libs"),
+            ("ID=cachyos\nID_LIKE=arch", false, "gst-plugin-va"),
+            (
+                "ID=linuxmint\nID_LIKE=\"ubuntu debian\"",
+                false,
+                "gstreamer1.0-plugins-bad",
+            ),
+            ("ID=debian", true, "gstreamer1.0-plugins-bad"),
+            ("ID=fedora", false, "gstreamer1-plugins-bad-free"),
+            (
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"",
+                false,
+                "gstreamer-plugins-bad",
+            ),
+            ("VERSION_ID=arch", false, "gst-plugins-bad"),
+            ("", false, "gst-plugins-bad"),
+        ] {
+            assert_eq!(plugin_package(system, nvidia), package, "{system}");
+        }
+    }
 
     const ONE: &str = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
     const TWO: &str = "SHA256:ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs";

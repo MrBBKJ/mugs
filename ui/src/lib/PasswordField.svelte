@@ -8,7 +8,7 @@
     /** The visible placeholder and the accessible name. */
     label: string;
     id: string;
-    autocomplete: 'current-password' | 'new-password';
+    autocomplete: 'current-password' | 'new-password' | 'off';
     invalid?: boolean;
     input?: HTMLInputElement;
     toggle?: boolean;

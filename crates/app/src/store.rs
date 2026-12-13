@@ -4,7 +4,7 @@
 //! (it sees `hasPassword` / the source of an inherited password).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use model::{
     Document, Effective, Group, Inherited, KeyMap, Kind, Node, Protocol, RdpBackend, Screen,
@@ -50,7 +50,7 @@ pub struct Store {
     pub(crate) data: PathBuf,
     /// The vault file (in `data`, or in a sync folder). Lock order: `open`, then `path`.
     path: Mutex<PathBuf>,
-    open: Mutex<Option<Open>>,
+    open: Arc<Mutex<Option<Open>>>,
     pub(crate) file: crate::file::FileState,
     /// One edit writes at a time; held while writing the file, which happens without `open`
     /// locked, so a hung network share cannot hold up locking. Lock order: `writing`, `open`.
@@ -79,7 +79,7 @@ impl Store {
             .unwrap_or_else(|| crate::file::default_path(&data));
         Store {
             path: Mutex::new(path),
-            open: Mutex::new(None),
+            open: Arc::default(),
             file: crate::file::FileState::new(&config),
             writing: Mutex::new(()),
             data,
@@ -121,6 +121,16 @@ impl Store {
                 "The hosts file is locked: unlock it to do this."
             )
             .into())
+        }
+    }
+
+    /// Whether the file is open, for what outlives a command (takes the same lock).
+    pub(crate) fn is_unlocked(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let open = Arc::clone(&self.open);
+        move || {
+            open.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
         }
     }
 
@@ -420,6 +430,7 @@ pub struct Connection {
     pub rdp_drives: bool,
     pub rdp_printers: bool,
     pub rdp_smart_cards: bool,
+    pub rdp_security_keys: bool,
     pub rdp_colors: u8,
     pub rdp_speed: model::RdpSpeed,
     /// Checked again here: the file may come from another device. `None`: protocol default.
@@ -464,6 +475,7 @@ impl Store {
                 rdp_drives: e.rdp_drives.value,
                 rdp_printers: e.rdp_printers.value,
                 rdp_smart_cards: e.rdp_smart_cards.value,
+                rdp_security_keys: e.rdp_security_keys.value,
                 rdp_colors: e.rdp_colors.value,
                 rdp_speed: e.rdp_speed.value,
                 terminal_type: e
@@ -619,6 +631,7 @@ pub struct EffectiveView {
     rdp_drives: Val<bool>,
     rdp_printers: Val<bool>,
     rdp_smart_cards: Val<bool>,
+    rdp_security_keys: Val<bool>,
     rdp_colors: Val<u8>,
     rdp_speed: Val<model::RdpSpeed>,
     /// `None`: the protocol's default (SSH xterm-256color, Telnet XTERM).
@@ -729,6 +742,7 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         rdp_drives: val(e.rdp_drives),
         rdp_printers: val(e.rdp_printers),
         rdp_smart_cards: val(e.rdp_smart_cards),
+        rdp_security_keys: val(e.rdp_security_keys),
         rdp_colors: val(e.rdp_colors),
         rdp_speed: val(e.rdp_speed),
         terminal_type: e.terminal_type.map(|t| Val {
@@ -797,6 +811,7 @@ pub struct OwnSettings {
     rdp_drives: Option<bool>,
     rdp_printers: Option<bool>,
     rdp_smart_cards: Option<bool>,
+    rdp_security_keys: Option<bool>,
     rdp_colors: Option<u8>,
     rdp_speed: Option<model::RdpSpeed>,
     terminal_type: Option<String>,
@@ -922,6 +937,7 @@ fn own_settings(settings: &Settings) -> OwnSettings {
         rdp_drives: settings.rdp_drives,
         rdp_printers: settings.rdp_printers,
         rdp_smart_cards: settings.rdp_smart_cards,
+        rdp_security_keys: settings.rdp_security_keys,
         rdp_colors: settings.rdp_colors,
         rdp_speed: settings.rdp_speed,
         terminal_type: settings.terminal_type.clone(),
@@ -1003,6 +1019,8 @@ pub struct SettingsInput {
     rdp_printers: Option<bool>,
     #[serde(default)]
     rdp_smart_cards: Option<bool>,
+    #[serde(default)]
+    rdp_security_keys: Option<bool>,
     #[serde(default)]
     rdp_colors: Option<u8>,
     #[serde(default)]
@@ -1324,6 +1342,7 @@ fn apply(s: &mut Settings, input: SettingsInput) {
     s.rdp_drives = input.rdp_drives;
     s.rdp_printers = input.rdp_printers;
     s.rdp_smart_cards = input.rdp_smart_cards;
+    s.rdp_security_keys = input.rdp_security_keys;
     s.rdp_colors = input.rdp_colors;
     s.rdp_speed = input.rdp_speed;
     s.terminal_type = terminal_type(input.terminal_type.as_deref());
@@ -1923,6 +1942,7 @@ mod tests {
             rdp_drives: None,
             rdp_printers: None,
             rdp_smart_cards: None,
+            rdp_security_keys: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,
@@ -1979,6 +1999,7 @@ mod tests {
             rdp_drives: None,
             rdp_printers: None,
             rdp_smart_cards: None,
+            rdp_security_keys: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,

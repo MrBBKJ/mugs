@@ -1,6 +1,6 @@
 [package]
 name = "yubikey"
-description = "YubiKey HMAC-SHA1 challenge-response (slot 2) over the OTP HID interface"
+description = "Security keys over USB: YubiKey HMAC-SHA1 challenge-response (slot 2) and FIDO2"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes = { version = "0.9.4", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["zeroize"] }
+ciborium = "0.2.2"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
 lang = { version = "0.6.0", path = "../lang" }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "getrandom"] }
+sha2 = "0.11.1"
 zeroize = "1.9.2"
 
 # Pure Rust HID on Linux (hidraw, no libudev) and Windows; macOS uses IOKit (built by CI).
@@ -20,5 +28,4 @@ zeroize = "1.9.2"
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "macos-shared-device", "windows-native"] }
 
 [dev-dependencies]
-hmac = "0.13.0"
 sha1 = "0.11.0"

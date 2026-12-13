@@ -43,7 +43,7 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-pro
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 vault = { version = "0.6.0", path = "../vault" }
 yubikey = { version = "0.6.0", path = "../yubikey" }
-zeroize = "1.9.2"
+zeroize = { version = "1.9.2", features = ["serde"] }
 
 [lints]
 workspace = true

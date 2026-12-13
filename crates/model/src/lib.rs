@@ -177,6 +177,10 @@ pub struct Settings {
     /// RDP: this computer's smart cards, a YubiKey too, on the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_smart_cards: Option<bool>,
+    /// RDP: programs on the server may ask for a FIDO2 security key here (each time with the
+    /// user's agreement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_security_keys: Option<bool>,
     /// RDP colour depth: 16, 24 or 32 bits; see [`check_rdp_colors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_colors: Option<u8>,
@@ -684,6 +688,7 @@ pub struct Effective<'a> {
     pub rdp_drives: Inherited<bool>,
     pub rdp_printers: Inherited<bool>,
     pub rdp_smart_cards: Inherited<bool>,
+    pub rdp_security_keys: Inherited<bool>,
     pub rdp_colors: Inherited<u8>,
     pub rdp_speed: Inherited<RdpSpeed>,
     /// `None`: the protocol's own default (see [`Settings::terminal_type`]).
@@ -729,6 +734,7 @@ fn fill(own: &mut Settings, from: &Settings) {
     take(&mut own.rdp_drives, &from.rdp_drives);
     take(&mut own.rdp_printers, &from.rdp_printers);
     take(&mut own.rdp_smart_cards, &from.rdp_smart_cards);
+    take(&mut own.rdp_security_keys, &from.rdp_security_keys);
     take(&mut own.rdp_colors, &from.rdp_colors);
     take(&mut own.rdp_speed, &from.rdp_speed);
     take(&mut own.terminal_type, &from.terminal_type);
@@ -1455,6 +1461,8 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         rdp_drives: pick(chain, |s| s.rdp_drives).unwrap_or(builtin(false)),
         rdp_printers: pick(chain, |s| s.rdp_printers).unwrap_or(builtin(false)),
         rdp_smart_cards: pick(chain, |s| s.rdp_smart_cards).unwrap_or(builtin(false)),
+        // On, as in Windows' own client: nothing is signed without the user's yes and a touch.
+        rdp_security_keys: pick(chain, |s| s.rdp_security_keys).unwrap_or(builtin(true)),
         rdp_colors: pick(chain, |s| s.rdp_colors.filter(|c| check_rdp_colors(*c)))
             .unwrap_or(builtin(32)),
         rdp_speed: pick(chain, |s| s.rdp_speed).unwrap_or(builtin(RdpSpeed::Lan)),
@@ -2379,6 +2387,7 @@ mod tests {
             rdp_drives: Some(true),
             rdp_printers: Some(true),
             rdp_smart_cards: Some(true),
+            rdp_security_keys: Some(false),
             rdp_colors: Some(16),
             rdp_speed: Some(RdpSpeed::Modem),
             terminal_type: Some("vt220".into()),
@@ -2434,6 +2443,7 @@ mod tests {
             rdp_drives,
             rdp_printers,
             rdp_smart_cards,
+            rdp_security_keys,
             rdp_colors,
             rdp_speed,
             terminal_type,
@@ -2482,6 +2492,7 @@ mod tests {
             rdp_drives,
             rdp_printers,
             rdp_smart_cards,
+            rdp_security_keys,
             rdp_colors,
             rdp_speed,
             screen,

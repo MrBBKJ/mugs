@@ -39,6 +39,9 @@ pub struct Extras {
     pub printers: bool,
     /// This computer's smart cards on the server (a YubiKey's PIV card too).
     pub smart_cards: bool,
+    /// Programs on the server may use a security key here (WebAuthn). Only for the window
+    /// (`.rdp` file): the control in the tab has no property for it, Windows decides there.
+    pub security_keys: bool,
     /// 16, 24 or 32 bits.
     pub colors: u8,
     /// RDP performance flags (wallpaper, animations, themes; see `model::RdpSpeed::flags`).
@@ -52,6 +55,7 @@ impl Default for Extras {
             drives: false,
             printers: false,
             smart_cards: false,
+            security_keys: true,
             colors: 32,
             performance_flags: 0x180,
         }
@@ -103,6 +107,7 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
          drivestoredirect:s:{all}\r\n\
          redirectprinters:i:{printers}\r\n\
          redirectsmartcards:i:{cards}\r\n\
+         redirectwebauthn:i:{keys}\r\n\
          session bpp:i:{bpp}\r\n\
          disable wallpaper:i:{nowall}\r\n\
          disable full window drag:i:{nodrag}\r\n\
@@ -116,6 +121,7 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
         all = if l.extras.drives { "*" } else { "" },
         printers = u8::from(l.extras.printers),
         cards = u8::from(l.extras.smart_cards),
+        keys = u8::from(l.extras.security_keys),
         bpp = if matches!(l.extras.colors, 16 | 24 | 32) {
             l.extras.colors
         } else {
@@ -709,12 +715,14 @@ mod tests {
         // Drives, printers, smart cards, sound and effects as set; nothing redirected unless asked.
         assert!(f.contains("redirectdrives:i:0\r\n") && f.contains("drivestoredirect:s:\r\n"));
         assert!(f.contains("redirectsmartcards:i:0\r\n"));
+        assert!(f.contains("redirectwebauthn:i:1\r\n"));
         let slow = Launch {
             extras: Extras {
                 sound: 2,
                 drives: true,
                 printers: true,
                 smart_cards: true,
+                security_keys: false,
                 colors: 16,
                 performance_flags: 0x2f,
             },
@@ -727,6 +735,7 @@ mod tests {
             "drivestoredirect:s:*",
             "redirectprinters:i:1",
             "redirectsmartcards:i:1",
+            "redirectwebauthn:i:0",
             "session bpp:i:16",
             "disable wallpaper:i:1",
             "disable themes:i:1",

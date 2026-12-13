@@ -1,6 +1,11 @@
+<script lang="ts" module>
+  /** Said once in a run of the program, not for every session. */
+  let pluginSaid = false;
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { api, type Opened, type RdpInput } from './api';
+  import { api, type KeyPrompt, type KeyReply, type Opened, type RdpInput } from './api';
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
   import { SCANCODES } from './scancodes';
@@ -8,6 +13,8 @@
   import { RdpAudio } from './rdpAudio';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
+  import { fileState } from './fileState.svelte';
+  import SecurityKeyPrompt from './SecurityKeyPrompt.svelte';
   import { DEFAULT_LIMITS, barSummary, type ClipFile } from './fmt';
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
@@ -70,6 +77,7 @@
         acks.stop();
         external = false;
         embed = null;
+        keyPrompt = null;
         conn.closed(reason);
       },
     );
@@ -163,8 +171,22 @@
     }
   }
 
+  /** A program on the server asks for a security key. */
+  let keyPrompt = $state<KeyPrompt | null>(null);
+  const keyAsked = $derived(keyPrompt !== null);
+  function keyReply(reply: KeyReply) {
+    const turn = keyPrompt?.turn;
+    // The session may have just ended: its question goes with it.
+    if (id !== null && turn !== undefined) api.rdpSecurityKey(id, turn, reply).catch(() => (keyPrompt = null));
+  }
+
   /** Message from the RDP process: 12-byte header (kind, x, y, w, h) + RGBA. */
   function draw(bytes: Uint8Array) {
+    // Not from the server, so outside its flow control (no ack).
+    if (bytes[0] === 8) {
+      keyPrompt = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as KeyPrompt | null;
+      return;
+    }
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const [x, y, w, h] = [4, 6, 8, 10].map((o) => v.getUint16(o, true));
     const pixels = () => new Uint8ClampedArray(bytes.buffer as ArrayBuffer, bytes.byteOffset + 12, w * h * 4);
@@ -177,6 +199,11 @@
       case 4: cursor = 'none'; break;
       // Sound: the rate in x (low) and y (high), channels in w.
       case 6: audio.play(x | (y << 16), w, bytes.subarray(12)); break;
+      // Linux without the GStreamer plugin for the graphics card: the package that has it.
+      case 7:
+        if (!pluginSaid) fileState.notice = t('session.rdp.plugin', { package: new TextDecoder().decode(bytes.subarray(12)) });
+        pluginSaid = true;
+        break;
       case 5: {
         // The server copied files: their list (JSON). Nothing is saved until asked.
         try {
@@ -351,12 +378,14 @@
   });
 
   $effect(() => {
-    if (active && keyboard && canvas && id !== null && !external && embed === null) {
+    // The question about a security key keeps the keyboard; the desktop gets it back after.
+    if (active && keyboard && !keyAsked && canvas && id !== null && !external && embed === null) {
       tick().then(() => {
         canvas.focus();
         // An engine that kept the hidden canvas focused fires no focus event: take the grab
-        // (and offer the clipboard) ourselves.
-        if (document.activeElement === canvas && !grabbing) focused();
+        // (and offer the clipboard) ourselves. Not while the user is in another program: the
+        // canvas gets its event when they come back.
+        if (document.hasFocus() && document.activeElement === canvas && !grabbing) focused();
       });
     }
   });
@@ -405,6 +434,9 @@
       <p class="hint">{t('session.rdp.waitingHint')}</p>
       {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
     </div>
+  {/if}
+  {#if keyPrompt && conn.stage === 'open'}
+    <SecurityKeyPrompt prompt={keyPrompt} visible={active} keyboard={active && keyboard} onreply={keyReply} />
   {/if}
   <SessionOverlay {conn} cert {ongiveup} />
 </div>

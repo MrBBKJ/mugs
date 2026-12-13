@@ -6,23 +6,34 @@
 use std::collections::BTreeMap;
 
 use ironrdp_egfx::annex_b::{AccessUnit, NalUnits, SequenceParameterSet, nal_unit_type};
-use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
     CapabilitySet,
 };
 
-pub fn client() -> GraphicsPipelineClient {
-    // `MUGS_RDP_H264=0` turns it off, to compare.
-    let h264 = h264::AVAILABLE && std::env::var_os("MUGS_RDP_H264").is_none_or(|v| v != "0");
-    let notes = Notes {
-        h264,
-        ..Notes::default()
-    };
-    let decoder = h264.then(|| Box::<Card>::default() as Box<dyn H264Decoder>);
-    GraphicsPipelineClient::new(Box::new(notes), decoder)
+/// `MUGS_RDP_H264=0` turns it off, to compare.
+fn h264_wanted() -> bool {
+    std::env::var_os("MUGS_RDP_H264").is_none_or(|v| v != "0")
 }
+
+/// What to install so that the graphics card here decodes H.264.
+pub fn missing_plugin() -> Option<rdp_proto::Event> {
+    let missing = h264_wanted().then(h264::missing)??;
+    Some(rdp_proto::Event::MissingPlugin {
+        nvidia: missing == h264::Missing::Nvidia,
+    })
+}
+
+pub fn client() -> GraphicsPipelineClient {
+    let h264 = h264_wanted() && h264::available();
+    let decoder = h264.then(|| Box::<Card>::default() as Box<dyn H264Decoder>);
+    GraphicsPipelineClient::new(Box::new(Offer { h264 }), decoder)
+}
+
+/// Pictures in a row a decoder may fail before it is given up.
+const MAX_FAILED: u8 = 3;
 
 /// The system's H.264 decoder, made anew whenever the stream's parameter sets change.
 #[derive(Default)]
@@ -30,12 +41,12 @@ struct Card {
     /// By their ids, as the stream last sent them.
     sps: BTreeMap<u8, Vec<u8>>,
     pps: BTreeMap<u8, Vec<u8>>,
-    /// The parameter sets changed since `decoder` was made.
+    /// The parameter sets changed since `decoder` was made, or it failed: the next key picture
+    /// starts a new one.
     stale: bool,
     decoder: Option<h264::Decoder>,
-    /// For the trial: pictures and the time they took.
-    pictures: u32,
-    time: std::time::Duration,
+    /// Pictures in a row that gave an error.
+    failed: u8,
 }
 
 impl Card {
@@ -66,17 +77,25 @@ impl Card {
         let slices: Vec<&[u8]> = NalUnits::new(data)
             .filter(|n| matches!(nal_unit_type(n), Some(1..=5)))
             .collect();
-        decoder.decode(&slices)
+        let picture = decoder.decode(&slices);
+        if picture.is_ok() {
+            self.failed = 0;
+        } else {
+            self.stale = true;
+            self.failed += 1;
+            // Each try may take long (Linux waits for the picture): no more until a key picture.
+            if self.failed >= MAX_FAILED {
+                self.failed = 0;
+                self.decoder = None;
+            }
+        }
+        picture
     }
 
     fn start(&self) -> Result<h264::Decoder, String> {
         let mut full_range = false;
-        let max = u32::from(crate::MAX_SIDE);
         for set in self.sps.values() {
             let set = SequenceParameterSet::parse(set).ok_or("invalid parameter set")?;
-            if set.width > max || set.height > max {
-                return Err("picture from the server is too large".into());
-            }
             full_range = set.full_range == Some(true);
         }
         let sps: Vec<&[u8]> = self.sps.values().map(Vec::as_slice).collect();
@@ -100,22 +119,10 @@ impl H264Decoder for Card {
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
-        let started = std::time::Instant::now();
         let p = self.picture(data).map_err(|e| {
             eprintln!("graphics: H.264 picture skipped: {e}");
             DecoderError::msg(e)
         })?;
-        self.time += started.elapsed();
-        self.pictures += 1;
-        if self.pictures == 200 {
-            eprintln!(
-                "graphics: H.264 {}x{}, {:.1} ms a picture",
-                p.width,
-                p.height,
-                self.time.as_secs_f32() * 1000.0 / 200.0
-            );
-            (self.pictures, self.time) = (0, std::time::Duration::ZERO);
-        }
         let side = |n: usize| u16::try_from(n).map_err(|e| DecoderError::new("H.264 picture", e));
         let (width, height) = (side(p.width)?, side(p.height)?);
         Yuv420Frame::new(width, height, p.y, p.width, p.u, p.v, p.width.div_ceil(2))
@@ -131,17 +138,13 @@ impl H264Decoder for Card {
     }
 }
 
-/// Says what the client takes, and notes for the trial what came.
-#[derive(Default)]
-struct Notes {
+/// Says what the client takes.
+struct Offer {
     /// H.264 may be offered.
     h264: bool,
-    frames: u32,
-    codecs: BTreeMap<String, (u32, usize)>,
-    since: Option<std::time::Instant>,
 }
 
-impl GraphicsPipelineHandler for Notes {
+impl GraphicsPipelineHandler for Offer {
     /// Newest first; the cache at its small size (16 MB).
     fn capabilities(&self) -> Vec<CapabilitySet> {
         let (mut v107, mut v104, mut v81) = (
@@ -178,31 +181,6 @@ impl GraphicsPipelineHandler for Notes {
         eprintln!("graphics: desktop {width}x{height} refused");
     }
 
-    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
-        let (n, pixels) = self
-            .codecs
-            .entry(format!("{:?}", update.codec_id))
-            .or_default();
-        *n += 1;
-        *pixels += usize::from(update.width) * usize::from(update.height);
-    }
-
-    fn on_frame_complete(&mut self, _: u32) {
-        let since = *self.since.get_or_insert_with(std::time::Instant::now);
-        self.frames += 1;
-        if self.frames == 200 {
-            eprintln!(
-                "graphics: 200 frames in {:.1} s; updates and pixels by codec: {:?}",
-                since.elapsed().as_secs_f32(),
-                self.codecs
-            );
-            *self = Self {
-                h264: self.h264,
-                ..Self::default()
-            };
-        }
-    }
-
     fn on_close(&mut self) {
         eprintln!("graphics: the newer channel closed");
     }
@@ -213,7 +191,7 @@ mod tests {
     use super::*;
 
     /// Four frames of 128x96, each behind an access unit delimiter (see `crates/h264`).
-    const CLIP: &[u8] = include_bytes!("../../h264/tests/fixtures/clip.h264");
+    const CLIP: &[u8] = include_bytes!("../../h264/clip.h264");
 
     fn frames() -> Vec<Vec<u8>> {
         let mut frames: Vec<Vec<u8>> = Vec::new();

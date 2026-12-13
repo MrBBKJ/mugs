@@ -953,10 +953,12 @@ dependencies = [
 name = "h264"
 version = "0.6.0"
 dependencies = [
+ "libloading 0.9.1",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
+ "windows",
 ]
 
 [[package]]
@@ -1238,6 +1240,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-dvc-com-plugin"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09dd0cda7d99ffbb7cd35cdb0e79c244343237556ac06dbc5da06c99ed82cfc3"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "ironrdp-egfx"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,6 +1350,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5a0084c226dc52ffde722ee4c6de804c9df6f8c87568e288e26180f55fddf94"
 dependencies = [
  "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpewa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d21acac0dc081d9dbf3ba38e963fe96ac00a0d6679988a049d04f4c1fb222e8"
+dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
  "ironrdp-pdu",
@@ -2204,11 +2234,13 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
+ "ironrdp-dvc-com-plugin",
  "ironrdp-egfx",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
+ "ironrdp-rdpewa",
  "ironrdp-rdpsnd",
  "ironrdp-session",
  "ironrdp-svc",

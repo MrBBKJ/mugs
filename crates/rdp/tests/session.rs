@@ -194,6 +194,7 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         sound: false,
         // Offered in every test: the test server has no such channel and must not mind.
         smart_cards: true,
+        security_keys: true,
     })
 }
 

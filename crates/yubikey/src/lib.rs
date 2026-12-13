@@ -4,6 +4,8 @@
 //!
 //! The slot is set up by the user (`ykman otp chalresp --touch --generate 2`); this crate
 //! only asks the key and reads its serial number. Answers are secrets: zeroized, never logged.
+//!
+//! [`fido`] is the other thing such a key does: FIDO2 sign-in, for any maker's key.
 
 #[macro_use]
 extern crate lang;
@@ -11,6 +13,16 @@ extern crate lang;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
+
+pub mod fido;
+
+/// Held while devices are listed and opened: hidapi keeps one list for the whole process.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn usb_lock() -> std::sync::MutexGuard<'static, ()> {
+    static USB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    USB.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Yubico's USB vendor id.
 pub const VENDOR: u16 = 0x1050;
@@ -292,6 +304,7 @@ pub struct Device(hidapi::HidDevice);
 impl Device {
     /// The first YubiKey with an OTP (keyboard) interface.
     pub fn open() -> Result<Device, Error> {
+        let _usb = usb_lock();
         let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
         let mut missing = Error::NotFound;
         let info = api

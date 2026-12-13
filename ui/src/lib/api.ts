@@ -93,6 +93,7 @@ export interface EffectiveView {
   rdpDrives: Val<boolean>;
   rdpPrinters: Val<boolean>;
   rdpSmartCards: Val<boolean>;
+  rdpSecurityKeys: Val<boolean>;
   rdpColors: Val<number>;
   rdpSpeed: Val<RdpSpeed>;
   /** `null`: the protocol's default (SSH xterm-256color, Telnet XTERM). */
@@ -165,6 +166,7 @@ export interface Details extends Inherits {
     rdpDrives: boolean | null;
     rdpPrinters: boolean | null;
     rdpSmartCards: boolean | null;
+    rdpSecurityKeys: boolean | null;
     rdpColors: number | null;
     rdpSpeed: RdpSpeed | null;
     terminalType: string | null;
@@ -211,6 +213,7 @@ export interface SettingsInput {
   rdpDrives?: boolean | null;
   rdpPrinters?: boolean | null;
   rdpSmartCards?: boolean | null;
+  rdpSecurityKeys?: boolean | null;
   rdpColors?: number | null;
   rdpSpeed?: RdpSpeed | null;
   terminalType: string | null;
@@ -387,6 +390,24 @@ export interface FileSettings {
   oldFolder: string | null;
 }
 
+/** What the tab asks about a security key wanted by a program on the RDP server. */
+export type KeyPrompt = {
+  /** Goes back with the answer. */
+  turn: number;
+  /** Registers the key; else signs in with it. */
+  register: boolean;
+  site: string;
+  server: string;
+  /** The account being registered. */
+  account: string | null;
+} & (
+  | { step: 'insert' | 'several' | 'confirm' | 'touch' | 'system' }
+  | { step: 'pin'; left: number | null; wrong: boolean }
+  | { step: 'account'; names: string[] }
+  | { step: 'failed'; message: string }
+);
+export type KeyReply = 'confirm' | 'cancel' | { pin: string } | { account: number };
+
 /** RDP input, in the JSON shape of `rdp_proto::Input`. */
 export type RdpInput =
   | { MouseMove: { x: number; y: number } }
@@ -522,6 +543,8 @@ export const api = {
   rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }),
   /** Offer the local clipboard to the RDP server (on focus). */
   rdpClipboardSync: (id: number) => call<void>('rdp_clipboard_sync', { id }),
+  /** The user's answer to the question about a security key (`turn` of its prompt). */
+  rdpSecurityKey: (id: number, turn: number, reply: KeyReply) => call<void>('rdp_security_key', { id, turn, reply }),
   /** Downloads the files the server copied and puts them on this computer's clipboard; returns how many. */
   rdpClipFiles: (id: number) => call<number>('rdp_clip_files', { id }),
   setRdpFiles: (clipboard: boolean, maxFileGb: number, maxTotalGb: number) => call<void>('settings_rdp_files', { clipboard, maxFileGb, maxTotalGb }),

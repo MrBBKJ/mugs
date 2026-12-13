@@ -142,8 +142,8 @@
     if (fontOther) tick().then(() => fontInput?.focus());
     else fontFamily = v;
   }
-  /** The chosen (or inherited) font is not installed on this computer. */
-  const missingFont = $derived(previewFont && !listed(previewFont) && !fontInstalled(previewFont) ? previewFont : '');
+  /** The chosen (or inherited) font is not installed on this computer (JetBrains Mono comes with the program). */
+  const missingFont = $derived(previewFont && previewFont.toLowerCase() !== 'jetbrains mono' && !listed(previewFont) && !fontInstalled(previewFont) ? previewFont : '');
   /** Installed (the system lists it) but this window cannot see it (macOS: installed by the user):
    * loaded from its files; `ok: false` when that failed. */
   let fontLoad = $state<{ font: string; ok: boolean }>({ font: '', ok: true });
@@ -191,6 +191,7 @@
   let rdpDrives = $state<Tri>('');
   let rdpPrinters = $state<Tri>('');
   let rdpSmartCards = $state<Tri>('');
+  let rdpSecurityKeys = $state<Tri>('');
   let rdpColors = $state<'' | '16' | '24' | '32'>('');
   let rdpSpeed = $state<'' | RdpSpeed>('');
   const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
@@ -240,6 +241,7 @@
     if (same(rdpDrives, i.rdpDrives.value)) rdpDrives = '';
     if (same(rdpPrinters, i.rdpPrinters.value)) rdpPrinters = '';
     if (same(rdpSmartCards, i.rdpSmartCards.value)) rdpSmartCards = '';
+    if (same(rdpSecurityKeys, i.rdpSecurityKeys.value)) rdpSecurityKeys = '';
     if (same(rdpColors, i.rdpColors.value)) rdpColors = '';
     if (same(rdpSpeed, i.rdpSpeed.value)) rdpSpeed = '';
     if (same(keymap, keymapValue(i.keymap.value))) keymap = '';
@@ -402,6 +404,7 @@
         rdpDrives = tri(d.own.rdpDrives);
         rdpPrinters = tri(d.own.rdpPrinters);
         rdpSmartCards = tri(d.own.rdpSmartCards);
+        rdpSecurityKeys = tri(d.own.rdpSecurityKeys);
         rdpColors = d.own.rdpColors ? (String(d.own.rdpColors) as '16' | '24' | '32') : '';
         rdpSpeed = d.own.rdpSpeed ?? '';
         userKnownHosts = tri(d.own.userKnownHosts);
@@ -532,6 +535,7 @@
       rdpDrives: fromTri(rdpDrives),
       rdpPrinters: fromTri(rdpPrinters),
       rdpSmartCards: fromTri(rdpSmartCards),
+      rdpSecurityKeys: fromTri(rdpSecurityKeys),
       rdpColors: rdpColors ? Number(rdpColors) : null,
       rdpSpeed: rdpSpeed || null,
       userKnownHosts: fromTri(userKnownHosts),
@@ -889,7 +893,7 @@
         {#if !twin(value, inherited!.rdpBackend.value) && (WINDOWS || value === 'builtin' || value === rdpBackend)}<option {value}>{label}</option>{/if}
       {/each}
     </select>
-    {#if !WINDOWS}<p class="hint wide">{t('host.rdpClient.notHere')}</p>{/if}
+    {#if !WINDOWS}<p class="hint">{t('host.rdpClient.notHere')}</p>{/if}
   {/if}
 {/snippet}
 
@@ -913,19 +917,28 @@
     <label for="f-rdp-max-total">{t('host.files.maxTotal')}</label>
     <input id="f-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!dev} value={dev?.rdpMaxTotalGb ?? 16}
       onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
-    <p class="hint wide">{t('host.files.hint')}</p>
+    <p class="hint">{t('host.files.hint')}{#if dev?.rdpFilesClipboard}{' '}{t('host.files.auto')}{/if}</p>
     {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
   {/if}
-  <!-- Sound and smart cards in every client (the built-in one plays sound here or not at all); drives and
+  <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); drives and
        printers reach the server only through Windows' own client: shown only where that client is used. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
-  {#if !windowsClient}<p class="hint wide">{t('host.sound.builtinHint')}</p>{/if}
+  {#if !windowsClient && (rdpSound || inherited!.rdpSound.value) === 'server'}<p class="hint">{t('host.sound.builtinHint')}</p>{/if}
   {#if windowsClient}
     {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
     {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
   {/if}
   {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}
-  <p class="hint wide">{t('host.smartCards.hint')}{#if !MAC && !WINDOWS}{' '}{t('host.smartCards.linux')}{/if}</p>
+  {#if fromTri(rdpSmartCards) ?? inherited!.rdpSmartCards.value}
+    <p class="hint">{t('host.smartCards.hint')}{#if !MAC && !WINDOWS}{' '}{t('host.smartCards.linux')}{/if}</p>
+  {/if}
+  {@render yn('f-rdp-security-keys', t('host.securityKeys'), () => rdpSecurityKeys, (v) => (rdpSecurityKeys = v), inherited!.rdpSecurityKeys.value, t('host.smartCards.on'), t('host.smartCards.off'))}
+  <!-- The system client in a tab has no switch for it: said whatever is chosen here. -->
+  {#if windowsClient && (rdpBackend || inherited!.rdpBackend.value) === 'embedded'}
+    <p class="hint">{t('host.securityKeys.embedded')}</p>
+  {:else if fromTri(rdpSecurityKeys) ?? inherited!.rdpSecurityKeys.value}
+    <p class="hint">{t(WINDOWS ? 'host.securityKeys.windows' : 'host.securityKeys.hint')}</p>
+  {/if}
 {/snippet}
 
 <!-- The click comes from nowhere: sections and tabs are buttons. -->
@@ -1219,8 +1232,10 @@
     .grid > label { padding-top: var(--space-2); }
   }
   .grid > select, .grid > input { min-width: 0; }
-  .grid > input.other { grid-column: 2; }
-  @container (max-width: 560px) { .grid > input.other { grid-column: 1; } }
+  .grid > input.other, .grid > .hint { grid-column: 2; }
+  /* A note belongs to the field above it. */
+  .grid > .hint { margin: calc(-1 * var(--space-1)) 0 var(--space-1); }
+  @container (max-width: 560px) { .grid > input.other, .grid > .hint { grid-column: 1; } }
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0; }
   .row select, .row input.grow { flex: 1; min-width: 0; }
   .row input:not(.grow, .port) { width: 5.5em; }

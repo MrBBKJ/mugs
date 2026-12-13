@@ -25,10 +25,14 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
 };
 
-use crate::Picture;
+use crate::{Picture, clip};
 
 /// Where the callback leaves the picture.
 type Slot = Mutex<Option<CFRetained<CVImageBuffer>>>;
+
+pub fn works() -> bool {
+    clip::decodes(Decoder::new).is_ok()
+}
 
 pub struct Decoder {
     session: CFRetained<VTDecompressionSession>,
@@ -95,6 +99,9 @@ impl Decoder {
         };
         if sps.is_empty() || pps.is_empty() {
             return Err("no parameter sets".into());
+        }
+        for set in sps {
+            crate::sps::check(set)?;
         }
         let mut format: *const CMFormatDescription = null();
         // SAFETY: both arrays have `sets.len()` entries that point to live slices, which are

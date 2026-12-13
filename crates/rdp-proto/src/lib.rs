@@ -57,6 +57,53 @@ impl ClipFile {
     }
 }
 
+/// What a server wants a FIDO2 security key to do (WebAuthn in a program on the server). The
+/// key, its PIN and the question to the user are the app's: this process only passes it on.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KeyRequest {
+    pub id: u32,
+    /// Register the key; `false`: sign in with it.
+    pub register: bool,
+    pub verify: KeyVerify,
+    /// Keep the account on the key.
+    pub resident: bool,
+    /// How long the server waits; 0: not given.
+    pub timeout_ms: u32,
+    /// The CTAP parameters (a CBOR map), as the server sent them: untrusted.
+    #[serde(with = "serde_bytes")]
+    pub ctap: Vec<u8>,
+}
+
+/// Whether the user is to be checked (PIN, fingerprint).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyVerify {
+    Required,
+    Preferred,
+    Discouraged,
+}
+
+/// Largest [`KeyRequest::ctap`] and [`KeyAnswer::ctap`] (a key's own messages end at 7609 bytes;
+/// a server's list of accounts may be longer than one).
+pub const MAX_KEY_BYTES: usize = 64 * 1024;
+
+/// The answer to a [`KeyRequest`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyAnswer {
+    /// 0, or a Windows error: then the rest is not sent.
+    pub hresult: u32,
+    /// The key's CTAP answer: a status byte, then CBOR.
+    #[serde(with = "serde_bytes")]
+    pub ctap: Vec<u8>,
+    pub product: String,
+    pub aaguid: [u8; 16],
+    pub max_message: u32,
+    pub max_large_blob: u32,
+    /// Windows' bits: 1 USB, 2 NFC, 4 Bluetooth.
+    pub transports: u32,
+    /// The key checks the user by itself (a fingerprint reader).
+    pub built_in_verification: bool,
+}
+
 /// App -> RDP process.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -92,6 +139,14 @@ pub enum Request {
     /// The local clipboard image, offered to the server (PNG, at most
     /// [`image::MAX_CLIPBOARD_IMAGE_BYTES`]). Last, so earlier messages keep their numbers.
     ClipboardImage(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The answer to [`Event::SecurityKey`] with this number.
+    SecurityKey {
+        id: u32,
+        answer: KeyAnswer,
+    },
+    /// Windows: [`Event::SecurityKey`] with this number may go to the system, which asks the
+    /// user and the key itself (it lets no other program talk to a key).
+    SecurityKeyBySystem(u32),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -129,6 +184,9 @@ pub struct Connect {
     /// Let the server use this computer's smart cards (the RDPDR channel); `false`: the channel
     /// is not offered.
     pub smart_cards: bool,
+    /// Let programs on the server ask for a FIDO2 security key here (the WebAuthn dynamic
+    /// channel); `false`: the channel is refused.
+    pub security_keys: bool,
 }
 
 impl Drop for Connect {
@@ -243,6 +301,19 @@ pub enum Event {
         #[serde(with = "serde_bytes")]
         pcm: Vec<u8>,
     },
+    /// Linux: the server would send video (H.264), but GStreamer has no plugin for the graphics
+    /// card here: the one for NVIDIA, or the one for Intel and AMD. Last, as above.
+    MissingPlugin {
+        nvidia: bool,
+    },
+    /// The server asks for a security key; one at a time. Answer with [`Request::SecurityKey`]
+    /// or, on Windows, [`Request::SecurityKeyBySystem`].
+    SecurityKey(KeyRequest),
+    /// The server no longer waits for this one: stop asking the user.
+    SecurityKeyStopped(u32),
+    /// The system is done with the request of [`Request::SecurityKeyBySystem`]; the server has
+    /// its answer.
+    SecurityKeyDone(u32),
 }
 
 /// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
@@ -299,7 +370,9 @@ impl Wipe for Request {
             | Request::Resize { .. }
             | Request::FileChunkWanted { .. }
             | Request::Close
-            | Request::ClipboardImage(_) => true,
+            | Request::ClipboardImage(_)
+            | Request::SecurityKey { .. }
+            | Request::SecurityKeyBySystem(_) => true,
         }
     }
 }
@@ -307,7 +380,10 @@ impl Wipe for Request {
 impl Wipe for Event {
     fn wipe(&self) -> bool {
         match self {
-            Event::Frame { .. } | Event::Pointer(_) | Event::Audio { .. } => false,
+            Event::Frame { .. }
+            | Event::Pointer(_)
+            | Event::Audio { .. }
+            | Event::MissingPlugin { .. } => false,
             Event::UnknownCertificate { .. }
             | Event::CertificateChanged { .. }
             | Event::Connected { .. }
@@ -318,7 +394,10 @@ impl Wipe for Event {
             | Event::FileRead { .. }
             | Event::Error { .. }
             | Event::Closed { .. }
-            | Event::ClipboardImage(_) => true,
+            | Event::ClipboardImage(_)
+            | Event::SecurityKey(_)
+            | Event::SecurityKeyStopped(_)
+            | Event::SecurityKeyDone(_) => true,
         }
     }
 }
@@ -454,6 +533,7 @@ mod tests {
             performance_flags: 1,
             sound: true,
             smart_cards: false,
+            security_keys: false,
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -585,6 +665,7 @@ mod tests {
             performance_flags: 0,
             sound: false,
             smart_cards: false,
+            security_keys: false,
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }
