@@ -138,8 +138,6 @@ async fn server_with(
 struct Proc {
     stdin: ChildStdin,
     stdout: ChildStdout,
-    // Read only by the Linux memory test; kept everywhere so the process dies with it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     child: tokio::process::Child,
 }
 
@@ -162,14 +160,17 @@ impl Proc {
         rdp_proto::write(&mut self.stdin, &r).await.unwrap();
     }
     async fn next(&mut self) -> Event {
-        tokio::time::timeout(
+        let event = tokio::time::timeout(
             Duration::from_secs(15),
             rdp_proto::read::<_, Event>(&mut self.stdout),
         )
         .await
         .expect("timed out waiting for an event")
-        .unwrap()
-        .expect("process ended")
+        .unwrap();
+        match event {
+            Some(e) => e,
+            None => panic!("process ended: {:?}", self.child.wait().await),
+        }
     }
 }
 
