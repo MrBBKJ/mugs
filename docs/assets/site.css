@@ -188,6 +188,11 @@ h2 ~ .shot, h2 ~ figure { margin-top: clamp(32px, 4vw, 52px); }
 .look { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: clamp(32px, 5vw, 72px); align-items: center; }
 .look .facts { grid-template-columns: 1fr; }
 .look .shot { margin-top: 0; }
+/* The picture on the left, so two of these do not look the same. */
+@media (min-width: 861px) {
+  .look.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 4fr); }
+  .look.flip .shot { order: -1; }
+}
 
 /* ---- Download ---- */
 .download .rows dt { font-family: var(--font); letter-spacing: -0.02em; }

@@ -24,6 +24,7 @@
       <button type="button" class="menu-button" popovertarget="menu">Menu</button>
       <div id="menu" class="links" popover>
         <a href="#protocols">Protokoły</a>
+        <a href="#files">Pliki</a>
         <a href="#sessions">Sesje</a>
         <a href="#keys">Klawisze</a>
         <a href="#security">Bezpieczeństwo</a>
@@ -70,6 +71,25 @@
         <div><dt>Telnet</dt><dd><p>Własny klient RFC 854, który negocjuje typ terminala i&nbsp;rozmiar okna.</p><p>Każda sesja Telnet pokazuje ostrzeżenie.</p></dd></div>
         <div><dt>RDP</dt><dd><p>Wbudowany klient (IronRDP) z&nbsp;dźwiękiem i&nbsp;pulpitem, który zmienia rozdzielczość razem z&nbsp;oknem. Schowek przenosi tekst, obrazki i&nbsp;pliki; pliki skopiowane na serwerze czekają, aż je zapiszesz, albo od razu trafiają na ten komputer.</p><p>Na Windows możesz też użyć klienta systemowego, osobno albo w&nbsp;karcie.</p></dd></div>
       </dl>
+    </section>
+
+    <section id="files" class="wrap look flip">
+      <div>
+        <h2>Pliki serwera obok terminala</h2>
+        <div class="facts">
+          <div><h3>Przeglądanie</h3><p>Panel SFTP otwiera się obok sesji SSH i&nbsp;korzysta z&nbsp;tego samego połączenia, także przez bastiony. Wchodzisz do folderów i&nbsp;wracasz wyżej.</p></div>
+          <div><h3>Pobieranie</h3><p>Zaznacz jeden plik albo kilka i&nbsp;zapisz je w&nbsp;wybranym folderze.</p></div>
+          <div><h3>Wysyłanie</h3><p>Wyślij pliki z&nbsp;tego komputera do otwartego folderu. Mugs pyta, zanim zastąpi cokolwiek na serwerze.</p></div>
+        </div>
+      </div>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../assets/img/files-m-pl-dark.webp" width="678" height="968">
+          <source media="(max-width: 640px)" srcset="../assets/img/files-m-pl-light.webp" width="678" height="968">
+          <source media="(prefers-color-scheme: dark)" srcset="../assets/img/files-pl-dark.webp">
+          <img src="../assets/img/files-pl-light.webp" width="1800" height="900" alt="Sesja SSH na web-01, a po prawej panel SFTP z folderem /var/log; dwa pliki zaznaczone do pobrania" loading="lazy">
+        </picture>
+      </div>
     </section>
 
     <section id="sessions" class="wrap">

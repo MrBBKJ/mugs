@@ -24,6 +24,7 @@
       <button type="button" class="menu-button" popovertarget="menu">Menu</button>
       <div id="menu" class="links" popover>
         <a href="#protocols">Protocols</a>
+        <a href="#files">Files</a>
         <a href="#sessions">Sessions</a>
         <a href="#keys">Keys</a>
         <a href="#security">Security</a>
@@ -70,6 +71,25 @@
         <div><dt>Telnet</dt><dd><p>A built-in RFC 854 client that negotiates the terminal type and window size.</p><p>Every Telnet session shows a warning.</p></dd></div>
         <div><dt>RDP</dt><dd><p>A built-in client (IronRDP) with sound and a desktop that resizes with the window. Text, images and files go through the clipboard; files copied on the server wait there until you save them, or land on this computer at once.</p><p>On Windows you can also use the system client, on its own or inside a tab.</p></dd></div>
       </dl>
+    </section>
+
+    <section id="files" class="wrap look flip">
+      <div>
+        <h2>Files next to the terminal</h2>
+        <div class="facts">
+          <div><h3>Browse</h3><p>An SFTP panel opens beside the SSH session and uses the same connection, jump hosts included. Go into folders and back up.</p></div>
+          <div><h3>Download</h3><p>Pick one file or several and save them to a folder you choose.</p></div>
+          <div><h3>Upload</h3><p>Send files from this computer to the open folder. Mugs asks before it replaces anything on the server.</p></div>
+        </div>
+      </div>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/files-m-en-dark.webp" width="678" height="968">
+          <source media="(max-width: 640px)" srcset="assets/img/files-m-en-light.webp" width="678" height="968">
+          <source media="(prefers-color-scheme: dark)" srcset="assets/img/files-en-dark.webp">
+          <img src="assets/img/files-en-light.webp" width="1800" height="900" alt="An SSH session on web-01 with the /var/log folder in the SFTP panel on the right; two files are picked for download" loading="lazy">
+        </picture>
+      </div>
     </section>
 
     <section id="sessions" class="wrap">
