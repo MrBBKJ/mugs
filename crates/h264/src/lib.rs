@@ -192,7 +192,7 @@ mod clip {
     ) -> Result<Decoder, String> {
         let mut d = make(&of(7), &of(8), false)?;
         for (n, (frame, expected)) in frames().iter().zip(FRAMES).enumerate() {
-            let p = d.decode(frame)?;
+            let p = d.decode(frame).map_err(|e| format!("picture {n}: {e}"))?;
             let hash = [&p.y, &p.u, &p.v]
                 .into_iter()
                 .flatten()
@@ -233,6 +233,13 @@ mod tests {
         let d = clip::decodes(Decoder::new).unwrap();
         eprintln!("on the card: {}", d.on_the_card());
         assert!(available());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_set_that_says_the_order_changes_no_picture() {
+        clip::decodes(|sps, pps, full| Decoder::new(&[&sps::in_order(sps[0]).unwrap()], pps, full))
+            .unwrap();
     }
 
     #[cfg(any(target_os = "macos", windows))]

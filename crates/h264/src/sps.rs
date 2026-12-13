@@ -24,6 +24,46 @@ pub fn check(sps: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The same set saying that pictures come in the order they are shown, as in an RDP session.
+/// Microsoft's decoder otherwise holds them back, waiting for ones to show earlier. The rest of
+/// the optional part (VUI) goes: only colours and times that the decoder does not need.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn in_order(sps: &[u8]) -> Option<Vec<u8>> {
+    let coded = read(sps)?;
+    let mut bits = Bits {
+        data: unescaped(sps)?,
+        at: 0,
+    };
+    let mut out: Vec<bool> = (0..coded.vui)
+        .map(|_| bits.bit().map(|b| b == 1))
+        .collect::<Option<_>>()?;
+    let ue = |out: &mut Vec<bool>, n: u64| {
+        let len = u64::BITS - (n + 1).leading_zeros();
+        out.extend((1..len).map(|_| false));
+        out.extend((0..len).rev().map(|i| (n + 1) >> i & 1 == 1));
+    };
+    out.push(true); // VUI follows
+    out.extend([false; 8]); // none of its other parts
+    out.extend([true, true]); // limits follow; motion may point outside the picture
+    // No limits on sizes and motion, no picture out of order, as many kept as it says.
+    for n in [0, 0, 16, 16, 0, coded.kept] {
+        ue(&mut out, n);
+    }
+    out.push(true); // the end
+    let mut set = vec![*sps.first()?];
+    let mut zeros = 0;
+    for byte in out.chunks(8) {
+        let byte = (0..8).fold(0, |n, i| n << 1 | u8::from(byte.get(i) == Some(&true)));
+        if zeros >= 2 && byte <= 3 {
+            set.push(3);
+            zeros = 0;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        set.push(byte);
+    }
+    Some(set)
+}
+
 struct Coded {
     /// In blocks of 16x16 points.
     width: u64,
@@ -32,6 +72,8 @@ struct Coded {
     kept: u64,
     /// 8 bits and 4:2:0.
     plain: bool,
+    /// Where the optional part (VUI) starts, in bits past the header byte.
+    vui: usize,
 }
 
 struct Bits {
@@ -83,8 +125,8 @@ impl Bits {
     }
 }
 
-fn read(sps: &[u8]) -> Option<Coded> {
-    // Past the header byte; a 3 after two zeros is only there to keep start codes out.
+/// Past the header byte; a 3 after two zeros is only there to keep start codes out.
+fn unescaped(sps: &[u8]) -> Option<Vec<u8>> {
     let mut data = Vec::with_capacity(sps.len());
     let mut zeros = 0;
     for &b in sps.get(1..)? {
@@ -95,7 +137,14 @@ fn read(sps: &[u8]) -> Option<Coded> {
         zeros = if b == 0 { zeros + 1 } else { 0 };
         data.push(b);
     }
-    let mut r = Bits { data, at: 0 };
+    Some(data)
+}
+
+fn read(sps: &[u8]) -> Option<Coded> {
+    let mut r = Bits {
+        data: unescaped(sps)?,
+        at: 0,
+    };
     let profile = r.bits(8)?;
     r.bits(16)?; // constraints, level
     r.ue()?; // id
@@ -115,6 +164,7 @@ fn read(sps: &[u8]) -> Option<Coded> {
                 height: 0,
                 kept: 0,
                 plain,
+                vui: 0,
             });
         }
         r.bit()?; // lossless bypass
@@ -146,12 +196,23 @@ fn read(sps: &[u8]) -> Option<Coded> {
     let width = r.ue()? + 1;
     let rows = r.ue()? + 1;
     // Interlaced: the height is that of one field.
-    let height = rows * (2 - r.bit()?);
+    let frames_only = r.bit()?;
+    let height = rows * (2 - frames_only);
+    if frames_only == 0 {
+        r.bit()?;
+    }
+    r.bit()?; // direct 8x8
+    if r.bit()? == 1 {
+        for _ in 0..4 {
+            r.ue()?; // cut off at each side
+        }
+    }
     (kept <= 16).then_some(Coded {
         width,
         height,
         kept,
         plain,
+        vui: r.at,
     })
 }
 
@@ -215,14 +276,36 @@ mod tests {
     }
 
     #[test]
+    fn a_set_says_its_pictures_come_in_order() {
+        for set in [set(142, 82, 4, 1), set(4, 64, 1, 0)] {
+            let new = in_order(&set).unwrap();
+            let (old, now) = (read(&set).unwrap(), read(&new).unwrap());
+            assert_eq!(
+                (old.width, old.height, old.kept),
+                (now.width, now.height, now.kept)
+            );
+            // 1, eight times 0, 11, and 1 1 000010001 000010001 1 (no picture out of order).
+            let mut bits = Bits {
+                data: unescaped(&new).unwrap(),
+                at: now.vui,
+            };
+            assert_eq!(bits.bits(11), Some(0b100_0000_0011));
+            let said: Vec<_> = (0..6).map(|_| bits.ue().unwrap()).collect();
+            assert_eq!(said, [0, 0, 16, 16, 0, old.kept]);
+            assert_eq!(in_order(&new).unwrap(), new, "said once");
+        }
+    }
+
+    #[test]
     fn a_broken_set_is_refused() {
         let good = set(142, 82, 4, 1);
         for len in 0..9 {
             assert!(check(&good[..len]).is_err(), "{len}");
+            assert!(in_order(&good[..len]).is_none(), "{len}");
         }
         // Any bytes: an answer, never a panic.
         for b in 0..=255 {
-            let _ = check(&[b; 64]);
+            let _ = (check(&[b; 64]), in_order(&[b; 64]));
         }
         assert!(check(&[0; 4096]).is_err());
     }
