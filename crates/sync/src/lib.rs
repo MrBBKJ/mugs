@@ -73,7 +73,18 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
             (Some(x), None) => push(&mut d.only_ours, &x.path, &mut d.more),
             (None, Some(y)) => push(&mut d.only_theirs, &y.path, &mut d.more),
             (Some(x), Some(y)) if x.record != y.record => {
-                push(&mut d.changed, &y.path, &mut d.more)
+                // Renamed or moved: both names, each card shows one of them.
+                let short = |p: &str| p.chars().take(MAX_SHOWN_CHARS).collect::<String>();
+                let name = if x.path == y.path {
+                    short(&y.path)
+                } else {
+                    format!("{} \u{2192} {}", short(&x.path), short(&y.path))
+                };
+                if d.changed.len() < MAX_LISTED {
+                    d.changed.push(name);
+                } else {
+                    d.more = true;
+                }
             }
             _ => {}
         }
@@ -259,6 +270,11 @@ mod tests {
             target: None,
         });
         assert_eq!(diff(&ours, &theirs).changed, ["Polecenia", "DC/web"]);
+
+        // Renamed in one version: both names, ours first.
+        let mut theirs = ours.clone();
+        theirs.node_mut(web).unwrap().name = "www".into();
+        assert_eq!(diff(&ours, &theirs).changed, ["DC/web \u{2192} DC/www"]);
 
         // A folder's colour too.
         let mut theirs = ours.clone();

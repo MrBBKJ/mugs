@@ -53,7 +53,7 @@
     <h2 id="pw-title">{title}</h2>
     {#each fields as f, i (i)}
       <label for="pw-{i}">{f.label}</label>
-      <input id="pw-{i}" type="password" bind:value={values[i]} required maxlength={1024} autocomplete={f.autocomplete} disabled={busy} />
+      <input id="pw-{i}" type="password" bind:value={values[i]} required autocomplete={f.autocomplete} disabled={busy} />
     {/each}
     {#if newPassword}<NewPassword idPrefix="pw-new" bind:password={next} bind:confirm={repeat} bind:ok={nextOk} />{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}

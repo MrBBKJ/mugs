@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { api, type KeyPrompt, type KeyReply, type Opened, type RdpInput } from './api';
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
@@ -161,11 +161,13 @@
     if (id === null) return;
     saving = true;
     filesNote = t('session.rdp.saving');
+    // A new list from the server meanwhile has its own note: this result is not about it.
+    const mine = announced;
     try {
       const r = await api.rdpSaveFiles(id);
-      filesNote = r ? t('session.rdp.saved', { n: r.count, folder: r.folder }) : '';
+      if (mine === announced) filesNote = r ? t('session.rdp.saved', { n: r.count, folder: r.folder }) : '';
     } catch (e) {
-      filesNote = String(e);
+      if (mine === announced) filesNote = String(e);
     } finally {
       saving = false;
     }
@@ -307,18 +309,23 @@
 
   // Follow the window size; the server resizes live (or the process reconnects).
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  function follow() {
+    const { w, h } = physical();
+    if (embed !== null) placeEmbed(false, true);
+    else if (active && id !== null && w > 200 && h > 200 && (w !== canvas.width || h !== canvas.height)) {
+      api.resize(id, w, h, scale());
+    }
+  }
+  // A window resized while this tab was hidden: the server follows once it is shown.
+  $effect(() => {
+    if (active) untrack(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(follow, 400); });
+  });
   onMount(() => {
     ctx = canvas.getContext('2d')!;
     const observer = new ResizeObserver(() => {
       placeEmbed();
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        const { w, h } = physical();
-        if (embed !== null) placeEmbed(false, true);
-        else if (active && id !== null && w > 200 && h > 200 && (w !== canvas.width || h !== canvas.height)) {
-          api.resize(id, w, h, scale());
-        }
-      }, 400);
+      resizeTimer = setTimeout(follow, 400);
     });
     observer.observe(box);
     // The native desktop covers the page: hide it while a menu or dialog is open (the
@@ -406,6 +413,7 @@
       style:height="{size.height}px"
       style:cursor={cursor}
       onmousemove={(e) => queue({ MouseMove: pos(e) })}
+      onpointerdown={(e) => canvas.setPointerCapture(e.pointerId)}
       onmousedown={(e) => { audio.wake(); canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
       onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
       oncontextmenu={(e) => e.preventDefault()}
