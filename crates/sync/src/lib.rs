@@ -78,7 +78,44 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
             _ => {}
         }
     }
+    // Order is the user's data too (manual order): a conflict from moving hosts around only
+    // must list something. Per folder, the nodes both versions have, in each one's order.
+    let (oa, ob) = (orders(ours), orders(theirs));
+    let mut parents: Vec<&Option<Uuid>> = oa.keys().filter(|p| ob.contains_key(*p)).collect();
+    parents.sort();
+    for parent in parents {
+        let common = |list: &[Uuid], other: &[Uuid]| -> Vec<Uuid> {
+            let other: std::collections::HashSet<&Uuid> = other.iter().collect();
+            list.iter()
+                .filter(|id| other.contains(id))
+                .copied()
+                .collect()
+        };
+        let (la, lb) = (&oa[parent], &ob[parent]);
+        if common(la, lb) != common(lb, la) {
+            let name = match parent {
+                None => trs!("Kolejność w drzewie", "Tree order"),
+                Some(id) => b.get(id).map_or("", |f| f.path.as_str()),
+            };
+            push(&mut d.changed, name, &mut d.more);
+        }
+    }
     d
+}
+
+/// Each folder's children ids (`None`: the top level), in order.
+fn orders(doc: &Document) -> HashMap<Option<Uuid>, Vec<Uuid>> {
+    fn walk(nodes: &[Node], parent: Option<Uuid>, out: &mut HashMap<Option<Uuid>, Vec<Uuid>>) {
+        out.insert(parent, nodes.iter().map(|n| n.id).collect());
+        for n in nodes {
+            if let Kind::Folder { children } = &n.kind {
+                walk(children, Some(n.id), out);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(&doc.nodes, None, &mut out);
+    out
 }
 
 struct Flat<'a> {
@@ -101,9 +138,16 @@ fn flatten(doc: &Document) -> HashMap<Uuid, Flat<'_>> {
         out: &mut HashMap<Uuid, Flat<'a>>,
     ) {
         for n in nodes {
-            let path = match parent {
-                Some((_, p)) => format!("{p}/{}", n.name),
-                None => n.name.clone(),
+            // Cut while built (the parent's is cut already): names come from another device's
+            // file, and full paths of a long name times many children would not fit in memory.
+            let path: String = match parent {
+                Some((_, p)) => p
+                    .chars()
+                    .chain(std::iter::once('/'))
+                    .chain(n.name.chars())
+                    .take(MAX_SHOWN_CHARS)
+                    .collect(),
+                None => n.name.chars().take(MAX_SHOWN_CHARS).collect(),
             };
             let address = match &n.kind {
                 Kind::Host { address } => Some(address.as_str()),
@@ -221,9 +265,40 @@ mod tests {
         theirs.node_mut(dc).unwrap().color = Some(model::TabColor::Green);
         assert_eq!(diff(&ours, &theirs).changed, ["DC"]);
 
+        // Only the order changed.
+        let mut theirs = ours.clone();
+        if let Kind::Folder { children } = &mut theirs.node_mut(dc).unwrap().kind {
+            children.reverse();
+        }
+        assert_eq!(diff(&ours, &theirs).changed, ["DC"]);
+
         // The RDP defaults are defaults too.
         let mut theirs = ours.clone();
         theirs.rdp_defaults.rdp_colors = Some(16);
         assert_eq!(diff(&ours, &theirs).changed, ["Ustawienia domyślne"]);
+    }
+
+    #[test]
+    fn long_names_from_another_device_are_cut_while_paths_are_built() {
+        let mut ours = Document::new();
+        let mut theirs = ours.clone();
+        let mut folder = Node::folder("x");
+        folder.name = "f".repeat(1 << 20);
+        let folder_id = folder.id;
+        theirs.nodes.push(folder);
+        for i in 0..2000 {
+            let host = Node::host(&format!("h{i}"), "10.0.0.1");
+            if let Kind::Folder { children } = &mut theirs.node_mut(folder_id).unwrap().kind {
+                children.push(host);
+            }
+        }
+        ours.stamp("pc", 1);
+        let d = diff(&ours, &theirs);
+        assert!(d.more);
+        assert!(
+            d.only_theirs
+                .iter()
+                .all(|p| p.chars().count() <= MAX_SHOWN_CHARS)
+        );
     }
 }
