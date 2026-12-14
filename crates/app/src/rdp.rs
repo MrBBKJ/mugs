@@ -176,6 +176,9 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
         "brak stdout procesu RDP",
         "no stdout of the RDP process"
     ))?;
+    // Longer than the process's own limit on the whole connect (`connect_timeout` + 45 s), so
+    // that its own error comes first.
+    let wait = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 60);
     let request = Request::Connect(c);
     let sent = rdp_proto::write(&mut stdin, &request).await;
     if let Request::Connect(mut c) = request {
@@ -189,19 +192,16 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
     })?;
 
     loop {
-        let event = tokio::time::timeout(
-            Duration::from_secs(60),
-            rdp_proto::read::<_, Event>(&mut stdout),
-        )
-        .await
-        .map_err(|_| {
-            trs!(
-                "Przekroczono czas łączenia RDP.",
-                "RDP connection timed out."
-            )
-            .to_string()
-        })?
-        .map_err(|e| tr!("Błąd procesu RDP: {e}", "RDP process error: {e}"))?;
+        let event = tokio::time::timeout(wait, rdp_proto::read::<_, Event>(&mut stdout))
+            .await
+            .map_err(|_| {
+                trs!(
+                    "Przekroczono czas łączenia RDP.",
+                    "RDP connection timed out."
+                )
+                .to_string()
+            })?
+            .map_err(|e| tr!("Błąd procesu RDP: {e}", "RDP process error: {e}"))?;
         return Ok(match event {
             Some(Event::Connected { width, height, .. })
                 if width > MAX_SIDE || height > MAX_SIDE =>
@@ -233,8 +233,8 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
             Some(Event::Error { message }) if rdp_proto::is_auth_failure(&message) => {
                 Outcome::AuthFailed
             }
-            Some(Event::Error { message }) => Outcome::Failed(message),
-            Some(Event::Closed { reason }) => Outcome::Failed(reason),
+            Some(Event::Error { message }) => Outcome::Failed(shown_reason(&message)),
+            Some(Event::Closed { reason }) => Outcome::Failed(shown_reason(&reason)),
             None => {
                 Outcome::Failed(trs!("Proces RDP zakończył się.", "The RDP process ended.").into())
             }

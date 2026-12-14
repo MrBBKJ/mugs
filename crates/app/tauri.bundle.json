@@ -5,6 +5,11 @@
   },
   "bundle": {
     "externalBin": ["binaries/mugs-rdp"],
+    "resources": {
+      "../../LICENSE-MIT": "licenses/LICENSE-MIT",
+      "../../LICENSE-APACHE": "licenses/LICENSE-APACHE",
+      "../../LICENSE-FONTS": "licenses/LICENSE-FONTS"
+    },
     "publisher": "Mugs",
     "shortDescription": "SSH, Telnet and RDP session manager",
     "longDescription": "Desktop client for SSH, Telnet and RDP sessions with an encrypted hosts file.",

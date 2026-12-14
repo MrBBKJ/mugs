@@ -52,8 +52,9 @@ fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
 /// on the window from replacing the UI with a look-alike password prompt.
 fn is_app_url(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
     match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" if url.host_str() == Some("tauri.localhost") => {
+        // Only the scheme the app loads from here (`useHttpsScheme` would need "https").
+        "tauri" if !cfg!(windows) => url.host_str() == Some("localhost"),
+        "http" if cfg!(windows) && url.host_str() == Some("tauri.localhost") => {
             url.port().is_none() // default port only
         }
         "http" if cfg!(debug_assertions) => dev_url.is_some_and(|d| d.origin() == url.origin()),
@@ -69,6 +70,15 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .build();
     builder
         .plugin(guard)
+        // A page loaded anew (F5 in WebView2, a renderer crash) has no tabs: the sessions it
+        // showed would go on unseen, with their forwards and RDP processes.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started
+                && let Some(s) = webview.try_state::<sessions::Sessions>()
+            {
+                s.close_all();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             set_language,
@@ -224,6 +234,7 @@ fn main() {
         // The process exits right after this event: session tasks never get to clean up.
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                app.state::<sessions::Sessions>().remove_partial_downloads();
                 mstsc::forget_all();
                 if let Some(root) = sessions::staging_root(app) {
                     rdp_files::clear_staging(&root);
@@ -284,8 +295,14 @@ mod ipc_tests {
     fn only_app_pages_may_load() {
         let dev: tauri::Url = "http://localhost:1420".parse().unwrap();
         let ok = |u: &str| super::is_app_url(&u.parse().unwrap(), Some(&dev));
-        assert!(ok("tauri://localhost/index.html") && ok("http://tauri.localhost/"));
+        let (own, other) = if cfg!(windows) {
+            ("http://tauri.localhost/", "tauri://localhost/index.html")
+        } else {
+            ("tauri://localhost/index.html", "http://tauri.localhost/")
+        };
+        assert!(ok(own) && !ok(other), "only this system's scheme");
         assert!(!ok("http://tauri.localhost:8080/"), "only the default port");
+        assert!(!ok("https://tauri.localhost/"));
         assert!(ok("http://localhost:1420/src/main.ts") && ok("about:blank"));
         for bad in [
             "file:///tmp/phish.html",
@@ -1149,6 +1166,31 @@ mod ipc_tests {
             "no colour reaches the tab as none"
         );
         assert!(host(json!(null), json!({ "jump": uuid::Uuid::new_v4() })).is_err());
+        // A bastion is an SSH host, and no save makes a loop of bastions.
+        assert!(host(json!(null), json!({ "jump": r })).is_err(), "RDP");
+        let a = host(json!(null), json!({})).unwrap();
+        let b = host(json!(null), json!({ "jump": a })).unwrap();
+        let looped = call(
+            &w,
+            "node_save",
+            json!({ "input": { "id": a, "parent": null, "folder": false, "name": "h",
+                "address": "127.0.0.1", "settings": { "protocol": "ssh", "port": null,
+                "username": null, "password": { "action": "keep" }, "encoding": null,
+                "keymap": null, "legacySsh": null, "jump": b } } }),
+        );
+        assert!(looped.is_err(), "a loop through a bastion is refused");
+        let to_rdp = call(
+            &w,
+            "node_save",
+            json!({ "input": { "id": a, "parent": null, "folder": false, "name": "h",
+                "address": "127.0.0.1", "settings": { "protocol": "rdp", "port": null,
+                "username": null, "password": { "action": "keep" }, "encoding": null,
+                "keymap": null, "legacySsh": null, "jump": null } } }),
+        );
+        assert!(
+            to_rdp.is_err(),
+            "a bastion in use does not become an RDP host"
+        );
 
         // Own colours are accepted (only #rrggbb, 16 ANSI).
         let palette = json!({ "scheme": "custom", "background": "#000000", "foreground": "#ffb000",
@@ -1178,6 +1220,11 @@ mod ipc_tests {
             ("settings_confirm_quit", json!({ "on": false })),
             ("settings_update_check", json!({ "on": false })),
             ("settings_folder", json!({ "kind": "log", "clear": true })),
+            ("yubikey_remove", json!({ "serial": 1 })),
+            (
+                "settings_rdp_files",
+                json!({ "clipboard": false, "maxFileGb": 1, "maxTotalGb": 1 }),
+            ),
         ] {
             let e = call(&w, cmd, args).unwrap_err();
             assert!(e.to_string().contains("zablokowany"), "{cmd}: {e}");
@@ -1514,15 +1561,14 @@ mod ipc_tests {
     }
 
     #[test]
-    fn nothing_starts_logging_or_shows_a_desktop_while_the_file_is_locked() {
+    // (Hiding an embedded mstsc desktop under the lock screen happens on Windows only and is
+    // not tested here.)
+    fn nothing_starts_logging_while_the_file_is_locked() {
         let dir = tempfile::tempdir().unwrap();
         let (_app, w) = app(dir.path());
         let auto = json!({ "id": 1, "name": "aix01", "stopped": "__CHANNEL__:3" });
         let e = call(&w, "session_log_auto", auto.clone()).unwrap_err();
         assert!(e.to_string().contains("zablokowany"), "{e}");
-        let place =
-            json!({ "handle": 1, "rect": [0, 0, 800, 600], "desktop": null, "focus": true });
-        call(&w, "rdp_embed_place", place).unwrap();
         call(
             &w,
             "vault_create",
@@ -1708,7 +1754,7 @@ mod ipc_tests {
             (&t["rdpColors"]["value"], &r["rdpColors"]["value"]),
             (&json!(32), &json!(16))
         );
-        assert_eq!(t["passwordInherited"], false);
+        assert_eq!(t["passwordInherited"], Value::Null, "no longer sent");
         assert!(
             call(&w, "node_details", json!({ "id": null })).is_err(),
             "defaults_get"
@@ -1875,10 +1921,10 @@ mod ipc_tests {
             call(&w, "tree", json!({})).unwrap(),
         ];
         // The defaults never hold a password (refused on save, dropped on load), so no host
-        // and no new host inherits one.
+        // and no new host inherits one, and no view says anything about inheriting one.
         for v in &views[..4] {
             for g in ["inheritedTerminal", "inheritedRdp"] {
-                assert_eq!(v[g]["passwordInherited"], false, "{g}");
+                assert_eq!(v[g]["passwordInherited"], Value::Null, "{g}");
             }
         }
         for v in views.iter().chain([

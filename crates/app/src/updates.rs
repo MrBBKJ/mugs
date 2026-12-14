@@ -87,6 +87,9 @@ pub async fn update_check(store: State<'_, Store>) -> Res<Option<String>> {
         return Ok(None);
     }
     let known = *ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    // When it was asked, not answered: the page checks every 24 h, and a slow answer would
+    // otherwise leave the remembered one fresh for that check (a day without a check).
+    let asked = Instant::now();
     let version = match known {
         Some((at, v)) if at.elapsed() < EVERY => Some(v),
         _ => tauri::async_runtime::spawn_blocking(latest)
@@ -98,7 +101,7 @@ pub async fn update_check(store: State<'_, Store>) -> Res<Option<String>> {
         "Could not check for a new version."
     ))?;
     if known.is_none_or(|(at, _)| at.elapsed() >= EVERY) {
-        *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), version));
+        *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some((asked, version));
     }
     Ok(newer(env!("CARGO_PKG_VERSION"), version))
 }

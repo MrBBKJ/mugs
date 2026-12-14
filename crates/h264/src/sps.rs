@@ -24,10 +24,20 @@ pub fn check(sps: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The sets a decoder may get: each checked, and saying how many pictures it keeps (the
+/// server's own VUI could make the decoder keep more than `check` allowed for).
+pub fn checked(sps: &[&[u8]]) -> Result<Vec<Vec<u8>>, String> {
+    sps.iter()
+        .map(|set| {
+            check(set)?;
+            in_order(set).ok_or_else(|| "invalid H.264 parameter set".into())
+        })
+        .collect()
+}
+
 /// The same set saying that pictures come in the order they are shown, as in an RDP session.
 /// Microsoft's decoder otherwise holds them back, waiting for ones to show earlier. The rest of
 /// the optional part (VUI) goes: only colours and times that the decoder does not need.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn in_order(sps: &[u8]) -> Option<Vec<u8>> {
     let coded = read(sps)?;
     let mut bits = Bits {

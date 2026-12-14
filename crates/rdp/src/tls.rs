@@ -56,7 +56,8 @@ impl ServerCertVerifier for PinnedKeyVerifier {
     }
 }
 
-/// TLS handshake; returns the stream and the server's public key (SubjectPublicKeyInfo bits).
+/// TLS handshake; returns the stream and the server's public key (the contents of the
+/// certificate's subjectPublicKey BIT STRING, without the algorithm identifier, as CredSSP uses it).
 pub async fn upgrade<S>(stream: S, host: &str) -> io::Result<(TlsStream<S>, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -73,6 +74,8 @@ where
         .with_no_client_auth();
     // CredSSP does not support TLS session resumption.
     config.resumption = rustls::client::Resumption::disabled();
+    // A zone (fe80::1%eth0) is for the socket only; TLS knows no zones.
+    let host = host.split_once('%').map_or(host, |(ip, _)| ip);
     let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(name, stream)

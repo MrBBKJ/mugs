@@ -60,13 +60,14 @@
   async function changePassword([current, next]: string[]) {
     const warning = await api.changePassword(current, next);
     done = t('settings.file.passwordChanged');
-    if (warning) error = warning;
+    error = warning ?? '';
     await load();
   }
 
   // The main password proves the owner is at the keyboard; the key itself is touched afterwards.
   async function addYubikey([password]: string[]) {
     await api.yubikeyAdd(password);
+    error = '';
     done = t('settings.file.yubikeyAdded');
     await load();
   }

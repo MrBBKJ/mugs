@@ -1,7 +1,8 @@
 //! Importing hosts from other programs: OpenSSH's `~/.ssh/config` and mRemoteNG's
 //! `confCons.xml`. The file is picked and read here and parsed as untrusted input (size, count
-//! and value limits; anything odd is skipped and listed with the reason). Only names,
-//! addresses and "has a password" reach the UI. Nothing is kept between the preview and the
+//! and value limits; anything odd is skipped and listed with the reason). The preview gets
+//! names, addresses, protocol, port, user, the jump host and "has a password / notes", never
+//! a password or the notes themselves. Nothing is kept between the preview and the
 //! import: the import reads the file again and refuses when it changed in between, so the
 //! preview's row numbers (which hosts the user picked) mean the same hosts at the import.
 
@@ -181,18 +182,31 @@ fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
             return Err(trs!("Wybierz plik mRemoteNG.", "Choose an mRemoteNG file.").into());
         }
     };
-    let bytes = vault::read(&path).map_err(|e| match e {
-        vault::Error::TooLarge => trs!(
-            "Plik jest za duży (najwyżej 32 MB).",
-            "The file is too large (at most 32 MB)."
-        )
-        .to_string(),
-        e => tr!(
+    // The user's own file (picked, or their ~/.ssh/config): a link to it is fine; the type is
+    // checked on the opened descriptor (no FIFO or device), and no more than the limit is read.
+    let cannot = |e: std::io::Error| {
+        tr!(
             "Nie udało się odczytać pliku {}: {e}",
             "Could not read the file {}: {e}",
             path.display()
-        ),
-    })?;
+        )
+    };
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        vault::open_file(&path)
+            .map_err(cannot)?
+            .take(vault::MAX_FILE_LEN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(cannot)?;
+    }
+    if bytes.len() as u64 > vault::MAX_FILE_LEN {
+        return Err(trs!(
+            "Plik jest za duży (najwyżej 32 MB).",
+            "The file is too large (at most 32 MB)."
+        )
+        .into());
+    }
     let hash = Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))

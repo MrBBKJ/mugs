@@ -16,8 +16,8 @@ pub enum Charset {
 impl Charset {
     pub const UTF8: Charset = Charset::Whatwg(UTF_8);
 
-    /// By name or alias (case does not matter). Not UTF-16 or "replacement": a terminal
-    /// needs an ASCII-compatible encoding.
+    /// By name or alias (case does not matter). Not UTF-16, "replacement" or ISO-2022-JP:
+    /// a terminal needs an encoding that passes ASCII control bytes (ESC above all) as they are.
     pub fn for_label(label: &str) -> Option<Charset> {
         let label = label.trim();
         if let Some(t) = TABLES.iter().find(|t| {
@@ -27,7 +27,8 @@ impl Charset {
             return Some(Charset::Table(t));
         }
         let e = Encoding::for_label(label.as_bytes())?;
-        (e.output_encoding() == e && e != encoding_rs::REPLACEMENT).then_some(Charset::Whatwg(e))
+        (e.output_encoding() == e && e != encoding_rs::REPLACEMENT && e != encoding_rs::ISO_2022_JP)
+            .then_some(Charset::Whatwg(e))
     }
 
     pub fn name(self) -> &'static str {
@@ -35,6 +36,17 @@ impl Charset {
             Charset::Whatwg(e) => e.name(),
             Charset::Table(t) => t.name,
         }
+    }
+}
+
+/// Whole server text at once (a file name, a message): an incomplete character at the end
+/// becomes U+FFFD instead of waiting for more, as [`Decoder`] does for a stream.
+pub fn decode_whole(charset: Charset, bytes: &[u8]) -> String {
+    match charset {
+        Charset::Whatwg(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
+        // A table maps byte by byte, so nothing waits.
+        Charset::Table(_) => String::from_utf8(Decoder::new(charset).decode(bytes.to_vec()))
+            .expect("a table decodes to UTF-8"),
     }
 }
 
@@ -145,7 +157,6 @@ mod tests {
         for (label, text) in [
             ("shift_jis", "echo \u{30dd}sh"), // ends in 0x7c: a pipe
             ("euc-jp", "echo \u{a5}"),        // a backslash
-            ("iso-2022-jp", "echo \u{745e}"), // escape sequences
             ("iso-8859-2", "echo \u{20ac}"),  // missing: `?`
         ] {
             assert!(!sent(label, text), "{label}");
@@ -180,6 +191,14 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_character_at_the_end_of_whole_text_is_shown() {
+        let sjis = Charset::for_label("shift_jis").unwrap();
+        assert_eq!(decode_whole(sjis, b"a\x82"), "a\u{fffd}");
+        assert_eq!(decode_whole(Charset::UTF8, b"a\xc5"), "a\u{fffd}");
+        assert_eq!(decode_whole(sjis, &encode(sjis, "\u{30dd}")), "\u{30dd}");
+    }
+
+    #[test]
     fn utf8_passes_through_unchanged() {
         let raw = b"\xc5\xbc partial \xc3".to_vec();
         assert_eq!(Decoder::new(Charset::UTF8).decode(raw.clone()), raw);
@@ -206,16 +225,21 @@ mod tests {
         assert_eq!(Decoder::new(cp437).decode(b"\x1b[0m".to_vec()), b"\x1b[0m");
     }
 
-    #[test]
-    fn every_encoding_the_editor_offers_is_accepted() {
+    /// The names in the host editor's list (`ENCODINGS` in api.ts).
+    fn offered() -> Vec<&'static str> {
         let api = include_str!("../../../ui/src/lib/api.ts");
         let start = api.find("export const ENCODINGS").unwrap();
         let block = &api[start..start + api[start..].find("\n];").unwrap()];
-        let names: Vec<&str> = block
+        block
             .split("['")
             .skip(1)
             .map(|rest| &rest[..rest.find('\'').unwrap()])
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn every_encoding_the_editor_offers_is_accepted() {
+        let names = offered();
         assert!(names.len() > 50, "{names:?}");
         for n in names {
             let c = Charset::for_label(n).unwrap_or_else(|| panic!("{n} is not accepted"));
@@ -224,10 +248,24 @@ mod tests {
     }
 
     #[test]
+    fn escape_sequences_pass_in_every_offered_encoding() {
+        for n in offered() {
+            let c = Charset::for_label(n).unwrap();
+            assert_eq!(
+                Decoder::new(c).decode(b"\x1b[0m".to_vec()),
+                b"\x1b[0m",
+                "{n}"
+            );
+            assert_eq!(encode(c, "\x1b[A\x0e\x0f"), b"\x1b[A\x0e\x0f", "{n}");
+        }
+    }
+
+    #[test]
     fn labels_resolve_to_terminal_encodings_only() {
         assert_eq!(Charset::for_label(" latin2 ").unwrap().name(), "ISO-8859-2");
         assert!(Charset::for_label("utf-16le").is_none());
         assert!(Charset::for_label("replacement").is_none());
+        assert!(Charset::for_label("iso-2022-jp").is_none());
         assert!(Charset::for_label("nie-ma").is_none());
         // Every table is complete and its names are unique.
         let mut names: Vec<_> = TABLES.iter().map(|t| t.name).collect();

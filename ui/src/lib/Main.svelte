@@ -10,7 +10,7 @@
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import RdpClientDialog from './RdpClientDialog.svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { WINDOWS } from './combo';
   import ConflictDialog from './ConflictDialog.svelte';
   import SettingsDialog, { type SettingsTab } from './SettingsDialog.svelte';
@@ -117,6 +117,7 @@
     (id) => (index.get(id)?.folder ? tree.toggle(id) : tabs.connect(id)),
     (id, parent, before) => run(() => api.move(id, parent, before)),
     openMenu,
+    (id, folder) => ancestors(id, (x) => index.get(x)?.parent).includes(folder),
   );
   // Hosts with a session, for the tree: waiting for the user first (it needs an answer),
   // then open, then connecting.
@@ -130,7 +131,6 @@
     tree.live = live;
   });
   const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
-  /** Hosts connected to lately that are still in the tree (start screen). */
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
   let restorable = $state(lastTabs());
   const reopen = $derived(restorable.filter((h) => index.get(h)?.folder === false));
@@ -147,6 +147,7 @@
     for (const h of hosts) tabs.connect(h);
     if (hosts.length > 1) tabs.grid();
   }
+  /** Hosts connected to lately that are still in the tree (start screen). */
   const recent = $derived(tabs.list.length ? [] : recentHosts().filter((r) => index.get(r.id)?.folder === false).slice(0, 6));
   /** The tree as shown: everything, or only what the search finds. */
   const visible = $derived(filterTree(nodes, tree.filter));
@@ -616,6 +617,7 @@
 
   /** Drags the divider of the split at `path` (its part of the area is `rect`). */
   function dragDivider(e: PointerEvent, path: string, dir: 'row' | 'column', [l, t, rr, b]: Rect) {
+    if (e.button !== 0) return;
     const bar = e.currentTarget as HTMLElement;
     bar.setPointerCapture(e.pointerId);
     const move = (m: PointerEvent) => {
@@ -629,9 +631,11 @@
     const up = () => {
       bar.removeEventListener('pointermove', move);
       bar.removeEventListener('pointerup', up);
+      bar.removeEventListener('pointercancel', up);
     };
     bar.addEventListener('pointermove', move);
     bar.addEventListener('pointerup', up);
+    bar.addEventListener('pointercancel', up);
   }
 
   function dividerKey(e: KeyboardEvent, path: string, ratio: number) {
@@ -645,7 +649,6 @@
     if (tree.selected) editor = { kind: 'edit', id: tree.selected };
   }
 
-  /** The layout of the session area in words, for its button. */
   /** The library of saved commands (Ustawienia → Polecenia). */
   let snippets = $state<Snippet[]>([]);
   /** Hosts and folders a command can be limited to. */
@@ -735,6 +738,10 @@
   }
   // Only while panes are on screen side by side.
   $effect(() => { if (tabs.broadcast && terminalPanes().length < 2) tabs.broadcast = false; });
+  // Turned off, the choice goes too: a pane added later must not be in it when it is turned on again.
+  $effect(() => {
+    if (!tabs.broadcast) untrack(() => { for (const t of tabs.list) if (t.listen) t.listen = undefined; });
+  });
 
   /** How the panes lie: splits all one way (side by side, one under another) or both (a grid). */
   const layoutKind = $derived.by(() => {
@@ -743,6 +750,7 @@
     if (tabs.layout) walk(tabs.layout);
     return dirs.size === 0 ? 'single' : dirs.size > 1 ? 'grid' : dirs.has('row') ? 'row' : 'column';
   });
+  /** The layout of the session area in words, for its button. */
   const layoutName = $derived(t(`main.layout.${layoutKind}`) + (tabs.layout ? ` (${tabs.shown.length})` : ''));
   function layoutMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
@@ -834,8 +842,10 @@
     if (locked) return;
     const id = shortcuts.match(e);
     if (!id) return;
-    // In a dialog (host editor, Settings) only locking and its own keys work.
-    if ((editor || settings) && id !== 'lock') return;
+    // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
+    // and its own keys work.
+    const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
+    if ((editor || settings || importing || ask || showConflict || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -866,6 +876,11 @@
   /** "Zapisano host …": shown a few seconds in the status bar after the editor closes. */
   let saved = $state('');
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => {
+    for (const t of quietTimers.values()) clearTimeout(t);
+    clearTimeout(savedTimer);
+    clearTimeout(slideTimer);
+  });
   function say(message: string) {
     saved = message;
     clearTimeout(savedTimer);

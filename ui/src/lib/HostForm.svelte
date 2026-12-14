@@ -77,8 +77,14 @@
     address = r.address;
     const said: string[] = [];
     if (r.user) said.push(t('host.split.user', { v: (username = r.user) }));
+    // The protocol first, as if picked in its list (a port left at the old default goes), then
+    // a port the address names.
+    if (r.protocol) {
+      protocol = r.protocol;
+      protocolChosen();
+      said.push(t('host.split.protocol', { v: PROTOCOLS[protocol].label }));
+    }
     if (r.port) said.push(t('host.split.port', { v: (port = r.port) }));
-    if (r.protocol) said.push(t('host.split.protocol', { v: PROTOCOLS[(protocol = r.protocol)].label }));
     if (said.length) split = t('host.split', { parts: said.join(', ') });
   }
   /** A host always has its own protocol (a new one: SSH). */

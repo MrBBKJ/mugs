@@ -418,14 +418,28 @@ impl Drop for Body {
 
 /// The message's body, refused above [`MAX_MESSAGE`].
 fn encode<T: Serialize + Wipe>(message: &T) -> io::Result<Body> {
-    let body = Body {
-        bytes: postcard::to_stdvec(message).map_err(io::Error::other)?,
-        wipe: message.wipe(),
+    let wipe = message.wipe();
+    let bytes = if wipe {
+        // Sized first and written in place: a growing buffer would leave copies of the secret
+        // behind in memory it gave back.
+        let len = postcard::serialize_with_flavor(message, postcard::ser_flavors::Size::default())
+            .map_err(io::Error::other)?;
+        if len > MAX_MESSAGE {
+            return Err(io::Error::other("message too large"));
+        }
+        let mut body = Body {
+            bytes: vec![0u8; len],
+            wipe,
+        };
+        postcard::to_slice(message, &mut body.bytes).map_err(io::Error::other)?;
+        return Ok(body);
+    } else {
+        postcard::to_stdvec(message).map_err(io::Error::other)?
     };
-    if body.bytes.len() > MAX_MESSAGE {
+    if bytes.len() > MAX_MESSAGE {
         return Err(io::Error::other("message too large"));
     }
-    Ok(body)
+    Ok(Body { bytes, wipe })
 }
 
 /// A buffer for the body announced by `len` (after `prefix`, the read of it); `None` when the

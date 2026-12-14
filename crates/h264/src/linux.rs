@@ -210,9 +210,8 @@ impl Decoder {
         if sps.is_empty() || pps.is_empty() {
             return Err("no parameter sets".into());
         }
-        for set in sps {
-            crate::sps::check(set)?;
-        }
+        let sets = crate::sps::checked(sps)?;
+        let sps: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
         let gst = Gst::get()?;
         let line = CString::new(format!(
             "appsrc name=in is-live=true format=time do-timestamp=true \
@@ -245,7 +244,7 @@ impl Decoder {
                 input: named(c"in")?,
                 output: named(c"out")?,
                 pipeline,
-                sets: with_start_codes(&[sps, pps].concat()),
+                sets: with_start_codes(&[&sps[..], pps].concat()),
             };
             if (gst.set_state)(this.pipeline.ptr(), STATE_PLAYING) == 0 {
                 return Err(format!("GStreamer: {decoder} does not start"));

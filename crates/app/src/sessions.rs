@@ -317,6 +317,13 @@ impl Sessions {
     }
 
     /// The file panel side of a session.
+    /// At exit: files of downloads still running are removed (the process ends at once).
+    pub fn remove_partial_downloads(&self) {
+        for l in lock(&self.live).values() {
+            l.sftp.remove_partial();
+        }
+    }
+
     pub(crate) fn sftp_slot(&self, id: u64) -> Result<Arc<crate::sftp::Slot>, String> {
         Ok(self.get(id)?.sftp.clone())
     }
@@ -383,11 +390,11 @@ impl Sessions {
 
     /// Ends every session (another hosts file was opened).
     pub fn close_all(&self) {
-        let mut live = lock(&self.live);
-        // Dropping the senders makes each writer task disconnect.
-        live.clear();
-        drop(live);
+        // First: a connect finishing after this is refused, one finishing before it is cleared
+        // below (whether or not the caller locked first).
         self.cancel_pending();
+        // Dropping the senders makes each writer task disconnect.
+        lock(&self.live).clear();
     }
 
     /// Stops connects still in progress (the lock: open sessions stay, but nothing new starts
@@ -601,7 +608,8 @@ pub enum OpenError {
         wrong: bool,
     },
     /// What the host does by itself when it connects is not approved on this computer (new,
-    /// changed, or the server changed): show `rules` and `commands`, then call again with
+    /// changed, or the server changed): show `rules` and `commands` (SSH), or `resources` (RDP:
+    /// this computer's smart cards, drives, printers on the server), then call again with
     /// `approve` = `digest`, or `"skip"` to connect without them this once.
     ConfirmRun(Box<ConfirmRun>),
     Failed {
@@ -620,6 +628,8 @@ pub struct ConfirmRun {
     rules: Vec<String>,
     /// Typed after login, each line with Enter.
     commands: Option<String>,
+    /// RDP: what of this computer the server gets ("smart-cards", "drives", "printers").
+    resources: Vec<String>,
     digest: String,
 }
 
@@ -807,6 +817,7 @@ fn approved_run(
             address,
             rules: specs,
             commands: commands.map(str::to_string),
+            resources: Vec::new(),
             digest,
         })));
     }
@@ -821,6 +832,64 @@ fn approved_run(
         })
         .collect();
     Ok((rules, commands.map(str::to_string)))
+}
+
+/// This computer's smart cards, drives and printers on an RDP server: set in the hosts file like
+/// port forwarding, so approved the same way (see [`crate::approvals`]), before any connection
+/// is made. `windows_client`: Windows' own client, the only one that passes drives and printers.
+/// `"skip"`: none of them this time.
+fn approved_resources(
+    sessions: &Sessions,
+    host: Uuid,
+    target: &Hop,
+    extras: &mut mstsc::Extras,
+    windows_client: bool,
+    answer: Option<&str>,
+) -> Result<(), OpenError> {
+    if target.protocol != Protocol::Rdp {
+        return Ok(());
+    }
+    let shared = [
+        (extras.smart_cards, "smart-cards"),
+        (windows_client && extras.drives, "drives"),
+        (windows_client && extras.printers, "printers"),
+    ];
+    let resources: Vec<String> = shared
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, what)| what.to_string())
+        .collect();
+    if resources.is_empty() {
+        return Ok(());
+    }
+    if answer == Some("skip") {
+        (extras.smart_cards, extras.drives, extras.printers) = (false, false, false);
+        return Ok(());
+    }
+    let address = address_port(&target.address, target.port);
+    // Prefixed: never read as a forwarding rule (those start with -L, -R or -D).
+    let parts: Vec<String> = resources.iter().map(|r| format!("rdp {r}")).collect();
+    let digest = crate::approvals::digest(host, &address, &parts, None);
+    let cannot = |e: std::io::Error| {
+        failed(tr!(
+            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+            "Cannot save or read the host approvals: {e}"
+        ))
+    };
+    if answer == Some(digest.as_str()) {
+        sessions.approved.approve(host, &digest).map_err(cannot)?;
+    } else if !sessions.approved.contains(host, &digest).map_err(cannot)? {
+        return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
+            host: target.name.clone(),
+            host_id: host,
+            address,
+            rules: Vec::new(),
+            commands: None,
+            resources,
+            digest,
+        })));
+    }
+    Ok(())
 }
 
 /// Opens a terminal session to host `host`. Output arrives as raw bytes on `output`; the
@@ -966,7 +1035,18 @@ async fn open(
         .iter()
         .map(|h| address_port(&h.address, h.port))
         .collect();
-    let extras = windows_extras(&conn);
+    // Before any user name is asked for one that could not be used anyway.
+    if let Some(b) = conn.hops[..conn.hops.len().saturating_sub(1)]
+        .iter()
+        .find(|b| b.protocol != Protocol::Ssh)
+    {
+        return Err(failed(tr!(
+            "Bastion „{}” musi używać SSH.",
+            "Jump host “{}” must use SSH.",
+            b.name
+        )));
+    }
+    let mut extras = windows_extras(&conn);
     let ids = conn.ids;
     let mut hops = conn.hops;
     fill_users(&mut hops, &ids, users.unwrap_or_default(), conn.rdp_backend)?;
@@ -987,13 +1067,6 @@ async fn open(
         (None, Protocol::Telnet) => telnet::DEFAULT_TERMINAL_TYPE.to_string(),
         (None, _) => ssh::DEFAULT_TERM.to_string(),
     };
-    if let Some(b) = hops.iter().find(|b| b.protocol != Protocol::Ssh) {
-        return Err(failed(tr!(
-            "Bastion „{}” musi używać SSH.",
-            "Jump host “{}” must use SSH.",
-            b.name
-        )));
-    }
     let rdp_trust = trust.get(&host).cloned();
     let legacy_ssh = hops.iter().any(|h| h.legacy_ssh)
         || (target.protocol == Protocol::Ssh && target.legacy_ssh);
@@ -1014,6 +1087,14 @@ async fn open(
         &target,
         (conn.ssh_forwards.as_deref(), conn.login_commands.as_deref()),
         conn.encoding,
+        approve.as_deref(),
+    )?;
+    approved_resources(
+        sessions,
+        host,
+        &target,
+        &mut extras,
+        cfg!(windows) && conn.rdp_backend != RdpBackend::Builtin,
         approve.as_deref(),
     )?;
     let opts = ssh::Options {
@@ -1088,7 +1169,7 @@ async fn open(
                 speed: conn.rdp_speed,
                 // Only "play here" reaches the built-in client; "on the server" it cannot ask for.
                 sound: conn.rdp_sound == model::RdpSound::Local,
-                smart_cards: conn.rdp_smart_cards,
+                smart_cards: extras.smart_cards,
                 // Windows lets only its own WebAuthn service talk to these keys; its own client
                 // passes them.
                 security_keys: conn.rdp_security_keys,
@@ -1138,7 +1219,10 @@ async fn open(
         binary: protocol == Protocol::Rdp,
         clipboard: conn.rdp_clipboard,
         encoding: conn.encoding,
-        keepalive: keepalive(conn.keepalive),
+        // Only Telnet sends its own keepalives (SSH has them in its options).
+        keepalive: (protocol == Protocol::Telnet)
+            .then(|| keepalive(conn.keepalive))
+            .flatten(),
     };
     let id = start(sessions, epoch, session, file_requests, output, closed).await?;
     Ok(Opened {
@@ -1164,7 +1248,7 @@ async fn open(
         copy_on_select: conn.copy_on_select,
         right_click_paste: conn.right_click_paste,
         auto_log: terminal && conn.auto_log,
-        drives: (external || embed.is_some()) && conn.rdp_drives,
+        drives: (external || embed.is_some()) && extras.drives,
         password_used,
     })
 }
@@ -1187,9 +1271,9 @@ fn fill_users(
 ) -> Result<(), OpenError> {
     let last = hops.len().saturating_sub(1);
     for (i, (hop, id)) in hops.iter_mut().zip(ids).enumerate() {
+        // Bastions are SSH (checked before).
         let needs_user = hop.protocol == Protocol::Ssh
-            || (i == last && hop.protocol == Protocol::Rdp && rdp_backend == RdpBackend::Builtin)
-            || i < last;
+            || (i == last && hop.protocol == Protocol::Rdp && rdp_backend == RdpBackend::Builtin);
         if !needs_user || hop.user.is_some() {
             continue;
         }
@@ -1743,7 +1827,7 @@ fn log_target(path: &Path, data: &Path, vault: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod approval_tests {
-    use super::{Hop, OpenError, Protocol, Uuid, approved_run, codec::Charset};
+    use super::{Hop, OpenError, Protocol, Uuid, approved_resources, approved_run, codec::Charset};
 
     const UTF8: Charset = Charset::UTF8;
 
@@ -1801,6 +1885,84 @@ mod approval_tests {
             approved_run(&sessions, id, &ssh, piped, sjis, None),
             Err(OpenError::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn this_computers_cards_drives_and_printers_go_only_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let id = Uuid::new_v4();
+        let rdp = |address: &str| Hop {
+            name: "pulpit".into(),
+            protocol: Protocol::Rdp,
+            address: address.into(),
+            port: 3389,
+            user: None,
+            password: None,
+            legacy_ssh: false,
+            user_known_hosts: false,
+            ssh_key: None,
+        };
+        let target = rdp("10.0.0.2");
+        let all = mstsc::Extras {
+            smart_cards: true,
+            drives: true,
+            printers: true,
+            ..Default::default()
+        };
+        let run = |target: &Hop, mut extras, windows, answer: Option<&str>| {
+            approved_resources(&sessions, id, target, &mut extras, windows, answer).map(|()| extras)
+        };
+        let asked = |target: &Hop, extras, windows, answer: Option<&str>| match run(
+            target, extras, windows, answer,
+        ) {
+            Err(OpenError::ConfirmRun(c)) => {
+                assert!(c.rules.is_empty() && c.commands.is_none());
+                (c.resources, c.digest)
+            }
+            _ => panic!("must ask"),
+        };
+
+        // Nothing shared: nothing to ask about.
+        assert_eq!(
+            run(&target, Default::default(), true, None).ok(),
+            Some(Default::default())
+        );
+        // The built-in client passes only smart cards: drives and printers alone ask nothing.
+        let no_cards = mstsc::Extras {
+            smart_cards: false,
+            ..all
+        };
+        assert_eq!(run(&target, no_cards, false, None).ok(), Some(no_cards));
+        let (resources, digest) = asked(&target, all, true, None);
+        assert_eq!(resources, ["smart-cards", "drives", "printers"]);
+        assert_eq!(asked(&target, all, false, None).0, ["smart-cards"]);
+
+        // "skip": none of them, this time only.
+        let skipped = run(&target, all, true, Some("skip")).ok().unwrap();
+        assert!(!skipped.smart_cards && !skipped.drives && !skipped.printers);
+        asked(&target, all, true, None);
+
+        for answer in [Some(digest.as_str()), None] {
+            assert_eq!(run(&target, all, true, answer).ok(), Some(all));
+        }
+        // Another server, or one more thing shared, asks again.
+        asked(&rdp("10.0.0.3"), all, true, Some(&digest));
+        let only_cards = mstsc::Extras {
+            drives: false,
+            printers: false,
+            ..all
+        };
+        let (_, cards) = asked(&target, only_cards, true, None);
+        run(&target, only_cards, true, Some(&cards)).ok().unwrap();
+        asked(&target, all, true, None);
+
+        // An SSH target has none of these.
+        let ssh = Hop {
+            protocol: Protocol::Ssh,
+            ..rdp("10.0.0.2")
+        };
+        assert_eq!(run(&ssh, all, true, None).ok(), Some(all));
     }
 }
 
@@ -1984,6 +2146,9 @@ pub async fn session_log<R: tauri::Runtime>(
     let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
         return Ok(None);
     };
+    // The dialog may have taken a while: no file is made for a session gone or a file locked.
+    sessions.get(id)?;
+    store.require_unlocked()?;
     let (data, vault) = (store.data.clone(), store.path());
     let logger = tauri::async_runtime::spawn_blocking({
         let path = path.clone();
@@ -2102,16 +2267,14 @@ pub fn session_write(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
 #[tauri::command(async)]
 pub fn clipboard_text(store: State<'_, Store>) -> Result<String, String> {
     store.with_open(|_| Ok(()))?;
-    crate::os_clipboard::text()
-        .ok_or_else(|| trs!("Schowek nie zawiera tekstu.", "The clipboard has no text.").into())
+    crate::os_clipboard::text_checked()
 }
 
 /// Copy from a terminal: `navigator.clipboard.writeText` needs a fresh gesture in WKWebView (copy on select has none).
 #[tauri::command(async)]
 pub fn clipboard_set(store: State<'_, Store>, text: String) -> Result<(), String> {
     store.with_open(|_| Ok(()))?;
-    crate::os_clipboard::set_text(text);
-    Ok(())
+    crate::os_clipboard::set_text_checked(text)
 }
 
 #[tauri::command]
@@ -2147,7 +2310,15 @@ pub fn session_ack(sessions: State<'_, Sessions>, id: u64, bytes: usize) -> Resu
 /// The RDP session that now has keyboard focus (`None`: none has). Only that session gets
 /// the system keys captured on Windows.
 #[tauri::command]
-pub fn rdp_keygrab(sessions: State<'_, Sessions>, id: Option<u64>) -> Result<(), String> {
+pub fn rdp_keygrab(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: Option<u64>,
+) -> Result<(), String> {
+    // Giving the keys up is always allowed; taking them not behind the lock screen.
+    if id.is_some() {
+        store.require_unlocked()?;
+    }
     let before = std::mem::replace(
         &mut *sessions
             .grab_target
@@ -2306,8 +2477,8 @@ fn remote_files(
     id: u64,
 ) -> Result<RemoteFiles, String> {
     store.require_unlocked()?;
-    // Not the session itself (`Live` holds its only command sender): closing the tab or
-    // locking must still end it while a save runs.
+    // Not the session itself (`Live` holds its only command sender): closing the tab must
+    // still end it while a save runs. (Locking does not stop a save already under way.)
     let files = sessions.get(id)?.files.clone().ok_or(trs!(
         "To nie jest sesja pulpitu zdalnego.",
         "This is not a remote desktop session."
@@ -2350,7 +2521,9 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
     // Never among the program's own files: a server could add one a missing file is taken
     // for (e.g. `known_hosts` with its own keys).
     crate::rdp_files::check_save_folder(&store, &dir)?;
-    let claim = claim_download(&files)?;
+    // The lock may have come while the folder was picked.
+    store.require_unlocked()?;
+    let claim = claim_download(&files, &list)?;
     let saved =
         download(&files, &list, &dir, limits, claim)
             .await
@@ -2374,13 +2547,24 @@ type Claim = (
     mpsc::Receiver<crate::rdp_files::Piece>,
 );
 
-/// Takes the pieces slot: one download at a time.
-fn claim_download(files: &crate::rdp_files::RdpFiles) -> Result<Claim, String> {
+/// Takes the pieces slot: one download at a time, of the list the caller read (`set_remote`
+/// changes the list before it empties the slot, so the check under the slot's lock holds).
+fn claim_download(
+    files: &crate::rdp_files::RdpFiles,
+    list: &[(u32, rdp_proto::ClipFile)],
+) -> Result<Claim, String> {
     let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
         return Err(trs!(
             "Zapisywanie plików już trwa.",
             "Files are already being saved."
+        )
+        .into());
+    }
+    if *files.remote.lock().unwrap_or_else(PoisonError::into_inner) != list {
+        return Err(trs!(
+            "Serwer skopiował coś nowego, zapisz jeszcze raz.",
+            "The server copied something new, save again."
         )
         .into());
     }
@@ -2472,7 +2656,7 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         "No folder for temporary files."
     ))?;
     // The slot first: a refused second download must not leave a folder behind.
-    let claim = claim_download(&files)?;
+    let claim = claim_download(&files, &list)?;
     let dir = match crate::rdp_files::fresh_staging(&root) {
         Ok(d) => d,
         Err(e) => {
@@ -2489,6 +2673,21 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
             Err(trs!(
                 "Schowek zmienił się w trakcie, użyj Zapisz…",
                 "The clipboard changed in the meantime, use Save…"
+            )
+            .to_string())
+        }
+        // Still only the focused session, and not behind the lock screen.
+        Ok(_)
+            if store.require_unlocked().is_err()
+                || *sessions
+                    .grab_target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    != Some(id) =>
+        {
+            Err(trs!(
+                "Sesja nie ma fokusu, użyj Zapisz…",
+                "The session does not have focus, use Save…"
             )
             .to_string())
         }

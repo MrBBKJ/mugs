@@ -52,6 +52,8 @@ export class Connection {
 
   private set(s: Stage) {
     this.stage = s;
+    // A view that is gone no longer speaks for its tab (a reconnect from the tab menu made a new one).
+    if (this.destroyed) return;
     // Waiting for the user's decision (key, password) is not an error.
     const waiting = s === 'trust' || s === 'confirm' || s === 'password' || s === 'passphrase' || s === 'user';
     this.onstatus(s === 'open' || s === 'closed' ? s : s === 'changed' || s === 'error' ? 'error' : waiting ? 'waiting' : 'connecting');
@@ -85,7 +87,8 @@ export class Connection {
       else if (err.kind === 'cancelled') this.closed(t('session.cancelled'));
       else {
         this.message = err.message;
-        this.set('error');
+        // An automatic try that failed waits for the next one, while any are left.
+        if (!(this.autoReconnect && this.retries > 0 && this.scheduleRetry())) this.set('error');
       }
     }
   }
@@ -125,17 +128,30 @@ export class Connection {
     return !!p && 'hostId' in p && !!this.pending[p.hostId];
   }
 
+  /** The next automatic try, if any is left; false: none. */
+  private scheduleRetry(): boolean {
+    if (this.destroyed || this.retries >= RETRY_AFTER.length) return false;
+    clearInterval(this.retryTimer);
+    this.countdown = RETRY_AFTER[this.retries++];
+    this.set('retry');
+    this.retryTimer = setInterval(() => {
+      if (--this.countdown <= 0) this.retryNow();
+    }, 1000);
+    return true;
+  }
+
   closed(reason: string) {
     this.message = reason;
-    if (this.autoReconnect && DROPPED.includes(reason) && !this.destroyed && this.retries < RETRY_AFTER.length) {
-      this.countdown = RETRY_AFTER[this.retries++];
-      this.set('retry');
-      this.retryTimer = setInterval(() => {
-        if (--this.countdown <= 0) this.retryNow();
-      }, 1000);
-      return;
-    }
+    if (this.autoReconnect && DROPPED.includes(reason) && this.scheduleRetry()) return;
     this.set('closed');
+  }
+
+  /** "Połącz ponownie" by hand: the count of automatic tries starts again (they follow the next
+   *  dropped connection; a failed try by hand waits for the user). */
+  reconnect() {
+    clearInterval(this.retryTimer);
+    this.retries = 0;
+    this.connect();
   }
 
   /** "Połącz teraz" during the countdown, or its end. */

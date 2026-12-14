@@ -74,29 +74,30 @@ fn registry_path(store: &Store) -> PathBuf {
 }
 
 fn load(path: &Path) -> Res<Registry> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
-        Err(e) => {
-            return Err(tr!(
-                "Nie można odczytać listy kluczy YubiKey: {e}",
-                "Cannot read the YubiKey list: {e}"
-            ));
-        }
+    use std::io::Read as _;
+    let cannot = |e: std::io::Error| {
+        tr!(
+            "Nie można odczytać listy kluczy YubiKey: {e}",
+            "Cannot read the YubiKey list: {e}"
+        )
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    // As the other private files: checked on the open file, never more than the limit read.
+    let file = match vault::open_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+        Err(e) => return Err(cannot(e)),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut text)
+        .map_err(cannot)?;
+    if text.len() as u64 > MAX_FILE {
         return Err(trs!(
             "Lista kluczy YubiKey jest uszkodzona.",
             "The YubiKey list is damaged."
         )
         .into());
     }
-    let text = std::fs::read(path).map_err(|e| {
-        tr!(
-            "Nie można odczytać listy kluczy YubiKey: {e}",
-            "Cannot read the YubiKey list: {e}"
-        )
-    })?;
     let mut r: Registry = serde_json::from_slice(&text).map_err(|_| {
         trs!(
             "Lista kluczy YubiKey jest uszkodzona.",
@@ -149,20 +150,19 @@ fn yk_error(e: yubikey::Error) -> String {
     format!("YubiKey: {e}")
 }
 
-/// The connected YubiKey (tests: a simulated one, see [`set_test_key`]).
-/// The connected key, ready to be asked.
+/// A connected key, ready to be asked.
 type Dev = Box<dyn yubikey::Transport + Send>;
 
-fn device() -> Res<Dev> {
+/// The connected YubiKeys, at least one (tests: a simulated one, see [`set_test_key`]).
+fn devices() -> Res<Vec<Dev>> {
     #[cfg(test)]
     if let Some(make) = *TEST_KEY.lock().unwrap() {
-        return Ok(make());
+        return Ok(vec![make()]);
     }
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
-        yubikey::Device::open()
-            .map(|d| Box::new(d) as Dev)
-            .map_err(yk_error)
+        let all = yubikey::Device::open_all().map_err(yk_error)?;
+        Ok(all.into_iter().map(|d| Box::new(d) as Dev).collect())
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     Err(trs!(
@@ -170,6 +170,28 @@ fn device() -> Res<Dev> {
         "YubiKey is not supported on this system."
     )
     .into())
+}
+
+/// The connected key with its serial number: of several, the first that `wanted` takes, or
+/// else the first one (whose serial the caller's error names).
+fn device(wanted: impl Fn(u32) -> bool) -> Res<(Dev, u32)> {
+    let mut first = None;
+    // A key that does not answer (busy in another program) does not hide the others.
+    let mut failed = None;
+    for mut dev in devices()? {
+        let serial = match yubikey::serial(&mut dev) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
+        if wanted(serial) {
+            return Ok((dev, serial));
+        }
+        first.get_or_insert((dev, serial));
+    }
+    first.ok_or_else(|| yk_error(failed.unwrap_or(yubikey::Error::NotFound)))
 }
 
 #[cfg(test)]
@@ -186,8 +208,24 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
     crate::file::check_current(store, password)?;
     let path = registry_path(store);
     let mut reg = load(&path)?;
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    // Which key is meant must be clear: the one connected alone.
+    let mut keys = Vec::new();
+    for mut dev in devices()? {
+        let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+        if !keys.iter().any(|(_, s)| *s == serial) {
+            keys.push((dev, serial));
+        }
+    }
+    if keys.len() > 1 {
+        return Err(trs!(
+            "Podłączono kilka YubiKeyów. Zostaw podłączony tylko ten, który chcesz dodać.",
+            "Several YubiKeys are connected. Leave only the one you want to add connected."
+        )
+        .into());
+    }
+    let (mut dev, serial) = keys
+        .pop()
+        .ok_or_else(|| yk_error(yubikey::Error::NotFound))?;
     let current = file_salt(store).map(|s| hex(&s));
     reg.entries
         .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
@@ -229,9 +267,28 @@ pub(crate) fn remove(store: &Store, serial: u32) -> Res<()> {
     save(&path, &reg)
 }
 
-/// After a password change: the entries hold the old key, which opens nothing any more.
-pub(crate) fn forget_all(store: &Store) {
+/// After a password change: the entries hold the old key, which opens nothing any more. Those
+/// for the same file under earlier paths (before a move) hold it too; other files' stay.
+pub(crate) fn forget_all(store: &Store, old_salt: [u8; 16]) {
     let _ = std::fs::remove_file(registry_path(store));
+    let Ok(entries) = std::fs::read_dir(&store.data) else {
+        return;
+    };
+    let old_salt = hex(&old_salt);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("yubikey-") && name.ends_with(".json")) {
+            continue;
+        }
+        let path = e.path();
+        if let Ok(mut reg) = load(&path) {
+            let before = reg.entries.len();
+            reg.entries.retain(|e| e.salt != old_salt);
+            if reg.entries.len() != before {
+                let _ = save(&path, &reg);
+            }
+        }
+    }
 }
 
 /// Opens the file with the connected key; the same checks as an unlock with the password.
@@ -244,8 +301,7 @@ pub(crate) fn unlock(store: &Store) -> Res<()> {
         )
         .into());
     }
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    let (mut dev, serial) = device(|s| reg.entries.iter().any(|e| e.serial == s))?;
     let entry = reg.entries.iter().find(|e| e.serial == serial).ok_or(tr!(
         "YubiKey {serial} nie jest dodany do tego pliku. Odblokuj hasłem.",
         "YubiKey {serial} is not added to this file. Unlock it with the password."
@@ -297,16 +353,12 @@ pub(crate) fn prove(store: &Store) -> Res<[u8; 16]> {
     let (salt, probe) =
         store.with_open(|o| Ok((o.key.salt(), o.key.seal(b"probe").map_err(vault_error)?)))?;
     let reg = load(&registry_path(store))?;
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
-    let entry = reg
-        .entries
-        .iter()
-        .find(|e| e.serial == serial && e.salt == hex(&salt))
-        .ok_or(tr!(
-            "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle.",
-            "YubiKey {serial} is not added to this file with the current password."
-        ))?;
+    let fits = |serial: u32, e: &Entry| e.serial == serial && e.salt == hex(&salt);
+    let (mut dev, serial) = device(|s| reg.entries.iter().any(|e| fits(s, e)))?;
+    let entry = reg.entries.iter().find(|e| fits(serial, e)).ok_or(tr!(
+        "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle.",
+        "YubiKey {serial} is not added to this file with the current password."
+    ))?;
     let key = answer_key(&mut dev, entry, "")?;
     key.open(&probe).map_err(|_| {
         trs!(
@@ -354,6 +406,7 @@ pub async fn yubikey_add<R: tauri::Runtime>(
 
 #[tauri::command(async)]
 pub fn yubikey_remove(store: State<'_, Store>, serial: u32) -> Res<()> {
+    store.require_unlocked()?;
     remove(&store, serial)
 }
 

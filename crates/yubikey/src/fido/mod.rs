@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 mod hid;
 mod pin;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim;
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]

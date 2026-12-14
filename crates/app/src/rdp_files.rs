@@ -68,6 +68,8 @@ pub struct Offered {
     size: u64,
     /// The copied folder it is in, links followed (`None`: copied itself).
     inside: Option<PathBuf>,
+    /// The file offered (device, inode; Unix): one put in its place since is not read.
+    identity: Option<(u64, u64)>,
 }
 
 /// What is offered now, in the order sent.
@@ -228,10 +230,27 @@ fn read_piece(offered: &Offered, position: u64, size: u32) -> std::io::Result<Ve
     if let Some(folder) = &offered.inside {
         stays_inside(&offered.path, folder, &f)?;
     }
+    if offered.identity.is_some() && offered.identity != identity(&f.metadata()?) {
+        return Err(std::io::Error::other("not the file offered"));
+    }
     f.seek(SeekFrom::Start(position))?;
     let mut buf = Vec::with_capacity(size as usize);
     f.take(size.into()).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+/// Device and inode (Unix; elsewhere `None`, not checked).
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// Whether `file`, opened by `path`, is really in `folder`: someone else who can write there (a
@@ -299,6 +318,7 @@ fn add_to_offer(
         path: path.clone(),
         size: file.size,
         inside: copied.map(Path::to_path_buf),
+        identity: identity(meta).filter(|_| meta.is_file()),
     });
     offer.1.push(file);
     if is_dir {
@@ -369,7 +389,9 @@ pub fn safe_name(raw: &str) -> Option<String> {
 
 /// A name for a file from a server: `safe_name`, and a leading dot becomes `_` (a hidden file
 /// such as `.bash_profile` or `.profile` saved into a home folder would run at the next login).
-pub fn incoming_name(raw: &str) -> Option<String> {
+/// Downloads use [`incoming_usable_name`]; this one is what the tests compare it with.
+#[cfg(test)]
+fn incoming_name(raw: &str) -> Option<String> {
     let name = safe_name(raw)?;
     Some(match name.strip_prefix('.') {
         Some(rest) => format!("_{rest}"),
@@ -386,14 +408,31 @@ fn usable_name(raw: &str) -> String {
         .unwrap_or_else(|| "_".into())
 }
 
+/// `incoming_name`, or with `_` before it where Windows does not take it (as `usable_name`):
+/// never `None`, so one such file does not stop a download of several.
+pub(crate) fn incoming_usable_name(raw: &str) -> String {
+    let name = usable_name(raw);
+    match name.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None => name,
+    }
+}
+
+/// Names a tool takes as its own settings at any depth: a `.git` folder (or file, `gitdir:`)
+/// makes a repository whose `core.fsmonitor` runs a command when git looks at the folder,
+/// Mercurial's `.hg` has hooks.
+const TOOL_FOLDERS: [&str; 2] = [".git", ".hg"];
+
 /// A server's file or folder with names made safe.
-/// Only what lands in the folder the user picked loses its leading dot: what is inside a
-/// copied folder (`.gitignore`) stays in that new folder, where no program looks for it.
+/// What lands in the folder the user picked loses its leading dot; inside a copied folder only
+/// the names of `TOOL_FOLDERS` do (a copied repository then has `_git`): `.gitignore` stays
+/// as it is in that new folder, where no program looks for it.
 fn incoming(f: ClipFile) -> ClipFile {
     let name = |i: usize, n: &str| {
         let n = usable_name(n);
+        let tool = TOOL_FOLDERS.iter().any(|t| n.eq_ignore_ascii_case(t));
         match n.strip_prefix('.') {
-            Some(rest) if i == 0 => format!("_{rest}"),
+            Some(rest) if i == 0 || tool => format!("_{rest}"),
             _ => n,
         }
     };
@@ -603,8 +642,8 @@ fn gone() -> &'static str {
 }
 
 /// Saves the server's files into `dir`. `ask(index, position)` requests the next piece; pieces
-/// come on `pieces`. Stops on a short or empty piece, at the size the server gave, or at the
-/// limits; a file that did not finish is removed. Returns what was saved, or the error and
+/// come on `pieces`. Stops at the size the server gave (without one, on a short or empty
+/// piece), or at the limits; a file that did not finish is removed. Returns what was saved, or the error and
 /// how many files were saved before it.
 pub async fn save_all(
     dir: &Path,
@@ -707,7 +746,20 @@ pub async fn save_all(
                 }
                 out.write_all(&data)
                     .map_err(|e| tr!("Zapis „{}”: {e}", "Saving “{}”: {e}", f.name))?;
-                let done = data.len() < FILE_CHUNK as usize || (f.size > 0 && position >= f.size);
+                // Of a known size: done only there (a short piece asks for the rest; an empty one
+                // before the end is a file cut short, never saved as whole).
+                let done = if f.size > 0 {
+                    if data.is_empty() && position < f.size {
+                        return Err(tr!(
+                            "Plik „{}” jest krótszy, niż podał serwer.",
+                            "The file “{}” is shorter than the server said.",
+                            f.name
+                        ));
+                    }
+                    position >= f.size
+                } else {
+                    data.len() < FILE_CHUNK as usize
+                };
                 // Not forced to the disk: with thousands of small files that takes most of the time.
                 if done {
                     return Ok(());
@@ -924,6 +976,11 @@ mod tests {
             Some("_bash_profile")
         );
         assert_eq!(incoming_name("raport.pdf").as_deref(), Some("raport.pdf"));
+        // A name Windows does not take still gives a file (SFTP downloads go on past it).
+        assert_eq!(incoming_name("aux.c"), None);
+        assert_eq!(incoming_usable_name("aux.c"), "_aux.c");
+        assert_eq!(incoming_usable_name(".profile"), "_profile");
+        assert_eq!(incoming_usable_name("raport.pdf"), "raport.pdf");
     }
 
     #[test]
@@ -1250,6 +1307,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_of_known_size_is_whole_or_not_saved() {
+        let file = |i: u32, name: &str| {
+            (
+                i,
+                ClipFile {
+                    name: name.into(),
+                    size: 10,
+                    ..ClipFile::default()
+                },
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // A short piece asks for the rest.
+        let (tx, mut rx) = mpsc::channel(8);
+        tx.try_send((0, Some(vec![1; 4]))).unwrap();
+        tx.try_send((0, Some(vec![2; 6]))).unwrap();
+        let r = save_all(dir.path(), &[file(0, "a.bin")], |_, _| true, &mut rx, TEST).await;
+        assert!(r.is_ok());
+        assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap().len(), 10);
+        // An empty one before the end: cut short, not kept.
+        let (tx, mut rx) = mpsc::channel(8);
+        tx.try_send((1, Some(vec![1; 4]))).unwrap();
+        tx.try_send((1, Some(Vec::new()))).unwrap();
+        let r = save_all(dir.path(), &[file(1, "b.bin")], |_, _| true, &mut rx, TEST).await;
+        assert!(r.is_err());
+        assert!(!dir.path().join("b.bin").exists());
+    }
+
+    #[tokio::test]
     async fn pieces_are_saved_in_order_and_a_failed_file_is_removed() {
         let big = vec![7u8; FILE_CHUNK as usize * 2 + 5];
         let files = vec![
@@ -1377,6 +1463,9 @@ mod tests {
             entry("projekt/CON/x.txt", 3, false),
             entry("../x.txt", 3, false),
             entry("projekt/a:b/c?.txt", 3, false),
+            entry("projekt/.GIT/config", 3, false),
+            entry("projekt/sub/.git", 3, false),
+            entry("projekt/.hg/hgrc", 3, false),
         ]);
         assert_eq!(
             shown,
@@ -1387,6 +1476,9 @@ mod tests {
                 entry("projekt/_CON/x.txt", 3, false),
                 entry("_/x.txt", 3, false),
                 entry("projekt/ab/c.txt", 3, false),
+                entry("projekt/_GIT/config", 3, false),
+                entry("projekt/sub/_git", 3, false),
+                entry("projekt/_hg/hgrc", 3, false),
             ]
         );
         // Too long a list is kept too long, not cut to one that could be saved.

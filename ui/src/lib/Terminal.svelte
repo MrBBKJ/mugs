@@ -102,7 +102,8 @@
         // ENQ: the server asks for the answerback message.
         if (answerback && id !== null && bytes.includes(5)) api.write(id, answerback);
         // Ack after xterm has parsed the chunk: this is the flow control.
-        term.write(bytes, () => acks.add(bytes.length));
+        const gen = acks.gen;
+        term.write(bytes, () => acks.add(bytes.length, gen));
         onoutput?.();
         if (pendingLogin) sendLoginSoon(500);
       },
@@ -200,6 +201,10 @@
       if (typed && !pasting && !pointer && !/^\x1b\[(M|<|\d+;\d+;\d+M)/.test(d)) onbroadcast?.(d);
     });
     term.onBell(() => {
+      // A flood of BEL from the server: at most a few a second reach the tab mark and the OS.
+      const now = Date.now();
+      if (now - lastRing < 250) return;
+      lastRing = now;
       onbell?.();
       ring();
     });
@@ -416,9 +421,6 @@
   let lastRing = 0;
   let audio: AudioContext | null = null;
   function ring() {
-    const now = Date.now();
-    if (now - lastRing < 250) return;
-    lastRing = now;
     if (opened?.bell === 'visual') {
       flashing = true;
       setTimeout(() => (flashing = false), 150);
@@ -467,7 +469,7 @@
   function run(a: Action) {
     switch (a.kind) {
       case 'copy':
-        if (term.hasSelection()) api.clipboardSet(term.getSelection());
+        if (term.hasSelection()) api.clipboardSet(term.getSelection()).catch((err) => (toolbarError = String(err)));
         return;
       case 'paste':
         api.clipboardText().then(paste, (err) => (toolbarError = String(err)));
@@ -488,7 +490,8 @@
   }
 
   /**
-   * The key map first (a bound key never reaches xterm.js), then the app's own keys:
+   * "Find" and the shortcuts that work in a session too come first (a key map binding on their
+   * keys never fires), then the key map (a bound key never reaches xterm.js), then the app's own keys:
    * Ctrl+Shift+C / V and Ctrl+Insert / Shift+Insert copy and paste; Ctrl+plus / minus / 0 zoom (xterm.js sends nothing
    * for those, while Ctrl+Shift+minus is ^_ and stays with the server).
    */
@@ -536,10 +539,13 @@
     if (!e.ctrlKey || e.altKey || e.metaKey) return true;
     if (!e.shiftKey) return true;
     if (e.code === 'KeyC' && term.hasSelection()) {
+      e.preventDefault();
       run({ kind: 'copy' });
       return false;
     }
     if (e.code === 'KeyV') {
+      // Else the web view pastes too (Chromium: Ctrl+Shift+V is "paste as plain text").
+      e.preventDefault();
       run({ kind: 'paste' });
       return false;
     }

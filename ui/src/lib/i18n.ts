@@ -31,7 +31,6 @@ let source: { lang: Lang } = { lang: 'pl' };
 export function useLanguage(s: { lang: Lang }) {
   source = s;
 }
-export const currentLang = (): Lang => source.lang;
 
 const rules = new Map<Lang, Intl.PluralRules>();
 function form(m: Exclude<Msg, string>, n: number, lang: Lang): string {
@@ -47,9 +46,6 @@ export function t(key: Key, vars?: Record<string, string | number>, lang: Lang =
   const text = typeof m === 'string' ? m : form(m, Number(vars?.n ?? 0), lang);
   return vars ? text.replace(/\{(\w+)\}/g, (all, v: string) => (v in vars ? String(vars[v]) : all)) : text;
 }
-
-/** Whether `key` exists (for keys built from data, e.g. an error code from the backend). */
-export const known = (key: string): key is Key => key in PL;
 
 /** The language that "as in the system" means here: Polish for a Polish system, English otherwise. */
 export function systemLang(locale = typeof navigator === 'undefined' ? 'pl' : navigator.language): Lang {

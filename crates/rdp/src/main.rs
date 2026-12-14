@@ -1,6 +1,6 @@
 //! Separate RDP process (IronRDP), driven by the app over `rdp-proto` on stdin/stdout.
 //!
-//! Protocol: the first request must be `Connect`; then `Input`, `Resize` and `Close`.
+//! Protocol: the first request must be `Connect`; then any other `Request`.
 //! Output is `Event`s. The process exits when the session ends or stdin closes.
 //! Nothing secret is ever written to stderr.
 
@@ -41,6 +41,12 @@ use zeroize::Zeroize;
 
 /// Largest desktop accepted from a server (also the RDP display-control maximum).
 const MAX_SIDE: u16 = 8192;
+
+/// A desktop size from the server that can be shown: no side 0 (nothing to index) or above
+/// [`MAX_SIDE`].
+fn desktop_ok(width: u16, height: u16) -> bool {
+    (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height)
+}
 
 trait Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Stream for T {}
@@ -179,10 +185,17 @@ async fn run(
         let cards = cards
             .clone()
             .map(|service| cards::SafeRdpdr::new(service, cards_ready.clone()));
-        let connected = match connect(&c, size, backend, &sound_tx, (cards, security_keys)).await {
+        // The whole connect, not only TCP: a server that goes quiet after the TCP handshake
+        // must not hang the tab (the app waits `connect_timeout` + 60 s).
+        let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
+        let connecting = connect(&c, size, backend, &sound_tx, (cards, security_keys));
+        let connected = match tokio::time::timeout(limit, connecting)
+            .await
+            .unwrap_or_else(|_| {
+                Err(trs!("przekroczono czas łączenia", "the connection timed out").into())
+            }) {
             Ok(Connected::Ok(result, _, _))
-                if result.desktop_size.width > MAX_SIDE
-                    || result.desktop_size.height > MAX_SIDE =>
+                if !desktop_ok(result.desktop_size.width, result.desktop_size.height) =>
             {
                 // Before anything (the app, the webview canvas) sizes itself by it.
                 let message = trs!(
@@ -215,6 +228,18 @@ async fn run(
                 (result, framed)
             }
             Ok(Connected::Rejected(event)) => {
+                // In a session the app only shows errors: a changed certificate on reconnect
+                // (resize) must not end it without a word.
+                let event = match event {
+                    Event::CertificateChanged { .. } if reconnecting => Event::Error {
+                        message: trs!(
+                            "certyfikat serwera zmienił się w trakcie sesji (możliwy podsłuch)",
+                            "the server's certificate changed during the session (possible interception)"
+                        )
+                        .into(),
+                    },
+                    other => other,
+                };
                 let _ = events.send(event).await;
                 c.password.zeroize();
                 return trs!(
@@ -266,6 +291,9 @@ async fn run(
 
 /// Blocks come about five times a second: one this recent and sound is playing.
 const PLAYING: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the session waits for the server to end it after the app asked to close.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 enum Connected {
     Ok(Box<ConnectionResult>, Framed, String),
@@ -388,7 +416,20 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
     })
 }
 
-/// SHA-256 of the server's TLS public key, as `SHA256:<base64>` (same style as SSH).
+/// The refusal of a server without NLA. Not worded like a failed login
+/// ([`rdp_proto::is_auth_failure`]): the app would drop the password and ask again forever.
+const NO_NLA: [&str; 2] = [
+    "serwer nie wymaga NLA (logowania na poziomie sieci); połączenie odrzucone",
+    "the server does not require NLA (network-level sign-in); connection refused",
+];
+
+fn no_nla() -> &'static str {
+    NO_NLA[usize::from(lang::is_en())]
+}
+
+/// SHA-256 of the server's TLS public key as CredSSP binds it (the subjectPublicKey BIT
+/// STRING of the certificate, not the whole SubjectPublicKeyInfo), as `SHA256:<base64>`
+/// (same style as SSH).
 fn fingerprint(public_key: &[u8]) -> String {
     format!(
         "SHA256:{}",
@@ -463,13 +504,18 @@ async fn connect(
                 | ironrdp_pdu::nego::SecurityProtocol::HYBRID_EX,
         )
     {
+        return Err(no_nla().into());
+    }
+    let (initial, leftover) = framed.into_inner();
+    // Nothing may come between the X.224 confirm and TLS: unencrypted bytes must never pass
+    // for data from inside the TLS session.
+    if !leftover.is_empty() {
         return Err(trs!(
-            "serwer nie używa NLA (uwierzytelniania na poziomie sieci); połączenie odrzucone",
-            "the server does not use NLA (Network Level Authentication); connection refused"
+            "serwer wysłał dane przed TLS; połączenie odrzucone",
+            "the server sent data before TLS; connection refused"
         )
         .into());
     }
-    let (initial, leftover) = framed.into_inner();
     // The certificate chain is not validated; the pinned key below is the check, and it
     // happens before any credential is sent (CredSSP comes after).
     let (tls, public_key) = tls::upgrade(initial, &c.server_name)
@@ -492,7 +538,7 @@ async fn connect(
 
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let erased: Box<dyn Stream> = Box::new(tls);
-    let mut framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased, leftover);
+    let mut framed = ironrdp_tokio::TokioFramed::new(erased);
     let result = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
@@ -828,6 +874,9 @@ async fn send_rect(
     events: &mpsc::Sender<Event>,
 ) -> bool {
     let (w, h) = (image.width(), image.height());
+    if w == 0 || h == 0 {
+        return true;
+    }
     let (left, top) = (
         r.left.min(w.saturating_sub(1)),
         r.top.min(h.saturating_sub(1)),
@@ -902,7 +951,7 @@ async fn session(
         result.enable_server_pointer,
         result.pointer_software_rendering,
     );
-    if size.width > MAX_SIDE || size.height > MAX_SIDE {
+    if !desktop_ok(size.width, size.height) {
         return Err(ironrdp_session::general_err!(
             "desktop size from the server is too large"
         ));
@@ -947,6 +996,8 @@ async fn session(
     let mut told = false;
     // When the last block of sound came.
     let mut heard: Option<std::time::Instant> = None;
+    // When the app asked to close: the server's answer is waited for this long.
+    let mut closing_since: Option<tokio::time::Instant> = None;
     let reason = 'outer: loop {
         let outputs = if let Some(payload) = held.pop_front() {
             // Held during a reactivation; its arrival time is not kept (IronRDP uses it only for
@@ -962,7 +1013,7 @@ async fn session(
                         Vec::new()
                     }
                 }
-                request = requests.recv() => match request.unwrap_or(Request::Close) {
+                request = requests.recv(), if closing_since.is_none() => match request.unwrap_or(Request::Close) {
                     Request::Input(input) => {
                         let events = operations(&mut db, &input);
                         stage.process_fastpath_input(&mut image, &events)?
@@ -1008,6 +1059,8 @@ async fn session(
                             Vec::new()
                         }
                     }
+                    // Refused whole, never cut (the app sends no longer list).
+                    Request::ClipboardFiles { files, .. } if files.len() > rdp_proto::MAX_CLIPBOARD_FILES => Vec::new(),
                     Request::ClipboardFiles { offer, files } => {
                         let mut l = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         // An empty list only ends our own offer: the server's clipboard (copied
@@ -1021,7 +1074,7 @@ async fn session(
                         } else {
                             l.renew();
                             l.files_offer = offer;
-                            l.files = files.into_iter().take(rdp_proto::MAX_CLIPBOARD_FILES).collect();
+                            l.files = files;
                             drop(l);
                             cliprdr(&mut stage, clipboard::TextClipboard::advertise(local))?
                         }
@@ -1073,7 +1126,13 @@ async fn session(
                         };
                         cliprdr(&mut stage, ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(response))?
                     }
-                    Request::Close => stage.graceful_shutdown()?,
+                    // Asked once: a closed stdin would otherwise make every turn of this loop
+                    // send another Shutdown Request. The server's answer ends the session;
+                    // `CLOSE_WAIT` after it ends it if none comes.
+                    Request::Close => {
+                        closing_since = Some(tokio::time::Instant::now());
+                        stage.graceful_shutdown()?
+                    }
                     // Converted off this loop (a large PNG takes a while); offered when ready,
                     // unless something else was copied meanwhile.
                     Request::ClipboardImage(png) => {
@@ -1176,6 +1235,13 @@ async fn session(
                     }
                     None => Vec::new(),
                 },
+                _ = tokio::time::sleep_until(closing_since.unwrap_or_else(tokio::time::Instant::now) + CLOSE_WAIT), if closing_since.is_some() => {
+                    break 'outer trs!(
+                        "Serwer nie odpowiedział na zamknięcie sesji.",
+                        "The server did not answer the request to close the session."
+                    )
+                    .to_string();
+                }
             }
         };
 
@@ -1183,7 +1249,7 @@ async fn session(
         if (image.width(), image.height()) != shown {
             shown = (image.width(), image.height());
             let (width, height) = shown;
-            if width > MAX_SIDE || height > MAX_SIDE {
+            if !desktop_ok(width, height) {
                 return Err(ironrdp_session::general_err!(
                     "desktop size from the server is too large"
                 ));
@@ -1288,7 +1354,7 @@ async fn session(
                             ..
                         } = seq.connection_activation_state()
                         {
-                            if desktop_size.width > MAX_SIDE || desktop_size.height > MAX_SIDE {
+                            if !desktop_ok(desktop_size.width, desktop_size.height) {
                                 return Err(ironrdp_session::general_err!(
                                     "desktop size from the server is too large"
                                 ));
@@ -1452,6 +1518,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn refusing_a_server_without_nla_is_not_a_failed_login() {
+        for m in NO_NLA {
+            assert!(!rdp_proto::is_auth_failure(m), "{m}");
+        }
+    }
 
     #[test]
     fn channel_messages_are_bounded_before_ironrdp_joins_them() {

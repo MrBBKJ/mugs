@@ -11,12 +11,16 @@ export class Acks {
   private pending = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private id: number | null = null;
+  /** Bumped by `stop`: a chunk of an ended session drawn late acknowledges nothing. */
+  gen = 0;
 
   constructor(send: (id: number, bytes: number) => void) {
     this.send = send;
   }
 
-  add(bytes: number) {
+  /** `gen`: read when the chunk arrived (it is drawn later). */
+  add(bytes: number, gen = this.gen) {
+    if (gen !== this.gen) return;
     this.pending += bytes;
     if (this.pending >= ACK_BATCH) this.flush();
     else this.timer ??= setTimeout(() => this.flush(), 50);
@@ -29,6 +33,7 @@ export class Acks {
 
   /** The session ended: nothing more to acknowledge. */
   stop() {
+    this.gen++;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.id = null;

@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The simulated keys, for tests of this crate and of the app.
+sim = []
+
 [dependencies]
 aes = { version = "0.9.4", features = ["zeroize"] }
 cbc = { version = "0.2.1", features = ["zeroize"] }

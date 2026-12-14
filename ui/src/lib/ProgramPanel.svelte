@@ -52,6 +52,7 @@
     try {
       await api.setUpdateCheck(on);
       settings.updateCheck = on;
+      if (!on) update.version = null;
       update.check();
     } catch (e) {
       error = String(e);

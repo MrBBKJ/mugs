@@ -80,6 +80,10 @@ test('bindings match the physical key and exactly these modifiers', () => {
   assert.ok(matches(b, ev({ shiftKey: true })));
   assert.ok(!matches(b, ev({})));
   assert.ok(!matches(b, ev({ shiftKey: true, ctrlKey: true })));
+  const altGr = { key: 'BracketLeft', ctrl: true, alt: true, action: { kind: 'nothing' as const } };
+  const pressed = ev({ code: 'BracketLeft', ctrlKey: true, altKey: true });
+  assert.ok(matches(altGr, pressed, false));
+  assert.ok(!matches(altGr, { ...pressed, key: '[', getModifierState: (k: string) => k === 'AltGraph' } as KeyboardEvent, false), 'AltGr types a character');
   assert.equal(keyLabel({ key: 'KeyQ', ctrl: true, alt: true }), 'Ctrl+Alt+Q');
   assert.equal(keyLabel({ key: 'Numpad7' }), 'Num 7');
   assert.equal(keyLabel({ key: 'KeyQ', ctrl: true, alt: true }, true), '⌃⌥Q');

@@ -311,7 +311,56 @@ pub fn forget_all() {
     {
         win::end_children();
         win::forget_all();
+        sweep(&files_dir(), std::process::id(), FILE_KEPT);
     }
+}
+
+/// Where the `.rdp` files go (only this program's files are there).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn files_dir() -> PathBuf {
+    std::env::temp_dir().join("mugs-mstsc")
+}
+
+/// How long another copy's `.rdp` file is left alone (mstsc reads it only when it starts).
+#[cfg_attr(not(windows), allow(dead_code))]
+const FILE_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Removes the `.rdp` files in `dir` of this process (`pid`), and older ones of runs that ended
+/// without cleaning up. Another running copy's recent files stay.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sweep(dir: &std::path::Path, pid: u32, kept: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own = format!("mugs-{pid}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("mugs-") || !name.ends_with(".rdp") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > kept);
+        if name.starts_with(&own) || old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The `.rdp` file's bytes: UTF-16LE with a BOM, as mstsc writes them itself (without a BOM it
+/// may read the text in the ANSI code page, which garbles a user name like `Łukasz`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn file_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend([0xFF, 0xFE]);
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
 }
 
 /// Ties a child process to this program (Windows): it is ended when the program ends, even
@@ -384,7 +433,9 @@ pub fn prepare(l: &Launch<'_>) -> Result<Prepared, String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let file = std::env::temp_dir().join(format!("mugs-{}-{nonce}.rdp", std::process::id()));
+        let dir = files_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(format!("mugs-{}-{nonce}.rdp", std::process::id()));
         let target = format!("TERMSRV/{}", l.host);
         let mut cleanup = Cleanup {
             target: target.clone(),
@@ -396,7 +447,7 @@ pub fn prepare(l: &Launch<'_>) -> Result<Prepared, String> {
             .write(true)
             .create_new(true)
             .open(&file)
-            .and_then(|mut f| f.write_all(file_text.as_bytes()))
+            .and_then(|mut f| f.write_all(&file_bytes(&file_text)))
             .map_err(|e| {
                 tr!(
                     "Nie udało się zapisać pliku .rdp: {e}",
@@ -634,11 +685,22 @@ mod win {
         }
     }
 
+    /// Deletes `target` only while it still carries this run's marker (the user or another
+    /// copy may have replaced it since it was written).
     pub fn forget(target: &str) {
         let target_w = wide(target);
-        // SAFETY: NUL-terminated wide string that outlives the call.
+        let mut found: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: as in `existing`: NUL-terminated wide string that outlives the calls; `found`
+        // is freed with CredFree.
         unsafe {
-            CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0);
+            if CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) == 0 {
+                return;
+            }
+            let mine = owner_of(found) == Owner::Mine;
+            CredFree(found.cast());
+            if mine {
+                CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0);
+            }
         }
     }
 
@@ -693,6 +755,40 @@ mod tests {
             clipboard: true,
             extras: Extras::default(),
         }
+    }
+
+    #[test]
+    fn the_file_is_utf16_with_a_bom_as_mstsc_writes_it() {
+        let text = rdp_file(&launch("srv", "Łukasz", None)).unwrap();
+        let bytes = file_bytes(&text);
+        assert_eq!(bytes[..2], [0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), text);
+        assert!(text.contains("Łukasz"));
+    }
+
+    #[test]
+    fn files_of_this_run_and_old_ones_are_swept_but_not_another_copys() {
+        let dir = std::env::temp_dir().join(format!("mugs-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, age: u64| {
+            let path = dir.join(name);
+            let f = std::fs::File::create(&path).unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            f.set_modified(t).unwrap();
+            path
+        };
+        let own = file("mugs-7-1.rdp", 0);
+        let other = file("mugs-8-1.rdp", 0);
+        let stale = file("mugs-9-1.rdp", 3600);
+        let foreign = file("notes.rdp", 3600);
+        sweep(&dir, 7, std::time::Duration::from_secs(600));
+        assert!(!own.exists() && !stale.exists());
+        assert!(other.exists() && foreign.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

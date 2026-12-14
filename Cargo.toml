@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Own workspaces and lock files: IronRDP and russh need incompatible curve25519-dalek versions,
-# and the RDP test server (ironrdp-server) can lag behind the IronRDP crates the client uses.
+# Own workspaces and lock files: IronRDP (picky) pins rsa =0.10.0-rc.18, which clashes with
+# russh's rsa ^0.10, and the RDP test server (ironrdp-server) can lag behind the IronRDP crates the client uses.
 exclude = ["crates/rdp", "crates/rdp-testserver"]
 
 [workspace.package]

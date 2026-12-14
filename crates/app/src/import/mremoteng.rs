@@ -48,6 +48,11 @@ struct Decryptor<'a> {
     password: &'a str,
     /// PBKDF2 rounds left.
     budget: u64,
+    /// Ran out of `budget`: later values were not tried (said once, not as bad passwords).
+    spent: bool,
+    /// The file password is right (or the file has none): only then are hosts' passwords
+    /// tried, each costing a key derivation.
+    usable: bool,
 }
 
 impl Decryptor<'_> {
@@ -60,10 +65,14 @@ impl Decryptor<'_> {
         );
         match self.crypto {
             Crypto::Gcm { iterations } => {
-                self.budget = self.budget.checked_sub(u64::from(iterations))?;
                 if data.len() < 16 + 16 + 16 {
                     return None;
                 }
+                let Some(left) = self.budget.checked_sub(u64::from(iterations)) else {
+                    self.spent = true;
+                    return None;
+                };
+                self.budget = left;
                 let (salt, rest) = data.split_at(16);
                 let (nonce, ct) = rest.split_at(16);
                 let pw: Zeroizing<Vec<u8>> =
@@ -178,6 +187,8 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
         crypto,
         password: password.unwrap_or(DEFAULT_PASSWORD),
         budget: KDF_BUDGET,
+        spent: false,
+        usable: true,
     };
     let passwords = match (crypto, root.attribute("Protected")) {
         (Crypto::Unsupported, _) => Passwords::Unsupported,
@@ -186,6 +197,7 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
         (_, Some(_)) => Passwords::WrongPassword,
         (_, None) => Passwords::Read,
     };
+    d.usable = passwords == Passwords::Read;
     let full = version >= 2.6
         && root
             .attribute("FullFileEncryption")
@@ -230,6 +242,20 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
             &mut count,
         )
     };
+    if d.spent {
+        skip_into(
+            &mut skipped,
+            trs!("Hasła", "Passwords"),
+            tr!(
+                "za dużo haseł przy KdfIterations={}: kolejne hosty bez haseł",
+                "too many passwords at KdfIterations={}: later hosts without passwords",
+                match d.crypto {
+                    Crypto::Gcm { iterations } => iterations,
+                    _ => 0,
+                }
+            ),
+        );
+    }
     Ok(Parsed {
         items,
         skipped,
@@ -309,9 +335,11 @@ fn nodes(
             match n.attribute("Password").filter(|p| !p.is_empty()) {
                 None => None,
                 Some(_) if !matches!(d.crypto, Crypto::Gcm { .. } | Crypto::Cbc) => None,
+                // Wrong or unknown file password: nothing to try (the user is asked anyway).
+                Some(_) if !d.usable => None,
                 Some(p) => {
                     let plain = d.decrypt(p);
-                    bad_password = plain.is_none();
+                    bad_password = plain.is_none() && !d.spent;
                     plain.filter(|p| !p.is_empty())
                 }
             }
