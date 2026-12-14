@@ -138,11 +138,14 @@ npm run check && npm run test:ui && npm run build && cargo fmt --all --check && 
 
 The RDP process is a separate Cargo workspace (`crates/rdp`), because IronRDP and russh need
 incompatible dependency versions. Its tests start the RDP test server, a third workspace
-(`crates/rdp-testserver`) that never goes into a release:
+(`crates/rdp-testserver`) that never goes into a release. CI checks both as well:
 
 ```bash
-cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
+cargo fmt --manifest-path crates/rdp/Cargo.toml --check && cargo clippy --manifest-path crates/rdp/Cargo.toml --all-targets --locked -- -D warnings && cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
+cargo fmt --manifest-path crates/rdp-testserver/Cargo.toml --check && cargo clippy --manifest-path crates/rdp-testserver/Cargo.toml --all-targets --locked -- -D warnings
 ```
+
+CI also runs `cargo deny check`, `cargo audit` and `npm audit` (see `.github/workflows/ci.yml`).
 
 ## Layout
 

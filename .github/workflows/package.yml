@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# Two runs of one tag (pushed again) must not publish over each other.
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # On a tag: an empty draft release for `publish` to fill.
   draft:
@@ -78,6 +83,8 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Linux system libraries for Tauri
         if: runner.os == 'Linux'
@@ -170,4 +177,9 @@ jobs:
               [ -e "$old" ] || gh release delete-asset "$TAG" "$old" --yes --repo "$GITHUB_REPOSITORY"
             done
           gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          # A pre-release tag (v1.2.0-rc.1) is published as such and never marked Latest.
+          if [[ "$TAG" == *-* ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          fi

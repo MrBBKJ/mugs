@@ -8,8 +8,10 @@ all-features = false
 
 [advisories]
 # Vulnerabilities always fail. Unmaintained/unsound crates fail when we depend on them
-# directly; transitive ones (GTK bindings under Tauri, sspi/winscard under IronRDP) are
-# listed by `cargo audit` and reviewed by hand.
+# directly; transitive ones are listed by `cargo audit` and reviewed by hand: chrono via
+# serde_with/tauri-utils (build time), pin-utils via async-dnssd (sspi, macOS), and
+# heapless 0.7/atomic-polyfill via winscard -> iso7816 0.1 (sspi's emulated smart card, not
+# used: only user name and password are passed; revisit when winscard moves to iso7816 0.2).
 # The ignores below are for the RDP workspaces; where an advisory is absent, cargo-deny
 # warns advisory-not-detected.
 unmaintained = "workspace"
@@ -36,7 +38,8 @@ allow = [
     "ISC",
     "MIT",
     "MIT-0",
-    # File-level copyleft, unmodified libraries under Tauri (cssparser, selectors).
+    # File-level copyleft, unmodified libraries: cssparser, selectors, dtoa-short (Tauri),
+    # option-ext (dirs).
     "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",

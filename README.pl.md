@@ -18,8 +18,8 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 [English](README.md)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
-  <img src="docs/screenshots/main-light.png" alt="Mugs: po lewej drzewo hostów, po prawej dwie sesje SSH obok siebie, AIX i Debian">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/main-pl-dark.webp">
+  <img src="docs/assets/img/main-pl-light.webp" alt="Mugs: po lewej drzewo hostów, po prawej dwie sesje SSH obok siebie, AIX i Debian">
 </picture>
 
 ## Co potrafi
@@ -61,15 +61,15 @@ synchronizowane pliki) są traktowane jako niezaufane i mają limity.
 Edytor map klawiszy pokazuje, który klawisz PC wysyła który klawisz VT220.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/keymap-dark.png">
-  <img src="docs/screenshots/keymap-light.png" alt="Edytor map klawiszy: klawiatura VT220 nad klawiaturą PC, F1 przypisany do PF1">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/keymap-pl-dark.webp">
+  <img src="docs/assets/img/keymap-pl-light.webp" alt="Edytor map klawiszy: klawiatura VT220 nad klawiaturą PC, F1 przypisany do PF1">
 </picture>
 
 Motywy programu i domyślny wygląd terminala, który hosty dziedziczą.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/appearance-dark.png">
-  <img src="docs/screenshots/appearance-light.png" alt="Ustawienia, Wygląd: sześć motywów programu i domyślny wygląd terminala">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/appearance-pl-dark.webp">
+  <img src="docs/assets/img/appearance-pl-light.webp" alt="Ustawienia, Wygląd: sześć motywów programu i domyślny wygląd terminala">
 </picture>
 
 ## Pobierz
@@ -140,14 +140,40 @@ npm run check && npm run test:ui && npm run build && cargo fmt --all --check && 
 
 Proces RDP to osobny workspace Cargo (`crates/rdp`), bo IronRDP i russh potrzebują niezgodnych
 wersji zależności. Jego testy uruchamiają testowy serwer RDP, trzeci workspace
-(`crates/rdp-testserver`), który nigdy nie trafia do wydania:
+(`crates/rdp-testserver`), który nigdy nie trafia do wydania. CI sprawdza też oba:
 
 ```bash
-cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
+cargo fmt --manifest-path crates/rdp/Cargo.toml --check && cargo clippy --manifest-path crates/rdp/Cargo.toml --all-targets --locked -- -D warnings && cargo test --locked --manifest-path crates/rdp/Cargo.toml --target-dir target
+cargo fmt --manifest-path crates/rdp-testserver/Cargo.toml --check && cargo clippy --manifest-path crates/rdp-testserver/Cargo.toml --all-targets --locked -- -D warnings
 ```
+
+CI uruchamia też `cargo deny check`, `cargo audit` i `npm audit` (zob. `.github/workflows/ci.yml`).
+
+## Układ
+
+| Ścieżka | Co to jest |
+|---|---|
+| `crates/app` | warstwa Tauri: sesje, ustawienia, blokada pliku |
+| `crates/vault` | zaszyfrowany plik hostów |
+| `crates/model` | drzewo hostów, dziedziczenie, mapy klawiszy |
+| `crates/ssh`, `crates/telnet` | klienci protokołów |
+| `crates/tcp` | łączenie, wspólne dla SSH, Telnetu i RDP |
+| `crates/rdp`, `crates/rdp-proto` | proces RDP i jego protokół |
+| `crates/rdp-testserver` | serwer RDP do testów RDP (nie trafia do wydania) |
+| `crates/h264` | obraz H.264 sesji RDP, dekodowany przez system |
+| `crates/sync` | wykrywanie zmian i konfliktów synchronizowanych plików |
+| `crates/mstsc`, `crates/keygrab` | systemowy klient RDP Windows i przechwytywanie klawiszy |
+| `crates/yubikey` | odblokowanie YubiKeyem, klucze bezpieczeństwa FIDO2 |
+| `crates/scard` | karty inteligentne (PC/SC) w sesjach RDP |
+| `crates/lang` | polskie i angielskie teksty backendu |
+| `ui/` | frontend w Svelte |
+| `packaging/` | paczki dla Linuksa (deb, AppImage, Arch Linux) i obraz dysku macOS |
 
 ## Licencja
 
 Do wyboru: Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) albo MIT
 ([LICENSE-MIT](LICENSE-MIT)). Dołączone czcionki Inter i JetBrains Mono: SIL Open Font License 1.1
 ([LICENSE-FONTS](LICENSE-FONTS)).
+
+Jeśli nie zaznaczysz inaczej, każdy wkład świadomie zgłoszony do włączenia w projekt, w rozumieniu
+licencji Apache-2.0, jest licencjonowany podwójnie jak wyżej, bez dodatkowych warunków.
