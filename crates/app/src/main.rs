@@ -1165,6 +1165,19 @@ mod ipc_tests {
             "no colour reaches the tab as none"
         );
         assert!(host(json!(null), json!({ "jump": uuid::Uuid::new_v4() })).is_err());
+        // A bastion is an SSH host, and no save makes a loop of bastions.
+        assert!(host(json!(null), json!({ "jump": r })).is_err(), "RDP");
+        let a = host(json!(null), json!({})).unwrap();
+        let b = host(json!(null), json!({ "jump": a })).unwrap();
+        let looped = call(
+            &w,
+            "node_save",
+            json!({ "input": { "id": a, "parent": null, "folder": false, "name": "h",
+                "address": "127.0.0.1", "settings": { "protocol": "ssh", "port": null,
+                "username": null, "password": { "action": "keep" }, "encoding": null,
+                "keymap": null, "legacySsh": null, "jump": b } } }),
+        );
+        assert!(looped.is_err(), "a loop through a bastion is refused");
 
         // Own colours are accepted (only #rrggbb, 16 ANSI).
         let palette = json!({ "scheme": "custom", "background": "#000000", "foreground": "#ffb000",
@@ -1728,7 +1741,7 @@ mod ipc_tests {
             (&t["rdpColors"]["value"], &r["rdpColors"]["value"]),
             (&json!(32), &json!(16))
         );
-        assert_eq!(t["passwordInherited"], false);
+        assert_eq!(t["passwordInherited"], Value::Null, "no longer sent");
         assert!(
             call(&w, "node_details", json!({ "id": null })).is_err(),
             "defaults_get"
@@ -1895,10 +1908,10 @@ mod ipc_tests {
             call(&w, "tree", json!({})).unwrap(),
         ];
         // The defaults never hold a password (refused on save, dropped on load), so no host
-        // and no new host inherits one.
+        // and no new host inherits one, and no view says anything about inheriting one.
         for v in &views[..4] {
             for g in ["inheritedTerminal", "inheritedRdp"] {
-                assert_eq!(v[g]["passwordInherited"], false, "{g}");
+                assert_eq!(v[g]["passwordInherited"], Value::Null, "{g}");
             }
         }
         for v in views.iter().chain([

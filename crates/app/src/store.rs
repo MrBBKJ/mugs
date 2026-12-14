@@ -1,7 +1,7 @@
 //! The open vault file and the Tauri commands that read and edit it.
 //!
 //! Passwords travel one way only: the UI can set or clear one, but never gets one back
-//! (it sees `hasPassword` / the source of an inherited password).
+//! (it sees only `hasPassword`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -153,9 +153,11 @@ impl Store {
 
     /// [`Store::change`] for edits with their own error messages.
     pub(crate) fn change_with<T>(&self, edit: impl FnOnce(&mut Document) -> Res<T>) -> Res<T> {
-        // Read before taking the lock: a slow share must not hold up locking.
-        let seen = crate::file::look(&self.path());
         let _writing = self.writer();
+        // Read after an edit before this one has landed (`writing`), so that it is not taken
+        // for an older version from elsewhere; but before `open`: a slow share must not hold
+        // up locking.
+        let seen = crate::file::look(&self.path());
         let (out, write) = self.with_open(|open| {
             self.refresh(open, seen)?;
             if open.conflict.is_some() {
@@ -590,8 +592,8 @@ pub fn tree(store: State<'_, Store>) -> Res<Vec<TreeNode>> {
     store.with_open(|o| Ok(tree_nodes(&o.doc.nodes, &o.doc, None)))
 }
 
-/// An inherited value. Only two origins matter to the editor, and they are separate fields of
-/// `EffectiveView` (`port_builtin`, `password_inherited`).
+/// An inherited value. Only one origin matters to the editor, a separate field of
+/// `EffectiveView` (`port_builtin`).
 #[derive(Serialize)]
 pub struct Val<T> {
     value: T,
@@ -605,8 +607,6 @@ pub struct EffectiveView {
     /// The port is the protocol's own (22, 23, 3389), not set anywhere.
     port_builtin: bool,
     username: Option<Val<String>>,
-    /// A password is inherited (never the password itself).
-    password_inherited: bool,
     encoding: Val<String>,
     keymap: Val<KeyMap>,
     legacy_ssh: Val<bool>,
@@ -710,7 +710,6 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         username: e.username.map(|u| Val {
             value: u.value.to_string(),
         }),
-        password_inherited: e.password.is_some(),
         encoding: Val {
             value: e.encoding.value.to_string(),
         },
@@ -1053,8 +1052,40 @@ fn check_jump(doc: &Document, node: Option<Uuid>, input: &SettingsInput) -> Resu
         Some(j) if !matches!(doc.find(j).map(|n| &n.kind), Some(Kind::Host { .. })) => {
             Err(TreeError::BadJump)
         }
+        // A bastion is an SSH host.
+        Some(j)
+            if doc
+                .find(j)
+                .and_then(|n| n.settings.protocol)
+                .is_some_and(|p| p != Protocol::Ssh) =>
+        {
+            Err(TreeError::BadJump)
+        }
         _ => Ok(()),
     }
+}
+
+/// Hosts whose bastion chain does not work (a loop, too long, a bastion gone).
+fn broken_chains(doc: &Document) -> std::collections::HashSet<Uuid> {
+    doc.host_names()
+        .into_iter()
+        .filter(|(id, _)| doc.jump_chain(*id).is_err())
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Refuses an edit that breaks a host's bastion chain (also of hosts going through the one
+/// edited): it would fail only when connecting. Chains broken before the edit (another
+/// device, an older file) do not stop other edits.
+fn check_chains(doc: &Document, broken: &std::collections::HashSet<Uuid>) -> Result<(), TreeError> {
+    for (id, _) in doc.host_names() {
+        if let Err(e) = doc.jump_chain(id)
+            && !broken.contains(&id)
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// A save that failed and, when it is about one form field, that field's id (the editor puts
@@ -1648,9 +1679,11 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
     }
     check(&input.settings)?;
     check_refs(&store, input.id, &input.settings)?;
-    Ok(store.change(|doc| {
-        // Again under the lock: the tree may have changed since.
-        check_jump(doc, input.id, &input.settings)?;
+    Ok(store.change_with(|doc| {
+        // Again under the lock: the tree may have changed since (a newer version was taken).
+        check_keymap(doc, &input.settings)?;
+        check_jump(doc, input.id, &input.settings).map_err(tree_error)?;
+        let broken = broken_chains(doc);
         let id = match input.id {
             None => {
                 let mut node = match &address {
@@ -1667,11 +1700,11 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
                     node.settings.protocol.get_or_insert(Protocol::Ssh);
                 }
                 let id = node.id;
-                doc.add(input.parent, node)?;
+                doc.add(input.parent, node).map_err(tree_error)?;
                 id
             }
             Some(id) => {
-                let node = doc.node_mut(id)?;
+                let node = doc.node_mut(id).map_err(tree_error)?;
                 node.name = name;
                 node.notes = notes;
                 if let (Kind::Host { address: a }, Some(new)) = (&mut node.kind, address) {
@@ -1688,6 +1721,7 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
                 id
             }
         };
+        check_chains(doc, &broken).map_err(tree_error)?;
         Ok(id)
     })?)
 }
@@ -1760,13 +1794,15 @@ pub fn defaults_save(
     check(&settings)?;
     check_defaults(&settings)?;
     check_refs(&store, None, &settings)?;
-    Ok(store.change(|doc| {
-        check_jump(doc, None, &settings)?;
+    Ok(store.change_with(|doc| {
+        check_keymap(doc, &settings)?;
+        check_jump(doc, None, &settings).map_err(tree_error)?;
+        let broken = broken_chains(doc);
         let d = doc.defaults_of_mut(group);
         apply(d, settings);
         // A host's or a folder's (schema 8); the defaults have no field for it.
         d.appearance.tab_color = None;
-        Ok(())
+        check_chains(doc, &broken).map_err(tree_error)
     })?)
 }
 

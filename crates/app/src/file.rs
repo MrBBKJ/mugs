@@ -1531,29 +1531,37 @@ impl Store {
 /// After an unlock failed: the copies that would open with this password instead (newest
 /// first). Empty for a mistyped password or a file whose password was changed elsewhere.
 // Off the main thread: a key derivation for the main file and one for its copies.
-#[tauri::command(async)]
-pub fn vault_copies(store: State<'_, Store>, password: String) -> Res<Vec<CopyView>> {
+#[tauri::command]
+pub async fn vault_copies<R: Runtime>(app: AppHandle<R>, password: String) -> Res<Vec<CopyView>> {
     let password = Zeroizing::new(password);
-    if store.lock().is_some() {
-        return Ok(Vec::new());
-    }
-    Ok(store
-        .copies(password.as_bytes(), None)
-        .into_iter()
-        .map(|c| CopyView {
-            which: c.which,
-            hosts: c.doc.host_names().len(),
-            saved_by: c.doc.saved_by,
-            saved_at: c.doc.saved_at,
-        })
-        .collect())
+    blocking(app, move |store| {
+        if store.lock().is_some() {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .copies(password.as_bytes(), None)
+            .into_iter()
+            .map(|c| CopyView {
+                which: c.which,
+                hosts: c.doc.host_names().len(),
+                saved_by: c.doc.saved_by,
+                saved_at: c.doc.saved_at,
+            })
+            .collect())
+    })
+    .await
 }
 
 /// Opens the copy `which` and makes it the main file again. The damaged main file is kept
 /// in `conflicts/` (never deleted). Same checks as an unlock (a replaced password is refused).
-#[tauri::command(async)]
-pub fn vault_restore(store: State<'_, Store>, password: String, which: String) -> Res<()> {
-    store.restore(&Zeroizing::new(password), &which)
+#[tauri::command]
+pub async fn vault_restore<R: Runtime>(
+    app: AppHandle<R>,
+    password: String,
+    which: String,
+) -> Res<()> {
+    let password = Zeroizing::new(password);
+    blocking(app, move |store| store.restore(&password, &which)).await
 }
 
 impl Store {
@@ -1605,6 +1613,18 @@ impl Store {
                     })?;
             }
         }
+        // The copy differs from the version last seen here (`unlocked` made that the open one,
+        // with the copy as a conflict): the user picked the copy, so it is settled as a pick of
+        // "theirs" would be. The last seen version is kept aside and named in the history.
+        if let Some(c) = open.conflict.take() {
+            let ours = std::mem::replace(&mut open.doc, c.theirs);
+            store.keep_aside(&open.key, &ours, "ta-wersja")?;
+            if let Some(v) = ours.version()
+                && !open.doc.history.contains(&v)
+            {
+                open.doc.history.push(v);
+            }
+        }
         let doc = open.doc.clone();
         let _writing = store.writer();
         store.save(&mut open, doc, None)?;
@@ -1650,13 +1670,24 @@ pub async fn vault_move<R: Runtime>(
         }
         store.set_path(target.clone());
         let doc = open.doc.clone();
-        if let Err(e) = store.save(open, doc, None) {
+        // Nothing written there yet as far as this device knows: the first write is exclusive,
+        // so a file that appeared there after the check above is never replaced.
+        let before = std::mem::take(&mut open.disk);
+        let saved = store.save(open, doc, None);
+        let moved = saved.and_then(|()| {
+            remember_path(&store, &target).inspect_err(|_| {
+                // Not recorded: the next start would look for the old file. Undone.
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::remove_file(store.shadow_for(&target));
+            })
+        });
+        if let Err(e) = moved {
+            open.disk = before;
             store.set_path(old.clone());
             return Err(e);
         }
         Ok(())
     })?;
-    remember_path(&store, &target)?;
     let _ = std::fs::remove_file(&old);
     // Its last seen version under the old path would keep today's key past a later
     // password change; the new path has its own now.
@@ -1959,6 +1990,35 @@ mod tests {
         let other = vault::Key::new(b"zupelnie inne haslo 99").unwrap();
         std::fs::write(&path, other.seal(&Document::new().to_json()).unwrap()).unwrap();
         assert!(store.copies(PW, None).is_empty());
+    }
+
+    #[test]
+    fn the_backup_picked_is_the_one_restored() {
+        let (_dir, store) = store();
+        open_new(&store);
+        for name in ["first-folder", "second-folder"] {
+            store
+                .change(|d| d.add(None, Node::folder(name)).map(|_| ()))
+                .unwrap();
+        }
+        store.lock().take();
+        let path = store.path();
+        std::fs::write(&path, b"damaged").unwrap();
+        let pw = Zeroizing::new(String::from_utf8(PW.to_vec()).unwrap());
+        store.restore(&pw, "bak1").unwrap();
+        let json =
+            String::from_utf8(store.with_open(|o| Ok(o.doc.to_json())).unwrap().to_vec()).unwrap();
+        assert!(json.contains("first-folder"), "{json}");
+        assert!(
+            !json.contains("second-folder"),
+            "the copy, not the last seen version"
+        );
+        assert!(store.lock().as_ref().unwrap().conflict.is_none());
+        let aside = std::fs::read_dir(store.conflicts_dir())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("ta-wersja"));
+        assert!(aside, "the last seen version is kept aside");
     }
 
     #[test]

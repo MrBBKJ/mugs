@@ -67,8 +67,6 @@ export interface EffectiveView {
   /** The protocol's own port (22, 23, 3389), set nowhere. */
   portBuiltin: boolean;
   username: Val<string> | null;
-  /** A password is inherited (never the password itself). */
-  passwordInherited: boolean;
   encoding: Val<string>;
   keymap: Val<KeyMap>;
   legacySsh: Val<boolean>;
