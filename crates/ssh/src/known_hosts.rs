@@ -228,16 +228,18 @@ fn read(path: &Path) -> std::io::Result<String> {
 /// OpenSSH host patterns: a list of names, `*` and `?` wildcards, `!` negations (a matching
 /// negation wins), and hashed names (`|1|salt|hash`, HMAC-SHA1).
 fn matches(patterns: &str, name: &str) -> bool {
+    // OpenSSH lowercases the name before it writes or hashes it.
+    let name = name.to_ascii_lowercase();
     let mut hit = false;
     for p in patterns.split(',') {
         if let Some(hashed) = p.strip_prefix("|1|") {
-            hit |= hashed_matches(hashed, name);
+            hit |= hashed_matches(hashed, &name);
         } else if let Some(neg) = p.strip_prefix('!') {
-            if glob(&neg.to_ascii_lowercase(), &name.to_ascii_lowercase()) {
+            if glob(&neg.to_ascii_lowercase(), &name) {
                 return false;
             }
         } else {
-            hit |= glob(&p.to_ascii_lowercase(), &name.to_ascii_lowercase());
+            hit |= glob(&p.to_ascii_lowercase(), &name);
         }
     }
     hit
@@ -316,6 +318,10 @@ mod tests {
         let salt = BASE64.encode(&[0; 20]);
         assert!(matches(&format!("|1|{salt}|{hash}"), "test.example"));
         assert!(!matches(&format!("|1|{salt}|{hash}"), "other.example"));
+        assert!(
+            matches(&format!("|1|{salt}|{hash}"), "Test.Example"),
+            "OpenSSH hashes the lowercased name"
+        );
         assert!(!matches("|1|niebase64|x", "test.example"));
         assert!(!glob("*a*a*a*a*a*b", &"a".repeat(200)));
     }

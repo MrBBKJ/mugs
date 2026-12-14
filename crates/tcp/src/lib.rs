@@ -1,6 +1,7 @@
 //! Connecting over TCP, the same for SSH, Telnet and RDP.
 
 use std::io::{Error, ErrorKind};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -9,12 +10,36 @@ use tokio::net::TcpStream;
 const AGAIN: u32 = 3;
 const WAIT: Duration = Duration::from_millis(300);
 
-/// Connects. No time limit of its own: the caller has one.
+/// Time for each address but the last, when a name has several (an IPv6 route that drops
+/// packets must not use up the whole connect, leaving IPv4 untried).
+const PER_ADDRESS: Duration = Duration::from_secs(5);
+
+/// Connects, trying the name's addresses in the system's order. No time limit of its own for
+/// the last address: the caller has one.
 pub async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let mut last = Error::new(ErrorKind::NotFound, "no address");
+    for (i, &a) in addrs.iter().enumerate() {
+        let r = if i + 1 < addrs.len() {
+            tokio::time::timeout(PER_ADDRESS, one(a))
+                .await
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        } else {
+            one(a).await
+        };
+        match r {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn one(a: SocketAddr) -> Result<TcpStream, Error> {
     if cfg!(target_os = "macos") {
-        patiently(|| TcpStream::connect((host, port))).await
+        patiently(|| TcpStream::connect(a)).await
     } else {
-        TcpStream::connect((host, port)).await
+        TcpStream::connect(a).await
     }
 }
 

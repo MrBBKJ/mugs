@@ -25,7 +25,7 @@ use russh::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroizing;
 
-/// Opening the SFTP channel on a connection that is already up.
+/// Opening a channel (SFTP, a forwarded connection) on a connection that is already up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Terminal type when the host sets none.
 pub const DEFAULT_TERM: &str = "xterm-256color";
@@ -110,7 +110,7 @@ pub struct HopError {
 pub enum Error {
     /// TCP connect failed or timed out.
     Network(String),
-    /// Not in known_hosts. Ask the user, then retry with `Options::trust`.
+    /// Not in known_hosts. Ask the user, then retry with [`Hop::trust`].
     UnknownHostKey {
         fingerprint: String,
         /// As `ssh-keygen -l` names it ("ED25519", "RSA"...), to compare with the admin's.
@@ -172,7 +172,7 @@ fn key_type(a: &Algorithm) -> &'static str {
         Algorithm::Dsa => "DSA",
         Algorithm::SkEd25519 => "ED25519-SK",
         Algorithm::SkEcdsaSha2NistP256 => "ECDSA-SK",
-        _ => "inny",
+        _ => trs!("inny", "other"),
     }
 }
 
@@ -408,6 +408,26 @@ fn safe_preferred() -> Preferred {
     }
 }
 
+/// Like OpenSSH's `order_hostkeyalgs`: key types already recorded for this host go first, so a
+/// server that also has a key of another type shows the one on record (`check_server_key`
+/// treats "only another type recorded" as a changed key, which cannot be accepted).
+fn recorded_first(p: &mut Preferred, recorded: &[known_hosts::Recorded]) {
+    // `rsa-sha2-256/512` sign with the same RSA key that is recorded as `ssh-rsa`.
+    let family = |a: &Algorithm, b: &Algorithm| match (a, b) {
+        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+        _ => a == b,
+    };
+    let known = |a: &Algorithm| {
+        recorded
+            .iter()
+            .any(|r| !r.revoked && family(&r.key.algorithm(), a))
+    };
+    let (mut first, rest): (Vec<Algorithm>, Vec<Algorithm>) =
+        p.key.iter().cloned().partition(|a| known(a));
+    first.extend(rest);
+    p.key = first.into();
+}
+
 /// Algorithms an old server (e.g. AIX with an old OpenSSH) may need, after the safe defaults.
 fn legacy_preferred() -> Preferred {
     let d = Preferred::DEFAULT;
@@ -569,7 +589,16 @@ async fn local_forward(
     let weak = Arc::downgrade(handle);
     let (host, port) = (f.host.clone(), u32::from(f.port));
     Ok(tokio::spawn(async move {
-        while let Ok((mut local, peer)) = listener.accept().await {
+        loop {
+            let (mut local, peer) = match listener.accept().await {
+                Ok(c) => c,
+                // Out of descriptors, or a client that gave up before the accept: keep
+                // listening (the task ends with the session, see `Listeners`).
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let Some(handle) = weak.upgrade() else { break };
             let host = host.clone();
             tokio::spawn(async move {
@@ -800,6 +829,15 @@ async fn connect_hop(
             } else {
                 safe_preferred()
             };
+            // Errors here are left to `check_server_key`, which refuses the connect on them.
+            let mut recorded =
+                known_hosts::lookup(&opts.known_hosts, &t.host, t.port, hop.id.as_deref())
+                    .unwrap_or_default();
+            if let Some(user) = &hop.user_known_hosts {
+                recorded
+                    .extend(known_hosts::lookup(user, &t.host, t.port, None).unwrap_or_default());
+            }
+            recorded_first(&mut p, &recorded);
             if opts.compression {
                 // Only the delayed kind (after login): nothing about logging in is compressed.
                 p.compression = (&[compression::ZLIB_LEGACY, compression::NONE][..]).into();
@@ -852,9 +890,15 @@ async fn connect_hop(
     .await
     .map_err(|_| Error::Network("login timed out".into()))?;
     match logged_in {
-        Login::Failed => Err(Error::AuthFailed {
-            tried_password: hop.password.is_some(),
+        Login::Failed { password_sent } => Err(Error::AuthFailed {
+            tried_password: password_sent,
         }),
+        // Typically sshd's MaxAuthTries used up by agent keys: the password never went, so it
+        // must not be reported (and dropped) as a wrong one.
+        Login::Closed => Err(Error::Protocol(trs!(
+            "serwer zamknął połączenie, zanim sprawdził hasło (np. po zbyt wielu próbach kluczy)",
+            "the server closed the connection before checking the password (e.g. after too many key attempts)"
+        ).into())),
         Login::WithoutPassword => Ok((handle, false)),
         Login::WithPassword => Ok((handle, true)),
     }
@@ -864,7 +908,12 @@ async fn connect_hop(
 /// key or agent login leaves a typed password unchecked, so it must not be saved.
 #[derive(Debug, PartialEq, Eq)]
 enum Login {
-    Failed,
+    /// Refused; `password_sent`: the stored password reached the server and was not accepted.
+    Failed {
+        password_sent: bool,
+    },
+    /// The connection went away before the server answered the password.
+    Closed,
     WithoutPassword,
     WithPassword,
 }
@@ -946,17 +995,21 @@ async fn login(
         return Login::WithoutPassword;
     }
     let Some(password) = password else {
-        return Login::Failed;
+        return Login::Failed {
+            password_sent: false,
+        };
     };
     // russh 0.65 wipes this copy (`auth::Method::Password` zeroizes on drop).
-    if h.authenticate_password(user, password.as_str())
-        .await
-        .is_ok_and(|r| r.success())
-    {
-        return Login::WithPassword;
+    match h.authenticate_password(user, password.as_str()).await {
+        Ok(r) if r.success() => return Login::WithPassword,
+        Ok(_) => {}
+        Err(_) => return Login::Closed,
     }
     let Ok(mut reply) = h.authenticate_keyboard_interactive_start(user, None).await else {
-        return Login::Failed;
+        // The plain password was refused; the server offers nothing else.
+        return Login::Failed {
+            password_sent: true,
+        };
     };
     let mut sent = false;
     for _ in 0..3 {
@@ -964,7 +1017,11 @@ async fn login(
             // Only an answer with the password counts: a server may let anyone in here.
             KeyboardInteractiveAuthResponse::Success if sent => return Login::WithPassword,
             KeyboardInteractiveAuthResponse::Success => return Login::WithoutPassword,
-            KeyboardInteractiveAuthResponse::Failure { .. } => return Login::Failed,
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Login::Failed {
+                    password_sent: true,
+                };
+            }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                 let asked: Vec<(&str, bool)> = prompts
                     .iter()
@@ -973,17 +1030,21 @@ async fn login(
                 let Some(answers) = interactive_answers(&asked, sent, password) else {
                     // A question the stored password does not answer (a one-time code, a new
                     // password): give up, the UI asks for the password.
-                    return Login::Failed;
+                    return Login::Failed {
+                        password_sent: true,
+                    };
                 };
                 sent |= !answers.is_empty();
                 match h.authenticate_keyboard_interactive_respond(answers).await {
                     Ok(r) => reply = r,
-                    Err(_) => return Login::Failed,
+                    Err(_) => return Login::Closed,
                 }
             }
         }
     }
-    Login::Failed
+    Login::Failed {
+        password_sent: true,
+    }
 }
 
 /// A hidden prompt asking for the login password ("Password:", "root's Password:",

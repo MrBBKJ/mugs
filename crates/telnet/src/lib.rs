@@ -59,6 +59,8 @@ pub struct Parser {
     state: State,
     sub: Vec<u8>,
     sub_overflow: bool,
+    /// The server sends binary (RFC 856): CR NUL is data, not an NVT line end.
+    binary: bool,
 }
 
 impl Default for Parser {
@@ -67,21 +69,31 @@ impl Default for Parser {
             state: State::Data,
             sub: Vec::new(),
             sub_overflow: false,
+            binary: false,
         }
     }
 }
 
 impl Parser {
+    /// The server agreed to send binary (it said WILL BINARY and we said DO), or stopped.
+    pub fn set_binary(&mut self, on: bool) {
+        self.binary = on;
+    }
+
     /// Feeds raw bytes; appends terminal data to `data` and returns telnet events in order.
     pub fn feed(&mut self, input: &[u8], data: &mut Vec<u8>) -> Vec<Event> {
         let mut events = Vec::new();
         for &b in input {
             self.state = match (self.state, b) {
                 (State::Data | State::Cr, IAC) => State::Iac,
-                (State::Cr, 0) => State::Data,
+                (State::Cr, 0) if !self.binary => State::Data,
                 (State::Data | State::Cr, b) => {
                     data.push(b);
-                    if b == b'\r' { State::Cr } else { State::Data }
+                    if b == b'\r' && !self.binary {
+                        State::Cr
+                    } else {
+                        State::Data
+                    }
                 }
                 (State::Iac, IAC) => {
                     data.push(IAC);
@@ -128,8 +140,10 @@ impl Parser {
     }
 }
 
-/// Decides replies to the server's negotiation. Replies only when an option changes state,
-/// so two peers cannot loop acknowledging each other (RFC 854 rule, RFC 1143 spirit).
+/// Decides replies to the server's negotiation. Replies only to a request that would change an
+/// option's state: agreed (DO/WILL) or refused (DONT/WONT, RFC 854); a request for the state
+/// already in force gets nothing, so two peers cannot loop acknowledging each other (RFC 1143
+/// spirit). A refusal leaves the state as it is, so a server repeating it gets 3 bytes for 3.
 #[derive(Debug)]
 pub struct Negotiator {
     /// Options the server performs (it said WILL, we agreed).
@@ -173,10 +187,10 @@ impl Negotiator {
                 let o = option as usize;
                 match command {
                     WILL => {
-                        let accept = matches!(option, OPT_ECHO | OPT_SGA | OPT_BINARY);
-                        if self.remote[o] == accept {
-                            return vec![];
+                        if self.remote[o] {
+                            return vec![]; // already on
                         }
+                        let accept = matches!(option, OPT_ECHO | OPT_SGA | OPT_BINARY);
                         self.remote[o] = accept;
                         vec![IAC, if accept { DO } else { DONT }, option]
                     }
@@ -187,7 +201,7 @@ impl Negotiator {
                     DO => {
                         let accept = matches!(option, OPT_TTYPE | OPT_NAWS | OPT_SGA | OPT_BINARY);
                         let mut out = vec![];
-                        if self.local[o] != accept {
+                        if !self.local[o] {
                             self.local[o] = accept;
                             out = vec![IAC, if accept { WILL } else { WONT }, option];
                         }
@@ -359,29 +373,31 @@ impl Output {
                 }
             };
             let mut data = Vec::new();
+            // Exact to the read: bytes after WILL BINARY in the same read still count as NVT.
+            self.parser.set_binary(self.neg.remote[OPT_BINARY as usize]);
             let events = self.parser.feed(&buf[..n], &mut data);
             let (cols, rows) = self.shared.size();
             let mut reply = Vec::new();
             for e in &events {
                 reply.extend(self.neg.reply(e, cols, rows));
             }
-            self.shared
-                .naws
-                .store(self.neg.local[OPT_NAWS as usize], Ordering::Relaxed);
+            let naws_on = self.neg.local[OPT_NAWS as usize];
+            self.shared.naws.store(naws_on, Ordering::SeqCst);
             self.shared
                 .binary_out
                 .store(self.neg.local[OPT_BINARY as usize], Ordering::Relaxed);
-            if !reply.is_empty()
-                && self
-                    .shared
-                    .write
-                    .lock()
-                    .await
-                    .write_all(&reply)
-                    .await
-                    .is_err()
-            {
-                return None;
+            if !reply.is_empty() {
+                let mut w = self.shared.write.lock().await;
+                if w.write_all(&reply).await.is_err() {
+                    return None;
+                }
+                // A resize between reading the size above and storing `naws` sent nothing,
+                // or was overtaken by this reply: send the size the window has now.
+                let now = self.shared.size();
+                if naws_on && now != (cols, rows) && w.write_all(&naws(now.0, now.1)).await.is_err()
+                {
+                    return None;
+                }
             }
             if !data.is_empty() {
                 return Some(data);
@@ -394,8 +410,8 @@ impl Shared {
     fn size(&self) -> (u16, u16) {
         let clamp = |v: u32| v.min(u16::MAX.into()) as u16;
         (
-            clamp(self.cols.load(Ordering::Relaxed)),
-            clamp(self.rows.load(Ordering::Relaxed)),
+            clamp(self.cols.load(Ordering::SeqCst)),
+            clamp(self.rows.load(Ordering::SeqCst)),
         )
     }
 }
@@ -417,9 +433,9 @@ impl Input {
     }
 
     pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
-        self.shared.cols.store(cols.into(), Ordering::Relaxed);
-        self.shared.rows.store(rows.into(), Ordering::Relaxed);
-        if !self.shared.naws.load(Ordering::Relaxed) {
+        self.shared.cols.store(cols.into(), Ordering::SeqCst);
+        self.shared.rows.store(rows.into(), Ordering::SeqCst);
+        if !self.shared.naws.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.shared
@@ -518,10 +534,16 @@ mod tests {
         );
         assert_eq!(
             n.reply(&neg(WILL, 39), 80, 24),
+            [IAC, DONT, 39],
+            "a request to turn on an unknown option is refused"
+        );
+        assert_eq!(n.reply(&neg(DO, 39), 80, 24), [IAC, WONT, 39]);
+        assert_eq!(
+            n.reply(&neg(WONT, 39), 80, 24),
             [] as [u8; 0],
             "already off: nothing to say"
         );
-        assert_eq!(n.reply(&neg(DO, 39), 80, 24), [] as [u8; 0]);
+        assert_eq!(n.reply(&neg(DONT, 39), 80, 24), [] as [u8; 0]);
         assert_eq!(n.reply(&neg(DO, OPT_TTYPE), 80, 24), [IAC, WILL, OPT_TTYPE]);
         assert_eq!(
             n.reply(&Event::Subnegotiation(vec![OPT_TTYPE, TTYPE_SEND]), 80, 24),
@@ -562,5 +584,34 @@ mod tests {
         );
         assert_eq!(escape(b"a\xffb\rc\r\n", false), b"a\xff\xffb\r\0c\r\n");
         assert_eq!(escape(b"\r", true), b"\r");
+    }
+
+    #[test]
+    fn a_bsd_telnetd_gets_an_answer_to_every_option_it_asks_for() {
+        // getterminaltype() in BSD/netkit telnetd waits for WILL or WONT on each of these.
+        const TSPEED: u8 = 32;
+        const XDISPLOC: u8 = 35;
+        const NEW_ENVIRON: u8 = 39;
+        let mut n = Negotiator::default();
+        let neg = |option| Event::Negotiate {
+            command: DO,
+            option,
+        };
+        assert_eq!(n.reply(&neg(OPT_TTYPE), 80, 24), [IAC, WILL, OPT_TTYPE]);
+        for o in [TSPEED, XDISPLOC, NEW_ENVIRON] {
+            assert_eq!(n.reply(&neg(o), 80, 24), [IAC, WONT, o]);
+        }
+    }
+
+    #[test]
+    fn cr_nul_is_data_once_the_server_sends_binary() {
+        let mut p = Parser::default();
+        let mut data = Vec::new();
+        p.feed(b"a\r\0b", &mut data);
+        assert_eq!(data, b"a\rb", "NVT: CR NUL is a line end");
+        p.set_binary(true);
+        data.clear();
+        p.feed(b"a\r\0b", &mut data);
+        assert_eq!(data, b"a\r\0b", "binary: every byte is data");
     }
 }

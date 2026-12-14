@@ -288,8 +288,16 @@ async fn server(key: PrivateKey) -> u16 {
 }
 
 async fn server_with(key: PrivateKey, preferred: Preferred, open_interactive: bool) -> u16 {
+    server_with_keys(vec![key], preferred, open_interactive).await
+}
+
+async fn server_with_keys(
+    keys: Vec<PrivateKey>,
+    preferred: Preferred,
+    open_interactive: bool,
+) -> u16 {
     let config = Arc::new(server::Config {
-        keys: vec![key],
+        keys,
         preferred,
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
@@ -612,6 +620,61 @@ async fn a_recorded_key_of_another_type_is_a_change_not_a_first_use() {
                 user_file: false,
             }
         )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_with_several_keys_shows_the_type_on_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    // ED25519 comes first in the default list; only the ECDSA key is on record.
+    let port = server_with_keys(
+        vec![host_key("host_a"), host_key("host_c")],
+        Preferred::default(),
+        false,
+    )
+    .await;
+    learn_known_hosts_path("127.0.0.1", port, host_key("host_c").public_key(), &kh).unwrap();
+
+    let mut s = connect(vec![hop(port, Some("secret"))], opts(&kh))
+        .await
+        .expect("the recorded ECDSA key is offered first and accepted");
+    read_until(&mut s.output, "ready").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_key_is_refused_even_with_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let key = host_key("host_a");
+    let fingerprint = key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    std::fs::write(
+        &kh,
+        format!(
+            "@revoked [127.0.0.1]:{port} {}\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let result = connect(
+        vec![trusting(hop(port, Some("secret")), &fingerprint)],
+        opts(&kh),
+    )
+    .await;
+    assert!(
+        matches!(
+            result.err(),
+            Some(HopError {
+                hop: 0,
+                error: Error::Protocol(_)
+            })
+        ),
+        "a revoked key is never accepted, whatever trust is given"
     );
 }
 
