@@ -149,20 +149,19 @@ fn yk_error(e: yubikey::Error) -> String {
     format!("YubiKey: {e}")
 }
 
-/// The connected YubiKey (tests: a simulated one, see [`set_test_key`]).
-/// The connected key, ready to be asked.
+/// A connected key, ready to be asked.
 type Dev = Box<dyn yubikey::Transport + Send>;
 
-fn device() -> Res<Dev> {
+/// The connected YubiKeys, at least one (tests: a simulated one, see [`set_test_key`]).
+fn devices() -> Res<Vec<Dev>> {
     #[cfg(test)]
     if let Some(make) = *TEST_KEY.lock().unwrap() {
-        return Ok(make());
+        return Ok(vec![make()]);
     }
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
-        yubikey::Device::open()
-            .map(|d| Box::new(d) as Dev)
-            .map_err(yk_error)
+        let all = yubikey::Device::open_all().map_err(yk_error)?;
+        Ok(all.into_iter().map(|d| Box::new(d) as Dev).collect())
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     Err(trs!(
@@ -170,6 +169,20 @@ fn device() -> Res<Dev> {
         "YubiKey is not supported on this system."
     )
     .into())
+}
+
+/// The connected key with its serial number: of several, the first that `wanted` takes, or
+/// else the first one (whose serial the caller's error names).
+fn device(wanted: impl Fn(u32) -> bool) -> Res<(Dev, u32)> {
+    let mut first = None;
+    for mut dev in devices()? {
+        let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+        if wanted(serial) {
+            return Ok((dev, serial));
+        }
+        first.get_or_insert((dev, serial));
+    }
+    first.ok_or_else(|| yk_error(yubikey::Error::NotFound))
 }
 
 #[cfg(test)]
@@ -186,8 +199,24 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
     crate::file::check_current(store, password)?;
     let path = registry_path(store);
     let mut reg = load(&path)?;
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    // Which key is meant must be clear: the one connected alone.
+    let mut keys = Vec::new();
+    for mut dev in devices()? {
+        let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+        if !keys.iter().any(|(_, s)| *s == serial) {
+            keys.push((dev, serial));
+        }
+    }
+    if keys.len() > 1 {
+        return Err(trs!(
+            "Podłączono kilka YubiKeyów. Zostaw podłączony tylko ten, który chcesz dodać.",
+            "Several YubiKeys are connected. Leave only the one you want to add connected."
+        )
+        .into());
+    }
+    let (mut dev, serial) = keys
+        .pop()
+        .ok_or_else(|| yk_error(yubikey::Error::NotFound))?;
     let current = file_salt(store).map(|s| hex(&s));
     reg.entries
         .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
@@ -244,8 +273,7 @@ pub(crate) fn unlock(store: &Store) -> Res<()> {
         )
         .into());
     }
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+    let (mut dev, serial) = device(|s| reg.entries.iter().any(|e| e.serial == s))?;
     let entry = reg.entries.iter().find(|e| e.serial == serial).ok_or(tr!(
         "YubiKey {serial} nie jest dodany do tego pliku. Odblokuj hasłem.",
         "YubiKey {serial} is not added to this file. Unlock it with the password."
@@ -297,16 +325,12 @@ pub(crate) fn prove(store: &Store) -> Res<[u8; 16]> {
     let (salt, probe) =
         store.with_open(|o| Ok((o.key.salt(), o.key.seal(b"probe").map_err(vault_error)?)))?;
     let reg = load(&registry_path(store))?;
-    let mut dev = device()?;
-    let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
-    let entry = reg
-        .entries
-        .iter()
-        .find(|e| e.serial == serial && e.salt == hex(&salt))
-        .ok_or(tr!(
-            "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle.",
-            "YubiKey {serial} is not added to this file with the current password."
-        ))?;
+    let fits = |serial: u32, e: &Entry| e.serial == serial && e.salt == hex(&salt);
+    let (mut dev, serial) = device(|s| reg.entries.iter().any(|e| fits(s, e)))?;
+    let entry = reg.entries.iter().find(|e| fits(serial, e)).ok_or(tr!(
+        "YubiKey {serial} nie jest dodany do tego pliku przy obecnym haśle.",
+        "YubiKey {serial} is not added to this file with the current password."
+    ))?;
     let key = answer_key(&mut dev, entry, "")?;
     key.open(&probe).map_err(|_| {
         trs!(
