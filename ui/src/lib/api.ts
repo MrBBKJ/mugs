@@ -270,6 +270,9 @@ export interface SftpProgress { file: string; index: number; count: number; done
 export const MAX_NOTES = 16 * 1024;
 export const MAX_SNIPPET_TEXT = 4096;
 
+/** What of this computer an RDP server gets, approved like port forwarding. */
+export type RdpResource = 'smart-cards' | 'drives' | 'printers';
+
 /** `host` is the machine on the way (bastion or target) the problem is about. */
 export type OpenError =
   /** Also the built-in RDP client's certificate (`keyType` "Certyfikat"). `keyType`: "ED25519", "RSA", "ECDSA"…;
@@ -279,10 +282,11 @@ export type OpenError =
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
-  /** What the host does by itself when it connects (port forwarding, commands after login) is not
-   *  approved on this computer: show it, then open again with `approve` = `digest`, or `'skip'`
-   *  (this connect without it). */
-  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; digest: string }
+  /** What the host does by itself when it connects (port forwarding, commands after login; RDP:
+   *  this computer's smart cards, drives, printers on the server) is not approved on this
+   *  computer: show it, then open again with `approve` = `digest`, or `'skip'` (this connect
+   *  without it). */
+  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; resources: RdpResource[]; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
   | { kind: 'cancelled' };

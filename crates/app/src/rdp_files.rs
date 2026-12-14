@@ -389,7 +389,9 @@ pub fn safe_name(raw: &str) -> Option<String> {
 
 /// A name for a file from a server: `safe_name`, and a leading dot becomes `_` (a hidden file
 /// such as `.bash_profile` or `.profile` saved into a home folder would run at the next login).
-pub fn incoming_name(raw: &str) -> Option<String> {
+/// Downloads use [`incoming_usable_name`]; this one is what the tests compare it with.
+#[cfg(test)]
+fn incoming_name(raw: &str) -> Option<String> {
     let name = safe_name(raw)?;
     Some(match name.strip_prefix('.') {
         Some(rest) => format!("_{rest}"),

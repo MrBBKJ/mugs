@@ -608,7 +608,8 @@ pub enum OpenError {
         wrong: bool,
     },
     /// What the host does by itself when it connects is not approved on this computer (new,
-    /// changed, or the server changed): show `rules` and `commands`, then call again with
+    /// changed, or the server changed): show `rules` and `commands` (SSH), or `resources` (RDP:
+    /// this computer's smart cards, drives, printers on the server), then call again with
     /// `approve` = `digest`, or `"skip"` to connect without them this once.
     ConfirmRun(Box<ConfirmRun>),
     Failed {
@@ -627,6 +628,8 @@ pub struct ConfirmRun {
     rules: Vec<String>,
     /// Typed after login, each line with Enter.
     commands: Option<String>,
+    /// RDP: what of this computer the server gets ("smart-cards", "drives", "printers").
+    resources: Vec<String>,
     digest: String,
 }
 
@@ -814,6 +817,7 @@ fn approved_run(
             address,
             rules: specs,
             commands: commands.map(str::to_string),
+            resources: Vec::new(),
             digest,
         })));
     }
@@ -828,6 +832,64 @@ fn approved_run(
         })
         .collect();
     Ok((rules, commands.map(str::to_string)))
+}
+
+/// This computer's smart cards, drives and printers on an RDP server: set in the hosts file like
+/// port forwarding, so approved the same way (see [`crate::approvals`]), before any connection
+/// is made. `windows_client`: Windows' own client, the only one that passes drives and printers.
+/// `"skip"`: none of them this time.
+fn approved_resources(
+    sessions: &Sessions,
+    host: Uuid,
+    target: &Hop,
+    extras: &mut mstsc::Extras,
+    windows_client: bool,
+    answer: Option<&str>,
+) -> Result<(), OpenError> {
+    if target.protocol != Protocol::Rdp {
+        return Ok(());
+    }
+    let shared = [
+        (extras.smart_cards, "smart-cards"),
+        (windows_client && extras.drives, "drives"),
+        (windows_client && extras.printers, "printers"),
+    ];
+    let resources: Vec<String> = shared
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, what)| what.to_string())
+        .collect();
+    if resources.is_empty() {
+        return Ok(());
+    }
+    if answer == Some("skip") {
+        (extras.smart_cards, extras.drives, extras.printers) = (false, false, false);
+        return Ok(());
+    }
+    let address = address_port(&target.address, target.port);
+    // Prefixed: never read as a forwarding rule (those start with -L, -R or -D).
+    let parts: Vec<String> = resources.iter().map(|r| format!("rdp {r}")).collect();
+    let digest = crate::approvals::digest(host, &address, &parts, None);
+    let cannot = |e: std::io::Error| {
+        failed(tr!(
+            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+            "Cannot save or read the host approvals: {e}"
+        ))
+    };
+    if answer == Some(digest.as_str()) {
+        sessions.approved.approve(host, &digest).map_err(cannot)?;
+    } else if !sessions.approved.contains(host, &digest).map_err(cannot)? {
+        return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
+            host: target.name.clone(),
+            host_id: host,
+            address,
+            rules: Vec::new(),
+            commands: None,
+            resources,
+            digest,
+        })));
+    }
+    Ok(())
 }
 
 /// Opens a terminal session to host `host`. Output arrives as raw bytes on `output`; the
@@ -984,7 +1046,7 @@ async fn open(
             b.name
         )));
     }
-    let extras = windows_extras(&conn);
+    let mut extras = windows_extras(&conn);
     let ids = conn.ids;
     let mut hops = conn.hops;
     fill_users(&mut hops, &ids, users.unwrap_or_default(), conn.rdp_backend)?;
@@ -1025,6 +1087,14 @@ async fn open(
         &target,
         (conn.ssh_forwards.as_deref(), conn.login_commands.as_deref()),
         conn.encoding,
+        approve.as_deref(),
+    )?;
+    approved_resources(
+        sessions,
+        host,
+        &target,
+        &mut extras,
+        cfg!(windows) && conn.rdp_backend != RdpBackend::Builtin,
         approve.as_deref(),
     )?;
     let opts = ssh::Options {
@@ -1099,7 +1169,7 @@ async fn open(
                 speed: conn.rdp_speed,
                 // Only "play here" reaches the built-in client; "on the server" it cannot ask for.
                 sound: conn.rdp_sound == model::RdpSound::Local,
-                smart_cards: conn.rdp_smart_cards,
+                smart_cards: extras.smart_cards,
                 // Windows lets only its own WebAuthn service talk to these keys; its own client
                 // passes them.
                 security_keys: conn.rdp_security_keys,
@@ -1178,7 +1248,7 @@ async fn open(
         copy_on_select: conn.copy_on_select,
         right_click_paste: conn.right_click_paste,
         auto_log: terminal && conn.auto_log,
-        drives: (external || embed.is_some()) && conn.rdp_drives,
+        drives: (external || embed.is_some()) && extras.drives,
         password_used,
     })
 }
@@ -1757,7 +1827,7 @@ fn log_target(path: &Path, data: &Path, vault: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod approval_tests {
-    use super::{Hop, OpenError, Protocol, Uuid, approved_run, codec::Charset};
+    use super::{Hop, OpenError, Protocol, Uuid, approved_resources, approved_run, codec::Charset};
 
     const UTF8: Charset = Charset::UTF8;
 
@@ -1815,6 +1885,84 @@ mod approval_tests {
             approved_run(&sessions, id, &ssh, piped, sjis, None),
             Err(OpenError::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn this_computers_cards_drives_and_printers_go_only_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let id = Uuid::new_v4();
+        let rdp = |address: &str| Hop {
+            name: "pulpit".into(),
+            protocol: Protocol::Rdp,
+            address: address.into(),
+            port: 3389,
+            user: None,
+            password: None,
+            legacy_ssh: false,
+            user_known_hosts: false,
+            ssh_key: None,
+        };
+        let target = rdp("10.0.0.2");
+        let all = mstsc::Extras {
+            smart_cards: true,
+            drives: true,
+            printers: true,
+            ..Default::default()
+        };
+        let run = |target: &Hop, mut extras, windows, answer: Option<&str>| {
+            approved_resources(&sessions, id, target, &mut extras, windows, answer).map(|()| extras)
+        };
+        let asked = |target: &Hop, extras, windows, answer: Option<&str>| match run(
+            target, extras, windows, answer,
+        ) {
+            Err(OpenError::ConfirmRun(c)) => {
+                assert!(c.rules.is_empty() && c.commands.is_none());
+                (c.resources, c.digest)
+            }
+            _ => panic!("must ask"),
+        };
+
+        // Nothing shared: nothing to ask about.
+        assert_eq!(
+            run(&target, Default::default(), true, None).ok(),
+            Some(Default::default())
+        );
+        // The built-in client passes only smart cards: drives and printers alone ask nothing.
+        let no_cards = mstsc::Extras {
+            smart_cards: false,
+            ..all
+        };
+        assert_eq!(run(&target, no_cards, false, None).ok(), Some(no_cards));
+        let (resources, digest) = asked(&target, all, true, None);
+        assert_eq!(resources, ["smart-cards", "drives", "printers"]);
+        assert_eq!(asked(&target, all, false, None).0, ["smart-cards"]);
+
+        // "skip": none of them, this time only.
+        let skipped = run(&target, all, true, Some("skip")).ok().unwrap();
+        assert!(!skipped.smart_cards && !skipped.drives && !skipped.printers);
+        asked(&target, all, true, None);
+
+        for answer in [Some(digest.as_str()), None] {
+            assert_eq!(run(&target, all, true, answer).ok(), Some(all));
+        }
+        // Another server, or one more thing shared, asks again.
+        asked(&rdp("10.0.0.3"), all, true, Some(&digest));
+        let only_cards = mstsc::Extras {
+            drives: false,
+            printers: false,
+            ..all
+        };
+        let (_, cards) = asked(&target, only_cards, true, None);
+        run(&target, only_cards, true, Some(&cards)).ok().unwrap();
+        asked(&target, all, true, None);
+
+        // An SSH target has none of these.
+        let ssh = Hop {
+            protocol: Protocol::Ssh,
+            ..rdp("10.0.0.2")
+        };
+        assert_eq!(run(&ssh, all, true, None).ok(), Some(all));
     }
 }
 

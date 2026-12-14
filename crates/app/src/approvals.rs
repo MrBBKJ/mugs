@@ -1,8 +1,9 @@
-//! What a host does by itself when it connects (port forwarding, commands typed after login)
-//! comes from the hosts file, which another device in the sync (or whoever shares the file)
-//! may have changed. It runs only once the user approved exactly that, for this server, on
-//! this computer: one line `host-id digest` per host in `approvals`, beside `known_hosts`
-//! and never synced. Any change to it or to the server asks again.
+//! What a host does by itself when it connects (port forwarding, commands typed after login,
+//! and for RDP this computer's smart cards, drives and printers on the server) comes from the
+//! hosts file, which another device in the sync (or whoever shares the file) may have changed.
+//! It runs only once the user approved exactly that, for this server, on this computer: one
+//! line `host-id digest` per host in `approvals`, beside `known_hosts` and never synced. Any
+//! change to it or to the server asks again.
 
 use std::io::Read as _;
 use std::path::PathBuf;

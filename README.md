@@ -32,9 +32,9 @@ Settings. [Polski opis](README.pl.md)
 - **RDP:** built-in client (IronRDP) in a separate process, with the server's sound, text, image
   and file clipboard (whole folders too), and resizing with the window. Files copied on the server
   go straight to this computer's clipboard or wait until you save them. A host can be allowed to use
-  this computer's smart cards and YubiKey (PIV), and a browser on the server can sign in with a FIDO2
-  key plugged in here, each time with your consent. On Windows also the system client (`mstsc`),
-  standalone or inside a tab.
+  this computer's smart cards and YubiKey (PIV), once you allow it on this computer; a browser on
+  the server can sign in with a FIDO2 key plugged in here, asking each time. On Windows also the
+  system client (`mstsc`), standalone or inside a tab.
 - **Terminal:** xterm.js; search in the output; key maps for VT100, VT220, VT320, aixterm and SCO
   with a visual editor; user-defined keys (UDK); character sets such as ISO-8859-2, CP852 and
   CP1250.
@@ -49,8 +49,9 @@ Settings. [Polski opis](README.pl.md)
   colour per host or folder, and shortcuts you can change. Moving between tabs and panes works
   inside a session too. macOS shows its own keys (⌘ ⌥ ⇧).
 
-What a host does by itself after login (its commands and port forwarding) runs on a computer only
-after you allow it there, and Mugs asks again when any of it changes.
+What a host does by itself after login (its commands and port forwarding), and what an RDP server
+gets from this computer (smart cards; with the Windows client also drives and printers), works on
+a computer only after you allow it there, and Mugs asks again when any of it changes.
 
 Passwords never reach the interface or the logs. Data from servers (RDP clipboard, Telnet, synced
 files) is treated as untrusted and size-limited.

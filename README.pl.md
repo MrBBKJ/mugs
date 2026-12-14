@@ -32,9 +32,10 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 - **RDP:** wbudowany klient (IronRDP) w osobnym procesie, z dźwiękiem z serwera, schowkiem tekstu,
   obrazków i plików (także całych folderów) oraz zmianą rozdzielczości razem z oknem. Pliki
   skopiowane na serwerze trafiają od razu do schowka tego komputera albo czekają, aż je zapiszesz.
-  Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera,
-  a przeglądarka na serwerze może logować się kluczem FIDO2 podłączonym tutaj, za każdym razem za
-  Twoją zgodą. Na Windows także systemowy klient (`mstsc`), osobno albo w karcie.
+  Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera, gdy
+  zezwolisz na to na tym komputerze; przeglądarka na serwerze może logować się kluczem FIDO2
+  podłączonym tutaj, za każdym razem pytając. Na Windows także systemowy klient (`mstsc`), osobno
+  albo w karcie.
 - **Terminal:** xterm.js; szukanie w treści; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z
   edytorem na obrazku klawiatury; klawisze programowane przez serwer (UDK); kodowania np.
   ISO-8859-2, CP852, CP1250.
@@ -50,8 +51,9 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
   karty dla hosta albo folderu, skróty do zmiany. Przełączanie kart i paneli działa też w sesji.
   Na macOS skróty pokazują klawisze Maca (⌘ ⌥ ⇧).
 
-To, co host robi sam po zalogowaniu (jego polecenia i przekierowanie portów), działa na danym
-komputerze dopiero, gdy na to zezwolisz. Po każdej zmianie Mugs pyta znowu.
+To, co host robi sam po zalogowaniu (jego polecenia i przekierowanie portów), i to, co serwer RDP
+dostaje z tego komputera (karty inteligentne; z klientem Windows także dyski i drukarki), działa na
+danym komputerze dopiero, gdy na to zezwolisz. Po każdej zmianie Mugs pyta znowu.
 
 Hasła nigdy nie trafiają do interfejsu ani do dziennika. Dane z serwerów (schowek RDP, Telnet,
 synchronizowane pliki) są traktowane jako niezaufane i mają limity.

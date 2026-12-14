@@ -68,7 +68,7 @@
     painted = false;
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, attempt: conn.attemptId, cols: physical().w, rows: physical().h, scale: scale() },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: physical().w, rows: physical().h, scale: scale() },
       draw,
       (reason) => {
         release();

@@ -467,7 +467,7 @@ function openSession(a: Record<string, any>): unknown {
     const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed]);
     if (a.approve === digest) approvals.set(a.host, digest);
     else if (approvals.get(a.host) !== digest) {
-      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, digest };
+      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, resources: [], digest };
     }
   }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
@@ -623,6 +623,17 @@ function paint(d: Desk) {
 }
 
 function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
+  // As the backend: this computer's smart cards (with Windows' own client also its drives and
+  // printers) go to the server only as approved, asked before connecting.
+  const windows = e.rdpBackend.value !== 'builtin';
+  const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [windows && e.rdpPrinters.value, 'printers']] as const)
+    .filter(([on]) => on).map(([, r]) => r);
+  if (resources.length && a.approve !== 'skip') {
+    const address = addressPort(host.address!, e.port.value);
+    const digest = JSON.stringify([address, resources]);
+    if (a.approve === digest) approvals.set(a.host, digest);
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, digest };
+  }
   if (e.rdpBackend.value === 'embedded') {
     // Pretend we are on Windows: the control draws itself; the tab only places it.
     const id = nextSession++;
