@@ -5,7 +5,7 @@ export const pl = {
   // Pasek stanu: liczba otwartych sesji
   'main.mugs': { one: '{n} kubek na stole', few: '{n} kubki na stole', many: '{n} kubków na stole', other: '{n} kubka na stole' },
   'main.openSessions': { one: '{n} otwarta sesja', few: '{n} otwarte sesje', many: '{n} otwartych sesji', other: '{n} otwartej sesji' },
-  'main.waitingSuffix': ', {n} czeka na Ciebie',
+  'main.waitingSuffix': { one: ', {n} czeka na Ciebie', few: ', {n} czekają na Ciebie', many: ', {n} czeka na Ciebie', other: ', {n} czeka na Ciebie' },
   'main.dismiss': 'Ukryj komunikat',
   // Wspólne
   'main.newHost': 'Nowy host',

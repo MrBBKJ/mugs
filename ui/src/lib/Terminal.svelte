@@ -102,7 +102,8 @@
         // ENQ: the server asks for the answerback message.
         if (answerback && id !== null && bytes.includes(5)) api.write(id, answerback);
         // Ack after xterm has parsed the chunk: this is the flow control.
-        term.write(bytes, () => acks.add(bytes.length));
+        const gen = acks.gen;
+        term.write(bytes, () => acks.add(bytes.length, gen));
         onoutput?.();
         if (pendingLogin) sendLoginSoon(500);
       },
