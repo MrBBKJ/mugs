@@ -335,12 +335,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
         }
         if let Some(k) = first("identityfile").and_then(|v| v.into_iter().next()) {
             if k.eq_ignore_ascii_case("none") {
-            } else if k.contains('%') || !model::check_ssh_key_path(&k) {
-                out.skip(
-                    alias,
-                    tr!("plik klucza „{k}” pominięty", "key file “{k}” skipped"),
-                );
-            } else if k.chars().take(2).filter(|&c| c == '\\' || c == '/').count() == 2 {
+            } else if model::is_network_path(&k) {
                 // A network (UNC) or device path: Windows would contact that machine at connect
                 // time, and the preview does not show key paths (audit run-2).
                 out.skip(
@@ -349,6 +344,11 @@ pub(crate) fn parse(text: &str) -> Parsed {
                         "plik klucza „{k}” w sieci pominięty",
                         "key file “{k}” on the network skipped"
                     ),
+                );
+            } else if k.contains('%') || !model::check_ssh_key_path(&k) {
+                out.skip(
+                    alias,
+                    tr!("plik klucza „{k}” pominięty", "key file “{k}” skipped"),
                 );
             } else {
                 host.ssh_key = Some(k);
@@ -635,6 +635,7 @@ Host *
         for k in [
             r"\\attacker\share\key",
             r"\\?\UNC\a\b\k",
+            r"\??\UNC\a\b\k",
             r"\\.\pipe\x",
             "//attacker/share/key",
             r"\/attacker/share/key",
