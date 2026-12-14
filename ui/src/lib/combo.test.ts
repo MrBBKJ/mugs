@@ -13,6 +13,9 @@ test('a key press becomes a combination, a modifier alone does not', () => {
   assert.equal(comboOf(key('KeyK', { ctrl: true }), true), 'Other+KeyK', '⌃ on a Mac is not ⌘');
   assert.equal(comboOf(key('KeyK', { meta: true }), false), 'Other+KeyK', 'Win is not Ctrl');
   assert.equal(comboOf(key('ShiftLeft', { shift: true })), null);
+  const altGr = { ...key('BracketLeft', { ctrl: true, alt: true }), getModifierState: (k: string) => k === 'AltGraph' };
+  assert.equal(comboOf(altGr, false), null, 'AltGr (Ctrl+Alt on Windows) types a character');
+  assert.equal(comboOf(key('BracketLeft', { ctrl: true, alt: true }), false), 'Ctrl+Alt+BracketLeft');
 });
 
 test('combinations are written for people: Windows and Linux', () => {

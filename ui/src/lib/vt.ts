@@ -1,6 +1,7 @@
 /** Terminal helpers: screen size, VT keys and identity, key maps, colours. Pure (tested by `npm run test:ui`). */
 
 import type { Action, Binding, Colors, LookValues, Nrcs } from './api';
+import { altGraph, MAC } from './combo.ts';
 import { labels, t } from './i18n.ts';
 
 /** Font size of a screen that follows the window, and the bounds of a scaled one. */
@@ -178,7 +179,9 @@ export function keyLabel(b: Pick<Binding, 'key' | 'ctrl' | 'alt' | 'shift' | 'me
   return mods && key.length > 1 ? `${mods} ${key}` : mods + key;
 }
 
-export function matches(b: Binding, e: KeyboardEvent): boolean {
+export function matches(b: Binding, e: KeyboardEvent, mac = MAC): boolean {
+  // Windows: AltGr comes as Ctrl+Alt; the character typed with it is no binding.
+  if (!mac && altGraph(e)) return false;
   return b.key === e.code && !!b.ctrl === e.ctrlKey && !!b.alt === e.altKey && !!b.shift === e.shiftKey && !!b.meta === e.metaKey;
 }
 

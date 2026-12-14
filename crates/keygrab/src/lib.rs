@@ -123,6 +123,11 @@ const SCANCODES: &[(&[&str], u16)] = &[
     (&["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "NumLock", "ScrollLock"], 0x3B),
     (&["Numpad7", "Numpad8", "Numpad9", "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal"], 0x47),
     (&["IntlBackslash"], 0x56), (&["F11"], 0x57), (&["F12"], 0x58),
+    // Brazilian (ABNT2) and Japanese (JIS) keys, and F13-F24.
+    (&["NumpadEqual"], 0x59),
+    (&["F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23"], 0x64),
+    (&["KanaMode"], 0x70), (&["IntlRo"], 0x73), (&["F24"], 0x76), (&["Convert"], 0x79),
+    (&["NonConvert"], 0x7B), (&["IntlYen"], 0x7D), (&["NumpadComma"], 0x7E),
     (&["NumpadEnter"], 0xE01C), (&["ControlRight"], 0xE01D), (&["NumpadDivide"], 0xE035),
     (&["PrintScreen"], 0xE037), (&["AltRight"], 0xE038), (&["Home"], 0xE047),
     (&["ArrowUp"], 0xE048), (&["PageUp"], 0xE049), (&["ArrowLeft"], 0xE04B),
@@ -411,7 +416,7 @@ mod tests {
                     .map(move |(i, c)| (c.to_string(), first + i as u16))
             })
             .collect();
-        assert_eq!(page.len(), 104, "the page's table was read whole");
+        assert_eq!(page.len(), 123, "the page's table was read whole");
         assert_eq!(ours, page);
     }
 

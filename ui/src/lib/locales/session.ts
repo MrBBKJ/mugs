@@ -57,6 +57,7 @@ export const pl = {
   'session.log.stop': 'Zatrzymaj zapis sesji',
   'session.paste.title': 'Wkleić do terminala?',
   'session.paste.ok': 'Wklej',
+  'session.paste.at': 'Pierwszy znak sterujący, wiersz {line}',
   'session.paste.text': 'Schowek zawiera znaki sterujące (pokazane jako ^ i znak, np. ^[ to Esc): serwer może od razu wykonać wklejany tekst jako polecenia.',
   // Pliki (SFTP) i pliki ze schowka RDP
   'session.others': { one: 'i {n} inny', few: 'i {n} inne', many: 'i {n} innych', other: 'i {n} innego' },
@@ -172,6 +173,7 @@ export const en: Dict<typeof pl> = {
   'session.log.stop': 'Stop the session log',
   'session.paste.title': 'Paste into the terminal?',
   'session.paste.ok': 'Paste',
+  'session.paste.at': 'First control character, line {line}',
   'session.paste.text': 'The clipboard holds control characters (shown as ^ and a character, e.g. ^[ is Esc): the server may run the pasted text as commands at once.',
   'session.others': 'and {n} more',
   'session.over': 'over {gb} GB',

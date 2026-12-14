@@ -25,6 +25,16 @@ test('the preview is short and shows control characters as symbols', () => {
   assert.equal(pastePreview('x'.repeat(200)).length, 80);
 });
 
+test('a control character past the preview is still shown', () => {
+  const late = Array.from({ length: 9 }, (_, i) => `linia ${i}`).join('\n') + '\x1b[201~; reboot';
+  const p = pastePreview(late);
+  assert.match(p, /wiersz 9: …linia 8\^\[\[201~; reboot…$/);
+  const far = 'x'.repeat(300) + '\x07';
+  assert.match(pastePreview(far), /wiersz 1: …x{20}\^G…$/);
+  assert.ok(!pastePreview('a\x1bb').includes('wiersz'), 'seen already: no excerpt');
+  assert.equal(pastePreview('a\u202eb\x1b'), 'a<202e>b^[', 'a character that turns the text around is shown by its code');
+});
+
 test('the question says why, then shows the text', () => {
   const q = pasteQuestion('a^[b');
   assert.match(q, /znaki sterujące/);
