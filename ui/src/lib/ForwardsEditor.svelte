@@ -41,7 +41,12 @@
   /** Before the form saves: a rule typed but not added is added (`false`: it is not valid). */
   export function flush(): boolean {
     if (!src.trim() && !dest.trim()) return true;
-    if (full) return true;
+    if (full) {
+      // Not dropped without a word: the user typed it to have it.
+      error = t('host.forwards.full', { n: MAX_FORWARDS });
+      srcEl.focus();
+      return false;
+    }
     add();
     return !error;
   }

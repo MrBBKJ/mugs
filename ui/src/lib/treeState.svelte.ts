@@ -28,6 +28,8 @@ export class TreeState {
     readonly move: (id: string, parent: string | null, before: string | null) => void,
     /** Right click (or the menu key) on a row; `node` is `null` for the empty area. */
     readonly menu: (e: MouseEvent | KeyboardEvent, node: TreeNode | null) => void,
+    /** Whether `id` lies somewhere inside folder `folder`. */
+    readonly inside: (id: string, folder: string) => boolean = () => false,
   ) {}
 
   toggle(id: string) {

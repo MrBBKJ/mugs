@@ -117,6 +117,7 @@
     (id) => (index.get(id)?.folder ? tree.toggle(id) : tabs.connect(id)),
     (id, parent, before) => run(() => api.move(id, parent, before)),
     openMenu,
+    (id, folder) => ancestors(id, (x) => index.get(x)?.parent).includes(folder),
   );
   // Hosts with a session, for the tree: waiting for the user first (it needs an answer),
   // then open, then connecting.
