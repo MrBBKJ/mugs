@@ -154,6 +154,8 @@ impl<T: Send + 'static> Newest<T> {
         }
         let me = Arc::clone(self);
         spawn(Box::new(move || {
+            // A panic in `work` would otherwise leave `running` set, and nothing more would run.
+            let _stop = StopOnPanic(&me.running);
             loop {
                 let job = me
                     .next
@@ -176,6 +178,17 @@ impl<T: Send + 'static> Newest<T> {
                 }
             }
         }));
+    }
+}
+
+/// Clears the flag when dropped during unwinding.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(false, Ordering::Release);
+        }
     }
 }
 

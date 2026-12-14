@@ -84,25 +84,23 @@ impl Decoder {
     /// For a stream with these parameter sets (NAL units from their header byte, without start
     /// codes). `full_range`: what they say about the values, so that none are converted.
     pub fn new(sps: &[&[u8]], pps: &[&[u8]], full_range: bool) -> Result<Self, String> {
-        let sets: Vec<&[u8]> = sps.iter().chain(pps).copied().collect();
+        if sps.is_empty() || pps.is_empty() {
+            return Err("no parameter sets".into());
+        }
+        let checked = crate::sps::checked(sps)?;
+        let sets: Vec<&[u8]> = checked
+            .iter()
+            .map(Vec::as_slice)
+            .chain(pps.iter().copied())
+            .collect();
         let mut pointers = Vec::with_capacity(sets.len());
         let mut sizes = Vec::with_capacity(sets.len());
         for set in &sets {
             pointers.push(NonNull::from(*set).cast::<u8>());
             sizes.push(set.len());
         }
-        let (Some(pointer), Some(size)) = (
-            NonNull::new(pointers.as_mut_ptr()),
-            NonNull::new(sizes.as_mut_ptr()),
-        ) else {
-            return Err("no parameter sets".into());
-        };
-        if sps.is_empty() || pps.is_empty() {
-            return Err("no parameter sets".into());
-        }
-        for set in sps {
-            crate::sps::check(set)?;
-        }
+        let pointer = NonNull::from(pointers.as_mut_slice()).cast::<NonNull<u8>>();
+        let size = NonNull::from(sizes.as_mut_slice()).cast::<usize>();
         let mut format: *const CMFormatDescription = null();
         // SAFETY: both arrays have `sets.len()` entries that point to live slices, which are
         // copied; 4 is the length prefix `decode` writes.
