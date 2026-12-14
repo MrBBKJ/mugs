@@ -233,8 +233,8 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
             Some(Event::Error { message }) if rdp_proto::is_auth_failure(&message) => {
                 Outcome::AuthFailed
             }
-            Some(Event::Error { message }) => Outcome::Failed(message),
-            Some(Event::Closed { reason }) => Outcome::Failed(reason),
+            Some(Event::Error { message }) => Outcome::Failed(shown_reason(&message)),
+            Some(Event::Closed { reason }) => Outcome::Failed(shown_reason(&reason)),
             None => {
                 Outcome::Failed(trs!("Proces RDP zakończył się.", "The RDP process ended.").into())
             }
