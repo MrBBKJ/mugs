@@ -386,6 +386,16 @@ fn usable_name(raw: &str) -> String {
         .unwrap_or_else(|| "_".into())
 }
 
+/// `incoming_name`, or with `_` before it where Windows does not take it (as `usable_name`):
+/// never `None`, so one such file does not stop a download of several.
+pub(crate) fn incoming_usable_name(raw: &str) -> String {
+    let name = usable_name(raw);
+    match name.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None => name,
+    }
+}
+
 /// A server's file or folder with names made safe.
 /// Only what lands in the folder the user picked loses its leading dot: what is inside a
 /// copied folder (`.gitignore`) stays in that new folder, where no program looks for it.
@@ -924,6 +934,11 @@ mod tests {
             Some("_bash_profile")
         );
         assert_eq!(incoming_name("raport.pdf").as_deref(), Some("raport.pdf"));
+        // A name Windows does not take still gives a file (SFTP downloads go on past it).
+        assert_eq!(incoming_name("aux.c"), None);
+        assert_eq!(incoming_usable_name("aux.c"), "_aux.c");
+        assert_eq!(incoming_usable_name(".profile"), "_profile");
+        assert_eq!(incoming_usable_name("raport.pdf"), "raport.pdf");
     }
 
     #[test]

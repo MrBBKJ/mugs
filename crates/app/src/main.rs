@@ -234,6 +234,7 @@ fn main() {
         // The process exits right after this event: session tasks never get to clean up.
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                app.state::<sessions::Sessions>().remove_partial_downloads();
                 mstsc::forget_all();
                 if let Some(root) = sessions::staging_root(app) {
                     rdp_files::clear_staging(&root);

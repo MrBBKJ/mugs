@@ -317,6 +317,13 @@ impl Sessions {
     }
 
     /// The file panel side of a session.
+    /// At exit: files of downloads still running are removed (the process ends at once).
+    pub fn remove_partial_downloads(&self) {
+        for l in lock(&self.live).values() {
+            l.sftp.remove_partial();
+        }
+    }
+
     pub(crate) fn sftp_slot(&self, id: u64) -> Result<Arc<crate::sftp::Slot>, String> {
         Ok(self.get(id)?.sftp.clone())
     }
