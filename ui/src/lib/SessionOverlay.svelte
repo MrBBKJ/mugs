@@ -232,7 +232,7 @@
         <p class="message" class:error={conn.stage === 'error'}>{conn.message}</p>
         <div class="row">
           {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
-          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.connect()}>{t('session.reconnect')}</button>
+          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
         </div>
       </div>
     {/if}

@@ -55,7 +55,6 @@ export interface LookView {
   tabColor: Val<TabColor> | null;
 }
 export type RdpBackend = 'builtin' | 'system' | 'embedded';
-/** Terminal size: follow the window, or fixed columns and rows (font scales). */
 /** What a window resize does: more cells (fit), bigger font (fixed), bigger font only when maximised, nothing (locked). */
 export type ResizeMode = 'fit' | 'fixed' | 'maximised' | 'locked';
 export type Screen = { mode: 'fit' } | { mode: 'fixed' | 'maximised' | 'locked'; cols: number; rows: number };
@@ -103,13 +102,13 @@ export interface EffectiveView {
   nrcs: Val<Nrcs> | null;
   answerback: Val<string> | null;
 }
-/** A YubiKey added for unlocking; `current`: made for the file's current password. */
 /** A copy of the hosts file kept on this device. */
 export interface CopyView { which: string; savedBy: string; savedAt: number; hosts: number }
 /** A remembered server key; `fingerprint` null: the line cannot be read. */
 export interface KnownKey {
   kind: 'ssh' | 'rdp'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
 }
+/** A YubiKey added for unlocking; `current`: made for the file's current password. */
 export interface YubiKeyView { serial: number; added: number; current: boolean }
 export interface Status {
   path: string; exists: boolean; backups: boolean; unlocked: boolean; inAppFolder: boolean;
@@ -240,8 +239,8 @@ export interface Snippet {
   text: string;
   /** Enter after the text. */
   enter: boolean;
-  /** Only for this host or the hosts in this folder; `null`: every host. */
-  target: string | null;
+  /** Only for this host or the hosts in this folder; missing or `null`: every host. */
+  target?: string | null;
 }
 export type ImportSource = 'ssh-config' | 'mremoteng';
 /** What an import file holds (`import::Preview`); passwords never, only whether a host has one. */
@@ -508,8 +507,8 @@ export const api = {
     call<void>('session_resize', { id, cols, rows, scale: scale ?? null }),
   ack: (id: number, bytes: number) => call<void>('session_ack', { id, bytes }),
   closeSession: (id: number) => call<void>('session_close', { id }),
-  /** Start saving the output to a file the user picks (its path; `null`: cancelled) or stop. */
-  /** `onStopped(why)`: logging stopped by itself (the 1 GiB limit, the file failed). */
+  /** Start saving the output to a file the user picks (its path; `null`: cancelled) or stop.
+   *  `onStopped(why)`: logging stopped by itself (the 1 GiB limit, the file failed). */
   sessionLog: (id: number, on: boolean, onStopped: (why: string) => void) =>
     call<string | null>('session_log', { id, on, stopped: inTauri ? new Channel<string>(onStopped) : { onmessage: onStopped } }),
   sessionLook: (host: string) => call<LookValues>('session_look', { host }),
