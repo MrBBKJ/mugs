@@ -45,7 +45,7 @@ export function pastePreview(text: string, maxLines = 5, width = 80): string {
       const chars = [...all[line]];
       const i = [...all[line].slice(0, at)].length;
       const excerpt = chars.slice(Math.max(0, i - 20), i + 40).map(visible).join('');
-      out += `\n…\n${t('session.paste.at', { line: line + 1 })}: …${excerpt}…`;
+      out += `${out.endsWith('\n…') ? '' : '\n…'}\n${t('session.paste.at', { line: line + 1 })}: …${excerpt}…`;
     }
   }
   return out;

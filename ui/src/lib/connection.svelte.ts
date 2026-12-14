@@ -146,7 +146,8 @@ export class Connection {
     this.set('closed');
   }
 
-  /** "Połącz ponownie" by hand: a new series of automatic tries, if the host has them. */
+  /** "Połącz ponownie" by hand: the count of automatic tries starts again (they follow the next
+   *  dropped connection; a failed try by hand waits for the user). */
   reconnect() {
     clearInterval(this.retryTimer);
     this.retries = 0;

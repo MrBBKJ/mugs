@@ -56,7 +56,7 @@
     const f = (e.clientY - r.top) / r.height;
     if (node.folder && f > 0.25 && f < 0.75) return { parent: node.id, before: null, row: node.id, at: 'into' };
     // Below an open folder with something in it the line is above its first child: that is where it goes.
-    if (node.folder && expanded && node.children.length && f >= 0.75) return { parent: node.id, before: node.children[0].id, row: node.id, at: 'after' };
+    if (node.folder && expanded && !tree.filter && node.children.length && f >= 0.75) return { parent: node.id, before: node.children[0].id, row: node.id, at: 'after' };
     if (f < 0.5) return { parent, before: node.id, row: node.id, at: 'before' };
     return { parent, before: next, row: node.id, at: 'after' };
   }

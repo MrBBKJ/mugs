@@ -10,8 +10,10 @@ export const MAC = typeof navigator !== 'undefined' && /^Mac/.test(navigator.pla
 /** Windows: where Windows' own RDP clients (mstsc, embedded) exist. */
 export const WINDOWS = typeof navigator !== 'undefined' && /^Win/.test(navigator.platform ?? '');
 
-/** AltGr is held (a character of the layout's third level, not a combination). */
-export const altGraph = (e: { getModifierState?: (key: string) => boolean }) => !!e.getModifierState?.('AltGraph');
+/** AltGr typed a character (the layout's third level), so the press is no combination. A press
+ *  with AltGr that types nothing (`key` is 'Unidentified', 'Dead' or a key name) still is. */
+export const altGraph = (e: { key?: string; getModifierState?: (key: string) => boolean }) =>
+  !!e.getModifierState?.('AltGraph') && [...(e.key ?? '')].length === 1;
 
 const MODIFIERS = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight']);
 
@@ -19,11 +21,11 @@ const MODIFIERS = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRig
  *  a Mac, Ctrl elsewhere. The other one (⌃ Control on a Mac, Win/Super elsewhere) is written
  *  `Other`: it belongs to the terminal and the system, so no shortcut of the program has it. */
 export function comboOf(
-  e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'> & { getModifierState?: (key: string) => boolean },
+  e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'> & { key?: string; getModifierState?: (key: string) => boolean },
   mac = MAC,
 ): Combo | null {
   if (!e.code || MODIFIERS.has(e.code)) return null;
-  // Windows: AltGr comes as Ctrl+Alt; a character typed with it (~ [ ] @ on many layouts) is no shortcut.
+  // AltGr (Ctrl+Alt on Windows): a character typed with it (~ [ ] @ on many layouts) is no shortcut.
   if (!mac && altGraph(e)) return null;
   const [cmd, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
   const mods = [other ? 'Other' : '', cmd ? 'Ctrl' : '', e.altKey ? 'Alt' : '', e.shiftKey ? 'Shift' : ''].filter(Boolean);

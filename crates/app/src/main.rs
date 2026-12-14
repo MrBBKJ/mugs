@@ -1179,6 +1179,18 @@ mod ipc_tests {
                 "keymap": null, "legacySsh": null, "jump": b } } }),
         );
         assert!(looped.is_err(), "a loop through a bastion is refused");
+        let to_rdp = call(
+            &w,
+            "node_save",
+            json!({ "input": { "id": a, "parent": null, "folder": false, "name": "h",
+                "address": "127.0.0.1", "settings": { "protocol": "rdp", "port": null,
+                "username": null, "password": { "action": "keep" }, "encoding": null,
+                "keymap": null, "legacySsh": null, "jump": null } } }),
+        );
+        assert!(
+            to_rdp.is_err(),
+            "a bastion in use does not become an RDP host"
+        );
 
         // Own colours are accepted (only #rrggbb, 16 ANSI).
         let palette = json!({ "scheme": "custom", "background": "#000000", "foreground": "#ffb000",

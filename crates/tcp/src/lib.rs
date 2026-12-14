@@ -18,14 +18,24 @@ const PER_ADDRESS: Duration = Duration::from_secs(5);
 /// the last address: the caller has one.
 pub async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    // The whole round of addresses, not each one: an unreachable IPv6 address must not cost
+    // the waits before IPv4 is tried.
+    if cfg!(target_os = "macos") {
+        patiently(|| each(&addrs)).await
+    } else {
+        each(&addrs).await
+    }
+}
+
+async fn each(addrs: &[SocketAddr]) -> Result<TcpStream, Error> {
     let mut last = Error::new(ErrorKind::NotFound, "no address");
     for (i, &a) in addrs.iter().enumerate() {
         let r = if i + 1 < addrs.len() {
-            tokio::time::timeout(PER_ADDRESS, one(a))
+            tokio::time::timeout(PER_ADDRESS, TcpStream::connect(a))
                 .await
                 .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
         } else {
-            one(a).await
+            TcpStream::connect(a).await
         };
         match r {
             Ok(s) => return Ok(s),
@@ -33,14 +43,6 @@ pub async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
         }
     }
     Err(last)
-}
-
-async fn one(a: SocketAddr) -> Result<TcpStream, Error> {
-    if cfg!(target_os = "macos") {
-        patiently(|| TcpStream::connect(a)).await
-    } else {
-        TcpStream::connect(a).await
-    }
 }
 
 /// macOS checks the Local Network permission during a program's first connection, and refuses

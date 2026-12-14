@@ -1037,6 +1037,13 @@ async fn login(
                 sent |= !answers.is_empty();
                 match h.authenticate_keyboard_interactive_respond(answers).await {
                     Ok(r) => reply = r,
+                    // Gone after the password was sent (e.g. "too many authentication
+                    // failures"): it was refused, not unchecked.
+                    Err(_) if sent => {
+                        return Login::Failed {
+                            password_sent: true,
+                        };
+                    }
                     Err(_) => return Login::Closed,
                 }
             }

@@ -180,7 +180,7 @@ export function keyLabel(b: Pick<Binding, 'key' | 'ctrl' | 'alt' | 'shift' | 'me
 }
 
 export function matches(b: Binding, e: KeyboardEvent, mac = MAC): boolean {
-  // Windows: AltGr comes as Ctrl+Alt; the character typed with it is no binding.
+  // AltGr (Ctrl+Alt on Windows): the character typed with it is no binding.
   if (!mac && altGraph(e)) return false;
   return b.key === e.code && !!b.ctrl === e.ctrlKey && !!b.alt === e.altKey && !!b.shift === e.shiftKey && !!b.meta === e.metaKey;
 }

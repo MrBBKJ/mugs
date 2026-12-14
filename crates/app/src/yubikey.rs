@@ -176,14 +176,22 @@ fn devices() -> Res<Vec<Dev>> {
 /// else the first one (whose serial the caller's error names).
 fn device(wanted: impl Fn(u32) -> bool) -> Res<(Dev, u32)> {
     let mut first = None;
+    // A key that does not answer (busy in another program) does not hide the others.
+    let mut failed = None;
     for mut dev in devices()? {
-        let serial = yubikey::serial(&mut dev).map_err(yk_error)?;
+        let serial = match yubikey::serial(&mut dev) {
+            Ok(s) => s,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
         if wanted(serial) {
             return Ok((dev, serial));
         }
         first.get_or_insert((dev, serial));
     }
-    first.ok_or_else(|| yk_error(yubikey::Error::NotFound))
+    first.ok_or_else(|| yk_error(failed.unwrap_or(yubikey::Error::NotFound)))
 }
 
 #[cfg(test)]

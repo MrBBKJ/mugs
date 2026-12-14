@@ -838,21 +838,27 @@ pub fn check_address(address: &str) -> Result<&str, TreeError> {
     Ok(address)
 }
 
-/// Notes from another device: cleaned and cut to [`MAX_NOTES`].
 /// Another device may have written two nodes with one id, or the nil id (which stands for
 /// "no bastion", see [`NO_JUMP`]): the tree finds nodes by id, so each of those gets a new one.
+/// Derived from the old id and the tree's order, not random: until the file is saved, every
+/// load gives the same ids (approvals, the selection and sync compare by id).
 fn unique_ids(nodes: &mut [Node], seen: &mut std::collections::HashSet<Uuid>) {
     for n in nodes {
-        if n.id == NO_JUMP || !seen.insert(n.id) {
-            n.id = Uuid::new_v4();
-            seen.insert(n.id);
+        let old = n.id;
+        let mut k: u128 = 0;
+        while n.id == NO_JUMP || seen.contains(&n.id) {
+            k += 1;
+            let mixed = old.as_u128() ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+            n.id = uuid::Builder::from_random_bytes(mixed.to_be_bytes()).into_uuid();
         }
+        seen.insert(n.id);
         if let Kind::Folder { children } = &mut n.kind {
             unique_ids(children, seen);
         }
     }
 }
 
+/// Notes from another device: cleaned and cut to [`MAX_NOTES`].
 fn clean_notes(nodes: &mut [Node]) {
     for n in nodes {
         if !n.notes.is_empty() {
@@ -1928,6 +1934,10 @@ mod tests {
         assert_eq!(ids.len(), 3, "every node has its own id");
         assert!(!ids.contains(&NO_JUMP));
         assert!(ids.contains(&a_id), "the first holder keeps its id");
+        let again = Document::from_json(json.as_bytes()).unwrap();
+        let ids_again: Vec<Uuid> = again.nodes.iter().map(|n| n.id).collect();
+        let ids: Vec<Uuid> = back.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, ids_again, "the same ids at every load");
     }
 
     #[test]

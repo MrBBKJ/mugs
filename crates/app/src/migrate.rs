@@ -40,16 +40,21 @@ pub fn from_old_folder(new: &Path) -> std::io::Result<bool> {
     }
     let tmp = parent.join(format!(".{name}.copy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let copied = copy_dir(&old, &tmp).and_then(|()| {
+    if let Err(e) = copy_dir(&old, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let placed = (|| {
         // Folders the web view made before us hold nothing (it starts with the window, later).
         if new.exists() {
             std::fs::remove_dir(new)?;
         }
         std::fs::rename(&tmp, new)
-    });
-    if let Err(e) = copied {
+    })();
+    if let Err(e) = placed {
         let _ = std::fs::remove_dir_all(&tmp);
-        // A second start at the same moment got there first: the data is in place.
+        // Only putting the copy in place: a second start at the same moment got there first,
+        // and the data is in place. A failed copy above is always an error.
         return if is_empty(new) { Err(e) } else { Ok(false) };
     }
     repoint(&old, new);

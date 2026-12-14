@@ -48,6 +48,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 const ANY_READER: &str = r"\\?PnP?\Notification";
 /// Readers one call may ask about (Windows itself takes 10 and the name above).
 const MAX_READERS: usize = 32;
+/// ATR masks in one `LocateCardsByATR`: a Windows server sends one per card type it knows,
+/// which can be more than readers.
+const MAX_ATR_MASKS: usize = 256;
 /// Length in a request: "as much as needed".
 const ANY_LENGTH: u32 = u32::MAX;
 
@@ -547,7 +550,7 @@ impl Worker {
                 ))
             }
             Call::LocateCardsByAtrCall(c) => {
-                if c.states.len() > MAX_READERS || c.atr_masks.len() > MAX_READERS {
+                if c.states.len() > MAX_READERS || c.atr_masks.len() > MAX_ATR_MASKS {
                     return Err(Code::InvalidParameter);
                 }
                 self.look(&mut c.states).map_err(code)?;
@@ -608,11 +611,15 @@ impl Worker {
                 match io {
                     Io::BeginTransaction => service.begin(card),
                     Io::EndTransaction => service.end(card, c.disposition),
-                    // Forgotten only once closed: a refused disposition leaves it open, still
-                    // counted and reset at the end.
-                    Io::Disconnect => service.disconnect(card, c.disposition).map(|()| {
-                        self.cards.remove(&c.handle);
-                    }),
+                    // A refused disposition (invalid value or parameter) leaves it open, still
+                    // counted and reset at the end; closed, or gone with its reader, forgotten.
+                    Io::Disconnect => {
+                        let r = service.disconnect(card, c.disposition);
+                        if !matches!(r, Err(0x8010_0011 | 0x8010_0004)) {
+                            self.cards.remove(&c.handle);
+                        }
+                        r
+                    }
                     _ => return Err(Code::UnsupportedFeature),
                 }
                 .map_err(code)?;
@@ -1392,13 +1399,17 @@ mod tests {
         let (code, _) = ask(
             &mut cards,
             Io::LocateCardsByAtrW,
-            look(MAX_READERS, MAX_READERS),
+            look(MAX_READERS, MAX_ATR_MASKS),
         );
         assert_eq!(code, 0);
         let refused = u32::from(Code::InvalidParameter);
         let (code, _) = ask(&mut cards, Io::LocateCardsByAtrW, look(MAX_READERS + 1, 1));
         assert_eq!(code, refused);
-        let (code, _) = ask(&mut cards, Io::LocateCardsByAtrW, look(1, MAX_READERS + 1));
+        let (code, _) = ask(
+            &mut cards,
+            Io::LocateCardsByAtrW,
+            look(1, MAX_ATR_MASKS + 1),
+        );
         assert_eq!(code, refused);
     }
 

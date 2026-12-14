@@ -834,7 +834,25 @@ impl Store {
         let seen = look(&self.path());
         let _writing = self.writer();
         let copy = self.with_open(|open| {
+            // The version the user was shown: one that arrived meanwhile is not picked unseen.
+            let shown = open
+                .conflict
+                .as_ref()
+                .map(|c| (c.theirs.version(), c.copy.clone()));
             self.refresh(open, seen)?;
+            if let (Some((version, copy)), Some(now)) = (shown, open.conflict.as_mut()) {
+                if now.theirs.version() != version {
+                    return Err(trs!(
+                        "W międzyczasie przyszła inna wersja pliku. Sprawdź konflikt jeszcze raz.",
+                        "Another version of the file arrived meanwhile. Check the conflict again."
+                    )
+                    .into());
+                }
+                // The same version read again from the file: still the sync client's copy.
+                if now.copy.is_none() {
+                    now.copy = copy;
+                }
+            }
             let c = open.conflict.take().ok_or(trs!(
                 "Nie ma konfliktu do rozstrzygnięcia.",
                 "There is no conflict to resolve."
@@ -1586,6 +1604,19 @@ impl Store {
             .ok_or(trs!("Błąd klucza kopii.", "Copy key error."))?;
         let is_old = || store.is_retired_password(password.as_bytes());
         let mut open = store.unlocked(key, copy.doc, &copy.bytes, false, is_old)?;
+        // The copy differs from the version last seen here (`unlocked` made that the open one,
+        // with the copy as a conflict): the user picked the copy, so it is settled as a pick of
+        // "theirs" would be. The last seen version is kept aside and named in the history,
+        // before anything on disk moves: a failure here leaves the file where it was.
+        if let Some(c) = open.conflict.take() {
+            let ours = std::mem::replace(&mut open.doc, c.theirs);
+            store.keep_aside(&open.key, &ours, "ta-wersja")?;
+            if let Some(v) = ours.version()
+                && !open.doc.history.contains(&v)
+            {
+                open.doc.history.push(v);
+            }
+        }
         let path = store.path();
         if path.exists() {
             let dir = store.conflicts_dir();
@@ -1611,18 +1642,6 @@ impl Store {
                             "Could not move the damaged file aside (it stays in place): {e}"
                         )
                     })?;
-            }
-        }
-        // The copy differs from the version last seen here (`unlocked` made that the open one,
-        // with the copy as a conflict): the user picked the copy, so it is settled as a pick of
-        // "theirs" would be. The last seen version is kept aside and named in the history.
-        if let Some(c) = open.conflict.take() {
-            let ours = std::mem::replace(&mut open.doc, c.theirs);
-            store.keep_aside(&open.key, &ours, "ta-wersja")?;
-            if let Some(v) = ours.version()
-                && !open.doc.history.contains(&v)
-            {
-                open.doc.history.push(v);
             }
         }
         let doc = open.doc.clone();

@@ -1052,24 +1052,31 @@ fn check_jump(doc: &Document, node: Option<Uuid>, input: &SettingsInput) -> Resu
         Some(j) if !matches!(doc.find(j).map(|n| &n.kind), Some(Kind::Host { .. })) => {
             Err(TreeError::BadJump)
         }
-        // A bastion is an SSH host.
-        Some(j)
-            if doc
-                .find(j)
-                .and_then(|n| n.settings.protocol)
-                .is_some_and(|p| p != Protocol::Ssh) =>
-        {
-            Err(TreeError::BadJump)
-        }
+        // A bastion is an SSH host (its own protocol, or the one it inherits).
+        Some(j) if !ssh_host(doc, j) => Err(TreeError::BadJump),
         _ => Ok(()),
     }
 }
 
-/// Hosts whose bastion chain does not work (a loop, too long, a bastion gone).
+fn ssh_host(doc: &Document, id: Uuid) -> bool {
+    doc.effective(Some(id), false)
+        .is_some_and(|e| e.protocol.value == Protocol::Ssh)
+}
+
+/// The host's bastion chain, each bastion an SSH host.
+fn chain(doc: &Document, host: Uuid) -> Result<Vec<Uuid>, TreeError> {
+    let chain = doc.jump_chain(host)?;
+    match chain.iter().all(|b| ssh_host(doc, *b)) {
+        true => Ok(chain),
+        false => Err(TreeError::BadJump),
+    }
+}
+
+/// Hosts whose bastion chain does not work (a loop, too long, a bastion gone or not SSH).
 fn broken_chains(doc: &Document) -> std::collections::HashSet<Uuid> {
     doc.host_names()
         .into_iter()
-        .filter(|(id, _)| doc.jump_chain(*id).is_err())
+        .filter(|(id, _)| chain(doc, *id).is_err())
         .map(|(id, _)| id)
         .collect()
 }
@@ -1079,7 +1086,7 @@ fn broken_chains(doc: &Document) -> std::collections::HashSet<Uuid> {
 /// device, an older file) do not stop other edits.
 fn check_chains(doc: &Document, broken: &std::collections::HashSet<Uuid>) -> Result<(), TreeError> {
     for (id, _) in doc.host_names() {
-        if let Err(e) = doc.jump_chain(id)
+        if let Err(e) = chain(doc, id)
             && !broken.contains(&id)
         {
             return Err(e);

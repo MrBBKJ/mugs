@@ -68,6 +68,8 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
     let mut ids: Vec<&Uuid> = a.keys().chain(b.keys()).collect();
     ids.sort();
     ids.dedup();
+    // Changed nodes listed already: a folder whose order changed too is not listed twice.
+    let mut listed = std::collections::HashSet::new();
     for id in ids {
         match (a.get(id), b.get(id)) {
             (Some(x), None) => push(&mut d.only_ours, &x.path, &mut d.more),
@@ -80,6 +82,7 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
                 } else {
                     format!("{} \u{2192} {}", short(&x.path), short(&y.path))
                 };
+                listed.insert(*id);
                 if d.changed.len() < MAX_LISTED {
                     d.changed.push(name);
                 } else {
@@ -103,7 +106,7 @@ pub fn diff(ours: &Document, theirs: &Document) -> Diff {
                 .collect()
         };
         let (la, lb) = (&oa[parent], &ob[parent]);
-        if common(la, lb) != common(lb, la) {
+        if common(la, lb) != common(lb, la) && !parent.is_some_and(|id| listed.contains(&id)) {
             let name = match parent {
                 None => trs!("Kolejność w drzewie", "Tree order"),
                 Some(id) => b.get(id).map_or("", |f| f.path.as_str()),
