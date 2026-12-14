@@ -1,7 +1,7 @@
 //! OpenSSH client config (`~/.ssh/config`): one host per concrete `Host` name, with the
 //! options that apply to it the way ssh reads them (first value wins, wildcard blocks such as
-//! `Host *` included). `Match` blocks, `Include` and wildcard-only names are skipped and
-//! counted; tunnels and `ProxyCommand` are not imported.
+//! `Host *` included). `Match` blocks and `Include` are skipped and counted; wildcard-only
+//! names make no host; tunnels and `ProxyCommand` are not imported.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,6 +13,21 @@ struct Block {
     patterns: Vec<String>,
     options: Vec<(String, Vec<String>)>,
 }
+
+/// The only options read below: others are not kept (a line of each would otherwise be
+/// stored, and scanned once per host).
+const USED: [&str; 6] = [
+    "hostname",
+    "port",
+    "user",
+    "identityfile",
+    "proxycommand",
+    "proxyjump",
+];
+/// Pattern × name steps for all hosts together (`glob` takes at most that for one pattern).
+const MATCH_BUDGET: usize = 50_000_000;
+/// `Host` blocks kept at most (a file of bare `Host a` lines would otherwise fill memory).
+const MAX_BLOCKS: usize = 4 * MAX_ITEMS;
 
 /// Arguments of one line: words, with double quotes grouping.
 fn words(s: &str) -> Vec<String> {
@@ -74,18 +89,23 @@ fn glob(pattern: &[char], name: &[char]) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
+/// A `Host` line's patterns, made once: negated or not, and their characters.
+fn compiled(patterns: &[String]) -> Vec<(bool, Vec<char>)> {
+    patterns
+        .iter()
+        .map(|p| match p.strip_prefix('!') {
+            Some(p) => (true, p.chars().collect()),
+            None => (false, p.chars().collect()),
+        })
+        .collect()
+}
+
 /// A `Host` line matches when one pattern matches and no negated one does.
-fn matches(patterns: &[String], name: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
+fn matches(patterns: &[(bool, Vec<char>)], name: &[char]) -> bool {
     let mut hit = false;
-    for p in patterns {
-        let (neg, p) = match p.strip_prefix('!') {
-            Some(p) => (true, p),
-            None => (false, p.as_str()),
-        };
-        let p: Vec<char> = p.chars().collect();
-        if glob(&p, &name) {
-            if neg {
+    for (neg, p) in patterns {
+        if glob(p, name) {
+            if *neg {
                 return false;
             }
             hit = true;
@@ -137,8 +157,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
             "host" => {
                 in_match = false;
                 let mut patterns = words(rest);
-                // A file from elsewhere: bounded work per host (patterns are tried for each).
+                // A file from elsewhere: bounded work per host (a wildcard block's patterns are
+                // tried for each name).
                 let wild = patterns.iter().any(|p| !concrete(p));
+                if blocks.len() > MAX_BLOCKS {
+                    // Not kept at all: its options are passed over like a Match block's.
+                    skipped_hosts += 1;
+                    in_match = true;
+                    continue;
+                }
                 if patterns.len() > MAX_PATTERNS
                     || patterns
                         .iter()
@@ -160,13 +187,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 matches_skipped += 1;
             }
             "include" => includes += 1,
-            _ if in_match => {}
+            _ if in_match || !USED.contains(&key.as_str()) => {}
             _ if rest.len() > MAX_VALUE => long_values += 1,
-            _ => blocks
-                .last_mut()
-                .expect("starts with the global block")
-                .options
-                .push((key, words(rest))),
+            _ => {
+                // Only the first value of a block can win.
+                let b = blocks.last_mut().expect("starts with the global block");
+                if !b.options.iter().any(|(k, _)| *k == key) {
+                    b.options.push((key, words(rest)));
+                }
+            }
         }
     }
     if matches_skipped > 0 {
@@ -232,6 +261,13 @@ pub(crate) fn parse(text: &str) -> Parsed {
         }
     }
 
+    let compiled: HashMap<usize, Vec<(bool, Vec<char>)>> = patterned
+        .iter()
+        .map(|&i| (i, compiled(&blocks[i].patterns)))
+        .collect();
+    // The cost of one name: every pattern, each against that name.
+    let per_char: usize = compiled.values().flatten().map(|(_, p)| p.len() + 1).sum();
+    let mut budget = MATCH_BUDGET;
     let mut chains: Vec<(String, Vec<String>)> = Vec::new();
     for alias in &names {
         if out.items.len() >= MAX_ITEMS {
@@ -254,6 +290,19 @@ pub(crate) fn parse(text: &str) -> Parsed {
             );
             continue;
         };
+        let chars: Vec<char> = alias.chars().collect();
+        let cost = per_char.saturating_mul(chars.len() + 1);
+        if cost > budget {
+            out.skip(
+                alias,
+                trs!(
+                    "plik za złożony (wzorce Host)",
+                    "file too complex (Host patterns)"
+                ),
+            );
+            continue;
+        }
+        budget -= cost;
         let mut found = plain
             .get(&alias.to_ascii_lowercase())
             .cloned()
@@ -262,7 +311,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             patterned
                 .iter()
                 .copied()
-                .filter(|&i| matches(&blocks[i].patterns, alias)),
+                .filter(|i| matches(&compiled[i], &chars)),
         );
         found.sort_unstable();
         // First value wins, over every block that matches the name, in file order.
@@ -368,6 +417,15 @@ pub(crate) fn parse(text: &str) -> Parsed {
                 host.jump = Some(Jump::Direct);
             } else {
                 // user@host:port → host; each hop must be a host of this file.
+                if j.contains(['@', ':']) {
+                    out.skip(
+                        alias,
+                        tr!(
+                            "ProxyJump {j}: użytkownik i port bastionu wzięte z jego bloku Host",
+                            "ProxyJump {j}: the jump host's user and port come from its own Host block"
+                        ),
+                    );
+                }
                 let hops: Vec<String> = j
                     .split(',')
                     .map(|h| {
@@ -570,6 +628,11 @@ Host *
         assert!(why.iter().any(|w| w.starts_with("Include")), "{why:?}");
         assert!(why.iter().any(|w| w.starts_with("evil")), "{why:?}");
         assert!(why.iter().any(|w| w.starts_with("far")), "{why:?}");
+        assert!(
+            why.iter()
+                .any(|w| w.starts_with("web: ProxyJump admin@bastion:2222")),
+            "the hop's own user and port are not taken: {why:?}"
+        );
         assert!(
             why.iter().any(|w| w.starts_with("bastion: różne łańcuchy")),
             "web goes through bastion directly, db through inner first: {why:?}"
