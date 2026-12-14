@@ -74,29 +74,30 @@ fn registry_path(store: &Store) -> PathBuf {
 }
 
 fn load(path: &Path) -> Res<Registry> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
-        Err(e) => {
-            return Err(tr!(
-                "Nie można odczytać listy kluczy YubiKey: {e}",
-                "Cannot read the YubiKey list: {e}"
-            ));
-        }
+    use std::io::Read as _;
+    let cannot = |e: std::io::Error| {
+        tr!(
+            "Nie można odczytać listy kluczy YubiKey: {e}",
+            "Cannot read the YubiKey list: {e}"
+        )
     };
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    // As the other private files: checked on the open file, never more than the limit read.
+    let file = match vault::open_file(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::default()),
+        Err(e) => return Err(cannot(e)),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut text)
+        .map_err(cannot)?;
+    if text.len() as u64 > MAX_FILE {
         return Err(trs!(
             "Lista kluczy YubiKey jest uszkodzona.",
             "The YubiKey list is damaged."
         )
         .into());
     }
-    let text = std::fs::read(path).map_err(|e| {
-        tr!(
-            "Nie można odczytać listy kluczy YubiKey: {e}",
-            "Cannot read the YubiKey list: {e}"
-        )
-    })?;
     let mut r: Registry = serde_json::from_slice(&text).map_err(|_| {
         trs!(
             "Lista kluczy YubiKey jest uszkodzona.",
@@ -258,9 +259,28 @@ pub(crate) fn remove(store: &Store, serial: u32) -> Res<()> {
     save(&path, &reg)
 }
 
-/// After a password change: the entries hold the old key, which opens nothing any more.
-pub(crate) fn forget_all(store: &Store) {
+/// After a password change: the entries hold the old key, which opens nothing any more. Those
+/// for the same file under earlier paths (before a move) hold it too; other files' stay.
+pub(crate) fn forget_all(store: &Store, old_salt: [u8; 16]) {
     let _ = std::fs::remove_file(registry_path(store));
+    let Ok(entries) = std::fs::read_dir(&store.data) else {
+        return;
+    };
+    let old_salt = hex(&old_salt);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("yubikey-") && name.ends_with(".json")) {
+            continue;
+        }
+        let path = e.path();
+        if let Ok(mut reg) = load(&path) {
+            let before = reg.entries.len();
+            reg.entries.retain(|e| e.salt != old_salt);
+            if reg.entries.len() != before {
+                let _ = save(&path, &reg);
+            }
+        }
+    }
 }
 
 /// Opens the file with the connected key; the same checks as an unlock with the password.
@@ -378,6 +398,7 @@ pub async fn yubikey_add<R: tauri::Runtime>(
 
 #[tauri::command(async)]
 pub fn yubikey_remove(store: State<'_, Store>, serial: u32) -> Res<()> {
+    store.require_unlocked()?;
     remove(&store, serial)
 }
 

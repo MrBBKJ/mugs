@@ -352,27 +352,25 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
 #[tauri::command]
 /// `accept_old`: open even a file sealed with a password this device knows was replaced
 /// (the user confirmed after [`crate::file::old_password()`]).
-pub async fn vault_unlock(
-    store: State<'_, Store>,
+pub async fn vault_unlock<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     password: String,
     accept_old: Option<bool>,
 ) -> Res<()> {
     let password = Zeroizing::new(password);
-    let typed = password.clone();
-    let path = store.path();
-    let bytes = vault::read(&path).map_err(vault_error)?;
-    let disk_bytes = bytes.clone();
-    let (key, plain) =
-        tauri::async_runtime::spawn_blocking(move || vault::open(&bytes, password.as_bytes()))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(vault_error)?;
-    let doc = parse(&plain)?;
-    let is_old = || store.is_retired_password(typed.as_bytes());
-    let open = store.unlocked(key, doc, &disk_bytes, accept_old.unwrap_or(false), is_old)?;
-    *store.lock() = Some(open);
-    store.scan_copies(Some(crate::file::MAX_COPIES));
-    Ok(())
+    // All of it on a blocking thread: the key, up to 8 more derivations for replaced-password
+    // markers, and the scan of conflict copies.
+    crate::file::blocking(app, move |store| {
+        let bytes = vault::read(&store.path()).map_err(vault_error)?;
+        let (key, plain) = vault::open(&bytes, password.as_bytes()).map_err(vault_error)?;
+        let doc = parse(&plain)?;
+        let is_old = || store.is_retired_password(password.as_bytes());
+        let open = store.unlocked(key, doc, &bytes, accept_old.unwrap_or(false), is_old)?;
+        *store.lock() = Some(open);
+        store.scan_copies(Some(crate::file::MAX_COPIES));
+        Ok(())
+    })
+    .await
 }
 
 // Off the main thread: it waits for the store lock, which a slow save may hold a moment.

@@ -264,7 +264,8 @@
     api.rdpClipboardSync(id).then(() => {
       offerNote = offerHidden = '';
     }, (e) => { if (conn.stage === 'open' && String(e) !== offerHidden) offerNote = String(e); });
-    api.rdpKeygrab(id);
+    // Refused behind the lock screen: nothing to do then.
+    api.rdpKeygrab(id).catch(() => {});
     grabbing = true;
   }
 

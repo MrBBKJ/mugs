@@ -383,11 +383,11 @@ impl Sessions {
 
     /// Ends every session (another hosts file was opened).
     pub fn close_all(&self) {
-        let mut live = lock(&self.live);
-        // Dropping the senders makes each writer task disconnect.
-        live.clear();
-        drop(live);
+        // First: a connect finishing after this is refused, one finishing before it is cleared
+        // below (whether or not the caller locked first).
         self.cancel_pending();
+        // Dropping the senders makes each writer task disconnect.
+        lock(&self.live).clear();
     }
 
     /// Stops connects still in progress (the lock: open sessions stay, but nothing new starts
@@ -966,6 +966,17 @@ async fn open(
         .iter()
         .map(|h| address_port(&h.address, h.port))
         .collect();
+    // Before any user name is asked for one that could not be used anyway.
+    if let Some(b) = conn.hops[..conn.hops.len().saturating_sub(1)]
+        .iter()
+        .find(|b| b.protocol != Protocol::Ssh)
+    {
+        return Err(failed(tr!(
+            "Bastion „{}” musi używać SSH.",
+            "Jump host “{}” must use SSH.",
+            b.name
+        )));
+    }
     let extras = windows_extras(&conn);
     let ids = conn.ids;
     let mut hops = conn.hops;
@@ -987,13 +998,6 @@ async fn open(
         (None, Protocol::Telnet) => telnet::DEFAULT_TERMINAL_TYPE.to_string(),
         (None, _) => ssh::DEFAULT_TERM.to_string(),
     };
-    if let Some(b) = hops.iter().find(|b| b.protocol != Protocol::Ssh) {
-        return Err(failed(tr!(
-            "Bastion „{}” musi używać SSH.",
-            "Jump host “{}” must use SSH.",
-            b.name
-        )));
-    }
     let rdp_trust = trust.get(&host).cloned();
     let legacy_ssh = hops.iter().any(|h| h.legacy_ssh)
         || (target.protocol == Protocol::Ssh && target.legacy_ssh);
@@ -1138,7 +1142,10 @@ async fn open(
         binary: protocol == Protocol::Rdp,
         clipboard: conn.rdp_clipboard,
         encoding: conn.encoding,
-        keepalive: keepalive(conn.keepalive),
+        // Only Telnet sends its own keepalives (SSH has them in its options).
+        keepalive: (protocol == Protocol::Telnet)
+            .then(|| keepalive(conn.keepalive))
+            .flatten(),
     };
     let id = start(sessions, epoch, session, file_requests, output, closed).await?;
     Ok(Opened {
@@ -1187,9 +1194,9 @@ fn fill_users(
 ) -> Result<(), OpenError> {
     let last = hops.len().saturating_sub(1);
     for (i, (hop, id)) in hops.iter_mut().zip(ids).enumerate() {
+        // Bastions are SSH (checked before).
         let needs_user = hop.protocol == Protocol::Ssh
-            || (i == last && hop.protocol == Protocol::Rdp && rdp_backend == RdpBackend::Builtin)
-            || i < last;
+            || (i == last && hop.protocol == Protocol::Rdp && rdp_backend == RdpBackend::Builtin);
         if !needs_user || hop.user.is_some() {
             continue;
         }
@@ -1984,6 +1991,9 @@ pub async fn session_log<R: tauri::Runtime>(
     let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
         return Ok(None);
     };
+    // The dialog may have taken a while: no file is made for a session gone or a file locked.
+    sessions.get(id)?;
+    store.require_unlocked()?;
     let (data, vault) = (store.data.clone(), store.path());
     let logger = tauri::async_runtime::spawn_blocking({
         let path = path.clone();
@@ -2147,7 +2157,15 @@ pub fn session_ack(sessions: State<'_, Sessions>, id: u64, bytes: usize) -> Resu
 /// The RDP session that now has keyboard focus (`None`: none has). Only that session gets
 /// the system keys captured on Windows.
 #[tauri::command]
-pub fn rdp_keygrab(sessions: State<'_, Sessions>, id: Option<u64>) -> Result<(), String> {
+pub fn rdp_keygrab(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: Option<u64>,
+) -> Result<(), String> {
+    // Giving the keys up is always allowed; taking them not behind the lock screen.
+    if id.is_some() {
+        store.require_unlocked()?;
+    }
     let before = std::mem::replace(
         &mut *sessions
             .grab_target
@@ -2306,8 +2324,8 @@ fn remote_files(
     id: u64,
 ) -> Result<RemoteFiles, String> {
     store.require_unlocked()?;
-    // Not the session itself (`Live` holds its only command sender): closing the tab or
-    // locking must still end it while a save runs.
+    // Not the session itself (`Live` holds its only command sender): closing the tab must
+    // still end it while a save runs. (Locking does not stop a save already under way.)
     let files = sessions.get(id)?.files.clone().ok_or(trs!(
         "To nie jest sesja pulpitu zdalnego.",
         "This is not a remote desktop session."
@@ -2350,7 +2368,9 @@ pub async fn rdp_save_files<R: tauri::Runtime>(
     // Never among the program's own files: a server could add one a missing file is taken
     // for (e.g. `known_hosts` with its own keys).
     crate::rdp_files::check_save_folder(&store, &dir)?;
-    let claim = claim_download(&files)?;
+    // The lock may have come while the folder was picked.
+    store.require_unlocked()?;
+    let claim = claim_download(&files, &list)?;
     let saved =
         download(&files, &list, &dir, limits, claim)
             .await
@@ -2374,13 +2394,24 @@ type Claim = (
     mpsc::Receiver<crate::rdp_files::Piece>,
 );
 
-/// Takes the pieces slot: one download at a time.
-fn claim_download(files: &crate::rdp_files::RdpFiles) -> Result<Claim, String> {
+/// Takes the pieces slot: one download at a time, of the list the caller read (`set_remote`
+/// changes the list before it empties the slot, so the check under the slot's lock holds).
+fn claim_download(
+    files: &crate::rdp_files::RdpFiles,
+    list: &[(u32, rdp_proto::ClipFile)],
+) -> Result<Claim, String> {
     let mut slot = files.pieces.lock().unwrap_or_else(PoisonError::into_inner);
     if slot.is_some() {
         return Err(trs!(
             "Zapisywanie plików już trwa.",
             "Files are already being saved."
+        )
+        .into());
+    }
+    if *files.remote.lock().unwrap_or_else(PoisonError::into_inner) != list {
+        return Err(trs!(
+            "Serwer skopiował coś nowego, zapisz jeszcze raz.",
+            "The server copied something new, save again."
         )
         .into());
     }
@@ -2472,7 +2503,7 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         "No folder for temporary files."
     ))?;
     // The slot first: a refused second download must not leave a folder behind.
-    let claim = claim_download(&files)?;
+    let claim = claim_download(&files, &list)?;
     let dir = match crate::rdp_files::fresh_staging(&root) {
         Ok(d) => d,
         Err(e) => {
@@ -2489,6 +2520,21 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
             Err(trs!(
                 "Schowek zmienił się w trakcie, użyj Zapisz…",
                 "The clipboard changed in the meantime, use Save…"
+            )
+            .to_string())
+        }
+        // Still only the focused session, and not behind the lock screen.
+        Ok(_)
+            if store.require_unlocked().is_err()
+                || *sessions
+                    .grab_target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    != Some(id) =>
+        {
+            Err(trs!(
+                "Sesja nie ma fokusu, użyj Zapisz…",
+                "The session does not have focus, use Save…"
             )
             .to_string())
         }

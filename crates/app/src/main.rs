@@ -52,8 +52,9 @@ fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
 /// on the window from replacing the UI with a look-alike password prompt.
 fn is_app_url(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
     match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" if url.host_str() == Some("tauri.localhost") => {
+        // Only the scheme the app loads from here (`useHttpsScheme` would need "https").
+        "tauri" if !cfg!(windows) => url.host_str() == Some("localhost"),
+        "http" if cfg!(windows) && url.host_str() == Some("tauri.localhost") => {
             url.port().is_none() // default port only
         }
         "http" if cfg!(debug_assertions) => dev_url.is_some_and(|d| d.origin() == url.origin()),
@@ -69,6 +70,15 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .build();
     builder
         .plugin(guard)
+        // A page loaded anew (F5 in WebView2, a renderer crash) has no tabs: the sessions it
+        // showed would go on unseen, with their forwards and RDP processes.
+        .on_page_load(|webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started
+                && let Some(s) = webview.try_state::<sessions::Sessions>()
+            {
+                s.close_all();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             set_language,
@@ -284,8 +294,14 @@ mod ipc_tests {
     fn only_app_pages_may_load() {
         let dev: tauri::Url = "http://localhost:1420".parse().unwrap();
         let ok = |u: &str| super::is_app_url(&u.parse().unwrap(), Some(&dev));
-        assert!(ok("tauri://localhost/index.html") && ok("http://tauri.localhost/"));
+        let (own, other) = if cfg!(windows) {
+            ("http://tauri.localhost/", "tauri://localhost/index.html")
+        } else {
+            ("tauri://localhost/index.html", "http://tauri.localhost/")
+        };
+        assert!(ok(own) && !ok(other), "only this system's scheme");
         assert!(!ok("http://tauri.localhost:8080/"), "only the default port");
+        assert!(!ok("https://tauri.localhost/"));
         assert!(ok("http://localhost:1420/src/main.ts") && ok("about:blank"));
         for bad in [
             "file:///tmp/phish.html",
@@ -1178,6 +1194,11 @@ mod ipc_tests {
             ("settings_confirm_quit", json!({ "on": false })),
             ("settings_update_check", json!({ "on": false })),
             ("settings_folder", json!({ "kind": "log", "clear": true })),
+            ("yubikey_remove", json!({ "serial": 1 })),
+            (
+                "settings_rdp_files",
+                json!({ "clipboard": false, "maxFileGb": 1, "maxTotalGb": 1 }),
+            ),
         ] {
             let e = call(&w, cmd, args).unwrap_err();
             assert!(e.to_string().contains("zablokowany"), "{cmd}: {e}");
@@ -1514,15 +1535,14 @@ mod ipc_tests {
     }
 
     #[test]
-    fn nothing_starts_logging_or_shows_a_desktop_while_the_file_is_locked() {
+    // (Hiding an embedded mstsc desktop under the lock screen happens on Windows only and is
+    // not tested here.)
+    fn nothing_starts_logging_while_the_file_is_locked() {
         let dir = tempfile::tempdir().unwrap();
         let (_app, w) = app(dir.path());
         let auto = json!({ "id": 1, "name": "aix01", "stopped": "__CHANNEL__:3" });
         let e = call(&w, "session_log_auto", auto.clone()).unwrap_err();
         assert!(e.to_string().contains("zablokowany"), "{e}");
-        let place =
-            json!({ "handle": 1, "rect": [0, 0, 800, 600], "desktop": null, "focus": true });
-        call(&w, "rdp_embed_place", place).unwrap();
         call(
             &w,
             "vault_create",
