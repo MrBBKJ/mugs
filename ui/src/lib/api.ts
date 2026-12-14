@@ -793,7 +793,7 @@ export const ENCODINGS: { group: string; items: [string, string][] }[] = [
     ['KZ-1048', 'common.enc.KZ-1048'],
     ['PTCP154', 'common.enc.PTCP154'],
   ]) },
-  { get group() { return t('common.encGroup.12'); }, items: rows<string, [string, string]>([['Shift_JIS', 'common.enc.Shift_JIS'], ['EUC-JP', 'common.enc.EUC-JP'], ['ISO-2022-JP', 'common.enc.ISO-2022-JP']]) },
+  { get group() { return t('common.encGroup.12'); }, items: rows<string, [string, string]>([['Shift_JIS', 'common.enc.Shift_JIS'], ['EUC-JP', 'common.enc.EUC-JP']]) },
   { get group() { return t('common.encGroup.13'); }, items: rows<string, [string, string]>([['GBK', 'common.enc.GBK'], ['gb18030', 'common.enc.gb18030'], ['Big5', 'common.enc.Big5']]) },
   { get group() { return t('common.encGroup.14'); }, items: rows<string, [string, string]>([['EUC-KR', 'common.enc.EUC-KR']]) },
 ];

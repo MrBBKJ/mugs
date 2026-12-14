@@ -2119,16 +2119,14 @@ pub fn session_write(sessions: State<'_, Sessions>, id: u64, data: String) -> Re
 #[tauri::command(async)]
 pub fn clipboard_text(store: State<'_, Store>) -> Result<String, String> {
     store.with_open(|_| Ok(()))?;
-    crate::os_clipboard::text()
-        .ok_or_else(|| trs!("Schowek nie zawiera tekstu.", "The clipboard has no text.").into())
+    crate::os_clipboard::text_checked()
 }
 
 /// Copy from a terminal: `navigator.clipboard.writeText` needs a fresh gesture in WKWebView (copy on select has none).
 #[tauri::command(async)]
 pub fn clipboard_set(store: State<'_, Store>, text: String) -> Result<(), String> {
     store.with_open(|_| Ok(()))?;
-    crate::os_clipboard::set_text(text);
-    Ok(())
+    crate::os_clipboard::set_text_checked(text)
 }
 
 #[tauri::command]

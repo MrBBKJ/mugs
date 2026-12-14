@@ -41,7 +41,8 @@ pub struct FaceDesc {
 
 /// The files of `family` a terminal needs: the faces nearest to regular (400) and bold (700),
 /// upright and italic, each file once (a variable font covers both weights). Only whole files:
-/// a face inside a collection (.ttc) cannot be handed over alone.
+/// the first face of a collection (.ttc) goes as the whole file, the others cannot be handed
+/// over alone (so a family further inside a collection is not offered).
 fn faces_of(db: &fontdb::Database, family: &str) -> Vec<(PathBuf, u16, bool)> {
     if !model::check_font_family(family) {
         return Vec::new();

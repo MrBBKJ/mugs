@@ -467,7 +467,7 @@
   function run(a: Action) {
     switch (a.kind) {
       case 'copy':
-        if (term.hasSelection()) api.clipboardSet(term.getSelection());
+        if (term.hasSelection()) api.clipboardSet(term.getSelection()).catch((err) => (toolbarError = String(err)));
         return;
       case 'paste':
         api.clipboardText().then(paste, (err) => (toolbarError = String(err)));

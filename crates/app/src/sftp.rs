@@ -166,8 +166,7 @@ fn unb64(s: &str) -> Res<Vec<u8>> {
 /// A server name for the eyes: decoded with the host's character set, hidden characters
 /// shown as `?`.
 fn shown(charset: Charset, raw: &[u8]) -> String {
-    let utf8 = codec::Decoder::new(charset).decode(raw.to_vec());
-    String::from_utf8_lossy(&utf8)
+    codec::decode_whole(charset, raw)
         .chars()
         .map(|c| if model::hidden_char(c) { '?' } else { c })
         .collect()
@@ -918,8 +917,8 @@ pub async fn sftp_upload(
     for p in &picked {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let bytes = codec::encode(charset, name);
-        let back = codec::Decoder::new(charset).decode(bytes.clone());
-        if name.is_empty() || back != name.as_bytes() || names.iter().any(|(_, b)| *b == bytes) {
+        let back = codec::decode_whole(charset, &bytes);
+        if name.is_empty() || back != name || names.iter().any(|(_, b)| *b == bytes) {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             return Err(tr!(
                 "Nazwy „{name}” nie da się zapisać w kodowaniu serwera.",
@@ -1999,5 +1998,12 @@ mod tests {
             "unfinished upload removed"
         );
         s.input.close().await;
+    }
+
+    #[test]
+    fn a_name_ending_in_half_a_character_is_not_shown_as_another() {
+        let sjis = Charset::for_label("shift_jis").unwrap();
+        assert_ne!(shown(sjis, b"raport\x82"), shown(sjis, b"raport"));
+        assert_eq!(shown(sjis, b"raport\x82"), "raport\u{fffd}");
     }
 }
