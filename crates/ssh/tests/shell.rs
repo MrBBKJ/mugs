@@ -355,6 +355,7 @@ fn opts(known_hosts: &std::path::Path) -> Options {
         compression: false,
         known_hosts: known_hosts.to_path_buf(),
         use_agent: false,
+        default_keys: Vec::new(),
         cols: 80,
         rows: 24,
         term: ssh::DEFAULT_TERM.into(),
@@ -858,6 +859,32 @@ async fn a_key_file_logs_in_without_a_password() {
     connect(vec![enc(Some("haslo-klucza"))], opts(&kh))
         .await
         .expect("the right passphrase opens the key");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_key_logs_in_only_without_a_key_file_and_password() {
+    let key = decode_secret_key(include_str!("fixtures/host_a"), None).unwrap();
+    let fp = key.public_key().fingerprint(Default::default()).to_string();
+    let port = server(key).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let defaults = || Options {
+        default_keys: vec![
+            fixture("missing"),
+            fixture("client_ed25519_enc"),
+            fixture("client_ed25519"),
+        ],
+        ..opts(&kh)
+    };
+
+    let s = connect(vec![trusting(hop(port, None), &fp)], defaults())
+        .await
+        .expect("logged in with a default key");
+    assert_eq!(s.password_used, [false]);
+    let s = connect(vec![trusting(hop(port, Some("secret")), &fp)], defaults())
+        .await
+        .unwrap();
+    assert_eq!(s.password_used, [true], "a stored password goes first");
 }
 
 #[test]

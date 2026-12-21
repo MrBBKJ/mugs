@@ -1781,6 +1781,7 @@ mod tests {
         let opts = ssh::Options {
             known_hosts: kh.path().join("known_hosts"),
             use_agent: false,
+            default_keys: Vec::new(),
             cols: 80,
             rows: 24,
             term: ssh::DEFAULT_TERM.into(),

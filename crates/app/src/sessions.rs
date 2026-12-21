@@ -730,6 +730,16 @@ pub async fn pick_ssh_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option
         .map(|p| p.display().to_string())
 }
 
+/// The keys `ssh` tries by itself.
+fn default_keys() -> Vec<PathBuf> {
+    let Some(home) = std::env::home_dir() else {
+        return Vec::new();
+    };
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .map(|name| home.join(".ssh").join(name))
+        .into()
+}
+
 /// The user's own OpenSSH `known_hosts` (`~/.ssh/known_hosts`, also on Windows).
 fn user_known_hosts() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
@@ -1100,6 +1110,7 @@ async fn open(
     let opts = ssh::Options {
         known_hosts: sessions.known_hosts.clone(),
         use_agent: true,
+        default_keys: default_keys(),
         cols,
         rows,
         term: terminal_type.clone(),

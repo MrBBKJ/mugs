@@ -970,20 +970,22 @@ impl Store {
     }
 
     /// Moves a sync client's conflict copy out of the sync folder into this device's data
-    /// directory (kept, never deleted; at most `MAX_KEPT` there, beyond that left in place).
+    /// directory (the newest `MAX_KEPT` are kept there, older ones deleted).
     /// `bytes` is what was read (as a regular file, size-limited) and verified: that is what
     /// is kept, and the original is only unlinked, never opened again.
     /// Whether the copy is gone from the sync folder.
     fn move_aside(&self, copy: &Path, bytes: &[u8]) -> bool {
         let dir = self.conflicts_dir();
-        if private_dir(&dir).is_err()
-            || std::fs::read_dir(&dir).map_or(0, Iterator::count) >= MAX_KEPT
-        {
+        if private_dir(&dir).is_err() {
             return false;
         }
         let name = shown_name(&copy.file_name().unwrap_or_default().to_string_lossy());
-        vault::write_file(&dir.join(format!("{}-{name}", now())), bytes).is_ok()
-            && std::fs::remove_file(copy).is_ok()
+        let kept = dir.join(format!("{}-{name}", now()));
+        if vault::write_file(&kept, bytes).is_err() {
+            return false;
+        }
+        prune_kept(&dir, &kept);
+        std::fs::remove_file(copy).is_ok()
     }
 
     /// Keeps the version the user did not pick, encrypted, in this device's data directory.
@@ -996,12 +998,15 @@ impl Store {
                 "Could not keep the other version: {e}"
             )
         })?;
-        vault::write_file(&dir.join(format!("{}-{label}.mrmv", now())), &bytes).map_err(|e| {
+        let kept = dir.join(format!("{}-{label}.mrmv", now()));
+        vault::write_file(&kept, &bytes).map_err(|e| {
             tr!(
                 "Nie udało się zachować drugiej wersji: {e}",
                 "Could not keep the other version: {e}"
             )
-        })
+        })?;
+        prune_kept(&dir, &kept);
+        Ok(())
     }
 }
 
@@ -1021,10 +1026,31 @@ fn remove_temp_files(path: &Path) {
     }
 }
 
+/// Deletes the oldest versions in `conflicts/` beyond [`MAX_KEPT`]. Only files named as this
+/// app names them (`<seconds>-…`) count; `newest`, just written, always stays.
+fn prune_kept(dir: &Path, newest: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut older: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let time = e.file_name().to_str()?.split_once('-')?.0.parse().ok()?;
+            Some((time, e.path()))
+        })
+        .filter(|(_, p)| p != newest)
+        .collect();
+    older.sort();
+    let excess = older.len().saturating_sub(MAX_KEPT - 1);
+    for (_, path) in older.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Replaced-password markers checked at an unlock with an unknown salt (newest first).
 const MAX_PASSWORD_MARKERS: usize = 8;
 /// Versions kept aside in `conflicts/` at most.
-const MAX_KEPT: usize = 200;
+const MAX_KEPT: usize = 50;
 /// Bytes a periodic or unlock-time scan for conflict copies reads at most.
 const SCAN_BUDGET: u64 = 64 * 1024 * 1024;
 
@@ -1643,6 +1669,7 @@ impl Store {
                         )
                     })?;
             }
+            prune_kept(&dir, &kept);
         }
         let doc = open.doc.clone();
         let _writing = store.writer();
@@ -2361,6 +2388,23 @@ mod tests {
             remembered.iter().any(|(p, _)| p == &decoy),
             "not ours: not read again"
         );
+    }
+
+    #[test]
+    fn only_the_newest_kept_versions_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 1..=MAX_KEPT + 5 {
+            std::fs::write(dir.path().join(format!("{i}-x.mrmv")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("notes.txt"), b"x").unwrap();
+        // Just written, but with the clock set back: it stays anyway.
+        let newest = dir.path().join("0-x.mrmv");
+        std::fs::write(&newest, b"x").unwrap();
+        prune_kept(dir.path(), &newest);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), MAX_KEPT + 1);
+        assert!(newest.exists() && dir.path().join("notes.txt").exists());
+        assert!(!dir.path().join("6-x.mrmv").exists());
+        assert!(dir.path().join("7-x.mrmv").exists());
     }
 
     #[test]

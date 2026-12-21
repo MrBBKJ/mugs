@@ -85,6 +85,9 @@ pub struct Options {
     /// The app's own known_hosts file (OpenSSH format).
     pub known_hosts: PathBuf,
     pub use_agent: bool,
+    /// Tried last, and only for a hop with neither a key file nor a password (like OpenSSH's
+    /// `~/.ssh/id_*`). Missing or passphrase-protected files are skipped.
+    pub default_keys: Vec<PathBuf>,
     pub cols: u32,
     pub rows: u32,
     /// Terminal type in the pty request (`TERM` on the server), e.g. "vt220".
@@ -885,6 +888,7 @@ async fn connect_hop(
             key,
             hop.password.as_ref(),
             opts.use_agent,
+            &opts.default_keys,
         ),
     )
     .await
@@ -973,28 +977,40 @@ fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
 }
 
 /// The key file first, then agent keys, then the stored password (plain, then
-/// keyboard-interactive, which many older servers such as AIX use for passwords).
+/// keyboard-interactive, which many older servers such as AIX use for passwords). With no key
+/// file and no password, the default keys.
 async fn login(
     h: &mut client::Handle<Client>,
     user: &str,
     key: Option<&PrivateKey>,
     password: Option<&Zeroizing<String>>,
     use_agent: bool,
+    default_keys: &[PathBuf],
 ) -> Login {
-    if let Some(key) = key {
-        let hash = rsa_hash(h, key.public_key()).await;
-        let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
-        if h.authenticate_publickey(user, with_hash)
-            .await
-            .is_ok_and(|r| r.success())
-        {
-            return Login::WithoutPassword;
-        }
+    if let Some(key) = key
+        && key_login(h, user, key).await
+    {
+        return Login::WithoutPassword;
     }
     if use_agent && agent_login(h, user).await {
         return Login::WithoutPassword;
     }
     let Some(password) = password else {
+        // Not after a chosen key file, and never before a password: each try counts against
+        // the server's MaxAuthTries.
+        if key.is_none() {
+            for path in default_keys {
+                let file = KeyFile {
+                    path: path.clone(),
+                    passphrase: None,
+                };
+                if let Ok(key) = load_key(&file)
+                    && key_login(h, user, &key).await
+                {
+                    return Login::WithoutPassword;
+                }
+            }
+        }
         return Login::Failed {
             password_sent: false,
         };
@@ -1122,6 +1138,14 @@ fn interactive_answers(
         [(text, false)] if !sent && asks_for_password(text) => Some(vec![password.to_string()]),
         _ => None,
     }
+}
+
+async fn key_login(h: &mut client::Handle<Client>, user: &str, key: &PrivateKey) -> bool {
+    let hash = rsa_hash(h, key.public_key()).await;
+    let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
+    h.authenticate_publickey(user, with_hash)
+        .await
+        .is_ok_and(|r| r.success())
 }
 
 async fn agent_login(h: &mut client::Handle<Client>, user: &str) -> bool {
