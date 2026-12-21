@@ -1,6 +1,8 @@
 import { remember } from './recent';
 import { PROTOCOLS, type TreeNode } from './api';
 import { TAB_COLORS } from './vt';
+import { t } from './i18n';
+import { localTarget } from './localHost';
 import type { TabStatus } from './connection.svelte';
 import {
   balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
@@ -155,10 +157,14 @@ export class TabsState {
   /** A new tab connecting to `host`, not placed on screen yet. */
   add(host: string): number {
     const key = this.next++;
-    remember(host);
+    const local = localTarget(host);
+    if (!local) remember(host);
     const n = this.info(host);
     this.list.push({
-      key, host, title: n?.name ?? '?', address: n?.address ?? '', protocol: PROTOCOLS[n?.protocol ?? 'ssh'].label,
+      key, host,
+      title: local ? (local.kind === 'shell' ? t('main.localTerminal') : local.port) : (n?.name ?? '?'),
+      address: local?.kind === 'serial' ? String(local.baud) : (n?.address ?? ''),
+      protocol: local ? (local.kind === 'shell' ? 'Shell' : 'Serial') : PROTOCOLS[n?.protocol ?? 'ssh'].label,
       // The colour from the tree at once (a red folder's tab is red while it asks for a password);
       // the session's look confirms it when it opens.
       rdp: n?.protocol === 'rdp', status: 'connecting', warning: '', color: n?.tabColor ? TAB_COLORS[n.tabColor].css : null, via: [], gen: 0,

@@ -1,0 +1,91 @@
+// The SFTP transfers of each session, one at a time (the backend runs one per session). Kept
+// outside the file panel: what waits goes on when the panel is closed.
+import { api, type SftpProgress } from './api';
+import { t } from './i18n';
+
+type Work =
+  | { kind: 'download'; dir: string; batch: number; names: string[]; label: string }
+  | { kind: 'upload'; dir: string; batch: number; replace: boolean; label: string };
+export type Job = Work & { n: number };
+
+export class Transfers {
+  /** The first one is running (or asks about replacing). */
+  jobs = $state<Job[]>([]);
+  progress = $state<SftpProgress | null>(null);
+  error = $state('');
+  done = $state('');
+  /** Server files the running upload would replace: asked first. */
+  replaceAsk = $state<string[] | null>(null);
+  /** Counts finished uploads, with the folder of the last: the panel reads it again. */
+  uploaded = $state({ n: 0, dir: '' });
+  waiting = $derived(this.jobs.slice(1));
+  private next = 1;
+  private running = false;
+
+  constructor(private readonly id: number) {}
+
+  add(work: Work) {
+    // Failures stay on screen until everything queued is done and something new starts.
+    if (!this.jobs.length) this.error = '';
+    this.jobs.push({ ...work, n: this.next++ });
+    this.run();
+  }
+
+  remove(n: number) {
+    this.jobs = this.jobs.filter((j, i) => i === 0 || j.n !== n);
+  }
+
+  answerReplace(yes: boolean) {
+    this.replaceAsk = null;
+    asking.splice(asking.indexOf(this), 1);
+    const job = this.jobs[0];
+    if (yes && job?.kind === 'upload') job.replace = true;
+    else this.jobs.shift();
+    this.run();
+  }
+
+  private async run() {
+    if (this.running || this.replaceAsk) return;
+    this.running = true;
+    const show = (p: SftpProgress) => (this.progress = p);
+    while (this.jobs.length) {
+      const job = this.jobs[0];
+      this.done = '';
+      try {
+        if (job.kind === 'download') {
+          const r = await api.sftpDownload(this.id, job.batch, job.dir, $state.snapshot(job.names), show);
+          this.done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
+        } else {
+          const r = await api.sftpUpload(this.id, job.dir, job.batch, job.replace, show);
+          if (r.exists.length) {
+            this.replaceAsk = r.exists;
+            asking.push(this);
+            break;
+          }
+          this.done = t('session.sftp.uploaded', { n: r.sent });
+          this.uploaded = { n: this.uploaded.n + 1, dir: job.dir };
+        }
+      } catch (e) {
+        // This one failed; the ones behind it still get their turn.
+        this.error += (this.error ? '\n' : '') + `${job.label}: ${String(e)}`;
+      } finally {
+        this.progress = null;
+      }
+      this.jobs.shift();
+    }
+    this.running = false;
+  }
+}
+
+/** Queues waiting for "replace the files?", asked over the whole window: the file panel of
+ *  that session may be closed. */
+export const asking = $state<Transfers[]>([]);
+
+const all = new Map<number, Transfers>();
+
+/** The queue of session `id` (session ids are never used twice). */
+export function transfers(id: number): Transfers {
+  let q = all.get(id);
+  if (!q) all.set(id, (q = new Transfers(id)));
+  return q;
+}

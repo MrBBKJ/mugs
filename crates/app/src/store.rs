@@ -439,7 +439,32 @@ pub struct Connection {
     pub column_switch: bool,
 }
 
+/// What a terminal that is no host in the file takes from the defaults.
+pub struct TerminalDefaults {
+    pub keys: model::Resolved,
+    pub look: LookValues,
+    pub bell: model::Bell,
+    pub copy_on_select: bool,
+    pub right_click_paste: bool,
+}
+
 impl Store {
+    pub fn terminal_defaults(&self) -> Res<TerminalDefaults> {
+        self.with_open(|o| {
+            let e = o
+                .doc
+                .effective(None, false)
+                .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
+            Ok(TerminalDefaults {
+                keys: o.doc.resolve_keymap(e.keymap.value),
+                look: LookValues::from(&e.look),
+                bell: e.bell.value,
+                copy_on_select: e.copy_on_select.value,
+                right_click_paste: e.right_click_paste.value,
+            })
+        })
+    }
+
     pub fn connection(&self, id: Uuid) -> Res<Connection> {
         self.with_open(|o| {
             let doc = &o.doc;

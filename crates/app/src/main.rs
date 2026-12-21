@@ -48,6 +48,25 @@ fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
     }
 }
 
+/// A session ended or waits for the user: a system notification (and the taskbar flash), only
+/// when the window is not in front. Called from here, so the page gets no notification rights.
+#[tauri::command]
+fn window_notify<R: tauri::Runtime>(window: tauri::Window<R>, title: String, body: String) {
+    use tauri_plugin_notification::NotificationExt as _;
+    if window.is_focused().unwrap_or(true) {
+        return;
+    }
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    let short = |s: String| s.chars().take(200).collect::<String>();
+    let _ = window
+        .app_handle()
+        .notification()
+        .builder()
+        .title(short(title))
+        .body(short(body))
+        .show();
+}
+
 /// Only the app's own pages may load in the webview. Stops e.g. an HTML file dropped
 /// on the window from replacing the UI with a look-alike password prompt.
 fn is_app_url(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
@@ -83,6 +102,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             app_version,
             set_language,
             window_attention,
+            window_notify,
             store::vault_status,
             store::vault_create,
             store::vault_unlock,
@@ -104,6 +124,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             fonts::font_face_data,
             sessions::pick_ssh_key,
             sessions::session_open,
+            sessions::session_open_local,
+            sessions::serial_ports,
             sessions::session_write,
             sessions::clipboard_text,
             sessions::clipboard_set,
@@ -130,6 +152,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             import::import_preview,
             import::import_apply,
             sftp::sftp_list,
+            sftp::sftp_pick_download,
             sftp::sftp_download,
             sftp::sftp_pick_upload,
             sftp::sftp_upload,
@@ -170,6 +193,7 @@ fn main() {
     with_commands(tauri::Builder::default())
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             if let Some(root) = sessions::staging_root(app.handle()) {
                 rdp_files::clear_staging(&root);
@@ -1298,6 +1322,61 @@ mod ipc_tests {
                 .contains("poprzedniej wersji"),
             "{warning}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_shell_runs_what_is_typed_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let open = || {
+            call(
+                &w,
+                "session_open_local",
+                json!({ "target": { "kind": "shell" }, "cols": 80, "rows": 24,
+                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            )
+        };
+        open().expect_err("not without the hosts file");
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let opened = open().unwrap();
+        assert_eq!(opened["protocol"], "local");
+        let id = opened["id"].clone();
+        let mark = dir.path().join("mark");
+        let line = format!("touch '{}'; exit\n", mark.display());
+        call(&w, "session_write", json!({ "id": id, "data": line })).unwrap();
+        let gone = || {
+            call(
+                &w,
+                "session_resize",
+                json!({ "id": id, "cols": 90, "rows": 30 }),
+            )
+            .is_err()
+        };
+        for _ in 0..100 {
+            if mark.exists() && gone() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(mark.exists(), "the shell ran the line");
+        assert!(gone(), "the session ends with the shell");
+
+        // Whatever this computer has: the list itself must not fail.
+        call(&w, "serial_ports", json!({})).unwrap();
+        call(
+            &w,
+            "session_open_local",
+            json!({ "target": { "kind": "serial", "port": "/dev/no-such-port", "baud": 9600 },
+                    "cols": 80, "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+        )
+        .expect_err("a missing port");
+        println!("serial ports: {:?}", local::serial_ports());
     }
 
     #[test]

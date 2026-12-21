@@ -1,24 +1,24 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { slideIn } from './motion';
   import { api, type SftpListing, type SftpProgress } from './api';
-  import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import { bytes, others } from './fmt';
   import { locale, t } from './i18n';
+  import { transfers } from './transfers.svelte';
 
   /** The server's files beside an SSH terminal (SFTP over the same connection). */
   let { id, onclose }: { id: number; onclose: () => void } = $props();
 
   let listing = $state<SftpListing | null>(null);
   let error = $state('');
-  let done = $state('');
+  /** Reading a folder (transfers run beside it). */
   let busy = $state(false);
   /** Files picked for download (by their raw names). */
   let picked = $state<Set<string>>(new Set());
-  let progress = $state<SftpProgress | null>(null);
-  /** Server files the upload would replace: asked first. */
-  let replaceAsk = $state<string[] | null>(null);
+  /** Lives beside the panel: closing it does not drop what waits. */
+  const queue = untrack(() => transfers(id));
+  const progress = $derived(queue.progress);
 
   async function load(path: string | null, child: string | null = null) {
     error = '';
@@ -34,6 +34,15 @@
   }
   onMount(() => load(null));
 
+  // An upload into the folder on screen ended: show what is there now.
+  let seen = untrack(() => queue.uploaded.n);
+  $effect(() => {
+    const { n, dir } = queue.uploaded;
+    if (n === seen) return;
+    seen = n;
+    untrack(() => { if (listing?.path === dir) load(dir); });
+  });
+
   const date = (t: number | null) =>
     t === null ? '' : new Date(t * 1000).toLocaleString(locale(), { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -44,53 +53,34 @@
     picked = next;
   }
 
-  const show = (p: SftpProgress) => (progress = p);
-
   async function download() {
     if (!listing || !picked.size) return;
-    error = done = '';
-    busy = true;
+    error = '';
+    const dir = listing.path;
+    const names = [...picked];
+    const first = listing.entries.find((e) => e.raw === names[0])?.name ?? '';
     try {
-      const r = await api.sftpDownload(id, listing.path, [...picked], show);
-      if (r) {
-        done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
-        picked = new Set();
-      }
+      const batch = await api.sftpPickDownload(id);
+      if (batch === null) return;
+      queue.add({ kind: 'download', dir, batch, names, label: first + (names.length > 1 ? ` ${others(names.length - 1)}` : '') });
+      picked = new Set();
     } catch (e) {
       error = String(e);
-    } finally {
-      busy = false;
-      progress = null;
     }
   }
 
   const percent = (p: SftpProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : null);
 
-  async function upload(replace = false) {
+  async function upload() {
     if (!listing) return;
-    error = done = '';
+    error = '';
+    const dir = listing.path;
     try {
-      if (!replace && !(await api.sftpPickUpload(id)).length) return;
-      busy = true;
-      const r = await api.sftpUpload(id, listing.path, replace, show);
-      if (r.exists.length) {
-        replaceAsk = r.exists;
-        return;
-      }
-      done = t('session.sftp.uploaded', { n: r.sent });
-      await load(listing.path);
-      done = t('session.sftp.uploaded', { n: r.sent });
+      const { batch, files } = await api.sftpPickUpload(id);
+      if (files.length) queue.add({ kind: 'upload', dir, batch, replace: false, label: files[0].name + (files.length > 1 ? ` ${others(files.length - 1)}` : '') });
     } catch (e) {
       error = String(e);
-    } finally {
-      busy = false;
-      progress = null;
     }
-  }
-
-  function answerReplace(yes: boolean) {
-    replaceAsk = null;
-    if (yes) upload(true);
   }
 </script>
 
@@ -101,8 +91,8 @@
     <code class="path" title={listing?.shown ?? ''}>{listing?.shown ?? ''}</code>
     <button type="button" class="icon" title={t('session.sftp.refresh')} aria-label={t('session.sftp.refresh')} disabled={busy || !listing}
       onclick={() => load(listing!.path)}><Icon name="refresh" size={16} /></button>
-    <button type="button" class="icon" title={t('session.sftp.upload')} aria-label={t('session.sftp.upload')} disabled={busy || !listing}
-      onclick={() => upload()}><Icon name="upload" size={16} /></button>
+    <button type="button" class="icon" title={t('session.sftp.upload')} aria-label={t('session.sftp.upload')} disabled={!listing}
+      onclick={upload}><Icon name="upload" size={16} /></button>
     <button type="button" class="icon" title={t('session.sftp.close')} aria-label={t('session.sftp.close')} onclick={onclose}>
       <Icon name="x" size={16} /></button>
   </div>
@@ -124,8 +114,8 @@
     {#if listing?.more}<p class="hint">{t('session.sftp.more')}</p>{/if}
   </div>
 
-  {#if error}<p class="error msg" role="alert">{error}</p>{/if}
-  {#if done}<p class="done msg" role="status">{done}</p>{/if}
+  {#if error || queue.error}<p class="error msg" role="alert">{error || queue.error}</p>{/if}
+  {#if queue.done}<p class="done msg" role="status">{queue.done}</p>{/if}
 
   {#if progress}
     {@const pct = percent(progress)}
@@ -139,18 +129,22 @@
     </div>
   {/if}
 
+  {#if queue.waiting.length}
+    <ul class="queue" aria-label={t('session.sftp.queue')}>
+      {#each queue.waiting as job (job.n)}
+        <li><Icon name={job.kind === 'upload' ? 'upload' : 'download'} size={14} /><span class="n">{job.label}</span>
+          <button type="button" class="icon" aria-label={t('session.sftp.unqueue', { name: job.label })} title={t('session.sftp.unqueue', { name: job.label })}
+            onclick={() => queue.remove(job.n)}><Icon name="x" size={14} /></button></li>
+      {/each}
+    </ul>
+  {/if}
+
   {#if picked.size}
     <div class="pick">
-      <button type="button" class="primary" disabled={busy} onclick={download}><Icon name="download" size={16} />{t('session.sftp.download', { n: picked.size })}</button>
+      <button type="button" class="primary" onclick={download}><Icon name="download" size={16} />{t('session.sftp.download', { n: picked.size })}</button>
     </div>
   {/if}
 </aside>
-
-{#if replaceAsk}
-  <ConfirmDialog title={t('session.sftp.replace.title')}
-    text={t('session.sftp.replace.text', { names: replaceAsk.slice(0, 5).join(', ') + (replaceAsk.length > 5 ? ' ' + others(replaceAsk.length - 5) : '') })}
-    ok={t('session.sftp.replace.ok')} onanswer={answerReplace} />
-{/if}
 
 <style>
   .files {
@@ -172,9 +166,12 @@
   .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .m { flex: none; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
   .hint { margin: var(--space-2); }
-  .msg { margin: 0; padding: var(--space-2) var(--space-3); }
+  .msg { margin: 0; padding: var(--space-2) var(--space-3); white-space: pre-line; }
   .done { color: var(--accent); }
   .progress { display: grid; gap: 6px; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line); }
+  .queue { list-style: none; margin: 0; padding: var(--space-1) var(--space-3); border-top: 1px solid var(--line); max-height: 30%; overflow: auto; }
+  .queue li { display: flex; align-items: center; gap: var(--space-2); color: var(--fg-muted); }
+  .queue .icon { width: var(--control-h); height: var(--control-h); flex: none; margin-right: -8px; }
   .progress .line { display: flex; align-items: center; gap: var(--space-2); }
   .progress .icon { margin: -4px -8px -4px 0; }
   .progress progress { width: 100%; height: 4px; accent-color: var(--accent); }

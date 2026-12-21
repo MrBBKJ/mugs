@@ -455,6 +455,22 @@ function importRows(source: string): ImportRow[] {
   return rows.map((r) => ({ depth: 0, name: '', address: null, protocol: null, port: null, user: null, hasPassword: false, hasNotes: false, via: null, folder: false, ...r }));
 }
 
+/** This computer's shell or a serial port: echoes what is typed. */
+function openLocal(a: Record<string, any>): unknown {
+  const id = nextSession++;
+  const serial = a.target.kind === 'serial';
+  const out = (s: string) => a.output.onmessage(enc.encode(s).buffer);
+  shells.set(id, (s) => out(s === '\r' ? '\r\nlocal$ ' : s));
+  setTimeout(() => out(serial ? `${a.target.port} @ ${a.target.baud}\r\n` : 'local$ '));
+  return {
+    id, protocol: serial ? 'serial' : 'local', keys: { bindings: [], buttons: [], rdp: [] },
+    look: { fontFamily: null, fontSize: 14, colors: { scheme: 'app' }, cursorStyle: 'block', cursorBlink: true, scrollback: 10000, lineHeight: 100, boldBright: true, tabColor: null },
+    udk: false, nrcs: null, answerback: null, legacySsh: false, via: [], width: null, height: null, external: false, embed: null,
+    terminalType: 'xterm-256color', screen: null, columnSwitch: false, autoReconnect: false, loginCommands: null,
+    bell: 'none', copyOnSelect: false, rightClickPaste: false, autoLog: false, drives: false, passwordUsed: [],
+  };
+}
+
 function openSession(a: Record<string, any>): unknown {
   const host = path(a.host)?.at(-1);
   if (!host || host.folder) throw { kind: 'failed', message: 'Połączyć można się tylko z hostem.' };
@@ -755,6 +771,9 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         pendingOpens.set(a.attempt, () => { clearTimeout(timer); reject({ kind: 'cancelled' }); });
       });
     }
+    case 'serial_ports': return ['/dev/ttyUSB0'];
+    case 'session_open_local': return openLocal(a);
+    case 'window_notify': ((window as any).__notes ??= []).push([a.title, a.body]); return;
     case 'session_cancel': pendingOpens.get(a.attempt)?.(); pendingOpens.delete(a.attempt); return;
     case 'clipboard_text': return (window as any).__clip ?? navigator.clipboard.readText();
     case 'clipboard_set': (window as any).__clip = a.text; return;
@@ -964,11 +983,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         entries: entries.map((e) => ({ raw: btoa(e.name), name: e.name, dir: !!e.dir, link: false, size: e.dir ? null : (e.size ?? 0), modified: 1764770000 })),
       };
     }
+    case 'sftp_pick_download': return 1;
     case 'sftp_download': {
       for (let i = 0; i < a.names.length; i++) a.progress.onmessage({ file: atob(a.names[i]), index: i, count: a.names.length, done: 1, total: 1 });
-      return { saved: a.names.length, folder: '/home/ja/Pobrane', skipped: [] };
+      const result = { saved: a.names.length, folder: '/home/ja/Pobrane', skipped: [] };
+      // `__sftpMs`: a slow transfer, to see the queue.
+      const ms = (window as any).__sftpMs;
+      return ms ? new Promise((done) => setTimeout(() => done(result), ms)) : result;
     }
-    case 'sftp_pick_upload': sftpPicked = [{ name: 'raport.txt', size: 2048 }]; return sftpPicked;
+    case 'sftp_pick_upload': sftpPicked = [{ name: 'raport.txt', size: 2048 }]; return { batch: 1, files: sftpPicked };
     case 'sftp_upload': {
       const dir = atob(a.dir);
       const list = sftpFs[dir] ?? [];

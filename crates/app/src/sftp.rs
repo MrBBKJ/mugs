@@ -62,8 +62,10 @@ pub struct Slot {
     /// The host's character set (for names); `None`: not an SSH session.
     charset: Option<Charset>,
     sftp: tokio::sync::Mutex<Option<Arc<RawSftpSession>>>,
-    /// Local files picked for the next upload (picked in Rust, never named by the page).
-    picked: Mutex<Vec<PathBuf>>,
+    /// Local files picked for uploads (picked in Rust, never named by the page), one entry
+    /// per pick, so that a later one cannot change what a waiting upload sends.
+    picked: Mutex<Vec<(u64, Vec<PathBuf>)>>,
+    batch: AtomicU64,
     /// Raised to stop the transfer in progress.
     cancel: AtomicU64,
     busy: AtomicBool,
@@ -641,15 +643,15 @@ pub struct Downloaded {
 
 /// Downloads files of folder `dir` (`names`: base64 bytes) into a folder the user picks.
 #[tauri::command]
-pub async fn sftp_download<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn sftp_download(
     sessions: State<'_, Sessions>,
     store: State<'_, Store>,
     id: u64,
+    batch: u64,
     dir: String,
     names: Vec<String>,
     progress: Channel<Progress>,
-) -> Res<Option<Downloaded>> {
+) -> Res<Downloaded> {
     store.require_unlocked()?;
     if names.is_empty() || names.len() > MAX_FILES {
         return Err(tr!(
@@ -661,9 +663,16 @@ pub async fn sftp_download<R: Runtime>(
     let names = names.iter().map(|n| unb64(n)).collect::<Res<Vec<_>>>()?;
     let (slot, raw) = session(&sessions, id).await?;
     let charset = slot.charset.expect("checked in session");
-    let Some(local) = crate::file::download_folder(&app, &store).await else {
-        return Ok(None);
+    let local = {
+        let mut all = slot.picked.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter()
+            .position(|(b, _)| *b == batch)
+            .and_then(|i| all.remove(i).1.pop())
     };
+    let Some(local) = local else {
+        return Err(trs!("Najpierw wybierz folder.", "Choose the folder first.").into());
+    };
+    // Again: the folder may have changed while the download waited.
     crate::rdp_files::check_save_folder(&store, &local)?;
     let _busy = Busy::take(&slot)?;
     let go = Go {
@@ -726,11 +735,22 @@ pub async fn sftp_download<R: Runtime>(
         })?;
         saved += 1;
     }
-    Ok(Some(Downloaded {
+    Ok(Downloaded {
         saved,
         folder: local.display().to_string(),
         skipped,
-    }))
+    })
+}
+
+/// Picks kept at most; the oldest is forgotten first.
+const MAX_PICKS: usize = 32;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pick {
+    /// What [`sftp_upload`] is told to send.
+    batch: u64,
+    files: Vec<Picked>,
 }
 
 #[derive(Serialize)]
@@ -740,6 +760,33 @@ pub struct Picked {
     size: u64,
 }
 
+fn keep_pick(slot: &Slot, batch: u64, paths: Vec<PathBuf>) {
+    let mut all = slot.picked.lock().unwrap_or_else(PoisonError::into_inner);
+    all.push((batch, paths));
+    let extra = all.len().saturating_sub(MAX_PICKS);
+    all.drain(..extra);
+}
+
+/// The folder a download goes to, settled when it is queued (the set one, else asked), so
+/// that no window pops up later. `None`: the user cancelled.
+#[tauri::command]
+pub async fn sftp_pick_download<R: Runtime>(
+    app: AppHandle<R>,
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+) -> Res<Option<u64>> {
+    store.require_unlocked()?;
+    let slot = sessions.sftp_slot(id)?;
+    let Some(local) = crate::file::download_folder(&app, &store).await else {
+        return Ok(None);
+    };
+    crate::rdp_files::check_save_folder(&store, &local)?;
+    let batch = slot.batch.fetch_add(1, Ordering::AcqRel);
+    keep_pick(&slot, batch, vec![local]);
+    Ok(Some(batch))
+}
+
 /// Local files for the next upload, picked in the system's window (only plain files).
 #[tauri::command]
 pub async fn sftp_pick_upload<R: Runtime>(
@@ -747,7 +794,7 @@ pub async fn sftp_pick_upload<R: Runtime>(
     sessions: State<'_, Sessions>,
     store: State<'_, Store>,
     id: u64,
-) -> Res<Vec<Picked>> {
+) -> Res<Pick> {
     use tauri_plugin_dialog::DialogExt as _;
     store.require_unlocked()?;
     let slot = sessions.sftp_slot(id)?;
@@ -781,8 +828,14 @@ pub async fn sftp_pick_upload<R: Runtime>(
             size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
         })
         .collect();
-    *slot.picked.lock().unwrap_or_else(PoisonError::into_inner) = paths;
-    Ok(picked)
+    let batch = slot.batch.fetch_add(1, Ordering::AcqRel);
+    if !paths.is_empty() {
+        keep_pick(&slot, batch, paths);
+    }
+    Ok(Pick {
+        batch,
+        files: picked,
+    })
 }
 
 /// Sends `local` to the server as `remote`. Without `replace` an existing server file is never
@@ -892,6 +945,7 @@ pub async fn sftp_upload(
     store: State<'_, Store>,
     id: u64,
     dir: String,
+    batch: u64,
     replace: bool,
     progress: Channel<Progress>,
 ) -> Res<Uploaded> {
@@ -903,7 +957,10 @@ pub async fn sftp_upload(
         .picked
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+        .iter()
+        .find(|(b, _)| *b == batch)
+        .map(|(_, paths)| paths.clone())
+        .unwrap_or_default();
     if picked.is_empty() {
         return Err(trs!(
             "Najpierw wybierz pliki do wysłania.",
@@ -991,7 +1048,7 @@ pub async fn sftp_upload(
     slot.picked
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+        .retain(|(b, _)| *b != batch);
     Ok(Uploaded {
         sent,
         exists: Vec::new(),

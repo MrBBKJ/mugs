@@ -9,6 +9,11 @@
   import { api, PROTOCOLS, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import SerialDialog from './SerialDialog.svelte';
+  import { others } from './fmt';
+  import { asking } from './transfers.svelte';
+  import type { TabStatus } from './connection.svelte';
+  import { SHELL_HOST } from './localHost';
   import RdpClientDialog from './RdpClientDialog.svelte';
   import { onDestroy, onMount, untrack } from 'svelte';
   import { WINDOWS } from './combo';
@@ -141,6 +146,19 @@
     restorable = [];
     rememberTabs(hosts);
   });
+  /** The port and speed window of a serial line. */
+  let serialAsk = $state(false);
+  function computerMenu(e: MouseEvent) {
+    const b = e.currentTarget as HTMLElement;
+    const r = b.getBoundingClientRect();
+    menu = {
+      x: r.left, y: r.bottom + 4, label: t('main.thisComputer'), back: b,
+      items: [
+        { label: t('main.localTerminal'), icon: 'terminal', action: () => tabs.connect(SHELL_HOST) },
+        { label: t('main.serial.open'), icon: 'plug', action: () => (serialAsk = true) },
+      ],
+    };
+  }
   function restoreTabs() {
     const hosts = reopen;
     restorable = [];
@@ -701,6 +719,14 @@
       api.attention().catch(() => {});
     }, QUIET_MS));
   }
+  /** A session that was open and no longer is, or one that asks something: told to a user
+   *  who is elsewhere (the backend checks the window's focus). */
+  function status(tab: Tab, s: TabStatus) {
+    const ended = tab.status === 'open' && s !== 'open';
+    if (s === 'waiting' && tab.status !== 'waiting') api.notify(tab.title, t('main.notify.waiting')).catch(() => {});
+    else if (ended) api.notify(tab.title, t('main.notify.ended')).catch(() => {});
+    tab.status = s;
+  }
   function output(tab: Tab) {
     if (!tabs.shown.includes(tab.key) && !tab.activity) tab.activity = 'output';
     if (tab.watchQuiet) restartQuiet(tab);
@@ -1026,6 +1052,9 @@
           aria-label={t('main.snippets')} title={t('main.snippets.tip')} onclick={snippetMenu}><Icon name="terminal" size={16} />
           <span class="btn-label">{t('main.snippets')}</span> <Icon name="chevronDown" size={14} /></button>
       {/if}
+      <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.thisComputer')}
+        aria-label={t('main.thisComputer')} title={t('main.thisComputer')} onclick={computerMenu}><Icon name="plug" size={16} />
+        <span class="btn-label">{t('main.thisComputer')}</span> <Icon name="chevronDown" size={14} /></button>
       {#if tabs.broadcast}
         <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
           title={t('main.broadcast.tip')}
@@ -1058,9 +1087,9 @@
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
+            <RdpView host={tab.host} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
-            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => (tab.status = s)} ongiveup={() => tabs.close(tab.key)}
+            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
@@ -1137,6 +1166,18 @@
     {#await version then v}<span>Mugs {v}</span>{/await}
   </footer>
 </div>
+
+{#if asking[0]}
+  {@const q = asking[0]}
+  {@const names = q.replaceAsk ?? []}
+  <ConfirmDialog title={t('session.sftp.replace.title')}
+    text={t('session.sftp.replace.text', { names: names.slice(0, 5).join(', ') + (names.length > 5 ? ' ' + others(names.length - 5) : '') })}
+    ok={t('session.sftp.replace.ok')} onanswer={(yes) => q.answerReplace(yes)} />
+{/if}
+
+{#if serialAsk}
+  <SerialDialog onclose={() => (serialAsk = false)} onconnect={(h) => { serialAsk = false; tabs.connect(h); }} />
+{/if}
 
 {#if ask}
   <ConfirmDialog title={ask.title} text={ask.text} ok={ask.ok} onanswer={(yes) => { const a = ask; ask = null; if (yes) a?.action(); }} />

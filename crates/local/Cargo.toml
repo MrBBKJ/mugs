@@ -1,0 +1,18 @@
+[package]
+name = "local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portable-pty = "0.9"
+# Without libudev: ports are listed from /sys, no system library to ship.
+serialport = { version = "4", default-features = false }
+tokio = { version = "1.54.1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }

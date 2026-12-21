@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use model::{Protocol, RdpBackend, Screen};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -449,6 +449,8 @@ enum Conn {
     /// Windows' own client (mstsc window or the control in the tab); sending (or
     /// dropping) ends it.
     External(Option<oneshot::Sender<()>>),
+    /// This computer's shell or serial port.
+    Local(local::Input),
 }
 
 impl Conn {
@@ -498,6 +500,8 @@ impl Conn {
                 let _ = reply.send(stream);
                 true
             }
+            (Conn::Local(i), Command::Text(t)) => i.send(&codec::encode(encoding, &t)).await,
+            (Conn::Local(i), Command::Resize(c, r, _)) => i.resize(clamp(c), clamp(r)),
             // Text for RDP / pointer input for terminals: not applicable, ignore.
             _ => true,
         }
@@ -511,6 +515,7 @@ impl Conn {
             Conn::External(kill) => {
                 kill.take().map(|k| k.send(()));
             }
+            Conn::Local(i) => i.close(),
         }
     }
 }
@@ -531,6 +536,7 @@ enum Out {
     ),
     /// No output; fires with the reason when Windows' own client has ended.
     External(oneshot::Receiver<String>, Option<String>),
+    Local(local::Output),
 }
 
 impl Out {
@@ -543,6 +549,7 @@ impl Out {
             Out::Rdp(o, files, keys, reason) => {
                 rdp::next(o, (focused, seen), (files, keys), reason).await
             }
+            Out::Local(o) => o.next().await,
             Out::External(exited, reason) => {
                 *reason = exited.await.ok();
                 None
@@ -556,6 +563,7 @@ impl Out {
             Out::External(_, reason) | Out::Rdp(_, _, _, reason) => reason.take(),
             Out::Ssh(o) if o.dropped() => Some(dropped().into()),
             Out::Telnet(o) if o.dropped() => Some(dropped().into()),
+            Out::Local(o) if o.dropped() => Some(dropped().into()),
             _ => None,
         }
     }
@@ -644,7 +652,8 @@ fn failed(message: impl Into<String>) -> OpenError {
 #[serde(rename_all = "camelCase")]
 pub struct Opened {
     id: u64,
-    protocol: Protocol,
+    /// The host's protocol, or `local` / `serial` for a terminal on this computer.
+    protocol: &'static str,
     /// Key map with template and own bindings merged (terminal keys, buttons, RDP remaps).
     keys: model::Resolved,
     look: crate::store::LookValues,
@@ -952,6 +961,96 @@ pub async fn session_open<R: tauri::Runtime>(
     }
 }
 
+/// A terminal on this computer: no host in the file, nothing saved.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum LocalTarget {
+    /// The user's shell. Which program runs is never the page's choice.
+    Shell,
+    Serial {
+        port: String,
+        baud: u32,
+    },
+}
+
+const TERMINAL_TYPE: &str = "xterm-256color";
+
+/// The serial ports this computer has now.
+#[tauri::command(async)]
+pub fn serial_ports() -> Vec<String> {
+    local::serial_ports()
+}
+
+/// Like `session_open`, for this computer; only with the hosts file unlocked. Keys and
+/// appearance are the terminal defaults of the file.
+#[tauri::command]
+pub async fn session_open_local(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    target: LocalTarget,
+    cols: u32,
+    rows: u32,
+    output: Channel<InvokeResponseBody>,
+    closed: Channel<String>,
+) -> Result<Opened, OpenError> {
+    let sessions = sessions.inner();
+    let epoch = sessions.epoch.load(Ordering::Acquire);
+    let defaults = store.terminal_defaults().map_err(failed)?;
+    let size = |v: u32| v.clamp(1, u16::MAX.into()) as u16;
+    let (protocol, opened) = match &target {
+        LocalTarget::Shell => ("local", local::shell(size(cols), size(rows), TERMINAL_TYPE)),
+        LocalTarget::Serial { port, baud } => ("serial", local::serial(port, *baud)),
+    };
+    let local::Session { input, output: out } = opened.map_err(|e| match &target {
+        LocalTarget::Shell => failed(tr!(
+            "Nie udało się uruchomić powłoki: {e}",
+            "Could not start the shell: {e}"
+        )),
+        LocalTarget::Serial { port, .. } => failed(format!("{port}: {e}")),
+    })?;
+    let session = Session {
+        conn: Conn::Local(input),
+        out: Out::Local(out),
+        rdp: false,
+        swaps: Vec::new(),
+        binary: false,
+        clipboard: false,
+        files: None,
+        security_keys: None,
+        encoding: codec::Charset::UTF8,
+        keepalive: None,
+    };
+    // Only RDP sessions ask for anything on this channel.
+    let (_, file_requests) = mpsc::unbounded_channel();
+    let id = start(sessions, epoch, session, file_requests, output, closed).await?;
+    Ok(Opened {
+        id,
+        protocol,
+        keys: defaults.keys,
+        look: defaults.look,
+        udk: false,
+        nrcs: None,
+        answerback: None,
+        legacy_ssh: false,
+        via: Vec::new(),
+        width: None,
+        height: None,
+        external: false,
+        embed: None,
+        terminal_type: Some(TERMINAL_TYPE.into()),
+        screen: None,
+        column_switch: false,
+        auto_reconnect: false,
+        login_commands: None,
+        bell: defaults.bell,
+        copy_on_select: defaults.copy_on_select,
+        right_click_paste: defaults.right_click_paste,
+        auto_log: false,
+        drives: false,
+        password_used: Vec::new(),
+    })
+}
+
 /// Registers a connect in progress; removed again however the connect ends.
 struct Pending<'a> {
     sessions: &'a Sessions,
@@ -1238,7 +1337,11 @@ async fn open(
     let id = start(sessions, epoch, session, file_requests, output, closed).await?;
     Ok(Opened {
         id,
-        protocol,
+        protocol: match protocol {
+            Protocol::Ssh => "ssh",
+            Protocol::Telnet => "telnet",
+            Protocol::Rdp => "rdp",
+        },
         keys: conn.keys,
         look: conn.look,
         udk: conn.udk,

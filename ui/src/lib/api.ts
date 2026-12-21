@@ -1,3 +1,4 @@
+import { localTarget } from './localHost';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { labels, locale, rows, t } from './i18n';
 
@@ -312,7 +313,8 @@ export interface OpenOptions {
 
 export interface Opened {
   id: number;
-  protocol: Protocol;
+  /** `local` / `serial`: a terminal on this computer. */
+  protocol: Protocol | 'local' | 'serial';
   keys: Resolved;
   look: LookValues;
   /** The server may program keys (DECUDK). */
@@ -489,11 +491,14 @@ export const api = {
     const channel = <T,>(f: (m: T) => void) => (inTauri ? new Channel<T>(f) : { onmessage: f });
     const output = channel<ArrayBuffer | number[]>((m) => onData(bytes(m)));
     const closed = channel<string>(onClosed);
+    const local = localTarget(host);
+    if (local) return call<Opened>('session_open_local', { target: local, cols: o.cols, rows: o.rows, output, closed });
     return call<Opened>('session_open', {
       host, ...o, passphrases: o.passphrases ?? {}, users: o.users ?? {}, approve: o.approve ?? null, scale: o.scale ?? null, attempt: o.attempt ?? null,
       output, closed,
     });
   },
+  serialPorts: () => call<string[]>('serial_ports'),
   /** Abandons a connect in progress: its sockets close, `openSession` rejects with `cancelled`. */
   cancelOpen: (attempt: number) => call<void>('session_cancel', { attempt }),
   write: (id: number, data: string) => call<void>('session_write', { id, data }),
@@ -503,6 +508,8 @@ export const api = {
   clipboardSet: (text: string) => call<void>('clipboard_set', { text }),
   /** Flashes the taskbar entry when the window is not in front (bell, quiet session). */
   attention: () => call<void>('window_attention'),
+  /** A system notification when the window is not in front. */
+  notify: (title: string, body: string) => call<void>('window_notify', { title, body }),
   resize: (id: number, cols: number, rows: number, scale?: number) =>
     call<void>('session_resize', { id, cols, rows, scale: scale ?? null }),
   ack: (id: number, bytes: number) => call<void>('session_ack', { id, bytes }),
@@ -528,14 +535,16 @@ export const api = {
     call<string>('import_apply', a),
   sftpList: (id: number, path: string | null, child: string | null = null) =>
     call<SftpListing>('sftp_list', { id, path, child }),
-  sftpDownload: (id: number, dir: string, names: string[], onProgress: (p: SftpProgress) => void) => {
+  /** Where a download goes, asked (if not set) when it is queued; `null`: cancelled. */
+  sftpPickDownload: (id: number) => call<number | null>('sftp_pick_download', { id }),
+  sftpDownload: (id: number, batch: number, dir: string, names: string[], onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };
-    return call<{ saved: number; folder: string; skipped: string[] } | null>('sftp_download', { id, dir, names, progress });
+    return call<{ saved: number; folder: string; skipped: string[] }>('sftp_download', { id, batch, dir, names, progress });
   },
-  sftpPickUpload: (id: number) => call<{ name: string; size: number }[]>('sftp_pick_upload', { id }),
-  sftpUpload: (id: number, dir: string, replace: boolean, onProgress: (p: SftpProgress) => void) => {
+  sftpPickUpload: (id: number) => call<{ batch: number; files: { name: string; size: number }[] }>('sftp_pick_upload', { id }),
+  sftpUpload: (id: number, dir: string, batch: number, replace: boolean, onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };
-    return call<{ sent: number; exists: string[] }>('sftp_upload', { id, dir, replace, progress });
+    return call<{ sent: number; exists: string[] }>('sftp_upload', { id, dir, batch, replace, progress });
   },
   sftpCancel: (id: number) => call<void>('sftp_cancel', { id }),
   snippets: () => call<Snippet[]>('snippets_get'),
