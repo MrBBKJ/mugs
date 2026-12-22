@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.6.1-3cc8b4" alt="version 0.6.1">
+<img src="https://img.shields.io/badge/version-0.7.0-3cc8b4" alt="version 0.7.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -93,7 +93,7 @@ choose "Open Anyway" in System Settings, Privacy & Security.
 
 ## Status
 
-Version 0.6.1. Linux, Windows and macOS are supported alike.
+Version 0.7.0. Linux, Windows and macOS are supported alike.
 
 Found a security problem? Please report it privately, see [SECURITY.md](SECURITY.md).
 

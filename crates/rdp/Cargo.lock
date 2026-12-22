@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "h264"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libloading 0.9.1",
  "objc2-core-foundation",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "lang"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "libc"
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "rdp"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "h264",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-proto"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "png",
  "postcard",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "scard"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libloading 0.9.1",
 ]
@@ -2826,7 +2826,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tcp"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "tokio",
 ]

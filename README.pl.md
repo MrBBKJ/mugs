@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.6.1-3cc8b4" alt="version 0.6.1">
+<img src="https://img.shields.io/badge/version-0.7.0-3cc8b4" alt="version 0.7.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
@@ -95,7 +95,7 @@ potem wybierz „Otwórz mimo to” w Ustawieniach systemowych, Prywatność i o
 
 ## Stan
 
-Wersja 0.6.1. Linux, Windows i macOS są wspierane tak samo.
+Wersja 0.7.0. Linux, Windows i macOS są wspierane tak samo.
 
 Problem z bezpieczeństwem zgłoś prywatnie, jak opisuje [SECURITY.md](SECURITY.md).
 

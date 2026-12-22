@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,11 +13,11 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-h264 = { version = "0.6.1", path = "../h264" }
-lang = { version = "0.6.1", path = "../lang" }
-rdp-proto = { version = "0.6.1", path = "../rdp-proto" }
-scard = { version = "0.6.1", path = "../scard" }
-tcp = { version = "0.6.1", path = "../tcp" }
+h264 = { version = "0.7.0", path = "../h264" }
+lang = { version = "0.7.0", path = "../lang" }
+rdp-proto = { version = "0.7.0", path = "../rdp-proto" }
+scard = { version = "0.7.0", path = "../scard" }
+tcp = { version = "0.7.0", path = "../tcp" }
 socket2 = "0.6.5"
 # One IronRDP release line (connector 0.14, session 0.15); bump them together.
 ironrdp-connector = "0.14"
