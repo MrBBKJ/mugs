@@ -73,14 +73,15 @@ impl Program {
         {
             c.auto_lock_minutes = self.auto_lock_minutes;
         }
-        c.confirm_quit = self.confirm_quit;
+        c.confirm_quit |= self.confirm_quit;
         c.update_check |= self.update_check;
         c.rdp_files_clipboard &= self.rdp_files_clipboard;
         let (file, total) = (self.rdp_max_file_gb, self.rdp_max_total_gb);
         if crate::rdp_files::Limits::from_gb(file, total).is_ok() {
             (c.rdp_max_file_gb, c.rdp_max_total_gb) = (file, total);
         }
-        if crate::status::CHOICES.contains(&self.host_check_minutes) {
+        // Off here stays off: a file must not start the program talking to its hosts.
+        if c.host_check_minutes != 0 && crate::status::CHOICES.contains(&self.host_check_minutes) {
             c.host_check_minutes = self.host_check_minutes;
         }
         c.save(&store.data)?;

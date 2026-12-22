@@ -1,7 +1,9 @@
 //! Terminals on this computer: the user's shell in a pseudo-terminal, or a serial port.
 //! Both libraries block, so each session has a reading and a writing thread.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -88,8 +90,8 @@ fn size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
-/// The user's own shell, in the home folder. Never a program or arguments from elsewhere:
-/// neither the page nor the hosts file may choose what runs on this computer.
+/// The user's own shell, in the home folder. The program and its arguments are never taken
+/// from elsewhere; what is typed into it is the page's, like in any terminal.
 pub fn shell(cols: u16, rows: u16, term: &str) -> Result<Session, String> {
     let program = if cfg!(windows) {
         "powershell.exe".to_string()
@@ -105,20 +107,30 @@ pub fn shell(cols: u16, rows: u16, term: &str) -> Result<Session, String> {
     }
     command.env("TERM", term);
     // An AppImage points these into its own mount; programs started in the shell must not see it.
-    if std::env::var_os("APPIMAGE").is_some() {
-        for name in [
-            "APPDIR",
-            "APPIMAGE",
-            "LD_LIBRARY_PATH",
-            "GTK_PATH",
-            "GIO_MODULE_DIR",
-            "GSETTINGS_SCHEMA_DIR",
-            "GDK_PIXBUF_MODULE_FILE",
-        ] {
-            command.env_remove(name);
+    if std::env::var_os("APPIMAGE").is_some()
+        && let Some(mount) = std::env::var_os("APPDIR").filter(|m| !m.is_empty())
+    {
+        for (name, value) in std::env::vars_os() {
+            match without(&value, Path::new(&mount)) {
+                Some(rest) if rest.is_empty() => command.env_remove(name),
+                Some(rest) => command.env(name, rest),
+                None => {}
+            }
         }
+        command.env_remove("APPDIR");
+        command.env_remove("APPIMAGE");
     }
     spawn(command, cols, rows)
+}
+
+/// A path list without its entries under `mount`; `None` if it has none.
+fn without(value: &OsStr, mount: &Path) -> Option<OsString> {
+    let all: Vec<_> = std::env::split_paths(value).collect();
+    let kept: Vec<_> = all.iter().filter(|p| !p.starts_with(mount)).collect();
+    if kept.len() == all.len() {
+        return None;
+    }
+    Some(std::env::join_paths(kept).unwrap_or_default())
 }
 
 fn spawn(command: CommandBuilder, cols: u16, rows: u16) -> Result<Session, String> {
@@ -292,6 +304,20 @@ mod tests {
         s.input.close();
         ended(&mut s.output).await;
         assert!(!s.output.dropped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_from_the_appimage_mount_reaches_the_shell() {
+        let mount = Path::new("/tmp/.mount_x");
+        let only = |v: &str| without(OsStr::new(v), mount);
+        assert_eq!(
+            only("/tmp/.mount_x/usr/bin:/usr/bin"),
+            Some("/usr/bin".into())
+        );
+        assert_eq!(only("/tmp/.mount_x/usr/lib"), Some("".into()));
+        assert_eq!(only("/usr/bin:/bin"), None);
+        assert_eq!(only("/tmp/.mount_xy/bin"), None);
     }
 
     #[test]

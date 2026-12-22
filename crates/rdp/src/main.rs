@@ -285,7 +285,7 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
-            (&mut sound, &cards_ready, &mut keys, &mut hidden),
+            (&mut sound, &cards_ready, &mut keys, &mut hidden, &*locked),
             events,
         )
         .await
@@ -1009,11 +1009,13 @@ async fn session(
     local: &clipboard::Local,
     // What comes off this loop besides notes: sound to play, smart card answers to send, and
     // requests for a security key.
-    (sound, cards_ready, keys, hidden): (
+    (sound, cards_ready, keys, hidden, locked): (
         &mut mpsc::Receiver<sound::Block>,
         &tokio::sync::Notify,
         &mut webauthn::Keys,
         &mut bool,
+        // The hosts file is locked.
+        &AtomicBool,
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
@@ -1157,6 +1159,8 @@ async fn session(
                             None => return Ok(Flow::Reconnect(w as u16, h as u16, scale)),
                         }
                     }
+                    // Sent before the lock, read after it: not offered any more.
+                    r if locked.load(Ordering::Acquire) && clipboard::offers(&r) => Vec::new(),
                     // Without a CLIPRDR channel (clipboard off) `cliprdr` does nothing; the app
                     // does not send the local text then anyway.
                     Request::ClipboardText(text) => {
@@ -1284,7 +1288,12 @@ async fn session(
                         {
                             cards.lock();
                         }
-                        Vec::new()
+                        let withdrawn = on && local.lock().unwrap_or_else(std::sync::PoisonError::into_inner).withdraw();
+                        if withdrawn {
+                            cliprdr(&mut stage, clipboard::TextClipboard::advertise(local))?
+                        } else {
+                            Vec::new()
+                        }
                     }
                     Request::Visible(shown) if shown == *hidden => {
                         *hidden = !shown;

@@ -3373,6 +3373,13 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         )
         .into());
     }
+    if !crate::file::Config::load(&store.data).rdp_files_clipboard {
+        return Err(trs!(
+            "Pliki do schowka są wyłączone, użyj Zapisz…",
+            "Files to the clipboard are off, use Save…"
+        )
+        .into());
+    }
     let (files, list, limits) = remote_files(&sessions, &store, id)?;
     if !limits.auto().fit(&list) {
         return Err(trs!("Ponad 2 GB: użyj Zapisz…", "Over 2 GB: use Save…").into());

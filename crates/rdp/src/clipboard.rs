@@ -82,6 +82,46 @@ impl LocalClip {
         self.offer += 1;
         self.offer
     }
+
+    /// Ends what is on offer, and an image being converted. True if the server was told of
+    /// something (it must now be told of nothing).
+    pub fn withdraw(&mut self) -> bool {
+        let offered = self.text.is_some() || !self.files.is_empty() || self.image.is_some();
+        self.renew();
+        offered
+    }
+}
+
+/// A request that would put something on offer: none is taken while the hosts file is locked.
+pub fn offers(request: &rdp_proto::Request) -> bool {
+    use rdp_proto::Request as R;
+    match request {
+        R::ClipboardText(text) => !text.is_empty(),
+        R::ClipboardFiles { files, .. } => !files.is_empty(),
+        R::ClipboardImage(_) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_stays_on_offer_behind_the_lock() {
+        let mut l = LocalClip::default();
+        assert!(!l.withdraw(), "the server's own clipboard is left alone");
+        l.text = Some("secret".into());
+        let before = l.offer;
+        assert!(l.withdraw());
+        assert!(l.text.is_none());
+        assert_ne!(l.offer, before, "a late image is dropped");
+
+        assert!(offers(&rdp_proto::Request::ClipboardText("x".into())));
+        assert!(offers(&rdp_proto::Request::ClipboardImage(Vec::new())));
+        assert!(!offers(&rdp_proto::Request::ClipboardText(String::new())));
+        assert!(!offers(&rdp_proto::Request::Close));
+    }
 }
 
 pub type Local = Arc<Mutex<LocalClip>>;
