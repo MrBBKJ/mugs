@@ -28,11 +28,12 @@ use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
     ClientConnector, ConnectionResult, ConnectorResult, Credentials, DesktopSize, ServerName,
 };
-use ironrdp_core::WriteBuf;
+use ironrdp_core::{ReadCursor, WriteBuf, decode_cursor};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
@@ -734,6 +735,12 @@ const MAX_DYNAMIC_MESSAGE: usize = 32 * 1024 * 1024;
 /// Largest request about a shared folder or a printer (a write): 64 of the folders' may wait.
 const MAX_FOLDER_MESSAGE: usize = 4 * 1024 * 1024;
 
+/// Fragments one fast-path update may come in. IronRDP joins them without a limit; each holds at
+/// most 64 KiB (see [`ChannelGuard::fragments`]), so this is 128 MiB. Servers send pieces of about
+/// 16 KiB: 32 MiB fit, four times the 8 MiB the client announces where the server names no size.
+/// shortcut: a server's own larger size is announced back; raise this if a real one passes it.
+const MAX_FRAGMENTS: usize = 2048;
+
 /// What IronRDP holds while joining static channel messages, counted before it sees each piece:
 /// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB). Dynamic
 /// channels are limited by `ironrdp-dvc` itself ([`MAX_DYNAMIC_MESSAGE`], after decompression).
@@ -746,6 +753,8 @@ struct ChannelGuard {
     /// The channel of shared folders and printers: its requests are smaller (folders' wait
     /// in a queue), and one left out is still answered.
     devices: Option<(u16, Arc<devices::Refuser>)>,
+    /// Fragments of the fast-path update IronRDP is joining.
+    fragments: usize,
 }
 
 impl ChannelGuard {
@@ -756,7 +765,10 @@ impl ChannelGuard {
         frame: &[u8],
     ) -> ironrdp_session::SessionResult<bool> {
         if action != ironrdp_pdu::Action::X224 {
-            return Ok(true);
+            return self
+                .fragments(frame)
+                .map(|()| true)
+                .map_err(|e| ironrdp_session::general_err!(e));
         }
         // Not channel data, or malformed: IronRDP reports it.
         let Ok(d) = ironrdp_pdu::mcs::decode_send_data_indication(frame) else {
@@ -767,6 +779,38 @@ impl ChannelGuard {
         }
         self.piece(d.channel_id, d.user_data)
             .map_err(|e| ironrdp_session::general_err!(e))
+    }
+
+    /// Counts the fragments of a fast-path frame. Only the compression the client asked for
+    /// (64K, or the older 8K) is let through: its output is at most 64 KiB, the others' more.
+    fn fragments(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        let mut frame = ReadCursor::new(frame);
+        // Malformed: IronRDP reports it.
+        if decode_cursor::<FastPathHeader>(&mut frame).is_err() {
+            return Ok(());
+        }
+        while !frame.is_empty() {
+            let Ok(update) = decode_cursor::<FastPathUpdatePdu<'_>>(&mut frame) else {
+                break;
+            };
+            if update.compression_flags.is_some_and(|f| !f.is_empty())
+                && !matches!(
+                    update.compression_type,
+                    Some(CompressionType::K8 | CompressionType::K64)
+                )
+            {
+                return Err("the server used compression the client did not offer");
+            }
+            self.fragments = match update.fragmentation {
+                Fragmentation::First => 1,
+                Fragmentation::Next => self.fragments + 1,
+                Fragmentation::Single | Fragmentation::Last => 0,
+            };
+            if self.fragments > MAX_FRAGMENTS {
+                return Err("screen update from the server is in too many pieces");
+            }
+        }
+        Ok(())
     }
 
     /// One piece: CHANNEL_PDU_HEADER (total length, flags) and its data. A message announced
@@ -1159,6 +1203,7 @@ async fn session(
         message: result.message_channel_id,
         held: std::collections::HashMap::new(),
         devices: None,
+        fragments: 0,
     };
     let rdpdr = result
         .static_channels
@@ -1255,6 +1300,7 @@ async fn session(
         } else if let Some(payload) = held.pop_front() {
             // Held during a reactivation; its arrival time is not kept (IronRDP uses it only for
             // the server's network autodetection, which runs on X.224 frames, not fast-path).
+            guard.check(ironrdp_pdu::Action::FastPath, &payload)?;
             stage.process(&mut image, ironrdp_pdu::Action::FastPath, &payload, None)?
         } else {
             tokio::select! {
@@ -1916,12 +1962,59 @@ mod tests {
     }
 
     #[test]
+    fn fast_path_updates_are_not_joined_without_end() {
+        let mut g = ChannelGuard {
+            io: 1003,
+            message: None,
+            held: std::collections::HashMap::new(),
+            devices: None,
+            fragments: 0,
+        };
+        // One update: bitmap code (1) with the fragmentation, optionally compressed, 1 byte.
+        let update = |fragmentation: u8, compression: Option<u8>| {
+            let mut u = vec![0x01 | fragmentation << 4];
+            if let Some(flags) = compression {
+                u[0] |= 0x80;
+                u.push(flags);
+            }
+            u.extend([1, 0, 0]);
+            u
+        };
+        let frame = |updates: &[Vec<u8>]| {
+            let data = updates.concat();
+            [vec![0, (data.len() + 2) as u8], data].concat()
+        };
+        let (single, last, first, next) = (0, 1, 2, 3);
+        let mut check = |updates: &[Vec<u8>]| g.fragments(&frame(updates));
+        // A whole update of the most pieces passes, and the count starts again after it.
+        for end in [last, single] {
+            assert_eq!(check(&[update(first, None)]), Ok(()));
+            for _ in 0..MAX_FRAGMENTS - 1 {
+                assert_eq!(check(&[update(next, None)]), Ok(()));
+            }
+            assert_eq!(check(&[update(end, None)]), Ok(()));
+        }
+        // Several in one frame count each.
+        assert_eq!(check(&[update(first, None)]), Ok(()));
+        for _ in 0..MAX_FRAGMENTS / 4 - 1 {
+            assert_eq!(check(&vec![update(next, None); 4]), Ok(()));
+        }
+        assert!(check(&vec![update(next, None); 4]).is_err());
+        // 64K compression passes; RDP 6.0 and 6.1, which give more, do not.
+        assert_eq!(check(&[update(single, Some(0x21))]), Ok(()));
+        for kind in [0x22, 0x23] {
+            assert!(check(&[update(single, Some(kind))]).is_err());
+        }
+    }
+
+    #[test]
     fn channel_messages_are_bounded_before_ironrdp_joins_them() {
         let mut g = ChannelGuard {
             io: 1003,
             message: None,
             held: std::collections::HashMap::new(),
             devices: None,
+            fragments: 0,
         };
         // CHANNEL_PDU_HEADER: total length (as announced), flags; then the data.
         let piece = |total: usize, flags: u32, data: &[u8]| {

@@ -3,9 +3,9 @@
 //!
 //! Server data is untrusted. Every path is checked by [`parts`] and resolved by `cap-std`
 //! inside the folder, so neither `..` nor a link leads out of it. Only plain files and folders
-//! are served. A folder shared for reading refuses every change, and `.git`/`.hg` are never
-//! created or changed (they hold programs run by the user's own git). Each folder has a thread,
-//! so a slow disk does not stop the picture; requests, open files and bytes written are limited.
+//! are served. A folder shared for reading refuses every change, and `.git`/`.hg` and bare
+//! repositories are never created or changed (they hold programs run by the user's own git).
+//! Each folder has a thread, so a slow disk does not stop the picture; requests, open files and bytes written are limited.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
@@ -481,18 +481,36 @@ fn short_alias(root: &Dir, path: &Path) -> bool {
 /// with characters macOS ignores in names.
 fn repository(path: &Path) -> bool {
     path.components().any(|c| {
-        let name: String = c
-            .as_os_str()
-            .to_string_lossy()
-            .chars()
-            .filter(|c| !ignorable(*c))
-            .collect::<String>()
-            .to_lowercase();
+        let name = plain(c.as_os_str());
         let short = ["git~", "hg~"].iter().any(|p| {
             name.strip_prefix(p)
                 .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
         });
         short || name == ".git" || name == ".hg"
+    })
+}
+
+/// A name as a file system could take it: lowercase, without the characters macOS ignores.
+fn plain(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy()
+        .chars()
+        .filter(|c| !ignorable(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// A file or folder called `HEAD`: with `objects` and `refs` beside it, git takes the folder
+/// for a bare repository and runs what its `config` says.
+fn head(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| plain(n) == "head")
+}
+
+/// Whether `path`, or a folder above it up to the shared one, is a bare repository.
+fn in_bare_repository(root: &Dir, path: &Path) -> bool {
+    path.ancestors().any(|a| {
+        ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|n| root.symlink_metadata(a.join(n)).is_ok())
     })
 }
 
@@ -643,7 +661,8 @@ impl Folder {
         if alias
             || path == Path::new(".")
             || repository(path)
-            || real.is_some_and(|r| repository(&r))
+            || in_bare_repository(&self.root, path)
+            || real.is_some_and(|r| repository(&r) || in_bare_repository(&self.root, &r))
         {
             return Err(NtStatus::ACCESS_DENIED);
         }
@@ -732,6 +751,10 @@ impl Folder {
         }
         // Empty files and folders take room too: without this their number had no end.
         if found.is_none() {
+            // After the match above: git only looking for one hears that there is none.
+            if head(&path) {
+                return Err(NtStatus::ACCESS_DENIED);
+            }
             self.budget.take(CLUSTER)?;
         }
         let file = if found == Some(true) || (found.is_none() && folder) {
@@ -860,6 +883,9 @@ impl Folder {
         let to: PathBuf = parts.ok_or(NtStatus::OBJECT_NAME_INVALID)?.iter().collect();
         self.may_change(&from)?;
         self.may_change(&to)?;
+        if head(&to) {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
         if !self.handle(id)?.change {
             return Err(NtStatus::ACCESS_DENIED);
         }
@@ -1350,7 +1376,63 @@ mod tests {
         ] {
             assert!(repository(Path::new(path)), "{path}");
         }
+        // `a.git` is no repository by its name: a bare one is told by what it holds.
         assert!(!repository(Path::new("a.git/x.github/.gitignore")));
+    }
+
+    #[test]
+    fn a_bare_repository_is_not_made_nor_changed() {
+        let (dir, mut f, _) = folder(true, 1 << 20);
+        let share = dir.path().join("share");
+        for path in [r"\HEAD", r"\sub\head", "\\sub\\HE\u{200c}AD"] {
+            assert_eq!(
+                open(&mut f, path, WRITE, Disposition::FILE_CREATE),
+                Err(NtStatus::ACCESS_DENIED),
+                "{path:?}"
+            );
+        }
+        assert_eq!(read(&mut f, r"\HEAD"), Err(NtStatus::NO_SUCH_FILE));
+        let id = open(&mut f, r"\a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        assert_eq!(
+            rename(&mut f, id, r"\sub\Head"),
+            Err(NtStatus::ACCESS_DENIED)
+        );
+        f.close(id).unwrap();
+
+        let bare = share.join("sub/a.git");
+        for made in ["objects", "refs", "hooks"] {
+            std::fs::create_dir_all(bare.join(made)).unwrap();
+        }
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::write(bare.join("config"), "config").unwrap();
+        for path in [r"\sub\a.git\config", r"\sub\a.git\hooks\post-update"] {
+            assert_eq!(
+                open(&mut f, path, WRITE, Disposition::FILE_OVERWRITE_IF),
+                Err(NtStatus::ACCESS_DENIED),
+                "{path}"
+            );
+        }
+        assert_eq!(read(&mut f, r"\sub\a.git\config").unwrap(), b"config");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("sub/a.git/hooks", share.join("hooks")).unwrap();
+            let into = open(&mut f, r"\hooks\x", WRITE, Disposition::FILE_CREATE);
+            assert_eq!(into, Err(NtStatus::ACCESS_DENIED));
+        }
+        // The folders around it are as before.
+        open(&mut f, r"\sub\beside", WRITE, Disposition::FILE_CREATE).unwrap();
+
+        // The shared folder itself being one, nothing in it changes.
+        std::fs::write(share.join("HEAD"), "x").unwrap();
+        std::fs::create_dir(share.join("objects")).unwrap();
+        std::fs::create_dir(share.join("refs")).unwrap();
+        for path in [r"\new", r"\config", r"\sub\new"] {
+            assert_eq!(
+                open(&mut f, path, WRITE, Disposition::FILE_OVERWRITE_IF),
+                Err(NtStatus::ACCESS_DENIED),
+                "{path}"
+            );
+        }
     }
 
     #[test]

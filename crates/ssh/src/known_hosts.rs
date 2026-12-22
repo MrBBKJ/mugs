@@ -203,6 +203,11 @@ pub fn learn(
 
 /// Trusts the CA key (`type base64 [comment]`) for the servers matching `pattern`.
 pub fn add_authority(path: &Path, pattern: &str, key: &str) -> Result<(), String> {
+    append(path, &authority(pattern, key)?)
+}
+
+/// The line [`add_authority`] writes for them, if both are right.
+pub fn authority(pattern: &str, key: &str) -> Result<String, String> {
     // Anything else (a space, a newline) would add a line, or another field to this one.
     let allowed = |c: char| {
         c.is_ascii_alphanumeric()
@@ -220,8 +225,8 @@ pub fn add_authority(path: &Path, pattern: &str, key: &str) -> Result<(), String
     if parsed.algorithm().as_str() != kind {
         return Err(bad());
     }
-    let key = bare(&parsed).map_err(|e| format!("{}: {e}", path.display()))?;
-    append(path, &format!("@cert-authority {pattern} {key}"))
+    let key = bare(&parsed).map_err(|e| e.to_string())?;
+    Ok(format!("@cert-authority {pattern} {key}"))
 }
 
 /// `type base64`: the key's own comment (if any) is dropped.

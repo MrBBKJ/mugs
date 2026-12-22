@@ -16,6 +16,9 @@ use tauri::State;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::approvals::snippet_need;
+use crate::sessions::Sessions;
+
 pub(crate) const MIN_PASSWORD_CHARS: usize = 8;
 
 /// A new master password (decision of the user, 2026-12-05): at least 8 characters, among them
@@ -1983,9 +1986,70 @@ pub fn keymap_delete(
 
 // ---- saved commands ----
 
-#[tauri::command]
-pub fn snippets_get(store: State<'_, Store>) -> Res<Vec<model::Snippet>> {
-    store.with_open(|o| Ok(o.doc.snippets.clone()))
+#[derive(Serialize)]
+pub struct ShownSnippet {
+    #[serde(flatten)]
+    snippet: model::Snippet,
+    /// Approved on this computer as it is: only then may a click send it.
+    approved: bool,
+    /// For `snippet_approve`.
+    digest: String,
+}
+
+#[tauri::command(async)]
+pub fn snippets_get(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+) -> Res<Vec<ShownSnippet>> {
+    let file = store.file_tag();
+    store.with_open(|o| {
+        Ok(o.doc
+            .snippets
+            .iter()
+            .map(|s| {
+                let need = snippet_need(s, &file);
+                ShownSnippet {
+                    snippet: s.clone(),
+                    // Unreadable approvals: asked again.
+                    approved: sessions.approved().has(&need).unwrap_or(false),
+                    digest: need.digest().into(),
+                }
+            })
+            .collect())
+    })
+}
+
+fn not_approved(e: std::io::Error) -> String {
+    tr!(
+        "Nie można zapisać zgody na tym komputerze: {e}",
+        "Cannot save the approval on this computer: {e}"
+    )
+}
+
+/// The user read the command and said yes. `digest`: of what was shown (`snippets_get`).
+#[tauri::command(async)]
+pub fn snippet_approve(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    id: Uuid,
+    digest: String,
+) -> Res<()> {
+    let file = store.file_tag();
+    let need = store.with_open(|o| {
+        let s = o.doc.snippets.iter().find(|s| s.id == id).ok_or(trs!(
+            "To polecenie już nie istnieje.",
+            "This command no longer exists."
+        ))?;
+        Ok(snippet_need(s, &file))
+    })?;
+    if need.digest() != digest {
+        return Err(trs!(
+            "Polecenie zmieniło się. Sprawdź je jeszcze raz.",
+            "The command changed. Check it again."
+        )
+        .into());
+    }
+    sessions.approved().approve(&[need]).map_err(not_approved)
 }
 
 #[derive(Deserialize)]
@@ -1999,7 +2063,11 @@ pub struct SnippetInput {
 }
 
 #[tauri::command(async)]
-pub fn snippet_save(store: State<'_, Store>, snippet: SnippetInput) -> Res<Uuid> {
+pub fn snippet_save(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    snippet: SnippetInput,
+) -> Res<Uuid> {
     let s = model::Snippet {
         id: snippet.id.unwrap_or_else(Uuid::new_v4),
         name: snippet.name.trim().to_string(),
@@ -2020,7 +2088,17 @@ pub fn snippet_save(store: State<'_, Store>, snippet: SnippetInput) -> Res<Uuid>
         ),
     })?;
     let id = s.id;
+    let file = store.file_tag();
+    let need = snippet_need(&s, &file);
+    // Saving approves what was written here. A form sends every field back, so one that
+    // changes nothing of an unapproved command (a new name only) approves nothing.
+    let mut approve = true;
     store.change_with(|doc| {
+        if let Some(x) = doc.snippets.iter().find(|x| x.id == id) {
+            let old = snippet_need(x, &file);
+            approve = (&x.text, x.enter, x.target) != (&s.text, s.enter, s.target)
+                || sessions.approved().has(&old).unwrap_or(false);
+        }
         if s.target.is_some_and(|t| doc.find(t).is_none()) {
             return Err(trs!(
                 "Wybrany host albo folder już nie istnieje.",
@@ -2049,6 +2127,10 @@ pub fn snippet_save(store: State<'_, Store>, snippet: SnippetInput) -> Res<Uuid>
         }
         Ok(())
     })?;
+    if approve {
+        // The command is saved: failing here would add it again on a retry. Unrecorded, it asks.
+        let _ = sessions.approved().approve(&[need]);
+    }
     Ok(id)
 }
 

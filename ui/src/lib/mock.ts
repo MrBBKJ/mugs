@@ -28,7 +28,12 @@ interface S {
 const strongEnough = passwordOk;
 const WEAK_PASSWORD = 'Hasło główne musi mieć co najmniej 8 znaków, w tym wielką literę i znak specjalny (np. ! ? # % -).';
 let maps: KeyMapDef[] = [];
-let snippets: Snippet[] = [];
+type StoredSnippet = Omit<Snippet, 'approved' | 'digest'>;
+let snippets: StoredSnippet[] = [];
+/** Saved commands agreed to on this computer: id to digest. */
+const snippetApprovals = new Map<string, string>();
+const snippetDigest = (s: StoredSnippet) => JSON.stringify([s.name, s.text, s.enter, s.target ?? null]);
+const snippetApproved = (s: StoredSnippet) => snippetApprovals.get(s.id) === snippetDigest(s);
 type FakeEntry = { name: string; dir?: boolean; size?: number };
 const sftpFs: Record<string, FakeEntry[]> = {
   '/': [{ name: 'home', dir: true }, { name: 'etc', dir: true }],
@@ -1379,7 +1384,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       };
     }
     case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
-    case 'snippets_get': need(); return JSON.parse(JSON.stringify(snippets));
+    case 'snippets_get': need(); return snippets.map((s) => ({ ...s, approved: snippetApproved(s), digest: snippetDigest(s) }));
+    case 'snippet_approve': {
+      need();
+      const s = snippets.find((y) => y.id === a.id);
+      if (!s) throw 'To polecenie już nie istnieje.';
+      if (snippetDigest(s) !== a.digest) throw 'Polecenie zmieniło się. Sprawdź je jeszcze raz.';
+      snippetApprovals.set(s.id, a.digest);
+      return;
+    }
     case 'snippet_save': {
       need();
       const x = a.snippet;
@@ -1389,11 +1402,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       }
       if (x.target && !path(x.target)) throw 'Wybrany host albo folder już nie istnieje.';
       const id = x.id ?? crypto.randomUUID();
-      const def = { ...x, id, name: x.name.trim(), text: x.text.replace(/\r\n/g, '\n') };
+      const def = { id, name: x.name.trim(), text: x.text.replace(/\r\n/g, '\n'), enter: x.enter, target: x.target };
       const i = snippets.findIndex((y) => y.id === id);
+      // As the backend: a rename alone does not approve a command not agreed to.
+      const old = snippets[i];
+      const approve = !old || old.text !== def.text || old.enter !== def.enter || (old.target ?? null) !== (def.target ?? null) || snippetApproved(old);
       if (i >= 0) snippets[i] = def;
       else if (x.id) throw 'To polecenie już nie istnieje.';
       else snippets.push(def);
+      if (approve) snippetApprovals.set(id, snippetDigest(def));
       return id;
     }
     case 'connection_notes_get':

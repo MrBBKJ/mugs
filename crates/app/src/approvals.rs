@@ -1,7 +1,7 @@
 //! What the hosts file makes this computer do at a connect (port forwarding, commands typed
 //! after login, keys of an own map that type text, old SSH algorithms, a private key file of
 //! this computer, Windows' RDP client, this computer's smart cards, drives and printers on the
-//! server) comes from a file that another device in the sync (or whoever shares it) may have
+//! server) and what a saved command types comes from a file that another device in the sync (or whoever shares it) may have
 //! changed. It happens only once the user approved exactly that on this computer: one line
 //! `id kind digest file` in `approvals`, beside `known_hosts` and never synced. `id` is the
 //! host (for a key map: the map; nil: the default settings), `file` the hosts file it was
@@ -43,6 +43,8 @@ pub const DRIVES: &str = "drives";
 pub const PRINTERS: &str = "printers";
 /// Folders shared by the built-in client: their paths and what the server may do with them.
 pub const FOLDERS: &str = "rdp-folders";
+/// The text a saved command types, whether Enter follows and where it is offered.
+pub const SNIPPET: &str = "snippet";
 /// What an add-on runs on a server, and whether it may only look or also act.
 pub const ADDON: &str = "addon";
 
@@ -304,6 +306,20 @@ pub fn shown(text: &str) -> String {
     out
 }
 
+/// The approval of one saved command as it is now. The name is part of it: two approved
+/// commands must not be able to swap names unnoticed.
+pub fn snippet_need(s: &model::Snippet, file: &str) -> Need {
+    let what = (&s.name, &s.text, s.enter, s.target);
+    Need::new(s.id, SNIPPET, 0, &[], &what, file)
+}
+
+impl Need {
+    /// What the page sends back to approve exactly what it showed.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
 /// The approval of one add-on as it is now. `sha256`: of the text that would run.
 pub fn addon_need(
     id: Uuid,
@@ -371,6 +387,7 @@ fn all_needs(
     needs
         .chain(default_needs(doc, file))
         .chain(doc.keymaps.iter().filter_map(|m| keymap_need(m, file)))
+        .chain(doc.snippets.iter().map(|s| snippet_need(s, file)))
         .map(|n| ((n.id, n.kind), n))
         .collect()
 }

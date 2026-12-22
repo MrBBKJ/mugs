@@ -57,7 +57,8 @@
       done = t('settings.keys.caAdded', { host: caPattern.trim() });
       caPattern = caKey = '';
     } catch (err) {
-      caError = String(err);
+      // The system's own question was cancelled: not an error.
+      if (!/^(Anulowano|Cancelled)\.$/.test(String(err))) caError = String(err);
     }
     await load();
   }

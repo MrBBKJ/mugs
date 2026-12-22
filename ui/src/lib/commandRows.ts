@@ -1,3 +1,5 @@
+import { visible } from './paste.ts';
+
 // Login commands as the approval card lists them: every line that is sent, in little room.
 // Nothing is left out: what is folded together says what it was and how many.
 
@@ -17,27 +19,33 @@ export interface Row {
 /** A run of `n` spaces or tabs as one sign. */
 const run = (sign: string, n: number) => (n > 1 ? `${sign}×${n}` : sign);
 
-function parts(line: string): Part[] {
+const SPLIT = /( {4,}|\t+|[^\S \t]+|[^\x20-\x7e\s]+)/;
+/** Also spaces at the very end of a line, however few. */
+const SPLIT_END = /( {4,}| +$|\t+|[^\S \t]+|[^\x20-\x7e\s]+)/;
+
+function parts(line: string, split: RegExp): Part[] {
   return line
-    .split(/( {4,}|\t+|[^\S \t]+|[^\x20-\x7e\s]+)/)
+    .split(split)
     .map((s, i): Part => {
       if (i % 2 === 0) return { text: s, kind: '' };
       if (s[0] === ' ') return { text: run('␣', s.length), kind: 'gap' };
       if (s[0] === '\t') return { text: run('⇥', s.length), kind: 'odd' };
       // No-break and other unusual spaces: they look like a space, the shell does not take them for one.
       if (/^\s/.test(s)) return { text: run('⍽', s.length), kind: 'odd' };
-      return { text: s, kind: 'odd' };
+      // Characters that show as nothing or turn the text around: as their code.
+      return { text: [...s].map(visible).join(''), kind: 'odd' };
     })
     .filter((p) => p.text);
 }
 
-/** `text` as typed: the trailing blank is not sent (`sendLoginSoon` in Terminal.svelte). */
-export function commandRows(text: string): Row[] {
+/** `text` as typed: the trailing blank is not sent (`sendLoginSoon` in Terminal.svelte).
+ *  `whole`: all of it is sent (a saved command), so the trailing blank is shown. */
+export function commandRows(text: string, whole = false): Row[] {
   const rows: Row[] = [];
-  text.replace(/\s+$/, '').split('\n').forEach((line, i) => {
+  (whole ? text : text.replace(/\s+$/, '')).split('\n').forEach((line, i) => {
     const last = rows.at(-1);
     if (!line && last && !last.parts.length) last.to = i + 1;
-    else rows.push({ from: i + 1, to: i + 1, parts: parts(line) });
+    else rows.push({ from: i + 1, to: i + 1, parts: parts(line, whole ? SPLIT_END : SPLIT) });
   });
   return rows;
 }

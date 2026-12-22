@@ -19,7 +19,7 @@
   let error = $state('');
   let done = $state('');
   /** The command being edited (`id: null` = a new one), or none. */
-  let edit = $state<(Omit<Snippet, 'id'> & { id: string | null }) | null>(null);
+  let edit = $state<(Omit<Snippet, 'id' | 'approved' | 'digest'> & { id: string | null }) | null>(null);
   let askDelete = $state<Snippet | null>(null);
   /** The command as opened. */
   let opened = $state('');
@@ -45,7 +45,7 @@
 
   async function start(s: Snippet | null) {
     error = done = '';
-    edit = s ? { ...s } : { id: null, name: '', text: '', enter: true, target: null };
+    edit = s ? { id: s.id, name: s.name, text: s.text, enter: s.enter, target: s.target } : { id: null, name: '', text: '', enter: true, target: null };
     opened = JSON.stringify(edit);
     await Promise.resolve();
     nameInput?.focus();

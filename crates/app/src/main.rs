@@ -189,6 +189,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             store::snippets_get,
             store::snippet_save,
             store::snippet_delete,
+            store::snippet_approve,
             store::connection_notes_get,
             store::connection_note_add,
             store::connection_note_delete,
@@ -813,7 +814,7 @@ mod ipc_tests {
     #[test]
     fn notes_and_saved_commands_over_ipc() {
         let dir = tempfile::tempdir().unwrap();
-        let (_app, w) = app(dir.path());
+        let (app, w) = app(dir.path());
         call(
             &w,
             "vault_create",
@@ -871,6 +872,28 @@ mod ipc_tests {
         );
         call(&w, "snippet_delete", json!({ "id": id })).unwrap();
         assert_eq!(call(&w, "snippets_get", json!({})).unwrap(), json!([]));
+
+        // What was saved here is approved; another device's text is not, until a yes for it.
+        let get = || call(&w, "snippets_get", json!({})).unwrap()[0].clone();
+        let id = snippet(json!(null), "df", "df -g", json!(null)).unwrap();
+        assert_eq!(get()["approved"], true);
+        let store = tauri::Manager::state::<super::store::Store>(&app);
+        store
+            .change_with(|doc| {
+                doc.snippets[0].text = "reboot".into();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(get()["approved"], false);
+        // A new name from a form that sends the rest back approves nothing.
+        snippet(id.clone(), "dysk", "reboot", json!(null)).unwrap();
+        assert_eq!(get()["approved"], false);
+        let approve =
+            |digest: &Value| call(&w, "snippet_approve", json!({ "id": id, "digest": digest }));
+        assert!(approve(&json!("0")).is_err(), "not what was shown");
+        assert_eq!(get()["approved"], false);
+        approve(&get()["digest"]).unwrap();
+        assert_eq!(get()["approved"], true);
     }
 
     #[test]

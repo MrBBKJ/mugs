@@ -1452,6 +1452,13 @@ pub fn serial_ports() -> Vec<String> {
     local::serial_ports()
 }
 
+/// A serial port of this computer, never a path on the network. Windows opens a name without a
+/// leading `\` as `\\.\name`, so there `UNC/server/share` would leave the computer too.
+fn serial_port_name(port: &str) -> bool {
+    let name = port.strip_prefix(r"\\.\").unwrap_or(port);
+    !model::is_network_path(name) && !name.contains('\\') && !(cfg!(windows) && name.contains('/'))
+}
+
 /// Like `session_open`, for this computer; only with the hosts file unlocked. Keys and
 /// appearance are the terminal defaults of the file.
 #[tauri::command]
@@ -1474,6 +1481,14 @@ pub async fn session_open_local(
         LocalTarget::Shell => trs!("Ten komputer", "This computer").into(),
         LocalTarget::Serial { port, .. } => port.clone(),
     };
+    if let LocalTarget::Serial { port, .. } = &target
+        && !serial_port_name(port)
+    {
+        return Err(failed(tr!(
+            "{port}: to nie jest port tego komputera.",
+            "{port}: not a port of this computer."
+        )));
+    }
     // Before anything is started on this computer.
     gate_local(&sessions.approved, name, &mut defaults, approve.as_deref())?;
     let size = |v: u32| v.clamp(1, u16::MAX.into()) as u16;
@@ -4287,5 +4302,26 @@ mod lock_input_tests {
         ];
         keep_releases(&mut input);
         assert_eq!(input, [Input::ReleaseAll]);
+    }
+
+    use super::serial_port_name;
+
+    #[test]
+    fn a_serial_port_is_on_this_computer() {
+        for ok in ["COM3", r"\\.\COM10", "CNCA0"] {
+            assert!(serial_port_name(ok), "{ok}");
+        }
+        for bad in [
+            r"\\server\share",
+            "//server/share",
+            r"\\.\UNC\server\share",
+            r"UNC\server\share",
+            r"\\?\UNC\server\share",
+        ] {
+            assert!(!serial_port_name(bad), "{bad}");
+        }
+        // A path is a port elsewhere, not on Windows.
+        assert_eq!(serial_port_name("/dev/ttyUSB0"), !cfg!(windows));
+        assert_eq!(serial_port_name("UNC/server/share"), !cfg!(windows));
     }
 }

@@ -929,6 +929,9 @@ impl Bundle {
         program.map(|program| {
             move |store: &Store| {
                 program.apply(store)?;
+                if !crate::addons::ADDONS_ENABLED {
+                    return Ok(());
+                }
                 crate::addons::import(&store.data, &addons)
             }
         })

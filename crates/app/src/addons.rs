@@ -21,6 +21,24 @@ use crate::store::Store;
 
 type Res<T> = Result<T, String>;
 
+/// Add-ons are hidden until 0.7.1 (as `ADDONS_ENABLED` in ui/src/lib/addons.ts): the commands
+/// refuse and an import brings none. On in tests only, which keep the hidden code working.
+pub(crate) const ADDONS_ENABLED: bool = cfg!(test);
+
+fn enabled() -> Res<()> {
+    if ADDONS_ENABLED {
+        Ok(())
+    } else {
+        Err(trs!("Dodatki są wyłączone.", "Add-ons are turned off.").into())
+    }
+}
+
+/// What every command checks first.
+fn open_and_enabled(store: &Store) -> Res<()> {
+    store.require_unlocked()?;
+    enabled()
+}
+
 const BUILTIN: [(&str, &str); 2] = [
     ("monitor", include_str!("../addons/monitor.json")),
     ("docker", include_str!("../addons/docker.json")),
@@ -910,7 +928,7 @@ fn list(data: &Path, approved: &Approved) -> Res<List> {
 
 #[tauri::command(async)]
 pub fn addons_list(sessions: State<'_, Sessions>, store: State<'_, Store>) -> Res<List> {
-    store.require_unlocked()?;
+    open_and_enabled(&store)?;
     list(&store.data, sessions.approved())
 }
 
@@ -922,6 +940,7 @@ pub fn addon_preview(
     from: From,
 ) -> Res<AddonPreview> {
     let session = store.session()?;
+    enabled()?;
     preview(&store.data, sessions.approved(), session, from)
 }
 
@@ -933,12 +952,13 @@ pub fn addon_install(
     control: bool,
 ) -> Res<Addon> {
     let session = store.session()?;
+    enabled()?;
     install(&store.data, sessions.approved(), session, &digest, control)
 }
 
 #[tauri::command(async)]
 pub fn addon_remove(sessions: State<'_, Sessions>, store: State<'_, Store>, id: String) -> Res<()> {
-    store.require_unlocked()?;
+    open_and_enabled(&store)?;
     remove(&store.data, sessions.approved(), &id)
 }
 
@@ -949,6 +969,7 @@ pub async fn addon_view(
     session: u64,
     id: String,
 ) -> Res<AddonData> {
+    open_and_enabled(&store)?;
     let (d, out) = run(&sessions, &store, session, &id, None).await?;
     answer(&d, &out)
 }
@@ -962,6 +983,7 @@ pub async fn addon_action(
     action: String,
     row: String,
 ) -> Res<()> {
+    open_and_enabled(&store)?;
     run(&sessions, &store, session, &id, Some((&action, &row))).await?;
     Ok(())
 }

@@ -29,8 +29,10 @@ jobs:
     steps:
       - name: Create the draft release
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $TAG exists, packages will be replaced"
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            # A published release is never changed.
+            [ "$draft" = true ] || { echo "release $TAG is already published"; exit 1; }
+            echo "draft release $TAG exists, packages will be replaced"
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "Mugs ${TAG#v}" --notes-file - <<'EOF'
@@ -65,7 +67,11 @@ jobs:
         include:
           - name: linux-x64
             os: ubuntu-24.04
-            bundles: deb,appimage
+            bundles: deb
+          # A job of its own: the AppImage tools never run where the .deb is built.
+          - name: linux-x64-appimage
+            os: ubuntu-24.04
+            bundles: appimage
           - name: windows-x64
             os: windows-latest
             bundles: nsis
@@ -102,6 +108,14 @@ jobs:
           targets: ${{ matrix.target }}
 
       - run: npm ci
+
+      # Without this Tauri downloads its AppImage tools unchecked, some from moving releases.
+      - name: Pinned AppImage tools
+        if: matrix.bundles == 'appimage'
+        run: |
+          runtime=$(packaging/linux/appimage-tools.sh x86_64)
+          echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
+
       # Builds the RDP process as the sidecar (scripts/sidecar.mjs, which follows --target), the
       # UI, then the bundles. After the second `--` the arguments go to cargo: the app is built
       # from Cargo.lock as is.
@@ -171,12 +185,15 @@ jobs:
         run: |
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" . && cat SHA256SUMS
-          # Left from an earlier run of this tag: they are neither signed nor in the list.
+          # Only a draft is filled: a published release is never changed.
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [ "$draft" = true ] || { echo "release $TAG is already published"; exit 1; }
+          # Left in the draft from an earlier run of this tag: replaced by the files signed now.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
             while read -r old; do
-              [ -e "$old" ] || gh release delete-asset "$TAG" "$old" --yes --repo "$GITHUB_REPOSITORY"
+              gh release delete-asset "$TAG" "$old" --yes --repo "$GITHUB_REPOSITORY"
             done
-          gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY"
           # A pre-release tag (v1.2.0-rc.1) is published as such and never marked Latest.
           if [[ "$TAG" == *-* ]]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false

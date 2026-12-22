@@ -21,30 +21,26 @@ if [ "$(dpkg --print-architecture)" != "$TARGET" ]; then
 fi
 # linuxdeploy (AppImage) is itself an AppImage; FUSE is not available in the container.
 export APPIMAGE_EXTRACT_AND_RUN=1
-# Tauri keeps linuxdeploy and its plugins here, in the volume, so they are fetched once.
+# Tauri keeps linuxdeploy and its plugins here.
 export XDG_CACHE_HOME=/build/.cache
 
 bundle="target/$triple/release/bundle"
 npm run package -- --bundles deb --target "$triple" -- --locked
 cp "$bundle"/deb/*_"${VERSION}"_*.deb /out/
 # Separately, so a failed AppImage still leaves the .deb.
-appimage() { npm run package -- --bundles appimage --target "$triple" -- --locked; }
+# Pinned, checked tools, fresh on every run (the cache stays in the volume and is patched below).
+LDAI_RUNTIME_FILE=$(bash packaging/linux/appimage-tools.sh "${triple%%-*}")
+export LDAI_RUNTIME_FILE
 if [ "$(dpkg --print-architecture)" != "$TARGET" ]; then
-  # Cross-building, linuxdeploy and its plugin (AppImages) run under QEMU. An AppImage marks
-  # itself with "AI\x02" at bytes 8-10 of its ELF header, where the QEMU binfmt handler wants
-  # zeros, so the kernel refuses to run it ("Exec format error"; 0.5.1-rc.1 to 0.5.3). Clearing
-  # the mark does not change how it runs. Tauri downloads them on the first try, so: clear what is
-  # in the cache, try, and on a failure clear what that try fetched and try once more.
-  unmark() {
-    find "$XDG_CACHE_HOME/tauri" -name '*.AppImage' -type f 2>/dev/null | while read -r f; do
-      if [ "$(od -An -c -j8 -N2 "$f" | tr -d ' ')" = AI ]; then
-        printf '\0\0\0' | dd of="$f" bs=1 seek=8 count=3 conv=notrunc status=none
-      fi
-    done
-  }
-  unmark
-  appimage || { unmark; appimage; }
-else
-  appimage
+  # Cross-building, linuxdeploy (an AppImage) runs under QEMU. An AppImage marks itself with
+  # "AI\x02" at bytes 8-10 of its ELF header, where the QEMU binfmt handler wants zeros, so the
+  # kernel refuses to run it ("Exec format error"; 0.5.1-rc.1 to 0.5.3). Clearing the mark does
+  # not change how it runs.
+  find "$XDG_CACHE_HOME/tauri" -name '*.AppImage' -type f | while read -r f; do
+    if [ "$(od -An -c -j8 -N2 "$f" | tr -d ' ')" = AI ]; then
+      printf '\0\0\0' | dd of="$f" bs=1 seek=8 count=3 conv=notrunc status=none
+    fi
+  done
 fi
+npm run package -- --bundles appimage --target "$triple" -- --locked
 cp "$bundle"/appimage/*_"${VERSION}"_*.AppImage /out/

@@ -11,8 +11,9 @@ all-features = false
 # directly; transitive ones are listed by `cargo audit` and reviewed by hand: chrono via
 # serde_with/tauri-utils, pin-utils via async-dnssd (sspi, macOS), heapless 0.7/atomic-polyfill
 # via winscard -> iso7816 0.1 (sspi's emulated smart card, not used: only user name and
-# password are passed; revisit when winscard moves to iso7816 0.2), and rustls-pemfile via
-# ironrdp-server (the test server only, never shipped).
+# password are passed; revisit when winscard moves to iso7816 0.2), rustls-pemfile via
+# ironrdp-server (the test server only, never shipped), and zbus_names/zvariant/zvariant_derive
+# via zbus -> tauri-plugin-notification (Linux).
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "deny"

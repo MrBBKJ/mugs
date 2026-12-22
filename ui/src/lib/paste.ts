@@ -6,7 +6,7 @@ const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/;
 
 /** Characters that show as nothing or turn the text around (`model::hidden_char`): written as
  *  their code, so the preview shows what is really there. */
-const HIDDEN = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/;
+const HIDDEN = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
 
 /**
  * Why a paste needs a yes: control characters always; a line break (the server runs the line at
@@ -27,44 +27,60 @@ function caret(c: string): string {
 }
 
 /** One character as the preview writes it. */
-const visible = (c: string) => (c === '\t' ? '    ' : CONTROL.test(c) || HIDDEN.test(c) ? caret(c) : c);
+export const visible = (c: string) => (c === '\t' ? '    ' : CONTROL.test(c) || HIDDEN.test(c) ? caret(c) : c);
 
 /** Excerpts around control characters the start of the text does not show. */
 const EXCERPTS = 50;
 
+/** Padding that would push the rest of a line out of sight; folded as in `commandRows`. */
+const GAP = /[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
+const fold = (l: string) => l.replace(GAP, (s) => `␣×${s.length}`);
+
+/** Lines of the end of the text shown when not all fit. */
+const TAIL = 5;
+
 /**
- * The start of the text for the question: at most `maxLines` lines of `width` characters,
- * control characters written as ^[ (never sent to the screen as they are). Every control
- * character past what that shows gets an excerpt around it (at most fifty, then a count; the question scrolls), so
- * the question shows what it asks about.
+ * The text for the question: at most `maxLines` lines of `width` characters, from the start and
+ * the end of the text, with a count of the lines left out. Long lines keep their end too.
+ * Control characters are written as ^[ (never sent to the screen as they are). Every control
+ * character past the start gets an excerpt around it (at most fifty, then a count; the question
+ * scrolls), so the question shows what it asks about.
  */
 export function pastePreview(text: string, maxLines = 5, width = 80): string {
-  const all = text.replace(/(\r\n|\r|\n)$/, '').split(/\r\n|\r|\n/);
-  const clean = (l: string) => [...l.slice(0, width * 4)].map(visible).join('');
-  const shown = all.slice(0, maxLines).map((l) => {
-    const c = clean(l);
-    return c.length > width ? c.slice(0, width - 1) + '…' : c;
-  });
+  // Trailing blank lines would leave the shown end of the text empty.
+  // A loop: the same as a regex ending in $ is quadratic on a long run of spaces.
+  let stop = text.length;
+  while (stop && ' \t\r\n'.includes(text[stop - 1])) stop--;
+  const all = text.slice(0, stop).split(/\r\n|\r|\n/).map(fold);
+  const clean = (l: string) => [...l].map(visible).join('');
+  const tail = Math.min(TAIL, maxLines >> 1);
+  const head = all.length > maxLines ? maxLines - tail : maxLines;
+  const keep = Math.floor(width / 4); // of a cut line's end
+  const start = width - 1 - keep;
+  const isCut = (l: string) => l.length > width * 4 || clean(l).length > width;
+  const row = (l: string) =>
+    isCut(l) ? clean(l.slice(0, width * 4)).slice(0, start) + '…' + clean(l.slice(-width * 4)).slice(-keep) : clean(l);
+  const shown = all.slice(0, head).map(row);
+  if (all.length > maxLines) shown.push(t('session.paste.hidden', { n: all.length - maxLines }), ...all.slice(-tail).map(row));
   const excerpts: string[] = [];
   let more = 0;
   all.forEach((l, line) => {
     if (!CONTROL.test(l)) return;
     const chars = [...l];
-    const fits = line < maxLines && clean(l).length <= width;
+    const room = isCut(l) ? start : width; // shown from the start of the row
     let at = 0; // place in `l` (code units), as `chars` has code points
     let end = 0; // the last excerpt of this line reaches here
     chars.forEach((c, i) => {
       const here = at;
       at += c.length;
       if (!CONTROL.test(c) || i < end) return;
-      if (line < maxLines && here < width * 4 && (fits || clean(l.slice(0, here + 1)).length <= width - 1)) return;
+      if (line < head && here < room && clean(l.slice(0, here + 1)).length <= room) return;
       if (excerpts.length === EXCERPTS) return void more++;
       end = i + 40;
       excerpts.push(`${t('session.paste.at', { line: line + 1 })}: …${chars.slice(Math.max(0, i - 20), end).map(visible).join('')}…`);
     });
   });
-  if (all.length > maxLines) shown.push('…');
-  else if (excerpts.length) shown.push('…');
+  if (excerpts.length) shown.push('…');
   if (more) excerpts.push(t('session.paste.more', { n: more }));
   return [...shown, ...excerpts].join('\n');
 }

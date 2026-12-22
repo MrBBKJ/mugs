@@ -428,11 +428,15 @@ const TOOL_FOLDERS: [&str; 2] = [".git", ".hg"];
 /// A server's file or folder with names made safe.
 /// What lands in the folder the user picked loses its leading dot; inside a copied folder only
 /// the names of `TOOL_FOLDERS` do (a copied repository then has `_git`): `.gitignore` stays
-/// as it is in that new folder, where no program looks for it.
+/// as it is in that new folder, where no program looks for it. `HEAD` gets `_` too: beside
+/// `objects` and `refs` it makes a folder a bare repository.
 fn incoming(f: ClipFile) -> ClipFile {
     let name = |i: usize, n: &str| {
         let n = usable_name(n);
         let tool = TOOL_FOLDERS.iter().any(|t| n.eq_ignore_ascii_case(t));
+        if n.eq_ignore_ascii_case("HEAD") {
+            return format!("_{n}");
+        }
         match n.strip_prefix('.') {
             Some(rest) if i == 0 || tool => format!("_{rest}"),
             _ => n,
@@ -1000,6 +1004,16 @@ mod tests {
         assert_eq!(incoming_usable_name("aux.c"), "_aux.c");
         assert_eq!(incoming_usable_name(".profile"), "_profile");
         assert_eq!(incoming_usable_name("raport.pdf"), "raport.pdf");
+        let file = |name: &str, folder: &[&str]| {
+            incoming(ClipFile {
+                name: name.into(),
+                size: 0,
+                folder: folder.iter().map(|f| f.to_string()).collect(),
+                is_dir: false,
+            })
+        };
+        assert_eq!(file("HEAD", &[]).name, "_HEAD");
+        assert_eq!(file("head", &["a.git"]).name, "_head");
     }
 
     #[test]

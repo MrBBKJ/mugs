@@ -291,16 +291,49 @@ fn changed() -> &'static str {
     )
 }
 
-/// Trusts a certificate authority for the servers matching `pattern`.
-#[tauri::command(async)]
-pub fn host_ca_add(
+/// Trusts a certificate authority for the servers matching `pattern`, after a yes in a system
+/// window: the page alone cannot add one.
+#[tauri::command]
+pub async fn host_ca_add<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     store: State<'_, Store>,
     sessions: State<'_, Sessions>,
     pattern: String,
     key: String,
 ) -> Res<()> {
-    store.with_open(|_| Ok(()))?;
-    ssh::known_hosts::add_authority(sessions.key_files().0, pattern.trim(), &key)
+    use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
+    store.require_unlocked()?;
+    let pattern = pattern.trim();
+    // Checked before anything of it is shown.
+    let line = ssh::known_hosts::authority(pattern, &key)?;
+    let fingerprint = ssh::known_hosts::describe(&line)
+        .and_then(|d| d.fingerprint)
+        .ok_or(trs!(
+            "to nie jest klucz publiczny CA",
+            "not a CA public key"
+        ))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(tr!(
+            "Ufać temu urzędowi certyfikacji (CA)? Serwery z jego certyfikatem będą przyjmowane bez pytania.\n\nOdcisk klucza: {fingerprint}\nHosty: {pattern}",
+            "Trust this certificate authority (CA)? Servers with its certificate will be accepted without asking.\n\nKey fingerprint: {fingerprint}\nHosts: {pattern}"
+        ))
+        .title(trs!("Urząd certyfikacji hostów", "Host certificate authority"))
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            trs!("Ufaj", "Trust").into(),
+            trs!("Anuluj", "Cancel").into(),
+        ))
+        .show(move |yes| {
+            let _ = tx.send(yes);
+        });
+    if !rx.await.unwrap_or(false) {
+        // An error, or the window would say the authority was added.
+        return Err(trs!("Anulowano.", "Cancelled.").into());
+    }
+    // The window may have waited long: a file locked meanwhile gets nothing.
+    store.require_unlocked()?;
+    ssh::known_hosts::add_authority(sessions.key_files().0, pattern, &key)
 }
 
 #[cfg(test)]

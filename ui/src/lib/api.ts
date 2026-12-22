@@ -272,6 +272,10 @@ export interface Snippet {
   enter: boolean;
   /** Only for this host or the hosts in this folder; missing or `null`: every host. */
   target?: string | null;
+  /** Read and agreed to on this computer (saving it here does that). */
+  approved: boolean;
+  /** Of this version; `snippetApprove` takes it back. */
+  digest: string;
 }
 /** What goes into an export file. `nodes`: ids of the picked hosts and folders, `null` all, `[]` none. */
 export interface ExportPick {
@@ -706,7 +710,8 @@ export const api = {
   addonView: (session: number, id: string) => call<AddonData>('addon_view', { session, id }),
   addonAction: (session: number, id: string, action: string, row: string) => call<void>('addon_action', { session, id, action, row }),
   snippets: () => call<Snippet[]>('snippets_get'),
-  snippetSave: (snippet: Omit<Snippet, 'id'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
+  snippetSave: (snippet: Omit<Snippet, 'id' | 'approved' | 'digest'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
+  snippetApprove: (id: string, digest: string) => call<void>('snippet_approve', { id, digest }),
   snippetDelete: (id: string) => call<void>('snippet_delete', { id }),
   rdpCombo: (id: number, combo: RdpCombo) => call<void>('rdp_combo', { id, combo }),
   /** The session connects again; the host's saved mode stays. */

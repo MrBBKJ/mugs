@@ -88,10 +88,9 @@ jobs:
       - run: cargo deny --manifest-path crates/rdp/Cargo.toml --config deny.toml check
       - run: cargo deny --manifest-path crates/rdp-testserver/Cargo.toml --config deny.toml check
       # cargo audit also lists unmaintained/unsound transitive crates (warnings only).
-      # The ignores are the ones in deny.toml, where the reasons are.
       - run: cargo audit --file Cargo.lock
-      - run: cargo audit --file crates/rdp/Cargo.lock --ignore RUSTSEC-2023-0071
-      - run: cargo audit --file crates/rdp-testserver/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0620
+      - run: cargo audit --file crates/rdp/Cargo.lock
+      - run: cargo audit --file crates/rdp-testserver/Cargo.lock
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: lts/*

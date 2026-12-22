@@ -11,6 +11,8 @@
   import { api, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { commandRows } from './commandRows';
+  import { approveAndSend, snippetSend } from './snippets';
   import AddonBar from './AddonBar.svelte';
   import { ADDONS_ENABLED } from './addons';
   import { fullScreen } from './fullscreen';
@@ -223,7 +225,7 @@
   // A question that needs the program around it: nobody is left with a bare screen.
   $effect(() => {
     if (full === null) return;
-    if (asking[0] || ask || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor
+    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor
       || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
   });
   const isFull = $derived(full !== null);
@@ -848,11 +850,33 @@
     for (let id: string | null = host; id; id = index.get(id)?.parent ?? null) up.add(id);
     return snippets.filter((s) => !s.target || up.has(s.target));
   }
+  /** A command not yet approved on this computer, waiting for the answer. */
+  let snippetAsk = $state<{ s: Snippet; to: string; send: () => void } | null>(null);
+  const sendingTo = (tab: Tab) => tabs.broadcast && group().includes(tab.key)
+    ? t('main.snippets.toShared', { n: sharedPanes() }) : t('main.snippets.to', { name: tab.title });
   /** Sends a saved command to the tab (and, when writing to all panes, to the others too). */
   function sendSnippet(tab: Tab, s: Snippet) {
-    const text = s.text.replace(/\n/g, '\r') + (s.enter ? '\r' : '');
-    tab.write?.(text);
-    if (tabs.broadcast && group().includes(tab.key)) share(tab.key, text);
+    const others = tabs.broadcast && group().includes(tab.key) ? group() : [];
+    const send = snippetSend(s, tab.key, others, (k) => tabs.find(k));
+    if (s.approved) send();
+    else snippetAsk = { s: { ...s }, to: sendingTo(tab), send };
+  }
+  function snippetQuestion({ s, to }: { s: Snippet; to: string }): string {
+    const target = !s.target ? t('settings.snippets.all') : index.get(s.target)?.name ?? t('settings.snippets.gone');
+    return [to, `${t('settings.snippets.for')}: ${target}`, t(s.enter ? 'main.snippets.enterYes' : 'main.snippets.enterNo')].join('\n');
+  }
+  async function answerSnippet(yes: boolean) {
+    const a = snippetAsk;
+    snippetAsk = null;
+    if (!yes || !a) return;
+    try {
+      await approveAndSend(a.s, a.send, api.snippetApprove);
+    } catch (e) {
+      say(String(e));
+    }
+    try {
+      snippets = await api.snippets();
+    } catch { /* the old list asks again */ }
   }
   function snippetMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
@@ -863,7 +887,7 @@
     menu = {
       x: r.left, y: r.bottom + 4, label: t('main.snippets'), back: b,
       items: [
-        { heading: tabs.broadcast && group().includes(tab.key) ? t('main.snippets.toShared', { n: sharedPanes() }) : t('main.snippets.to', { name: tab.title }) },
+        { heading: sendingTo(tab) },
         ...list.map((s) => ({ label: s.name, action: () => sendSnippet(tab, s), disabled: !tab.write })),
         ...(list.length ? [] : [{ heading: t('main.snippets.none') }]),
         'separator' as const,
@@ -1063,7 +1087,7 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || workspaceAsk || ask || showConflict || notesFor || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -1437,7 +1461,12 @@
   <ConfirmDialog title={ask.title} text={ask.text} ok={ask.ok} onanswer={(yes) => { const a = ask; ask = null; if (yes) a?.action(); }} />
 {/if}
 
-{#if askRdpClient && !ask && !settings && !editor}
+{#if snippetAsk}
+  <ConfirmDialog title={t('main.snippets.ask', { name: snippetAsk.s.name })} text={snippetQuestion(snippetAsk)}
+    rows={commandRows(snippetAsk.s.text, true)} ok={t('main.snippets.approve')} onanswer={answerSnippet} />
+{/if}
+
+{#if askRdpClient && !ask && !snippetAsk && !settings && !editor}
   <RdpClientDialog onanswer={answerRdpClient} />
 {/if}
 
