@@ -188,7 +188,8 @@
       const r = await api.hostStatus().catch(() => undefined);
       if (!current) return;
       if (r !== undefined) tree.reach = r;
-      if (r !== null) timer = setTimeout(ask, 3000);
+      // Nothing yet (just unlocked): the first answers show as they come in.
+      if (r !== null) timer = setTimeout(ask, r && Object.keys(r).length ? 3000 : 700);
     };
     ask();
     return () => { current = false; clearTimeout(timer); };

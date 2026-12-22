@@ -1,3 +1,24 @@
+<script module lang="ts">
+  // One for every handle: the panes of a split follow each other at once.
+  const STORE = 'rdpHandle';
+  function saved() {
+    try {
+      return localStorage.getItem(STORE) === 'pinned';
+    } catch {
+      return false;
+    }
+  }
+  let pinned = $state(saved());
+  function pin(on: boolean) {
+    pinned = on;
+    try {
+      localStorage.setItem(STORE, on ? 'pinned' : '');
+    } catch {
+      // no storage: pinned until the window closes
+    }
+  }
+</script>
+
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { RDP_SCALINGS, SPEEDS, type RdpCombo, type RdpScaling, type RdpSpeed } from './api';
@@ -105,7 +126,7 @@
   {#if enabled}
     <div class="float">
       <!-- `mousedown` is stopped so that the desktop keeps the keyboard. -->
-      <button type="button" class={['handle', { shown, weak: slower || warned }]} aria-expanded={open} aria-label={warned ? `${name}. ${warned}` : name}
+      <button type="button" class={['handle', { shown, pinned, weak: slower || warned }]} aria-expanded={open} aria-label={warned ? `${name}. ${warned}` : name}
         title={warned || (slower ? t('session.rdp.weakTo', { mode: SPEEDS[slower] }) : t('session.rdp.bar'))}
         onmousedown={(e) => e.preventDefault()} onclick={() => (open = !open)}>
         <Icon name={slower || warned ? 'alert' : 'keyboard'} />
@@ -118,6 +139,8 @@
           {/if}
           <button type="button" class="switch plain" onclick={() => { onfull(!full); close(); }}>
             <Icon name={full ? 'minimize' : 'maximize'} size={14} />{t(full ? 'session.rdp.unfull' : 'session.rdp.full')}</button>
+          <button type="button" class="switch plain" onclick={() => pin(!pinned)}>
+            <Icon name="pin" size={14} />{t(pinned ? 'session.rdp.unpin' : 'session.rdp.pin')}</button>
           {#if slower}
             <button type="button" class="switch" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })}
               onclick={() => { onspeed(slower); close(); }}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
@@ -164,12 +187,16 @@
   .handle {
     flex: none; width: 56px; height: 24px; padding: 0; display: grid; place-items: center;
     border-top: 0; border-radius: 0 0 var(--radius) var(--radius); box-shadow: var(--shadow-pop);
-    opacity: 0; translate: 0 -100%;
+    opacity: 0; translate: 0 -100%; --rest: 0.45;
     transition: opacity var(--dur-fast) var(--ease), translate var(--dur-pop) var(--ease-move), background-color var(--dur-fast) var(--ease);
   }
-  .handle.shown, .handle:focus-visible { opacity: 1; translate: 0 0; pointer-events: auto; }
+  /* Pinned: stays, see-through until pointed at, focused or open. */
+  .handle.pinned { opacity: var(--rest); translate: 0 0; pointer-events: auto; }
+  .handle.shown, .handle.pinned:hover, .handle:focus-visible { opacity: 1; translate: 0 0; pointer-events: auto; }
   .handle.weak, .switch:not(.plain) { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
-  .handle.weak:hover:not(:disabled), .switch:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
+  /* The warning's colour has to stay readable. */
+  .handle.weak { --rest: 0.85; }
+  .handle.weak:hover:not(:disabled), .switch:not(.plain):hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
   .panel {
     width: 100%; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-2);
     padding: var(--space-2); pointer-events: auto; font-size: var(--text-sm); color: var(--fg); background: var(--surface);

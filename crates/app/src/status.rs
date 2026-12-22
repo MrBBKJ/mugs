@@ -32,7 +32,8 @@ pub(crate) struct Reach {
     minutes: AtomicU32,
     /// By address and port, not by host: an edited host is unknown until it is tried.
     found: Mutex<HashMap<Target, bool>>,
-    /// When the last round ended. Never reset: locking or off/on must not beat the floor.
+    /// When the last round ended. Reset only by a lock (unlocking takes the password or the
+    /// key, and checks at once): off/on must not beat the floor.
     finished: Mutex<Option<Instant>>,
 }
 
@@ -69,8 +70,8 @@ impl Reach {
         self.finished.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// With nothing to show (just unlocked or switched on) after the floor, else after the
-    /// chosen time.
+    /// At once after a lock; with nothing to show (just switched on) after the floor, else
+    /// after the chosen time.
     fn due(&self, now: Instant) -> bool {
         let minutes = if self.found().is_empty() {
             1
@@ -145,6 +146,9 @@ fn allowed(store: &Store) -> bool {
 fn next_round(store: &Store) -> Option<BTreeSet<Target>> {
     let reach = &store.reach;
     let open = store.lock();
+    if open.is_none() {
+        *reach.finished() = None;
+    }
     let Some(open) = open.as_ref().filter(|_| reach.minutes() != 0) else {
         reach.found().clear();
         return None;
@@ -213,7 +217,7 @@ async fn check(store: &Store, targets: BTreeSet<Target>) {
 
 pub(crate) fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
             let handle = app.clone();
@@ -383,8 +387,11 @@ mod tests {
         let store = Store::new(dir.path().to_owned());
         store.reach.minutes.store(1, Ordering::Relaxed);
         store.reach.found().insert(("a".into(), 22), true);
+        *store.reach.finished() = Some(Instant::now());
         assert!(next_round(&store).is_none() && !allowed(&store));
         assert!(store.reach.found().is_empty());
+        // The next unlock checks at once, however short the lock was.
+        assert!(store.reach.due(Instant::now()));
     }
 
     #[test]
@@ -434,7 +441,7 @@ mod tests {
         let now = Instant::now();
         assert!(reach.due(now));
         *reach.finished() = Some(now);
-        // Nothing to show (after a lock or off/on): the floor, not the chosen time.
+        // Nothing to show (off/on): the floor, not the chosen time.
         assert!(!reach.due(now + FLOOR / 2));
         assert!(reach.due(now + FLOOR));
         reach.found().insert(("a".into(), 22), true);
