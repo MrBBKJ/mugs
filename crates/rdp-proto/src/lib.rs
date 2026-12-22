@@ -216,6 +216,20 @@ pub struct Connect {
     /// Print queues of this computer (CUPS) the server gets as printers (the RDPDR channel),
     /// the first one as the default; empty: none.
     pub printers: Vec<String>,
+    /// Sign in with Kerberos; `None`: as without it. Boxed: it would swell every request.
+    pub kerberos: Option<Box<Kerberos>>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct Kerberos {
+    /// The user's domain; `None`: from the user name.
+    pub realm: Option<String>,
+    /// `host[:port]`; `None`: the system's.
+    pub kdc: Option<String>,
+    /// The server's name in Kerberos; `None`: `server_name`.
+    pub name: Option<String>,
+    /// NTLM when the KDC cannot be reached or does not know the server.
+    pub fallback: bool,
 }
 
 /// One folder shared with the server.
@@ -607,6 +621,12 @@ mod tests {
             drives: Vec::new(),
             write_limit: 0,
             printers: Vec::new(),
+            kerberos: Some(Box::new(Kerberos {
+                realm: Some("CORP".into()),
+                kdc: None,
+                name: None,
+                fallback: true,
+            })),
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -742,6 +762,7 @@ mod tests {
             drives: Vec::new(),
             write_limit: 0,
             printers: Vec::new(),
+            kerberos: None,
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }

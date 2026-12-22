@@ -83,6 +83,9 @@ pub struct Node {
     /// The user's own notes (what the server is for, whom to call); see [`clean_text`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// Notes about single connections (schema 9), oldest first; only a host has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connection_notes: Vec<ConnectionNote>,
     /// A folder's colour (user's decision 2026-12-11, the one thing a folder passes down): a
     /// host inside with no colour of its own takes the nearest one. Unused on a host, whose
     /// colour is a setting. Schema 8: a program at 7 would drop it.
@@ -124,6 +127,39 @@ pub struct Settings {
     /// [`check_ssh_key_path`]. Only the path is stored; a passphrase is asked when connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<String>,
+    /// SSH user certificate file on this computer; unset: `<key>-cert.pub` beside the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_cert: Option<String>,
+    /// Log in with Kerberos (SSH and the built-in RDP client); off unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos: Option<bool>,
+    /// SSH: the service's realm; RDP: the user's domain. See [`check_realm`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_realm: Option<String>,
+    /// RDP: the KDC, `host[:port]`; unset: the system's. See [`check_kdc`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_kdc: Option<String>,
+    /// The server's name in Kerberos when it is not the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_name: Option<String>,
+    /// SSH: hand the ticket to the server; off unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_delegate: Option<bool>,
+    /// Password (RDP: NTLM) when Kerberos does not work; on unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_fallback: Option<bool>,
+    /// A Proxmox entry's API address, `https://host[:port]` (host only; used from 0.7.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxmox_url: Option<String>,
+    /// `user@realm!id=secret` (host only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxmox_token: Option<Secret>,
+    /// The Proxmox entry (another host) whose machine this host is (host only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxmox_host: Option<Uuid>,
+    /// Its machine number there, 100 to 999999999 (host only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxmox_vm: Option<u32>,
     /// SSH host to connect through (bastion). That host's own `jump` makes a chain.
     /// [`NO_JUMP`] (the nil id): directly, even when the defaults name a bastion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +264,10 @@ impl Settings {
         self.password = None;
         // A rule in the defaults would open the same tunnel on every SSH server.
         self.ssh_forwards = None;
+        self.proxmox_url = None;
+        self.proxmox_token = None;
+        self.proxmox_host = None;
+        self.proxmox_vm = None;
     }
 }
 
@@ -260,6 +300,50 @@ pub const MAX_SSH_KEY_PATH: usize = 1024;
 /// A host's user name and password, in characters.
 pub const MAX_USERNAME_CHARS: usize = 256;
 pub const MAX_PASSWORD_CHARS: usize = 1024;
+
+/// A Proxmox address and token, in bytes; the machine numbers Proxmox gives out.
+pub const MAX_PROXMOX_URL: usize = 300;
+pub const MAX_PROXMOX_TOKEN: usize = 512;
+/// A Kerberos realm or server name, in bytes.
+pub const MAX_KERBEROS_NAME: usize = 255;
+
+/// 1 to 255 ASCII letters, digits and `. - _`.
+pub fn check_realm(realm: &str) -> bool {
+    !realm.is_empty()
+        && realm.len() <= MAX_KERBEROS_NAME
+        && realm
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// A name or address exactly as [`check_address`] takes it (no spaces around).
+pub fn check_server_name(name: &str) -> bool {
+    check_address(name) == Ok(name)
+}
+
+/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address; port 1 to 65535.
+pub fn check_kdc(kdc: &str) -> bool {
+    let (host, port) = if let Some(rest) = kdc.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, "")) if host.contains(':') => (host, None),
+            Some((host, port)) if host.contains(':') => match port.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => return false,
+            },
+            _ => return false,
+        }
+    } else {
+        match kdc.split_once(':') {
+            // Two or more colons: an IPv6 address, which has no port without brackets.
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (kdc, None),
+        }
+    };
+    check_server_name(host)
+        && port.is_none_or(|p| {
+            p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p > 0)
+        })
+}
 
 /// What the terminal does on a bell (BEL).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,6 +790,13 @@ pub struct Effective<'a> {
     pub legacy_ssh: Inherited<bool>,
     pub user_known_hosts: Inherited<bool>,
     pub ssh_key: Option<Inherited<&'a str>>,
+    pub ssh_cert: Option<Inherited<&'a str>>,
+    pub kerberos: Inherited<bool>,
+    pub kerberos_realm: Option<Inherited<&'a str>>,
+    pub kerberos_kdc: Option<Inherited<&'a str>>,
+    pub kerberos_name: Option<Inherited<&'a str>>,
+    pub kerberos_delegate: Inherited<bool>,
+    pub kerberos_fallback: Inherited<bool>,
     pub jump: Option<Inherited<Uuid>>,
     pub rdp_backend: Inherited<RdpBackend>,
     pub rdp_clipboard: Inherited<bool>,
@@ -752,6 +843,13 @@ pub fn fill(own: &mut Settings, from: &Settings) {
     take(&mut own.legacy_ssh, &from.legacy_ssh);
     take(&mut own.user_known_hosts, &from.user_known_hosts);
     take(&mut own.ssh_key, &from.ssh_key);
+    take(&mut own.ssh_cert, &from.ssh_cert);
+    take(&mut own.kerberos, &from.kerberos);
+    take(&mut own.kerberos_realm, &from.kerberos_realm);
+    take(&mut own.kerberos_kdc, &from.kerberos_kdc);
+    take(&mut own.kerberos_name, &from.kerberos_name);
+    take(&mut own.kerberos_delegate, &from.kerberos_delegate);
+    take(&mut own.kerberos_fallback, &from.kerberos_fallback);
     take(&mut own.jump, &from.jump);
     take(&mut own.rdp_backend, &from.rdp_backend);
     take(&mut own.rdp_clipboard, &from.rdp_clipboard);
@@ -900,6 +998,21 @@ fn clean_notes(nodes: &mut [Node]) {
         if !n.notes.is_empty() {
             n.notes = cut(clean_text(&n.notes), MAX_NOTES);
         }
+        if matches!(n.kind, Kind::Folder { .. }) {
+            n.connection_notes.clear();
+        }
+        n.connection_notes.retain_mut(|c| {
+            c.text = cut(clean_text(&c.text), MAX_CONNECTION_NOTE);
+            !c.text.trim().is_empty()
+        });
+        let extra = n
+            .connection_notes
+            .len()
+            .saturating_sub(MAX_CONNECTION_NOTES);
+        if extra > 0 {
+            n.connection_notes.sort_by_key(|c| c.at);
+            n.connection_notes.drain(..extra);
+        }
         if let Kind::Folder { children } = &mut n.kind {
             clean_notes(children);
         }
@@ -913,6 +1026,7 @@ impl Node {
             name: name.into(),
             settings: Settings::default(),
             notes: String::new(),
+            connection_notes: Vec::new(),
             color: None,
             kind: Kind::Folder { children: vec![] },
         }
@@ -924,6 +1038,7 @@ impl Node {
             name: name.into(),
             settings: Settings::default(),
             notes: String::new(),
+            connection_notes: Vec::new(),
             color: None,
             kind: Kind::Host {
                 address: address.into(),
@@ -1000,8 +1115,10 @@ impl Document {
     /// keepalive setting (a program at 5 would drop them). 7: separate RDP defaults and no
     /// protocol, port, user or password in the defaults (a program at 6 would give every host
     /// the SSH defaults and lose the moved values). 8: a folder's colour ([`Node::color`]; a
-    /// program at 7 would drop it on its next save). 1 to 7 are read and upgraded.
-    pub const SCHEMA: u32 = 8;
+    /// program at 7 would drop it on its next save). 9: SSH certificates, Kerberos, the Proxmox
+    /// fields and notes about connections (a program at 8 would drop them). 1 to 8 are read
+    /// and upgraded.
+    pub const SCHEMA: u32 = 9;
 
     pub fn new() -> Self {
         Document {
@@ -1286,6 +1403,8 @@ impl Document {
     pub fn duplicate(&mut self, id: Uuid) -> Result<Uuid, TreeError> {
         fn renew(n: &mut Node) {
             n.id = Uuid::new_v4();
+            // They tell what was done on the original, not on the copy.
+            n.connection_notes.clear();
             if let Kind::Folder { children } = &mut n.kind {
                 children.iter_mut().for_each(renew);
             }
@@ -1518,6 +1637,21 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         ssh_key: pick(chain, |s| {
             s.ssh_key.as_deref().filter(|k| check_ssh_key_path(k))
         }),
+        ssh_cert: pick(chain, |s| {
+            s.ssh_cert.as_deref().filter(|k| check_ssh_key_path(k))
+        }),
+        kerberos: pick(chain, |s| s.kerberos).unwrap_or(builtin(false)),
+        kerberos_realm: pick(chain, |s| {
+            s.kerberos_realm.as_deref().filter(|r| check_realm(r))
+        }),
+        kerberos_kdc: pick(chain, |s| {
+            s.kerberos_kdc.as_deref().filter(|k| check_kdc(k))
+        }),
+        kerberos_name: pick(chain, |s| {
+            s.kerberos_name.as_deref().filter(|n| check_server_name(n))
+        }),
+        kerberos_delegate: pick(chain, |s| s.kerberos_delegate).unwrap_or(builtin(false)),
+        kerberos_fallback: pick(chain, |s| s.kerberos_fallback).unwrap_or(builtin(true)),
         // "No bastion" ends the search like a bastion would, then means none. RDP never goes
         // through a bastion: a value saved for one (or in the RDP defaults) is ignored.
         jump: match group {
@@ -2388,6 +2522,7 @@ mod tests {
                     name: format!("h{i}"),
                     settings: Settings::default(),
                     notes: String::new(),
+                    connection_notes: Vec::new(),
                     color: None,
                     kind: Kind::Host {
                         address: format!("h{i}.example"),
@@ -2556,6 +2691,17 @@ mod tests {
             legacy_ssh: Some(true),
             user_known_hosts: Some(true),
             ssh_key: Some("/home/ja/.ssh/id_ed25519".into()),
+            ssh_cert: Some("/home/ja/.ssh/id_ed25519-cert.pub".into()),
+            kerberos: Some(true),
+            kerberos_realm: Some("FIRMA.LAN".into()),
+            kerberos_kdc: Some("kdc.firma.lan:88".into()),
+            kerberos_name: Some("srv.firma.lan".into()),
+            kerberos_delegate: Some(true),
+            kerberos_fallback: Some(false),
+            proxmox_url: Some("https://pve.firma.lan:8006".into()),
+            proxmox_token: Some(Secret::new("root@pam!mugs=sekret".into())),
+            proxmox_host: Some(jump),
+            proxmox_vm: Some(100),
             jump: Some(jump),
             rdp_backend: Some(RdpBackend::System),
             rdp_clipboard: Some(false),
@@ -2612,6 +2758,13 @@ mod tests {
             legacy_ssh,
             user_known_hosts,
             ssh_key,
+            ssh_cert,
+            kerberos,
+            kerberos_realm,
+            kerberos_kdc,
+            kerberos_name,
+            kerberos_delegate,
+            kerberos_fallback,
             jump,
             rdp_backend,
             rdp_clipboard,
@@ -2664,6 +2817,9 @@ mod tests {
             keymap,
             legacy_ssh,
             user_known_hosts,
+            kerberos,
+            kerberos_delegate,
+            kerberos_fallback,
             rdp_backend,
             rdp_clipboard,
             keepalive,
@@ -2695,6 +2851,10 @@ mod tests {
         out.extend(o![
             username,
             ssh_key,
+            ssh_cert,
+            kerberos_realm,
+            kerberos_kdc,
+            kerberos_name,
             jump,
             login_commands,
             ssh_forwards,
@@ -2835,6 +2995,122 @@ mod tests {
         let back = Document::from_json(&doc.to_json()).unwrap();
         let s = &back.find(id).unwrap().settings;
         assert!(s.username.is_some() && s.password.is_some());
+    }
+
+    #[test]
+    fn schema_9_fields_survive_a_save_and_a_schema_8_file_is_upgraded() {
+        let mut doc = Document::new();
+        let pve = Node::host("pve", "10.0.0.1");
+        let mut vm = Node::host("vm", "10.0.0.2");
+        vm.settings = every_setting(pve.id);
+        vm.connection_notes = vec![ConnectionNote {
+            id: Uuid::new_v4(),
+            text: "nginx".into(),
+            at: 2,
+            connected_at: Some(1),
+        }];
+        let (pve_id, id) = (pve.id, vm.id);
+        doc.add(None, pve).unwrap();
+        doc.add(None, vm).unwrap();
+        doc.defaults = every_setting(pve_id);
+        doc.defaults.strip_host_only();
+        doc.schema = 8;
+        let back = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(back.schema, 9);
+        let again = Document::from_json(&back.to_json()).unwrap();
+        let (was, is) = (doc.find(id).unwrap(), again.find(id).unwrap());
+        assert_eq!(is.settings, was.settings);
+        assert_eq!(is.connection_notes, was.connection_notes);
+        assert_eq!(again.defaults, doc.defaults);
+        // Proxmox never comes from the defaults, not even a synced file's.
+        doc.defaults.proxmox_token = Some(Secret::new("obcy".into()));
+        doc.defaults.proxmox_host = Some(pve_id);
+        let back = Document::from_json(&doc.to_json()).unwrap();
+        assert!(back.defaults.proxmox_token.is_none() && back.defaults.proxmox_host.is_none());
+    }
+
+    #[test]
+    fn connection_notes_are_cleaned_limited_and_not_copied() {
+        let mut doc = Document::new();
+        let host = Node::host("h", "10.0.0.1");
+        let (id, folder) = (host.id, Node::folder("f"));
+        let folder_id = folder.id;
+        doc.add(None, host).unwrap();
+        doc.add(None, folder).unwrap();
+        let add =
+            |d: &mut Document, host, text: &str, at| d.add_connection_note(host, text, at, None);
+        assert_eq!(add(&mut doc, folder_id, "x", 1), Err(NoteError::NotAHost));
+        assert_eq!(add(&mut doc, id, " \u{202e} ", 1), Err(NoteError::Empty));
+        let long = "x".repeat(MAX_CONNECTION_NOTE + 1);
+        assert_eq!(add(&mut doc, id, &long, 1), Err(NoteError::TooLong));
+        for at in 0..MAX_CONNECTION_NOTES as u64 {
+            add(&mut doc, id, "a\u{1b}b", at).unwrap();
+        }
+        assert_eq!(add(&mut doc, id, "x", 999), Err(NoteError::Full));
+        assert_eq!(doc.find(id).unwrap().connection_notes[0].text, "ab");
+
+        let copy = doc.duplicate(id).unwrap();
+        assert!(doc.find(copy).unwrap().connection_notes.is_empty());
+
+        // From another device: cleaned, the newest 200 stay, none on a folder.
+        let mut extra = doc.find(id).unwrap().connection_notes[0].clone();
+        (extra.at, extra.text) = (5000, format!("\u{202e}{long}"));
+        doc.node_mut(id)
+            .unwrap()
+            .connection_notes
+            .push(extra.clone());
+        doc.node_mut(folder_id)
+            .unwrap()
+            .connection_notes
+            .push(extra);
+        let back = Document::from_json(&doc.to_json()).unwrap();
+        let notes = &back.find(id).unwrap().connection_notes;
+        assert_eq!(notes.len(), MAX_CONNECTION_NOTES);
+        assert_eq!(notes.last().unwrap().text.len(), MAX_CONNECTION_NOTE);
+        assert!(notes.iter().all(|n| n.at > 0), "the oldest went");
+        assert!(back.find(folder_id).unwrap().connection_notes.is_empty());
+
+        // The limit of the whole file.
+        for _ in 0..MAX_ALL_CONNECTION_NOTES / MAX_CONNECTION_NOTE / MAX_CONNECTION_NOTES + 1 {
+            let h = Node::host("n", "a");
+            let h_id = h.id;
+            doc.add(None, h).unwrap();
+            for _ in 0..MAX_CONNECTION_NOTES {
+                if add(&mut doc, h_id, &long[1..], 1) == Err(NoteError::FileFull) {
+                    return;
+                }
+            }
+        }
+        panic!("no limit");
+    }
+
+    #[test]
+    fn a_kdc_is_a_host_with_an_optional_port() {
+        for ok in [
+            "kdc",
+            "kdc.firma.lan:88",
+            "10.0.0.1:65535",
+            "fe80::1",
+            "[::1]",
+            "[::1]:88",
+        ] {
+            assert!(check_kdc(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "kdc:0",
+            "kdc:",
+            "kdc:+88",
+            "kdc:65536",
+            "a b",
+            " kdc",
+            "[kdc]:88",
+            "[::1]88",
+            "tcp/kdc",
+        ] {
+            assert!(!check_kdc(bad), "{bad}");
+        }
+        assert!(check_realm("FIRMA.LAN") && !check_realm("a@b") && !check_realm(""));
     }
 
     #[test]

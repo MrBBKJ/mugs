@@ -2876,6 +2876,7 @@ mod tests {
             id: None,
             user_known_hosts: None,
             default_key: None,
+            cert: ssh::Cert::Off,
         };
         let opts = ssh::Options {
             known_hosts: kh.path().join("known_hosts"),

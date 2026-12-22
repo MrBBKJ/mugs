@@ -5,7 +5,7 @@ import { fontInstalled } from './vt';
 import { WINDOWS } from './combo';
 import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
-import { MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
+import { type ConnectionNote, MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
 import type {
   Addon, AddonFrom,
   ExportPick,
@@ -15,7 +15,7 @@ import type {
 
 interface S {
   protocol?: Protocol; port?: number; username?: string; password?: string;
-  encoding?: string; keymap?: KeyMap; legacySsh?: boolean; userKnownHosts?: boolean; sshKey?: string; jump?: string; rdpBackend?: RdpBackend; rdpClipboard?: boolean; keepalive?: number;
+  encoding?: string; keymap?: KeyMap; legacySsh?: boolean; userKnownHosts?: boolean; sshKey?: string; sshCert?: string; kerberos?: boolean; kerberosRealm?: string; kerberosKdc?: string; kerberosName?: string; kerberosDelegate?: boolean; kerberosFallback?: boolean; jump?: string; rdpBackend?: RdpBackend; rdpClipboard?: boolean; keepalive?: number;
   autoReconnect?: boolean; connectTimeout?: number; sshCompression?: boolean; loginCommands?: string; sshForwards?: string; bell?: Bell;
   copyOnSelect?: boolean; rightClickPaste?: boolean; autoLog?: boolean; rdpSound?: RdpSound; rdpDrives?: boolean;
   rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpSecurityKeys?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
@@ -105,7 +105,7 @@ function resolve(k: KeyMap): Resolved {
 let logStopped: { onmessage: (why: string) => void } | null = null;
 /** Dev: `__logStopped('…')` stops logging as the size limit or a disk error would. */
 (window as any).__logStopped = (why: string) => { logStopped?.onmessage(why); logStopped = null; };
-interface N { id: string; name: string; folder: boolean; address?: string; notes?: string; settings: S; children: N[]; color?: TabColor }
+interface N { id: string; name: string; folder: boolean; address?: string; notes?: string; settings: S; children: N[]; color?: TabColor; connectionNotes?: ConnectionNote[] }
 
 let unlocked = false;
 // Vault file (M6): where it is, auto-lock, a simulated conflict and the event channel.
@@ -266,6 +266,13 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     legacySsh: val('legacySsh', false) as { value: boolean },
     userKnownHosts: val('userKnownHosts', false) as { value: boolean },
     sshKey: pick('sshKey') ? val('sshKey', '') as { value: string } : null,
+    sshCert: pick('sshCert') ? val('sshCert', '') as { value: string } : null,
+    kerberos: val('kerberos', false) as { value: boolean },
+    kerberosRealm: pick('kerberosRealm') ? val('kerberosRealm', '') as { value: string } : null,
+    kerberosKdc: pick('kerberosKdc') ? val('kerberosKdc', '') as { value: string } : null,
+    kerberosName: pick('kerberosName') ? val('kerberosName', '') as { value: string } : null,
+    kerberosDelegate: val('kerberosDelegate', false) as { value: boolean },
+    kerberosFallback: val('kerberosFallback', true) as { value: boolean },
     rdpBackend: val('rdpBackend', 'builtin') as { value: RdpBackend },
     rdpClipboard: val('rdpClipboard', true) as { value: boolean },
     keepalive: val('keepalive', 30) as { value: number },
@@ -351,6 +358,13 @@ function apply(s: S, i: SettingsInput) {
   s.legacySsh = i.legacySsh ?? undefined;
   s.userKnownHosts = i.userKnownHosts ?? undefined;
   s.sshKey = i.sshKey?.trim() || undefined;
+  s.sshCert = i.sshCert?.trim() || undefined;
+  s.kerberos = i.kerberos ?? undefined;
+  s.kerberosRealm = i.kerberosRealm?.trim() || undefined;
+  s.kerberosKdc = i.kerberosKdc?.trim() || undefined;
+  s.kerberosName = i.kerberosName?.trim() || undefined;
+  s.kerberosDelegate = i.kerberosDelegate ?? undefined;
+  s.kerberosFallback = i.kerberosFallback ?? undefined;
   s.jump = i.jump ?? undefined;
   s.rdpBackend = i.rdpBackend ?? undefined;
   s.rdpClipboard = i.rdpClipboard ?? undefined;
@@ -423,7 +437,7 @@ const inherits = (builtinOnly: boolean): Inherits => ({
 });
 const ownView = (s: S) => ({
   protocol: s.protocol ?? null, port: s.port ?? null, username: s.username ?? null, hasPassword: !!s.password,
-  encoding: s.encoding ?? null, keymap: s.keymap ?? null, legacySsh: s.legacySsh ?? null, userKnownHosts: s.userKnownHosts ?? null, sshKey: s.sshKey ?? null, jump: s.jump ?? null,
+  encoding: s.encoding ?? null, keymap: s.keymap ?? null, legacySsh: s.legacySsh ?? null, userKnownHosts: s.userKnownHosts ?? null, sshKey: s.sshKey ?? null, sshCert: s.sshCert ?? null, kerberos: s.kerberos ?? null, kerberosRealm: s.kerberosRealm ?? null, kerberosKdc: s.kerberosKdc ?? null, kerberosName: s.kerberosName ?? null, kerberosDelegate: s.kerberosDelegate ?? null, kerberosFallback: s.kerberosFallback ?? null, jump: s.jump ?? null,
   rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpSecurityKeys: s.rdpSecurityKeys ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
   terminalType: s.terminalType ?? null, screen: s.screen ?? null, columnSwitch: s.columnSwitch ?? null,
   appearance: s.appearance ?? {}, udk: s.udk ?? null, nrcs: s.nrcs ?? null, answerback: s.answerback ?? null,
@@ -524,6 +538,7 @@ function openLocal(a: Record<string, any>): unknown {
     udk: false, nrcs: null, answerback: null, legacySsh: false, via: [], width: null, height: null, external: false, embed: null,
     terminalType: 'xterm-256color', screen: null, columnSwitch: false, autoReconnect: false, loginCommands: null,
     bell: 'none', copyOnSelect: false, rightClickPaste: false, autoLog: false, drives: false, passwordUsed: [],
+    connectedAt: now(), certValidUntil: null,
   };
 }
 
@@ -578,7 +593,7 @@ function openSession(a: Record<string, any>): unknown {
         trusted.add(fp);
       }
       if (!n.settings.password && a.passwords[id] !== 'test') {
-        throw { kind: 'authFailed', host: n.name, hostId: id, triedPassword: a.passwords[id] != null };
+        throw { kind: 'authFailed', host: n.name, hostId: id, triedPassword: a.passwords[id] != null, note: null };
       }
       if (!key) passwordUsed.push(id);
     }
@@ -647,13 +662,13 @@ function openSession(a: Record<string, any>): unknown {
     terminalType, screen: sc.mode !== 'fit' ? { cols: sc.cols, rows: sc.rows, mode: sc.mode } : null, columnSwitch: e.columnSwitch.value,
     autoReconnect: e.autoReconnect.value, loginCommands: a.approve === 'skip' ? null : typed,
     bell: e.bell.value, copyOnSelect: e.copyOnSelect.value, rightClickPaste: e.rightClickPaste.value, autoLog: e.autoLog.value,
-    passwordUsed,
+    passwordUsed, connectedAt: now(), certValidUntil: null,
   };
 }
 
 function rdpExtras(e: EffectiveView) {
   // Windows' own client logs in after the tab opens: no password counts as checked.
-  return { keys: resolve(e.keymap.value), look: lookValues(e.look), udk: false, nrcs: null, answerback: null, passwordUsed: [] as string[] };
+  return { keys: resolve(e.keymap.value), look: lookValues(e.look), udk: false, nrcs: null, answerback: null, passwordUsed: [] as string[], connectedAt: now(), certValidUntil: null };
 }
 
 // Fake RDP desktop: a gradient, and a red square where the mouse button goes down.
@@ -777,7 +792,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     trusted.add(fp);
   }
   if (!host.settings.password && a.passwords[a.host] !== 'test') {
-    throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null };
+    throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null, note: null };
   }
   const id = nextSession++;
   const d: Desk = { out: (b) => a.output.onmessage(b.buffer), w: Math.max(200, a.cols), h: Math.max(200, a.rows), mouse: { x: 0, y: 0 } };
@@ -1355,6 +1370,32 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       else snippets.push(def);
       return id;
     }
+    case 'connection_notes_get':
+      need();
+      return [...(path(a.host)?.at(-1)?.connectionNotes ?? [])].reverse();
+    case 'connection_note_add': {
+      need();
+      const n = path(a.host)?.at(-1);
+      if (!n || n.folder) throw 'Najpierw zapisz hosta.';
+      if (!a.text.trim()) throw 'Notatka jest pusta.';
+      if (new TextEncoder().encode(a.text).length > 4096) throw 'Notatka jest za długa (najwyżej 4 KB).';
+      if ((n.connectionNotes?.length ?? 0) >= 200) throw 'Host ma już 200 notatek: usuń którąś.';
+      if (a.connectedAt > now()) throw 'Czas połączenia jest z przyszłości.';
+      const id = crypto.randomUUID();
+      (n.connectionNotes ??= []).push({ id, text: a.text, at: now(), connectedAt: a.connectedAt });
+      return id;
+    }
+    case 'connection_note_delete': {
+      need();
+      const n = path(a.host)?.at(-1);
+      const i = n?.connectionNotes?.findIndex((c) => c.id === a.id) ?? -1;
+      if (i < 0) throw 'Ta notatka już nie istnieje.';
+      n!.connectionNotes!.splice(i, 1);
+      return;
+    }
+    case 'ssh_cert_status': need(); return null;
+    case 'pick_ssh_cert': return '/home/ja/.ssh/id_ed25519-cert.pub';
+    case 'host_ca_add': throw 'Zaufane CA nie są jeszcze obsługiwane.';
     case 'snippet_delete':
       need();
       if (!snippets.some((y) => y.id === a.id)) throw 'To polecenie już nie istnieje.';
@@ -1468,7 +1509,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       need();
       const p = path(a.id);
       if (!p) throw 'Nie ma takiego elementu.';
-      const renew = (n: N): N => ({ ...n, id: crypto.randomUUID(), children: n.children.map(renew) });
+      const renew = (n: N): N => ({ ...n, id: crypto.randomUUID(), connectionNotes: undefined, children: n.children.map(renew) });
       const copy = renew(JSON.parse(JSON.stringify(p.at(-1)!)));
       copy.name = `${copy.name.slice(0, 192)} (kopia)`;
       const list = siblings(p.length > 1 ? p[p.length - 2].id : null);

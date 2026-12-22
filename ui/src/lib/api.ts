@@ -76,6 +76,14 @@ export interface EffectiveView {
   userKnownHosts: Val<boolean>;
   /** SSH key file path; `null`: none (agent, then password). */
   sshKey: Val<string> | null;
+  /** SSH certificate file; `null`: the one beside the key. */
+  sshCert: Val<string> | null;
+  kerberos: Val<boolean>;
+  kerberosRealm: Val<string> | null;
+  kerberosKdc: Val<string> | null;
+  kerberosName: Val<string> | null;
+  kerberosDelegate: Val<boolean>;
+  kerberosFallback: Val<boolean>;
   jump: Val<{ id: string; name: string }> | null;
   rdpBackend: Val<RdpBackend>;
   rdpClipboard: Val<boolean>;
@@ -109,7 +117,8 @@ export interface EffectiveView {
 export interface CopyView { which: string; savedBy: string; savedAt: number; hosts: number }
 /** A remembered server key; `fingerprint` null: the line cannot be read. */
 export interface KnownKey {
-  kind: 'ssh' | 'rdp'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
+  /** `ca`: a trusted certificate authority (`host`: its pattern). */
+  kind: 'ssh' | 'rdp' | 'ca'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
 }
 /** A YubiKey added for unlocking; `current`: made for the file's current password. */
 export interface YubiKeyView { serial: number; added: number; current: boolean }
@@ -151,6 +160,13 @@ export interface Details extends Inherits {
     legacySsh: boolean | null;
     userKnownHosts: boolean | null;
     sshKey: string | null;
+    sshCert: string | null;
+    kerberos: boolean | null;
+    kerberosRealm: string | null;
+    kerberosKdc: string | null;
+    kerberosName: string | null;
+    kerberosDelegate: boolean | null;
+    kerberosFallback: boolean | null;
     jump: string | null;
     rdpBackend: RdpBackend | null;
     rdpClipboard: boolean | null;
@@ -195,6 +211,15 @@ export interface SettingsInput {
   userKnownHosts?: boolean | null;
   /** Key file path; `null` inherits. */
   sshKey: string | null;
+  sshCert?: string | null;
+  kerberos?: boolean | null;
+  kerberosRealm?: string | null;
+  /** `host[:port]`, RDP only. */
+  kerberosKdc?: string | null;
+  kerberosName?: string | null;
+  /** SSH only. */
+  kerberosDelegate?: boolean | null;
+  kerberosFallback?: boolean | null;
   /** A host id, `NO_JUMP`, or `null` to inherit. */
   jump: string | null;
   rdpBackend: RdpBackend | null;
@@ -336,7 +361,7 @@ export type OpenError =
    * `address`: `address:port` of this hop (IPv6 in brackets). */
   | { kind: 'unknownHostKey'; host: string; hostId: string; fingerprint: string; keyType: string; address: string }
   | { kind: 'hostKeyChanged'; host: string; fingerprint: string; line: number; userFile?: boolean }
-  | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
+  | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean; note?: string | null }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
   /** `~/.ssh` has several keys and none is chosen: ask, `sshDefaultKeySet`, open again. */
@@ -350,6 +375,8 @@ export type OpenError =
       /** Servers reached with old SSH algorithms. */
       legacy?: string[];
       keyFiles?: { server: string; path: string }[];
+      certFiles?: { server: string; path: string }[];
+      kerberos?: { server: string; realm: string | null; kdc: string | null; name: string | null; delegate: boolean; fallback: boolean }[];
       resources: RdpResource[]; folders?: RdpFolder[]; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
@@ -420,7 +447,15 @@ export interface Opened {
   drives?: boolean;
   /** Hosts whose server checked and accepted the password: only their typed password may be saved. */
   passwordUsed: string[];
+  /** When the session started (Unix seconds), for notes about it. */
+  connectedAt: number;
+  /** SSH: until when the certificate the target accepted is valid (Unix seconds). */
+  certValidUntil: number | null;
 }
+
+/** A note about a connection to a host (times in Unix seconds). */
+export interface ConnectionNote { id: string; text: string; at: number; connectedAt: number | null }
+export interface CertStatus { path: string; validUntil: number | null; state: 'ok' | 'expired' | 'notYet' | 'mismatch' | 'unreadable' }
 
 /** Events about the vault file (from `crates/app/src/file.rs`). */
 export type FileEvent =
@@ -566,6 +601,14 @@ export const api = {
   fontFaceData: (family: string, n: number) => call<ArrayBuffer>('font_face_data', { family, n }),
   /** Opens the system's file dialog in ~/.ssh; `null`: cancelled. */
   pickSshKey: () => call<string | null>('pick_ssh_key'),
+  pickSshCert: () => call<string | null>('pick_ssh_cert'),
+  /** `null`: nothing to show (none, or its path is not approved here). */
+  sshCertStatus: (host: string) => call<CertStatus | null>('ssh_cert_status', { host }),
+  hostCaAdd: (pattern: string, key: string) => call<void>('host_ca_add', { pattern, key }),
+  /** Newest first. */
+  connectionNotes: (host: string) => call<ConnectionNote[]>('connection_notes_get', { host }),
+  connectionNoteAdd: (host: string, text: string, connectedAt: number | null) => call<string>('connection_note_add', { host, text, connectedAt }),
+  connectionNoteDelete: (host: string, id: string) => call<void>('connection_note_delete', { host, id }),
 
   /** This computer's default key; `chosen` `null`: not chosen, `''`: none. */
   sshDefaultKey: () => call<{ keys: string[]; chosen: string | null }>('settings_ssh_default_key'),

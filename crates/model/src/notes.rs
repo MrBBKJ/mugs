@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::hidden_char;
+use crate::{Document, Kind, Node, hidden_char};
 
 /// Notes of one node, in bytes.
 pub const MAX_NOTES: usize = 16 * 1024;
@@ -12,6 +12,80 @@ pub const MAX_SNIPPETS: usize = 256;
 pub const MAX_SNIPPET_NAME: usize = 64;
 /// A snippet's text, in bytes.
 pub const MAX_SNIPPET_TEXT: usize = 4096;
+
+/// A note about one connection: its text in bytes, how many a host keeps, all texts together.
+pub const MAX_CONNECTION_NOTE: usize = 4096;
+pub const MAX_CONNECTION_NOTES: usize = 200;
+pub const MAX_ALL_CONNECTION_NOTES: usize = 8 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionNote {
+    pub id: Uuid,
+    pub text: String,
+    /// When it was written (Unix seconds).
+    pub at: u64,
+    /// When that connection started; `None`: written outside a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoteError {
+    NotAHost,
+    Empty,
+    TooLong,
+    /// The host has its [`MAX_CONNECTION_NOTES`].
+    Full,
+    /// The file holds its [`MAX_ALL_CONNECTION_NOTES`].
+    FileFull,
+}
+
+impl Document {
+    /// Nothing is cut or dropped to make room: over a limit is an error.
+    pub fn add_connection_note(
+        &mut self,
+        host: Uuid,
+        text: &str,
+        at: u64,
+        connected_at: Option<u64>,
+    ) -> Result<Uuid, NoteError> {
+        fn total(nodes: &[Node]) -> usize {
+            nodes
+                .iter()
+                .map(|n| {
+                    let own: usize = n.connection_notes.iter().map(|c| c.text.len()).sum();
+                    own + total(n.children())
+                })
+                .sum()
+        }
+        let text = clean_text(text);
+        if text.trim().is_empty() {
+            return Err(NoteError::Empty);
+        }
+        if text.len() > MAX_CONNECTION_NOTE {
+            return Err(NoteError::TooLong);
+        }
+        let used = total(&self.nodes);
+        let node = self.node_mut(host).map_err(|_| NoteError::NotAHost)?;
+        if !matches!(node.kind, Kind::Host { .. }) {
+            return Err(NoteError::NotAHost);
+        }
+        if node.connection_notes.len() >= MAX_CONNECTION_NOTES {
+            return Err(NoteError::Full);
+        }
+        if used + text.len() > MAX_ALL_CONNECTION_NOTES {
+            return Err(NoteError::FileFull);
+        }
+        let id = Uuid::new_v4();
+        node.connection_notes.push(ConnectionNote {
+            id,
+            text,
+            at,
+            connected_at,
+        });
+        Ok(id)
+    }
+}
 
 /// Line ends become `\n`; hidden and control characters other than new lines and tabs go
 /// (no bidi tricks, nothing a terminal would act on when a note is shown).

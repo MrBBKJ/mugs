@@ -15,7 +15,8 @@ export interface Line { section?: ImportChange['section']; name: string; from: s
 /** Field → its label (a message key). A field not listed shows under its own name. */
 const LABELS: Record<string, Key> = {
   password: 'host.password', encoding: 'host.encoding', keymap: 'host.keymap', legacy_ssh: 'host.legacy',
-  user_known_hosts: 'host.knownHosts', ssh_key: 'host.sshKey', jump: 'host.jump', rdp_backend: 'host.rdpClient',
+  user_known_hosts: 'host.knownHosts', ssh_key: 'host.sshKey', ssh_cert: 'host.sshCert', kerberos: 'host.kerberos', kerberos_realm: 'host.krbRealm',
+  kerberos_kdc: 'host.krbKdc', kerberos_name: 'host.krbName', kerberos_delegate: 'host.krbDelegate', kerberos_fallback: 'host.krbFallback', jump: 'host.jump', rdp_backend: 'host.rdpClient',
   rdp_clipboard: 'host.clipboard', keepalive: 'host.keepalive', auto_reconnect: 'host.reconnect',
   connect_timeout: 'host.connectTimeout', ssh_compression: 'host.compression', login_commands: 'host.loginCommands',
   bell: 'host.bell', copy_on_select: 'host.copySelect', right_click_paste: 'host.rightPaste', auto_log: 'host.autoLog',
@@ -33,7 +34,7 @@ const LABELS: Record<string, Key> = {
 const own = <T>(table: Record<string, T>, k: string): T | undefined => (Object.hasOwn(table, k) ? table[k] : undefined);
 
 /** Unset means "yes" for these (`model::effective`, `look::resolve`). */
-const ON_BY_DEFAULT = new Set(['rdp_clipboard', 'rdp_security_keys', 'column_switch', 'appearance.cursorBlink', 'appearance.boldBright']);
+const ON_BY_DEFAULT = new Set(['rdp_clipboard', 'rdp_security_keys', 'column_switch', 'kerberos_fallback', 'appearance.cursorBlink', 'appearance.boldBright']);
 
 function value(field: string, v: any): string {
   if (v === null || v === undefined) {

@@ -699,6 +699,8 @@ pub enum OpenError {
         host: String,
         host_id: Uuid,
         tried_password: bool,
+        /// Why, when something other than the password was tried (an expired certificate).
+        note: Option<String>,
     },
     /// No user name is set for `host_id`: ask (like PuTTY's "login as:"), then call again with
     /// it in `users`. Asked again at every connect; never stored.
@@ -749,12 +751,26 @@ pub struct ConfirmRun {
     legacy: Vec<String>,
     /// Private key files of this computer used to log in.
     key_files: Vec<KeyUse>,
+    /// SSH certificate files of this computer used to log in.
+    cert_files: Vec<KeyUse>,
+    /// Servers signed into with Kerberos, with the options in effect.
+    kerberos: Vec<KerberosUse>,
     /// RDP: Windows' own client, and what of this computer the server gets
     /// ("rdp-client", "smart-cards", "drives", "printers").
     resources: Vec<String>,
     /// RDP, built-in client: folders of this computer the server gets as drives.
     folders: Vec<crate::shared_folders::FolderView>,
     digest: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct KerberosUse {
+    server: String,
+    realm: Option<String>,
+    kdc: Option<String>,
+    name: Option<String>,
+    delegate: bool,
+    fallback: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -823,6 +839,10 @@ pub struct Opened {
     /// these may have a typed password saved ("Zapisz w hoście"). A key or agent login, Telnet
     /// and Windows' own client (logs in after this returns) never count.
     password_used: Vec<Uuid>,
+    /// When the session started (Unix seconds), for notes about it.
+    connected_at: u64,
+    /// SSH: until when the certificate the target accepted is valid.
+    cert_valid_until: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -851,12 +871,40 @@ fn key_path(p: &str) -> std::path::PathBuf {
 /// the file is read when connecting.
 #[tauri::command]
 pub async fn pick_ssh_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<String> {
+    pick_in_ssh_dir(app, trs!("Klucz prywatny SSH", "SSH private key")).await
+}
+
+/// [`pick_ssh_key`] for a certificate file.
+#[tauri::command]
+pub async fn pick_ssh_cert<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option<String> {
+    pick_in_ssh_dir(app, trs!("Certyfikat SSH", "SSH certificate")).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertStatus {
+    path: String,
+    valid_until: Option<u64>,
+    /// "ok", "expired", "notYet", "mismatch" or "unreadable".
+    state: &'static str,
+}
+
+/// The certificate a host would log in with; `None`: none to show.
+#[tauri::command]
+pub fn ssh_cert_status(store: State<'_, Store>, host: Uuid) -> Result<Option<CertStatus>, String> {
+    // Not read yet (certificates come in the next step).
+    let _ = host;
+    store.require_unlocked()?;
+    Ok(None)
+}
+
+async fn pick_in_ssh_dir<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    title: &str,
+) -> Option<String> {
     use tauri_plugin_dialog::DialogExt as _;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title(trs!("Klucz prywatny SSH", "SSH private key"));
+    let mut dialog = app.dialog().file().set_title(title);
     let ssh_dir = key_path("~/.ssh");
     if ssh_dir.is_dir() {
         dialog = dialog.set_directory(ssh_dir);
@@ -949,6 +997,11 @@ fn ssh_hop(
         } else {
             None
         },
+        cert: match &hop.ssh_cert {
+            Some(p) => ssh::Cert::File(key_path(p)),
+            None if hop.no_cert => ssh::Cert::Off,
+            None => ssh::Cert::Detect,
+        },
     })
 }
 
@@ -1007,6 +1060,11 @@ fn gate(
                     let hop = &mut conn.hops[n.hop];
                     (hop.ssh_key, hop.no_default_keys) = (None, true);
                 }
+                ap::SSH_CERT => {
+                    let hop = &mut conn.hops[n.hop];
+                    (hop.ssh_cert, hop.no_cert) = (None, true);
+                }
+                ap::KERBEROS => conn.hops[n.hop].kerberos = None,
                 ap::FORWARDS => conn.ssh_forwards = None,
                 ap::COMMANDS => conn.login_commands = None,
                 ap::KEYMAP => {
@@ -1019,6 +1077,8 @@ fn gate(
                 ap::RDP_CLIENT => {
                     conn.rdp_backend = RdpBackend::Builtin;
                     (conn.rdp_drives, conn.rdp_printers) = (false, false);
+                    // Not asked about for Windows' own client, so not approved for this one.
+                    conn.hops[n.hop].kerberos = None;
                 }
                 ap::FOLDERS => conn.rdp_drives = false,
                 ap::SMART_CARDS => conn.rdp_smart_cards = false,
@@ -1101,6 +1161,29 @@ fn gate(
                 Some(KeyUse {
                     server: server(n.hop),
                     path: ap::shown(path),
+                })
+            })
+            .collect(),
+        cert_files: on(ap::SSH_CERT)
+            .filter_map(|n| {
+                let path = conn.hops[n.hop].ssh_cert.as_deref()?;
+                Some(KeyUse {
+                    server: server(n.hop),
+                    path: ap::shown(path),
+                })
+            })
+            .collect(),
+        kerberos: on(ap::KERBEROS)
+            .filter_map(|n| {
+                let k = conn.hops[n.hop].kerberos.as_ref()?;
+                let shown = |v: &Option<String>| v.as_deref().map(ap::shown);
+                Some(KerberosUse {
+                    server: server(n.hop),
+                    realm: shown(&k.realm),
+                    kdc: shown(&k.kdc),
+                    name: shown(&k.name),
+                    delegate: k.delegate,
+                    fallback: k.fallback,
                 })
             })
             .collect(),
@@ -1222,6 +1305,7 @@ struct RdpHost {
     drives: bool,
     printers: bool,
     folders: Vec<crate::shared_folders::Folder>,
+    kerberos: Option<crate::store::Kerberos>,
 }
 
 impl RdpHost {
@@ -1239,6 +1323,7 @@ impl RdpHost {
             drives: conn.rdp_drives,
             printers: conn.rdp_printers,
             folders: conn.rdp_folders.clone(),
+            kerberos: target.kerberos.clone(),
         })
     }
 
@@ -1257,6 +1342,7 @@ impl RdpHost {
                 == (then.clipboard, then.smart_cards, then.security_keys)
             && (self.drives, self.printers) == (then.drives, then.printers)
             && self.folders == then.folders
+            && self.kerberos == then.kerberos
     }
 }
 
@@ -1367,6 +1453,8 @@ pub async fn session_open_local(
         rdp_speed: None,
         rdp_scaling: None,
         password_used: Vec::new(),
+        connected_at: crate::file::now(),
+        cert_valid_until: None,
     })
 }
 
@@ -1698,6 +1786,8 @@ async fn open(
         }
     };
     let password_used = checked_hosts(&ids, &used);
+    // The session is up: a note about it names this time.
+    let connected_at = crate::file::now();
 
     let session = Session {
         files: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&rdp_files)),
@@ -1751,6 +1841,8 @@ async fn open(
             .then(|| crate::file::Config::load(&store.data).rdp_scaling(host))
             .flatten(),
         password_used,
+        connected_at,
+        cert_valid_until: None,
     })
 }
 
@@ -1835,6 +1927,7 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
             host: name,
             host_id: id,
             tried_password,
+            note: None,
         },
         ssh::Error::KeyPassphrase { wrong } => OpenError::KeyPassphrase {
             host: name,
@@ -2010,6 +2103,7 @@ async fn open_rdp(
             host: target_name,
             host_id: host,
             tried_password: false,
+            note: None,
         });
     };
     let (domain, username) = split_domain(&user);
@@ -2048,6 +2142,14 @@ async fn open_rdp(
         drives: rdp.drives,
         printers: rdp.printers,
         write_limit: rdp.write_limit,
+        kerberos: target.kerberos.as_ref().map(|k| {
+            Box::new(rdp_proto::Kerberos {
+                realm: k.realm.clone(),
+                kdc: k.kdc.clone(),
+                name: k.name.clone(),
+                fallback: k.fallback,
+            })
+        }),
     };
     match rdp::open(connect).await.map_err(failed)? {
         Outcome::Connected {
@@ -2133,6 +2235,7 @@ async fn open_rdp(
             host: target_name,
             host_id: host,
             tried_password: true,
+            note: None,
         }),
         Outcome::Failed(m) => Err(failed(tr!("„{target_name}”: {m}", "“{target_name}”: {m}"))),
     }
@@ -2420,6 +2523,89 @@ mod approval_tests {
         }
     }
 
+    /// Schema 9 adds kinds; an approval given before still holds, byte for byte.
+    #[test]
+    fn an_ssh_key_approval_from_before_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        let n = doc.node_mut(id).unwrap();
+        n.settings.ssh_key = Some("~/.ssh/k".into());
+        n.settings.username = Some("root".into());
+        let signed = format!(r#"["{id}","ssh-key",[["root","10.0.0.1",22]],"\"~/.ssh/k\""]"#);
+        let line = format!(
+            "{id} ssh-key {} f\n",
+            crate::approvals::hex(signed.as_bytes())
+        );
+        std::fs::write(dir.path().join("approvals"), line).unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_ok());
+    }
+
+    #[test]
+    fn kerberos_and_certificates_ask_and_skip_means_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let bastion = add(&mut doc, "b", "10.0.0.1", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.2", Protocol::Ssh);
+        doc.node_mut(bastion).unwrap().settings.kerberos = Some(true);
+        let n = doc.node_mut(id).unwrap();
+        n.settings.jump = Some(bastion);
+        n.settings.ssh_cert = Some("/c-cert.pub".into());
+
+        let asked = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!((asked.kerberos.len(), asked.cert_files.len()), (1, 1));
+        let skipped = connect(&a, &doc, id, false, Some("skip")).ok().unwrap();
+        assert!(skipped.hops.iter().all(|h| h.kerberos.is_none()));
+        assert!(skipped.hops[1].ssh_cert.is_none() && skipped.hops[1].no_cert);
+        assert!(!skipped.hops[0].no_cert);
+        assert!(connect(&a, &doc, id, false, Some(&asked.digest)).is_ok());
+        assert!(connect(&a, &doc, id, false, None).is_ok());
+
+        // Another KDC, or the ticket handed over: asked again, also after an edit here.
+        for edit in [
+            |s: &mut model::Settings| s.kerberos_kdc = Some("evil".into()),
+            |s: &mut model::Settings| s.kerberos_delegate = Some(true),
+        ] {
+            let before = doc.clone();
+            edit(&mut doc.node_mut(bastion).unwrap().settings);
+            a.record(&before, &doc, "f", false, true).unwrap();
+            let again = connect(&a, &doc, id, false, None).err().unwrap();
+            assert_eq!(again.kerberos.len(), 1);
+            connect(&a, &doc, id, false, Some(&again.digest))
+                .ok()
+                .unwrap();
+        }
+        // A certificate file set here is the user's own choice.
+        let before = doc.clone();
+        doc.node_mut(id).unwrap().settings.ssh_cert = Some("/mine-cert.pub".into());
+        a.record(&before, &doc, "f", false, true).unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_ok());
+        // Gone from the bastion and put back: the old yes went with it.
+        let kept = doc.node_mut(bastion).unwrap().settings.clone();
+        doc.node_mut(bastion).unwrap().settings.kerberos = None;
+        connect(&a, &doc, id, false, None).ok().unwrap();
+        doc.node_mut(bastion).unwrap().settings = kept;
+        assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    /// Windows' own client never takes the options; skipping it must not turn them on for the
+    /// built-in client, which was not asked about.
+    #[test]
+    fn skipping_windows_own_client_leaves_kerberos_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let id = add(&mut doc, "w", "10.0.0.3", Protocol::Rdp);
+        let s = &mut doc.node_mut(id).unwrap().settings;
+        (s.kerberos, s.rdp_backend) = (Some(true), Some(model::RdpBackend::System));
+        let asked = connect(&a, &doc, id, true, None).err().unwrap();
+        assert!(asked.kerberos.is_empty());
+        let skipped = connect(&a, &doc, id, true, Some("skip")).ok().unwrap();
+        assert!(skipped.hops[0].kerberos.is_none());
+        doc.node_mut(id).unwrap().settings.rdp_backend = None;
+        let asked = connect(&a, &doc, id, true, None).err().unwrap();
+        assert_eq!(asked.kerberos.len(), 1);
+    }
+
     #[test]
     fn a_reconnect_needs_the_host_as_it_was() {
         let mut doc = Document::new();
@@ -2433,6 +2619,10 @@ mod approval_tests {
         );
         let still = |doc: &Document| of(doc).unwrap().still(&then, &user, &password);
         assert!(still(&doc));
+        let mut kdc = doc.clone();
+        let n = kdc.node_mut(id).unwrap();
+        (n.settings.kerberos, n.settings.kerberos_kdc) = (Some(true), Some("other".into()));
+        assert!(!still(&kdc));
         let save = |doc: &mut Document, p: &str| {
             doc.node_mut(id).unwrap().settings.password = Some(model::Secret::new(p.into()));
         };
@@ -2968,6 +3158,9 @@ mod log_tests {
             legacy_ssh: false,
             user_known_hosts: false,
             ssh_key: None,
+            ssh_cert: None,
+            no_cert: false,
+            kerberos: None,
             no_default_keys: false,
             key_tag: String::new(),
         };

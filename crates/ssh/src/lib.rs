@@ -46,6 +46,16 @@ pub struct KeyFile {
 /// Larger is no private key; reading stops there.
 pub const MAX_KEY_FILE: u64 = 64 * 1024;
 
+/// Which user certificate goes with the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cert {
+    /// `<key>-cert.pub` beside the key file, if there.
+    Detect,
+    File(PathBuf),
+    /// None, not even one found beside the key (the user did not approve it).
+    Off,
+}
+
 /// One machine on the way: bastions first, the target last.
 pub struct Hop {
     pub target: Target,
@@ -66,6 +76,7 @@ pub struct Hop {
     pub id: Option<String>,
     /// Also trust the keys in this file (the user's `~/.ssh/known_hosts`); only read.
     pub user_known_hosts: Option<PathBuf>,
+    pub cert: Cert,
 }
 
 /// One port forwarding rule (`model::parse_forwards` reads them from a host's settings).

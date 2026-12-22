@@ -39,7 +39,8 @@ export const DEFAULT_TABS: { id: DefaultsView; label: string }[] = [
 ];
 
 /** What the SSH tab of the terminals' defaults shows. */
-const SSH_VIEW = ['sshKey', 'jump', 'sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands'];
+const SSH_VIEW = ['sshKey', 'jump', 'sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands',
+  'sshCert', 'kerberos', 'kerberosRealm', 'kerberosKdc', 'kerberosName', 'kerberosDelegate', 'kerberosFallback'];
 /** The tabs of the terminals' defaults whose values differ (the form's values, as the backend takes them). */
 export function changedViews(was: object, now: object): DefaultsView[] {
   const parts = (o: object) => {

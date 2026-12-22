@@ -221,6 +221,7 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         drives: Vec::new(),
         write_limit: 0,
         printers: Vec::new(),
+        kerberos: None,
     })
 }
 

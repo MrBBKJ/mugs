@@ -168,6 +168,8 @@
   let legacy = $state<Tri>('');
   /** SSH key file path; empty: inherit. */
   let sshKey = $state('');
+  // Schema 9 settings with no fields yet: sent back as loaded, so that a save keeps them.
+  let unshown: Partial<SettingsInput> = {};
   async function pickKey() {
     try {
       const p = await api.pickSshKey();
@@ -388,6 +390,8 @@
         vtOpen = !!(udk || nrcs || answerback);
         legacy = tri(d.own.legacySsh);
         sshKey = d.own.sshKey ?? '';
+        const { sshCert, kerberos, kerberosRealm, kerberosKdc, kerberosName, kerberosDelegate, kerberosFallback } = d.own;
+        unshown = { sshCert, kerberos, kerberosRealm, kerberosKdc, kerberosName, kerberosDelegate, kerberosFallback };
         jump = d.own.jump ?? '';
         rdpBackend = d.own.rdpBackend ?? '';
         rdpClipboard = tri(d.own.rdpClipboard);
@@ -502,6 +506,7 @@
       keymap: keymapFrom(keymap),
       legacySsh: fromTri(legacy),
       sshKey: sshKey.trim() || null,
+      ...unshown,
       // RDP never goes through a bastion: saving clears one left from an older version.
       jump: grp === 'rdp' ? null : jump || null,
       rdpBackend: rdpBackend || null,

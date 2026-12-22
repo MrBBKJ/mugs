@@ -457,10 +457,26 @@ pub struct Hop {
     pub user_known_hosts: bool,
     /// Private key file for SSH (path on this computer).
     pub ssh_key: Option<String>,
+    /// The certificate file set for it; `None`: the one beside the key, unless `no_cert`.
+    pub ssh_cert: Option<String>,
+    /// The certificate file was not approved and was skipped: none is looked for.
+    pub no_cert: bool,
+    /// Kerberos, when on for this host.
+    pub kerberos: Option<Kerberos>,
     /// The key file was not approved and was skipped: no `~/.ssh` key stands in for it.
     pub no_default_keys: bool,
     /// What a learned SSH key is tied to in `known_hosts`: the tree host's id, or [`QUICK_TAG`].
     pub key_tag: String,
+}
+
+/// A host's Kerberos options in effect; also what is approved of them.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Kerberos {
+    pub realm: Option<String>,
+    pub kdc: Option<String>,
+    pub name: Option<String>,
+    pub delegate: bool,
+    pub fallback: bool,
 }
 
 pub struct Connection {
@@ -754,6 +770,15 @@ fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
         legacy_ssh: e.legacy_ssh.value,
         user_known_hosts: e.user_known_hosts.value,
         ssh_key: e.ssh_key.map(|k| k.value.to_string()),
+        ssh_cert: e.ssh_cert.map(|k| k.value.to_string()),
+        no_cert: false,
+        kerberos: (e.kerberos.value && e.protocol.value != Protocol::Telnet).then(|| Kerberos {
+            realm: e.kerberos_realm.map(|v| v.value.to_string()),
+            kdc: e.kerberos_kdc.map(|v| v.value.to_string()),
+            name: e.kerberos_name.map(|v| v.value.to_string()),
+            delegate: e.kerberos_delegate.value,
+            fallback: e.kerberos_fallback.value,
+        }),
         no_default_keys: false,
         key_tag: id.to_string(),
     })
@@ -861,6 +886,13 @@ pub struct EffectiveView {
     legacy_ssh: Val<bool>,
     user_known_hosts: Val<bool>,
     ssh_key: Option<Val<String>>,
+    ssh_cert: Option<Val<String>>,
+    kerberos: Val<bool>,
+    kerberos_realm: Option<Val<String>>,
+    kerberos_kdc: Option<Val<String>>,
+    kerberos_name: Option<Val<String>>,
+    kerberos_delegate: Val<bool>,
+    kerberos_fallback: Val<bool>,
     jump: Option<Val<JumpView>>,
     rdp_backend: Val<RdpBackend>,
     rdp_clipboard: Val<bool>,
@@ -952,6 +984,11 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
     fn val<T>(i: Inherited<T>) -> Val<T> {
         Val { value: i.value }
     }
+    fn text(i: Inherited<&str>) -> Val<String> {
+        Val {
+            value: i.value.to_string(),
+        }
+    }
     EffectiveView {
         protocol: val(e.protocol),
         port_builtin: matches!(e.port.from, Source::BuiltIn),
@@ -968,6 +1005,13 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         ssh_key: e.ssh_key.map(|k| Val {
             value: k.value.to_string(),
         }),
+        ssh_cert: e.ssh_cert.map(text),
+        kerberos: val(e.kerberos),
+        kerberos_realm: e.kerberos_realm.map(text),
+        kerberos_kdc: e.kerberos_kdc.map(text),
+        kerberos_name: e.kerberos_name.map(text),
+        kerberos_delegate: val(e.kerberos_delegate),
+        kerberos_fallback: val(e.kerberos_fallback),
         rdp_backend: val(e.rdp_backend),
         rdp_clipboard: val(e.rdp_clipboard),
         keepalive: val(e.keepalive),
@@ -1040,6 +1084,13 @@ pub struct OwnSettings {
     legacy_ssh: Option<bool>,
     user_known_hosts: Option<bool>,
     ssh_key: Option<String>,
+    ssh_cert: Option<String>,
+    kerberos: Option<bool>,
+    kerberos_realm: Option<String>,
+    kerberos_kdc: Option<String>,
+    kerberos_name: Option<String>,
+    kerberos_delegate: Option<bool>,
+    kerberos_fallback: Option<bool>,
     jump: Option<Uuid>,
     rdp_backend: Option<RdpBackend>,
     rdp_clipboard: Option<bool>,
@@ -1171,6 +1222,13 @@ fn own_settings(settings: &Settings) -> OwnSettings {
         legacy_ssh: settings.legacy_ssh,
         user_known_hosts: settings.user_known_hosts,
         ssh_key: settings.ssh_key.clone(),
+        ssh_cert: settings.ssh_cert.clone(),
+        kerberos: settings.kerberos,
+        kerberos_realm: settings.kerberos_realm.clone(),
+        kerberos_kdc: settings.kerberos_kdc.clone(),
+        kerberos_name: settings.kerberos_name.clone(),
+        kerberos_delegate: settings.kerberos_delegate,
+        kerberos_fallback: settings.kerberos_fallback,
         jump: settings.jump,
         rdp_backend: settings.rdp_backend,
         rdp_clipboard: settings.rdp_clipboard,
@@ -1236,6 +1294,20 @@ pub struct SettingsInput {
     /// Key file path; empty or `None` inherits.
     #[serde(default)]
     ssh_key: Option<String>,
+    #[serde(default)]
+    ssh_cert: Option<String>,
+    #[serde(default)]
+    kerberos: Option<bool>,
+    #[serde(default)]
+    kerberos_realm: Option<String>,
+    #[serde(default)]
+    kerberos_kdc: Option<String>,
+    #[serde(default)]
+    kerberos_name: Option<String>,
+    #[serde(default)]
+    kerberos_delegate: Option<bool>,
+    #[serde(default)]
+    kerberos_fallback: Option<bool>,
     /// A host, or [`model::NO_JUMP`] for "directly, whatever the defaults say".
     jump: Option<Uuid>,
     rdp_backend: Option<RdpBackend>,
@@ -1299,6 +1371,13 @@ pub(crate) fn saved_defaults(s: &Settings) -> Result<Settings, String> {
         legacy_ssh: s.legacy_ssh,
         user_known_hosts: s.user_known_hosts,
         ssh_key: s.ssh_key.clone(),
+        ssh_cert: s.ssh_cert.clone(),
+        kerberos: s.kerberos,
+        kerberos_realm: s.kerberos_realm.clone(),
+        kerberos_kdc: s.kerberos_kdc.clone(),
+        kerberos_name: s.kerberos_name.clone(),
+        kerberos_delegate: s.kerberos_delegate,
+        kerberos_fallback: s.kerberos_fallback,
         jump: s.jump,
         rdp_backend: s.rdp_backend,
         rdp_clipboard: s.rdp_clipboard,
@@ -1547,6 +1626,46 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
             ),
         ));
     }
+    fn filled(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+    if filled(&input.ssh_cert).is_some_and(|k| !model::check_ssh_key_path(k)) {
+        return Err(SaveError::at(
+            "f-ssh-cert",
+            tr!(
+                "Ścieżka do certyfikatu SSH: najwyżej {} znaków, bez znaków sterujących.",
+                "SSH certificate path: at most {} characters, no control characters.",
+                model::MAX_SSH_KEY_PATH
+            ),
+        ));
+    }
+    if filled(&input.kerberos_realm).is_some_and(|r| !model::check_realm(r)) {
+        return Err(SaveError::at(
+            "f-krb-realm",
+            trs!(
+                "Domena Kerberos: litery, cyfry i . - _, najwyżej 255 znaków.",
+                "Kerberos realm: letters, digits and . - _, at most 255 characters."
+            ),
+        ));
+    }
+    if filled(&input.kerberos_kdc).is_some_and(|k| !model::check_kdc(k)) {
+        return Err(SaveError::at(
+            "f-krb-kdc",
+            trs!(
+                "Adres KDC: host albo host:port.",
+                "KDC address: host or host:port."
+            ),
+        ));
+    }
+    if filled(&input.kerberos_name).is_some_and(|n| !model::check_server_name(n)) {
+        return Err(SaveError::at(
+            "f-krb-name",
+            trs!(
+                "Nazwa serwera Kerberos: nazwa hosta albo adres.",
+                "Kerberos server name: a host name or an address."
+            ),
+        ));
+    }
     if let Some(t) = terminal_type(input.terminal_type.as_deref())
         && !model::check_terminal_type(&t)
     {
@@ -1653,12 +1772,16 @@ fn apply(s: &mut Settings, input: SettingsInput) {
     s.keymap = input.keymap;
     s.legacy_ssh = input.legacy_ssh;
     s.user_known_hosts = input.user_known_hosts;
-    s.ssh_key = input
-        .ssh_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string);
+    let filled = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    s.ssh_key = filled(input.ssh_key);
+    s.ssh_cert = filled(input.ssh_cert);
+    s.kerberos = input.kerberos;
+    s.kerberos_realm = filled(input.kerberos_realm);
+    s.kerberos_kdc = filled(input.kerberos_kdc);
+    s.kerberos_name = filled(input.kerberos_name);
+    s.kerberos_delegate = input.kerberos_delegate;
+    s.kerberos_fallback = input.kerberos_fallback;
+    // The Proxmox fields have no form yet (0.7.1): a save keeps them.
     s.jump = input.jump;
     s.rdp_backend = input.rdp_backend;
     s.rdp_clipboard = input.rdp_clipboard;
@@ -1942,6 +2065,119 @@ pub fn snippet_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
             .into()
         })
     })
+}
+
+// ---- notes about connections ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionNoteView {
+    id: Uuid,
+    text: String,
+    at: u64,
+    connected_at: Option<u64>,
+}
+
+impl Store {
+    /// A host's notes, newest first.
+    fn connection_notes(&self, host: Uuid) -> Res<Vec<ConnectionNoteView>> {
+        self.with_open(|o| {
+            let n = o
+                .doc
+                .find(host)
+                .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
+            let mut notes: Vec<_> = n
+                .connection_notes
+                .iter()
+                .rev()
+                .map(|c| ConnectionNoteView {
+                    id: c.id,
+                    text: c.text.clone(),
+                    at: c.at,
+                    connected_at: c.connected_at,
+                })
+                .collect();
+            notes.sort_by_key(|n| std::cmp::Reverse(n.at));
+            Ok(notes)
+        })
+    }
+
+    fn add_connection_note(&self, host: Uuid, text: &str, connected_at: Option<u64>) -> Res<Uuid> {
+        if self.quick().contains_key(&host) {
+            return Err(trs!("Najpierw zapisz hosta.", "Save the host first.").into());
+        }
+        let at = crate::file::now();
+        if connected_at.is_some_and(|t| t > at) {
+            return Err(trs!(
+                "Czas połączenia jest z przyszłości.",
+                "The connection time is in the future."
+            )
+            .into());
+        }
+        self.change_with(|doc| {
+            doc.add_connection_note(host, text, at, connected_at)
+                .map_err(|e| match e {
+                    model::NoteError::NotAHost => {
+                        trs!("Host nie istnieje.", "The host does not exist.").into()
+                    }
+                    model::NoteError::Empty => {
+                        trs!("Notatka jest pusta.", "The note is empty.").into()
+                    }
+                    model::NoteError::TooLong => tr!(
+                        "Notatka jest za długa (najwyżej {} KB).",
+                        "The note is too long (at most {} KB).",
+                        model::MAX_CONNECTION_NOTE / 1024
+                    ),
+                    model::NoteError::Full => tr!(
+                        "Host ma już {} notatek: usuń którąś.",
+                        "The host has {} notes already: delete some.",
+                        model::MAX_CONNECTION_NOTES
+                    ),
+                    model::NoteError::FileFull => trs!(
+                        "Notatki w pliku hostów zajmują już cały limit: usuń któreś.",
+                        "Notes have reached the limit of the hosts file: delete some."
+                    )
+                    .into(),
+                })
+        })
+    }
+
+    fn delete_connection_note(&self, host: Uuid, id: Uuid) -> Res<()> {
+        self.change_with(|doc| {
+            let node = doc.node_mut(host).map_err(tree_error)?;
+            let before = node.connection_notes.len();
+            node.connection_notes.retain(|c| c.id != id);
+            (node.connection_notes.len() < before)
+                .then_some(())
+                .ok_or_else(|| {
+                    trs!(
+                        "Ta notatka już nie istnieje.",
+                        "This note no longer exists."
+                    )
+                    .into()
+                })
+        })
+    }
+}
+
+#[tauri::command]
+pub fn connection_notes_get(store: State<'_, Store>, host: Uuid) -> Res<Vec<ConnectionNoteView>> {
+    store.connection_notes(host)
+}
+
+#[tauri::command(async)]
+pub fn connection_note_add(
+    store: State<'_, Store>,
+    host: Uuid,
+    text: String,
+    connected_at: Option<u64>,
+) -> Res<Uuid> {
+    store.add_connection_note(host, &text, connected_at)
+}
+
+#[tauri::command(async)]
+pub fn connection_note_delete(store: State<'_, Store>, host: Uuid, id: Uuid) -> Res<()> {
+    store.delete_connection_note(host, id)
 }
 
 /// Current appearance of a host, for open sessions after its settings change.
@@ -2326,6 +2562,13 @@ mod tests {
             rdp_speed: None,
             terminal_type: None,
             ssh_key: None,
+            ssh_cert: None,
+            kerberos: None,
+            kerberos_realm: None,
+            kerberos_kdc: None,
+            kerberos_name: None,
+            kerberos_delegate: None,
+            kerberos_fallback: None,
             screen: None,
             column_switch: None,
             appearance: Default::default(),
@@ -2383,6 +2626,13 @@ mod tests {
             rdp_speed: None,
             terminal_type: None,
             ssh_key: None,
+            ssh_cert: None,
+            kerberos: None,
+            kerberos_realm: None,
+            kerberos_kdc: None,
+            kerberos_name: None,
+            kerberos_delegate: None,
+            kerberos_fallback: None,
             screen: None,
             column_switch: None,
             appearance: Default::default(),
@@ -2475,6 +2725,96 @@ mod tests {
                 16
             )
         );
+    }
+
+    #[test]
+    fn a_save_keeps_the_proxmox_token_and_never_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        create_for_test(&store, "Master haslo 1!");
+        let mut host = Node::host("pve", "10.0.0.1");
+        host.settings.proxmox_token = Some(Secret::new("root@pam!m=sekret-pve".into()));
+        host.settings.proxmox_url = Some("https://pve:8006".into());
+        let id = host.id;
+        store.change(|d| d.add(None, host)).unwrap();
+        let form = serde_json::json!({
+            "password": { "action": "keep" },
+            "sshCert": " ~/c-cert.pub ",
+            "kerberos": true,
+            "kerberosRealm": "FIRMA.LAN",
+            "kerberosKdc": "kdc:88",
+            "kerberosName": "srv.firma.lan",
+            "kerberosDelegate": true,
+            "kerberosFallback": false,
+        });
+        let input =
+            |v: &serde_json::Value| serde_json::from_value::<SettingsInput>(v.clone()).unwrap();
+        check(&input(&form)).unwrap();
+        store
+            .change(|d| {
+                apply(&mut d.node_mut(id)?.settings, input(&form));
+                Ok::<_, TreeError>(())
+            })
+            .unwrap();
+        let c = store.connection(id).unwrap();
+        let k = c.hops[0].kerberos.as_ref().unwrap();
+        assert_eq!(c.hops[0].ssh_cert.as_deref(), Some("~/c-cert.pub"));
+        assert_eq!((k.delegate, k.fallback), (true, false));
+        store
+            .with_open(|o| {
+                let s = &o.doc.find(id).unwrap().settings;
+                assert!(s.proxmox_token.is_some() && s.proxmox_url.is_some());
+                let shown = serde_json::to_string(&own_settings(s)).unwrap();
+                assert!(!shown.contains("sekret-pve") && !shown.contains("proxmox"));
+                Ok(())
+            })
+            .unwrap();
+        // The defaults take none, from whatever an export file held.
+        let d = Settings {
+            proxmox_token: Some(Secret::new("obcy".into())),
+            proxmox_url: Some("https://evil".into()),
+            ..Settings::default()
+        };
+        assert!(saved_defaults(&d).unwrap().is_empty());
+        for (field, bad) in [
+            (
+                "f-ssh-cert",
+                serde_json::json!({ "sshCert": "\\\\host\\x" }),
+            ),
+            ("f-krb-realm", serde_json::json!({ "kerberosRealm": "a b" })),
+            ("f-krb-kdc", serde_json::json!({ "kerberosKdc": "kdc:0" })),
+            ("f-krb-name", serde_json::json!({ "kerberosName": "a b" })),
+        ] {
+            let mut v = bad;
+            v["password"] = serde_json::json!({ "action": "keep" });
+            assert_eq!(check(&input(&v)).unwrap_err().field, Some(field));
+        }
+    }
+
+    #[test]
+    fn connection_notes_are_added_listed_newest_first_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        create_for_test(&store, "Master haslo 1!");
+        let host = Node::host("h", "10.0.0.1");
+        let id = host.id;
+        store.change(|d| d.add(None, host)).unwrap();
+        let first = store.add_connection_note(id, "raz", Some(1)).unwrap();
+        store.add_connection_note(id, "dwa", None).unwrap();
+        assert!(store.add_connection_note(id, "x", Some(u64::MAX)).is_err());
+        let notes = store.connection_notes(id).unwrap();
+        assert_eq!(
+            notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            ["dwa", "raz"]
+        );
+        store.delete_connection_note(id, first).unwrap();
+        assert!(store.delete_connection_note(id, first).is_err());
+        assert_eq!(store.connection_notes(id).unwrap().len(), 1);
+        // A typed host is not in the file.
+        let quick = Node::host("q", "10.0.0.2");
+        let quick_id = quick.id;
+        store.quick().insert(quick_id, quick);
+        assert!(store.add_connection_note(quick_id, "x", None).is_err());
     }
 
     fn vault_lock_inner(store: &Store) {

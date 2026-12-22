@@ -34,6 +34,9 @@ pub const COMMANDS: &str = "commands";
 pub const KEYMAP: &str = "keymap";
 pub const LEGACY: &str = "legacy-ssh";
 pub const SSH_KEY: &str = "ssh-key";
+pub const SSH_CERT: &str = "ssh-cert";
+/// Kerberos options: the KDC gets data derived from the password, the server maybe the ticket.
+pub const KERBEROS: &str = "kerberos";
 pub const RDP_CLIENT: &str = "rdp-client";
 pub const SMART_CARDS: &str = "smart-cards";
 pub const DRIVES: &str = "drives";
@@ -122,7 +125,8 @@ pub fn default_needs(doc: &Document, file: &str) -> Vec<Need> {
         .rdp_backend
         .filter(|b| *b != RdpBackend::Builtin)
         .map(|b| need(RDP_CLIENT, &format!("{b:?}")));
-    [legacy, key, client].into_iter().flatten().collect()
+    let cert = t.ssh_cert.as_deref().map(|c| need(SSH_CERT, c));
+    [legacy, key, cert, client].into_iter().flatten().collect()
 }
 
 /// What a connection needs approved, the key map aside. `windows`: this is Windows, where the
@@ -142,6 +146,16 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
         };
         let need = |kind, payload: &str| Need::new(id, kind, i, &route[..=i], &payload, file);
         let target = i + 1 == conn.hops.len();
+        // Windows' own client signs in by itself: these options never reach it.
+        let kerberos = h.kerberos.as_ref().filter(|_| {
+            h.protocol == Protocol::Ssh || (target && conn.rdp_backend == RdpBackend::Builtin)
+        });
+        if let Some(k) = kerberos {
+            out.push(need(
+                KERBEROS,
+                &serde_json::to_string(k).expect("plain data"),
+            ));
+        }
         match h.protocol {
             Protocol::Ssh => {
                 if h.legacy_ssh {
@@ -149,6 +163,9 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                 }
                 if let Some(k) = &h.ssh_key {
                     out.push(need(SSH_KEY, k));
+                }
+                if let Some(c) = &h.ssh_cert {
+                    out.push(need(SSH_CERT, c));
                 }
                 if target {
                     let rules: Vec<String> = conn
@@ -364,6 +381,9 @@ fn set_here(before: &Document, after: &Document, n: &Need) -> bool {
     let value = |s: &Settings| match n.kind {
         LEGACY => s.legacy_ssh.map(|v| v.to_string()),
         SSH_KEY => s.ssh_key.clone(),
+        SSH_CERT => s.ssh_cert.clone(),
+        // Kerberos never: its approval joins several values, inherited ones too, so changing
+        // one here would approve a KDC another device wrote. It asks once, in the window.
         RDP_CLIENT => s.rdp_backend.map(|v| format!("{v:?}")),
         _ => None,
     };
@@ -527,7 +547,8 @@ impl Approved {
                             .is_some_and(|h| h.protocol != Protocol::Rdp)
                 } else {
                     Some(id) == last
-                        || (conn.ids.contains(&id) && (kind == LEGACY || kind == SSH_KEY))
+                        || (conn.ids.contains(&id)
+                            && matches!(kind, LEGACY | SSH_KEY | SSH_CERT | KERBEROS))
                 };
                 judged && !needs.iter().any(|n| n.line() == line)
             },

@@ -157,14 +157,33 @@ fn check_limits(doc: &Document) -> Res<()> {
                 .is_none_or(|p| p.expose().chars().count() <= model::MAX_PASSWORD_CHARS)
             && text(&s.encoding, 64)
             && text(&s.ssh_key, 4 * model::MAX_SSH_KEY_PATH)
+            && text(&s.ssh_cert, 4 * model::MAX_SSH_KEY_PATH)
+            && text(&s.kerberos_realm, model::MAX_KERBEROS_NAME)
+            // A name, brackets and a port.
+            && text(&s.kerberos_kdc, model::MAX_KERBEROS_NAME + 8)
+            && text(&s.kerberos_name, model::MAX_KERBEROS_NAME)
+            && text(&s.proxmox_url, model::MAX_PROXMOX_URL)
+            && s.proxmox_token
+                .as_ref()
+                .is_none_or(|t| t.expose().len() <= model::MAX_PROXMOX_TOKEN)
             && text(&s.login_commands, model::MAX_LOGIN_COMMANDS)
             && text(&s.ssh_forwards, model::MAX_FORWARDS_TEXT)
             && text(&s.terminal_type, model::MAX_TERMINAL_TYPE)
             && text(&s.answerback, model::MAX_ANSWERBACK)
             && s.appearance.check().is_ok()
     }
-    fn walk(nodes: &[Node], level: usize, count: &mut usize) -> Res<()> {
+    fn walk(nodes: &[Node], level: usize, count: &mut usize, notes: &mut usize) -> Res<()> {
         for n in nodes {
+            *notes += n
+                .connection_notes
+                .iter()
+                .map(|c| c.text.len())
+                .sum::<usize>();
+            let fit = n.connection_notes.len() <= model::MAX_CONNECTION_NOTES
+                && n.connection_notes
+                    .iter()
+                    .all(|c| c.text.len() <= model::MAX_CONNECTION_NOTE)
+                && *notes <= model::MAX_ALL_CONNECTION_NOTES;
             *count += 1;
             if *count > crate::import::MAX_ITEMS {
                 return Err(tr!(
@@ -177,7 +196,7 @@ fn check_limits(doc: &Document) -> Res<()> {
                 Kind::Host { address } => address.len() <= 255,
                 Kind::Folder { .. } => true,
             };
-            if !address || !fits(&n.settings) {
+            if !address || !fit || !fits(&n.settings) {
                 let name: String = n
                     .name
                     .chars()
@@ -197,12 +216,12 @@ fn check_limits(doc: &Document) -> Res<()> {
                         crate::import::MAX_LEVELS
                     ));
                 }
-                walk(n.children(), level + 1, count)?;
+                walk(n.children(), level + 1, count, notes)?;
             }
         }
         Ok(())
     }
-    walk(&doc.nodes, 0, &mut 0)?;
+    walk(&doc.nodes, 0, &mut 0, &mut 0)?;
     if !fits(&doc.defaults)
         || !fits(&doc.rdp_defaults)
         || doc
@@ -325,6 +344,10 @@ fn cut(doc: &mut Document, pick: &Pick) {
     if !pick.keymaps {
         doc.keymaps.retain(|m| maps.contains(&m.id));
     }
+    // A Proxmox entry that is not in the file is not brought along.
+    each(&mut doc.nodes, &mut |n| {
+        n.settings.proxmox_host = n.settings.proxmox_host.filter(|h| kept.contains(h));
+    });
     // One for a host that was not chosen would still be in the file.
     if let Some(chosen) = &pick.nodes {
         kept.retain(|id| chosen.contains(id));
@@ -332,9 +355,16 @@ fn cut(doc: &mut Document, pick: &Pick) {
     doc.snippets
         .retain(|s| pick.snippets && s.target.is_none_or(|t| kept.contains(&t)));
 
+    // Certificate files stay on this computer, always.
+    each(&mut doc.nodes, &mut |n| n.settings.ssh_cert = None);
+    doc.defaults.ssh_cert = None;
+    doc.rdp_defaults.ssh_cert = None;
+
     if !pick.passwords {
-        // The only secret in the settings.
-        each(&mut doc.nodes, &mut |n| n.settings.password = None);
+        // The secrets in the settings.
+        each(&mut doc.nodes, &mut |n| {
+            (n.settings.password, n.settings.proxmox_token) = (None, None);
+        });
         doc.defaults.password = None;
         doc.rdp_defaults.password = None;
     }
@@ -378,12 +408,15 @@ fn scrub(nodes: &mut [Node], chosen: &HashSet<Uuid>) -> bool {
             continue;
         }
         n.notes.clear();
+        n.connection_notes.clear();
         if below {
             any = true;
             continue;
         }
         n.settings.ssh_forwards = None;
         n.settings.password = None;
+        n.settings.proxmox_token = None;
+        n.settings.proxmox_url = None;
         n.settings.login_commands = None;
         n.settings.answerback = None;
     }
@@ -593,6 +626,7 @@ fn renew(doc: &mut Document, from: &mut Document) -> Res<HashMap<Uuid, Uuid>> {
         if let Some(KeyMap::Custom(id)) = s.keymap {
             s.keymap = maps.get(&id).map(|&m| KeyMap::Custom(m));
         }
+        s.proxmox_host = s.proxmox_host.and_then(|h| ids.get(&h).copied());
     };
     each(&mut from.nodes, &mut |n| relink(&mut n.settings));
     relink(&mut from.defaults);
@@ -639,8 +673,9 @@ fn keep_defaults<'a>(
     });
 }
 
-/// Takes the file's defaults. The bastion, key programming by the server and logging every
-/// session stay as set here; the returned values are the file's three, for its own hosts.
+/// Takes the file's defaults. The bastion, key programming by the server, logging every
+/// session and the certificate file stay as set here; the returned values are the file's four,
+/// for its own hosts.
 fn take_defaults(doc: &mut Document, from: &Document) -> Res<[Settings; 2]> {
     let mut theirs = [Settings::default(), Settings::default()];
     for (group, only) in [model::Group::Terminal, model::Group::Rdp]
@@ -651,7 +686,9 @@ fn take_defaults(doc: &mut Document, from: &Document) -> Res<[Settings; 2]> {
         let mut new = crate::store::saved_defaults(file)?;
         let own = doc.defaults_of(group);
         (new.jump, new.udk, new.auto_log) = (own.jump, own.udk, own.auto_log);
+        new.ssh_cert.clone_from(&own.ssh_cert);
         (only.jump, only.udk, only.auto_log) = (file.jump, file.udk, file.auto_log);
+        only.ssh_cert.clone_from(&file.ssh_cert);
         *doc.defaults_of_mut(group) = new;
     }
     Ok(theirs)
@@ -670,7 +707,7 @@ pub(crate) struct Change {
 /// Settings by field name, without the password; the appearance's fields one by one.
 fn fields(s: &Settings) -> BTreeMap<String, Value> {
     let mut s = s.clone();
-    s.password = None;
+    (s.password, s.proxmox_token) = (None, None);
     let appearance = serde_json::to_value(std::mem::take(&mut s.appearance));
     let mut out: BTreeMap<String, Value> = object(serde_json::to_value(s)).collect();
     out.extend(object(appearance).map(|(k, v)| (format!("appearance.{k}"), v)));
@@ -1168,6 +1205,99 @@ mod tests {
         };
         doc.nodes = vec![deep];
         assert!(open(&file(doc), PW).is_err(), "too deep");
+    }
+
+    #[test]
+    fn schema_9_fields_in_an_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let mut pve = Node::host("pve", "10.0.0.1");
+        pve.settings.proxmox_token = Some(Secret::new("root@pam!m=secret-pve".into()));
+        pve.settings.proxmox_url = Some("https://pve:8006".into());
+        let mut vm = Node::host("vm", "10.0.0.2");
+        vm.settings.proxmox_host = Some(pve.id);
+        vm.settings.proxmox_vm = Some(101);
+        vm.settings.ssh_cert = Some("/here-cert.pub".into());
+        let (pve_id, vm_id) = (pve.id, vm.id);
+        here.change(|d| {
+            d.defaults.ssh_cert = Some("/default-cert.pub".into());
+            d.add(None, pve)?;
+            d.add(None, vm)?;
+            d.add_connection_note(vm_id, "note-vm", 1, None).unwrap();
+            Ok::<_, model::TreeError>(())
+        })
+        .unwrap();
+        let export = |pick: Pick| {
+            let plain = build(&here, here.session_now(), Default::default(), &pick).unwrap();
+            String::from_utf8(plain.to_vec()).unwrap()
+        };
+        let all = export(Pick::all());
+        assert!(all.contains("secret-pve") && all.contains("note-vm"));
+        assert!(!all.contains("-cert.pub"));
+        // Without the defaults their values go into the hosts first: still no certificate.
+        let without = export(Pick {
+            defaults: false,
+            passwords: false,
+            ..Pick::all()
+        });
+        assert!(!without.contains("-cert.pub") && !without.contains("secret-pve"));
+        let alone = export(Pick {
+            nodes: Some(vec![vm_id]),
+            ..Pick::all()
+        });
+        assert!(!alone.contains(&pve_id.to_string()) && !alone.contains("secret-pve"));
+        // Both picked: the link follows the new ids.
+        write(&here, &dir.path().join("a.mugs"), PW, all.as_bytes()).unwrap();
+        let bytes = std::fs::read(dir.path().join("a.mugs")).unwrap();
+        let bundle = open(&bytes, PW).unwrap().unwrap();
+        let take = Take {
+            defaults: true,
+            ..Take::default()
+        };
+        let preview = bundle.changes(&Document::new(), dir.path());
+        assert!(!format!("{preview:?}").contains("secret-pve"));
+        let mut doc = Document::new();
+        doc.defaults.ssh_cert = Some("/mine-cert.pub".into());
+        add(&mut doc, bundle, take, Ok, None, None).unwrap();
+        assert_eq!(doc.defaults.ssh_cert.as_deref(), Some("/mine-cert.pub"));
+        let pve = find(&doc.nodes, "pve");
+        assert_eq!(find(&doc.nodes, "vm").settings.proxmox_host, Some(pve.id));
+        assert_eq!(find(&doc.nodes, "vm").connection_notes.len(), 1);
+    }
+
+    /// Written by the programs before schema 9 (the hosts file by 0.6.0, the export by 0.6.1),
+    /// with made-up data.
+    #[test]
+    fn schema_8_files_are_taken_without_loss() {
+        let hosts = include_bytes!("../tests-data/schema8-hosts.bin");
+        let (_, plain) = vault::open(hosts, b"Master haslo 1!").unwrap();
+        let old: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(old["schema"], 8);
+        let mut new: serde_json::Value =
+            serde_json::from_slice(&Document::from_json(&plain).unwrap().to_json()).unwrap();
+        assert_eq!(new["schema"], 9);
+        new["schema"] = 8.into();
+        assert_eq!(new, old);
+
+        let export = include_bytes!("../tests-data/schema8-export.bin");
+        let bundle = open(export, PW).unwrap().unwrap();
+        let mut doc = Document::new();
+        let take = Take {
+            defaults: true,
+            program: false,
+            snippets: true,
+        };
+        add(&mut doc, bundle, take, Ok, None, None).unwrap();
+        let aix = find(&doc.nodes, "aix");
+        assert_eq!(
+            aix.settings.password.as_ref().unwrap().expose(),
+            "fixture-pass"
+        );
+        assert_eq!(aix.notes, "opis");
+        assert_eq!(aix.settings.jump, Some(find(&doc.nodes, "bastion").id));
+        assert_eq!(doc.defaults.encoding.as_deref(), Some("ISO-8859-2"));
+        assert_eq!(doc.rdp_defaults.rdp_colors, Some(16));
+        assert_eq!((doc.keymaps.len(), doc.snippets.len()), (1, 1));
     }
 
     #[test]

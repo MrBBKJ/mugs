@@ -264,6 +264,18 @@ fn changed() -> &'static str {
     )
 }
 
+/// Trusts a certificate authority for the servers matching `pattern`.
+#[tauri::command]
+pub fn host_ca_add(pattern: String, key: String) -> Result<(), String> {
+    // Comes with server certificates (the next step); never a silent success.
+    let _ = (pattern, key);
+    Err(trs!(
+        "Zaufane CA nie są jeszcze obsługiwane.",
+        "Trusted CAs are not supported yet."
+    )
+    .into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
