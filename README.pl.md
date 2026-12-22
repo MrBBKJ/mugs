@@ -24,7 +24,8 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 
 ## Co potrafi
 
-- **SSH:** plik klucza, agent SSH albo hasło; bastiony; włączany świadomie tryb starych algorytmów
+- **SSH:** plik klucza, agent SSH, hasło, certyfikaty SSH (z datą ważności przy hoście i
+  ostrzeżeniem przed jej końcem) albo Kerberos (eksperymentalnie); zaufane urzędy certyfikacji; bastiony; włączany świadomie tryb starych algorytmów
   dla dawnych serwerów; panel plików SFTP obok sesji (na Linuksie pliki i foldery można na niego przeciągnąć); przekierowanie portów dla hosta, lokalne
   (`-L`) i zdalne (`-R`); samoczynne ponowne łączenie.
 - **Telnet:** własny klient RFC 854 z negocjacją typu terminala i rozmiaru okna, z widocznym
@@ -34,25 +35,28 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
   skopiowane na serwerze trafiają od razu do schowka tego komputera albo czekają, aż je zapiszesz.
   Hostowi można pozwolić na używanie kart inteligentnych i YubiKeya (PIV) z tego komputera, gdy
   zezwolisz na to na tym komputerze; przeglądarka na serwerze może logować się kluczem FIDO2
-  podłączonym tutaj, za każdym razem pytając. Na Windows także systemowy klient (`mstsc`), osobno
+  podłączonym tutaj, za każdym razem pytając. Serwerowi można udostępnić foldery i drukarki tego
+  komputera (foldery tylko do odczytu albo z zapisem); pełny ekran, skala dla hosta i tryb słabego
+  łącza. Logowanie Kerberos (eksperymentalnie). Na Windows także systemowy klient (`mstsc`), osobno
   albo w karcie.
 - **Terminal:** xterm.js; szukanie w treści; mapy klawiszy VT100, VT220, VT320, aixterm i SCO z
   edytorem na obrazku klawiatury; klawisze programowane przez serwer (UDK); kodowania np.
   ISO-8859-2, CP852, CP1250.
 - **Praca na wielu sesjach:** podział karty obok siebie albo jedna pod drugą, siatka do 16 sesji;
-  pisanie do kilku naraz; zapisane polecenia; powiadomienie, gdy długie polecenie się skończy;
+  pisanie do kilku naraz; układy robocze zapisane pod nazwą; notatki o połączeniach; zapisane polecenia; powiadomienie, gdy długie polecenie się skończy;
   zapis sesji do folderu.
 - **Plik z hostami:** jeden plik szyfrowany hasłem głównym (Argon2id + XChaCha20-Poly1305),
   automatyczna blokada, opcjonalne odblokowanie YubiKeyem.
 - **Synchronizacja:** plik może leżeć we wspólnym folderze; gdy dwie kopie się różnią, wybierasz
   wersję.
-- **Import:** z mRemoteNG (z hasłami) i z `~/.ssh/config`.
+- **Import i eksport:** z mRemoteNG (z hasłami), z `~/.ssh/config` i z plików `.rdp`; wybrane
+  hosty, foldery i ustawienia można wyeksportować do pliku i wczytać na innym komputerze.
 - **Wygląd i klawisze:** motywy jasne, ciemne i własny, osobny wygląd terminala dla hosta, kolor
   karty dla hosta albo folderu, skróty do zmiany. Przełączanie kart i paneli działa też w sesji.
   Na macOS skróty pokazują klawisze Maca (⌘ ⌥ ⇧).
 
 To, co host robi sam po zalogowaniu (jego polecenia i przekierowanie portów), i to, co serwer RDP
-dostaje z tego komputera (karty inteligentne, a na Linuksie i macOS także drukarki; z klientem
+dostaje z tego komputera (karty inteligentne, a na Linuksie i macOS także foldery i drukarki; z klientem
 Windows dyski i drukarki), działa na
 danym komputerze dopiero, gdy na to zezwolisz. Po każdej zmianie Mugs pyta znowu.
 

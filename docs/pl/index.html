@@ -67,9 +67,9 @@
     <section id="protocols" class="wrap">
       <h2>Trzy protokoły w&nbsp;jednym oknie</h2>
       <dl class="rows">
-        <div><dt>SSH</dt><dd><p>Logujesz się plikiem klucza, przez agenta SSH albo hasłem, w&nbsp;razie potrzeby przez bastiony. Pliki SFTP otwierają się obok sesji, porty przekierujesz w&nbsp;obie strony (<code>-L</code> i&nbsp;<code>-R</code>), a&nbsp;zerwana sesja łączy się ponownie sama.</p><p>Stare algorytmy dla dawnych serwerów też są, ale dopiero gdy je włączysz.</p></dd></div>
+        <div><dt>SSH</dt><dd><p>Logujesz się plikiem klucza, przez agenta SSH, hasłem, certyfikatem SSH albo przez Kerberos (eksperymentalnie), w&nbsp;razie potrzeby przez bastiony. Pliki SFTP otwierają się obok sesji, porty przekierujesz w&nbsp;obie strony (<code>-L</code> i&nbsp;<code>-R</code>), a&nbsp;zerwana sesja łączy się ponownie sama.</p><p>Stare algorytmy dla dawnych serwerów też są, ale dopiero gdy je włączysz.</p></dd></div>
         <div><dt>Telnet</dt><dd><p>Własny klient RFC 854, który negocjuje typ terminala i&nbsp;rozmiar okna.</p><p>Każda sesja Telnet pokazuje ostrzeżenie.</p></dd></div>
-        <div><dt>RDP</dt><dd><p>Wbudowany klient (IronRDP) z&nbsp;dźwiękiem i&nbsp;pulpitem, który zmienia rozdzielczość razem z&nbsp;oknem. Schowek przenosi tekst, obrazki i&nbsp;pliki; pliki skopiowane na serwerze czekają, aż je zapiszesz, albo od razu trafiają na ten komputer.</p><p>Na Windows możesz też użyć klienta systemowego, osobno albo w&nbsp;karcie.</p></dd></div>
+        <div><dt>RDP</dt><dd><p>Wbudowany klient (IronRDP) z&nbsp;dźwiękiem i&nbsp;pulpitem, który zmienia rozdzielczość razem z&nbsp;oknem. Schowek przenosi tekst, obrazki i&nbsp;pliki; pliki skopiowane na serwerze czekają, aż je zapiszesz, albo od razu trafiają na ten komputer.</p><p>Serwerowi można udostępnić foldery i&nbsp;drukarki tego komputera. Jest pełny ekran, skala dla hosta i&nbsp;tryb słabego łącza.</p><p>Na Windows możesz też użyć klienta systemowego, osobno albo w&nbsp;karcie.</p></dd></div>
       </dl>
     </section>
 
@@ -108,6 +108,8 @@
           <div><h3>Szukanie w&nbsp;terminalu</h3><p>Znajdź tekst w&nbsp;tym, co wypisała sesja SSH albo Telnet.</p></div>
           <div><h3>Powiadomienie o&nbsp;końcu</h3><p>Mugs da znać, gdy długie polecenie się skończy.</p></div>
           <div><h3>Zapis sesji</h3><p>Sesje mogą się zapisywać do wybranego folderu.</p></div>
+          <div><h3>Układy robocze</h3><p>Zapisz zestaw kart i&nbsp;paneli pod nazwą i&nbsp;otwórz go ponownie.</p></div>
+          <div><h3>Notatki o&nbsp;połączeniach</h3><p>Zapisz to, co ważne o&nbsp;serwerze, obok jego sesji.</p></div>
       </div>
     </section>
 
@@ -190,7 +192,7 @@
       <div>
         <h2>Przenieś hosty, wybierz wygląd</h2>
         <div class="facts">
-          <div><h3>Import</h3><p>Z&nbsp;mRemoteNG, razem z&nbsp;hasłami, i&nbsp;z&nbsp;<code>~/.ssh/config</code>.</p></div>
+          <div><h3>Import</h3><p>Z&nbsp;mRemoteNG, razem z&nbsp;hasłami, z&nbsp;<code>~/.ssh/config</code> i&nbsp;z&nbsp;plików <code>.rdp</code>. Wybrane hosty wyeksportujesz na inny komputer.</p></div>
           <div><h3>Motywy</h3><p>Jasny, ciemny albo własny. Każdy host może mieć swój wygląd terminala, a&nbsp;host lub folder swój kolor karty.</p></div>
           <div><h3>Skróty</h3><p>Zmienisz je po swojemu. Przełączanie kart i&nbsp;paneli działa też w&nbsp;sesji.</p></div>
         </div>

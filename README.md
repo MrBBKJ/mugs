@@ -24,7 +24,8 @@ Settings. [Polski opis](README.pl.md)
 
 ## Features
 
-- **SSH:** key file, SSH agent or password; jump hosts; an opt-in mode with legacy algorithms
+- **SSH:** key file, SSH agent, password, SSH certificates (with their validity on the host and a
+  warning before they end) or Kerberos (experimental); trusted certificate authorities; jump hosts; an opt-in mode with legacy algorithms
   for old servers; SFTP file panel next to the session (on Linux files and folders can be dragged onto it); port forwarding per host, local (`-L`)
   and remote (`-R`); automatic reconnect.
 - **Telnet:** own RFC 854 client with terminal type and window size negotiation, shown with a
@@ -33,24 +34,27 @@ Settings. [Polski opis](README.pl.md)
   and file clipboard (whole folders too), and resizing with the window. Files copied on the server
   go straight to this computer's clipboard or wait until you save them. A host can be allowed to use
   this computer's smart cards and YubiKey (PIV), once you allow it on this computer; a browser on
-  the server can sign in with a FIDO2 key plugged in here, asking each time. On Windows also the
+  the server can sign in with a FIDO2 key plugged in here, asking each time. Folders and printers
+  of this computer can be shared with the server (folders read-only or writable); full screen,
+  scaling per host and a low-bandwidth mode. Sign-in with Kerberos (experimental). On Windows also the
   system client (`mstsc`), standalone or inside a tab.
 - **Terminal:** xterm.js; search in the output; key maps for VT100, VT220, VT320, aixterm and SCO
   with a visual editor; user-defined keys (UDK); character sets such as ISO-8859-2, CP852 and
   CP1250.
 - **Working with many sessions:** split a tab side by side or one under the other, or put up to
-  16 sessions in a grid; type into several at once; saved commands; a notice when a long command
+  16 sessions in a grid; save the layout under a name; notes for every connection; type into several at once; saved commands; a notice when a long command
   finishes; session logs to a folder.
 - **Host file:** one file encrypted with a master password (Argon2id + XChaCha20-Poly1305),
   automatic lock, optional unlock with a YubiKey.
 - **Sync:** the host file can live in a shared folder; when two copies differ you pick a version.
-- **Import:** from mRemoteNG (with passwords) and from `~/.ssh/config`.
+- **Import and export:** from mRemoteNG (with passwords), `~/.ssh/config` and `.rdp` files; hosts,
+  folders and settings you pick can be exported to a file and imported on another computer.
 - **Look and keys:** light, dark and custom themes, the terminal's own look per host, a tab
   colour per host or folder, and shortcuts you can change. Moving between tabs and panes works
   inside a session too. macOS shows its own keys (⌘ ⌥ ⇧).
 
 What a host does by itself after login (its commands and port forwarding), and what an RDP server
-gets from this computer (smart cards and, on Linux and macOS, printers; with the Windows client also
+gets from this computer (smart cards and, on Linux and macOS, folders and printers; with the Windows client also
 drives and printers), works on a computer only after you allow it there, and Mugs asks again when any
 of it changes.
 

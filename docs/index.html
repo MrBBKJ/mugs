@@ -67,9 +67,9 @@
     <section id="protocols" class="wrap">
       <h2>Three protocols in one window</h2>
       <dl class="rows">
-        <div><dt>SSH</dt><dd><p>Log in with a key file, the SSH agent or a password, through jump hosts when you need them. SFTP files open next to the session, ports forward both ways (<code>-L</code> and <code>-R</code>), and a dropped session reconnects by itself.</p><p>Legacy algorithms for old servers are there, but only when you turn them on.</p></dd></div>
+        <div><dt>SSH</dt><dd><p>Log in with a key file, the SSH agent, a password, an SSH certificate or Kerberos (experimental), through jump hosts when you need them. SFTP files open next to the session, ports forward both ways (<code>-L</code> and <code>-R</code>), and a dropped session reconnects by itself.</p><p>Legacy algorithms for old servers are there, but only when you turn them on.</p></dd></div>
         <div><dt>Telnet</dt><dd><p>A built-in RFC 854 client that negotiates the terminal type and window size.</p><p>Every Telnet session shows a warning.</p></dd></div>
-        <div><dt>RDP</dt><dd><p>A built-in client (IronRDP) with sound and a desktop that resizes with the window. Text, images and files go through the clipboard; files copied on the server wait there until you save them, or land on this computer at once.</p><p>On Windows you can also use the system client, on its own or inside a tab.</p></dd></div>
+        <div><dt>RDP</dt><dd><p>A built-in client (IronRDP) with sound and a desktop that resizes with the window. Text, images and files go through the clipboard; files copied on the server wait there until you save them, or land on this computer at once.</p><p>Folders and printers of this computer can be shared with the server. Full screen, scaling per host and a mode for slow links.</p><p>On Windows you can also use the system client, on its own or inside a tab.</p></dd></div>
       </dl>
     </section>
 
@@ -108,6 +108,8 @@
           <div><h3>Search in the terminal</h3><p>Find text in the output of an SSH or Telnet session.</p></div>
           <div><h3>A notice when it’s done</h3><p>Mugs tells you when a long command finishes.</p></div>
           <div><h3>Session logs</h3><p>Write sessions to a folder you choose.</p></div>
+          <div><h3>Saved layouts</h3><p>Keep a set of tabs and panes under a name and open it again.</p></div>
+          <div><h3>Connection notes</h3><p>Write down what matters about a server, next to its session.</p></div>
       </div>
     </section>
 
@@ -190,7 +192,7 @@
       <div>
         <h2>Bring your hosts, pick your look</h2>
         <div class="facts">
-          <div><h3>Import</h3><p>From mRemoteNG, passwords included, and from <code>~/.ssh/config</code>.</p></div>
+          <div><h3>Import</h3><p>From mRemoteNG, passwords included, from <code>~/.ssh/config</code> and <code>.rdp</code> files. Export the hosts you pick to another computer.</p></div>
           <div><h3>Themes</h3><p>Light, dark or your own. Each host can have its own terminal look, each host or folder its own tab colour.</p></div>
           <div><h3>Shortcuts</h3><p>Change them as you like. Moving between tabs and panes works inside a session too.</p></div>
         </div>

@@ -38,6 +38,17 @@ jobs:
               --title "Mugs ${TAG#v}" --notes-file - <<'EOF'
           SSH, Telnet and RDP session manager. The interface is in English and Polish.
 
+          **What's new**
+
+          - RDP: share folders and printers of this computer (Linux, macOS), full screen, scale per host, low-bandwidth mode
+          - SSH certificates and trusted authorities; Kerberos (experimental)
+          - Saved layouts, connection notes, host status, import of `.rdp` files, export with a choice
+          - Rebuilt settings, smaller programs
+          - Security fixes after an audit; saved commands ask once for your approval on each computer
+
+          The hosts file changes format: versions before 0.7.0 cannot open it after 0.7.0 has saved it.
+          Update all computers that share the file.
+
           | System | File |
           |---|---|
           | macOS, Apple Silicon (M1 and newer) | `Mugs_*_aarch64.dmg` |
