@@ -22,8 +22,6 @@ export interface Tab {
   log?: { on: boolean; toggle: () => void };
   /** Writes to this session as if typed (set by the terminal view once connected). */
   write?: (data: string, paste?: boolean) => void;
-  /** RDP, built-in client, connected: draws a small copy of the desktop; returns how to end it. */
-  peek?: (target: HTMLCanvasElement) => () => void;
   /** Terminals: connects again in the same view. */
   again?: () => void;
   /** Something happened while the user looked elsewhere (cleared when the tab is looked at). */

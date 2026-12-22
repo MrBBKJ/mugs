@@ -1223,7 +1223,7 @@
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} onpeek={(f) => (tab.peek = f)} />
+            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}

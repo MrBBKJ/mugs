@@ -21,7 +21,7 @@
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, onpeek, locked = false }: {
+  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -35,8 +35,6 @@
     /** Cancel in a connect question: the parent closes the tab. */
     ongiveup?: () => void;
     onopened: (o: Opened) => void;
-    /** A small picture of the desktop can be had (built-in client, connected), or no longer. */
-    onpeek?: (peek: ((target: HTMLCanvasElement) => () => void) | undefined) => void;
     /** The lock screen covers this. */
     locked?: boolean;
   } = $props();
@@ -166,41 +164,13 @@
   /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
   let seen = true;
   function sight() {
-    const want = !locked && (active || peeking);
+    const want = !locked && active;
     if (id === null || external || embed !== null || want === seen) return;
     seen = want;
     // The session may have just ended.
     api.rdpVisible(id, want).catch(() => {});
   }
 
-  /** A preview of this tab is open: the desktop is sent though the tab is hidden. */
-  let peeking = false;
-  /** A small copy of the desktop, redrawn now and then; returns how to end it. No input. */
-  function peek(target: HTMLCanvasElement) {
-    peeking = true;
-    // Called from an attachment: what `sight` reads must not restart the preview.
-    untrack(sight);
-    const copy = () => {
-      if (!canvas.width) return;
-      target.width = 320;
-      target.height = Math.max(1, Math.round((320 * canvas.height) / canvas.width));
-      target.getContext('2d')!.drawImage(canvas, 0, 0, target.width, target.height);
-    };
-    copy();
-    // The whole desktop comes again once it is seen: the second look is soon.
-    const soon = setTimeout(copy, 300);
-    const now = setInterval(copy, 1000);
-    return () => {
-      clearTimeout(soon);
-      clearInterval(now);
-      peeking = false;
-      sight();
-    };
-  }
-  $effect(() => {
-    const can = conn.stage === 'open' && !external && embed === null && !locked;
-    untrack(() => onpeek?.(can ? peek : undefined));
-  });
   $effect(() => {
     void active;
     void locked;
@@ -511,7 +481,7 @@
     if (embed === null) return;
     const r = box.getBoundingClientRect();
     const k = dpr();
-    const covered = document.querySelector('dialog[open], [role="menu"], [data-cover]') !== null;
+    const covered = document.querySelector('dialog[open], [role="menu"]') !== null;
     const rect = active && !covered && r.width > 0 && r.height > 0
       ? [Math.round(r.left * k), Math.round(r.top * k), Math.round(r.width * k), Math.round(r.height * k)]
       : null;
@@ -524,7 +494,6 @@
 
   onDestroy(() => {
     acks.stop();
-    onpeek?.(undefined);
     // A focused canvas going away fires no blur: stop capturing system keys explicitly.
     release();
     audio.close();

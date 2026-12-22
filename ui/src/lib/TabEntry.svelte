@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
   import SoundButton from './SoundButton.svelte';
@@ -25,24 +24,6 @@
     onover: (e: DragEvent) => void;
     ondrop: (e: DragEvent) => void;
   } = $props();
-
-  /** The preview of an RDP session that is not on screen: where it opens, after a moment's rest. */
-  let preview = $state<{ x: number; y: number } | null>(null);
-  let wait: ReturnType<typeof setTimeout> | undefined;
-  function show(e: Event) {
-    const el = (e.currentTarget as HTMLElement).closest('.tab')!;
-    clearTimeout(wait);
-    wait = setTimeout(() => {
-      const r = el.getBoundingClientRect();
-      preview = { x: Math.max(4, Math.min(r.left, window.innerWidth - 340)), y: r.bottom };
-    }, 500);
-  }
-  function hide() {
-    clearTimeout(wait);
-    preview = null;
-  }
-  onDestroy(() => clearTimeout(wait));
-  const peek = $derived('tab' in item && !tabs.shown.includes(item.tab.key) ? item.tab.peek : undefined);
 </script>
 
 {#if 'tab' in item}
@@ -50,14 +31,12 @@
   {const on = $derived(tabs.view === null && tab.key === tabs.active)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class={['tab', { active: on, 'session-focus': tab.key === focusedTab, colored: !!tab.color, 'drop-before': dropBefore, dragged }]} style:--tab-color={tab.color}
-    draggable="true" title={preview && peek ? '' : t('main.tab.dragTip')}
-    ondragstart={(e) => { hide(); ondragstart(e); }} {ondragend} oncontextmenu={(e) => { hide(); oncontextmenu(e); }} ondragover={onover} {ondrop}
-    onmouseenter={show} onmouseleave={hide} onkeydown={(e) => { if (e.key === 'Escape') hide(); }}
+    draggable="true" title={t('main.tab.dragTip')}
+    {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
     onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
     onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); tabs.close(tab.key); } }}>
-    <button role="tab" aria-selected={on} class="tab-title" title={preview && peek ? '' : about(tab)} aria-label={about(tab)}
-      onfocus={(e) => { if (e.currentTarget.matches(':focus-visible')) show(e); }} onblur={hide}
-      onclick={() => { hide(); tabs.select(tab.key); }}>
+    <button role="tab" aria-selected={on} class="tab-title" title={about(tab)} aria-label={about(tab)}
+      onclick={() => tabs.select(tab.key)}>
       <SessionState status={tab.status} rdp={tab.rdp} />
       <span class="name">{tab.title}</span>
       <!-- Watching for quiet outranks "new data": that data is what is being waited out. -->
@@ -69,17 +48,6 @@
     </button>
     <SoundButton tabs={[tab]} name={tab.title} />
     <button class="tab-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.close')} onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
-    {#if preview && peek}
-      <!-- For the pointer only: the keyboard switches with the tab itself. `data-cover`: Windows'
-           own client in the tab below draws over the page, so it hides meanwhile. -->
-      <button type="button" class="preview" data-cover tabindex="-1" aria-label={t('session.rdp.preview', { name: tab.title })}
-        style:left="{preview.x}px" style:top="{preview.y}px" draggable="false"
-        onmousedown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-        onauxclick={(e) => e.stopPropagation()} oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
-        onclick={(e) => { e.stopPropagation(); hide(); tabs.select(tab.key); }}>
-        <canvas {@attach (c: HTMLCanvasElement) => peek(c)}></canvas>
-      </button>
-    {/if}
   </div>
 {:else}
   {const on = $derived(tabs.view === item.group)}
@@ -155,12 +123,5 @@
   .tab-warn { display: grid; color: var(--warn); }
   .act { display: grid; color: var(--accent); }
   .act.watching { color: var(--fg-muted); }
-  .preview {
-    position: fixed; z-index: 30; height: auto; padding: var(--space-2); cursor: pointer;
-    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop);
-  }
-  .preview:hover:not(:disabled) { background: var(--surface); border-color: var(--accent); }
-  .preview:active:not(:disabled) { transform: none; }
-  .preview canvas { display: block; width: 320px; max-width: 70vw; background: var(--term-bg); border-radius: var(--radius-sm); }
   .act-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 </style>
