@@ -7,6 +7,7 @@ import * as host from './locales/host.ts';
 import * as settings from './locales/settings.ts';
 import * as session from './locales/session.ts';
 import * as vault from './locales/vault.ts';
+import * as addons from './locales/addons.ts';
 import { usable } from './combo.ts';
 
 test('numbers take the right form in each language', () => {
@@ -40,7 +41,7 @@ test('"as in the system" is Polish only for a Polish system', () => {
 
 test('English has the same places as Polish', () => {
   const holes = (m: Msg) => [...new Set((typeof m === 'string' ? [m] : Object.values(m)).flatMap((s) => s.match(/\{\w+\}/g) ?? []))].sort();
-  for (const d of [common, main, host, settings, session, vault]) {
+  for (const d of [common, main, host, settings, session, vault, addons]) {
     for (const [k, pl] of Object.entries(d.pl)) assert.deepEqual(holes((d.en as Record<string, Msg>)[k]), holes(pl as Msg), k);
   }
 });

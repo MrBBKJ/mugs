@@ -8,7 +8,7 @@
   import Editor, { type EditorMode } from './Editor.svelte';
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
-  import { api, PROTOCOLS, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
+  import { api, PROTOCOLS, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import SerialDialog from './SerialDialog.svelte';
@@ -918,8 +918,15 @@
     };
   }
 
+  /** Addons allowed to run. Read beside the tree: a broken addons file must not hide the hosts. */
+  let addons = $state<Addon[]>([]);
+  function readAddons() {
+    api.addons().then((l) => (addons = l.installed.filter((a) => a.state === 'ready')), () => (addons = []));
+  }
+
   async function reload() {
     forgetAnswers();
+    readAddons();
     try {
       [nodes, snippets] = await Promise.all([api.tree(), api.snippets()]);
       if (tree.selected && !index.has(tree.selected)) tree.selected = null;
@@ -1188,6 +1195,11 @@
         <button type="button" class={['layout-button', { pressed: f.open }]} aria-pressed={f.open} aria-label={t('main.files.tip')}
           title={t('main.files.tip')} onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
       {/if}
+      {#if addons.length && tabs.find(tabs.active ?? -1)?.addons}
+        {const a = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
+        <button type="button" class={['layout-button', { pressed: a.open }]} aria-pressed={a.open} aria-label={t('addons.button')}
+          title={t('addons.button')} onclick={a.toggle}><Icon name="puzzle" size={16} /><span class="btn-label">{t('addons.button')}</span></button>
+      {/if}
       {#if tabs.find(tabs.active ?? -1)?.rdp === false}
         <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.snippets')}
           aria-label={t('main.snippets')} title={t('main.snippets.tip')} onclick={snippetMenu}><Icon name="terminal" size={16} />
@@ -1232,7 +1244,7 @@
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
-              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} name={tab.title} />
+              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} {addons} onaddons={(p) => (tab.addons = p)} name={tab.title} />
           {/if}
           {/key}
           </div>

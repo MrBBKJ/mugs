@@ -6,6 +6,7 @@ import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
 import { MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
 import type {
+  Addon, AddonFrom,
   ExportPick,
   Appearance, Bell, Binding, EffectiveView, Group, Inherits, KeyMap, KeyMapDef, LookValues, NodeInput, Nrcs, Protocol, RdpBackend, RdpSound, RdpSpeed, Resolved,
   Screen, SettingsInput, Snippet, TabColor, Template, TreeNode,
@@ -800,6 +801,29 @@ function rdpInput(id: number, input: any[]) {
   }
 }
 
+/** Addons: the built-in two and repositories on a pretend GitHub. `window.__addonFail = 'text'`:
+ *  fetching and reading fail; `window.__addonNewer = true`: `ktos/dysk` has a new commit. */
+const L = (pl: string, en: string) => ({ pl, en });
+type AddonDef = Pick<Addon, 'name' | 'source' | 'verified' | 'version' | 'commit' | 'interval' | 'meters' | 'columns' | 'actions'>;
+const addonDef = (from: AddonFrom): AddonDef => {
+  const base = { verified: true, version: '1', commit: null, meters: [], columns: [], actions: [] };
+  const kind = from.kind === 'installed' ? addonList.find((a) => a.id === from.id)?.source : from.kind === 'builtin' ? from.name : from.repo;
+  if (kind === 'monitor') return { ...base, source: kind, name: L('Monitor zasobów', 'Resource monitor'), interval: 5, meters: [{ id: 'cpu', label: L('Procesor', 'CPU') }, { id: 'ram', label: L('Pamięć', 'Memory') }, { id: 'disk', label: L('Dysk /', 'Disk /') }] };
+  if (kind === 'docker') return { ...base, source: kind, name: L('Docker', 'Docker'), interval: 10, columns: [L('Nazwa', 'Name'), L('Obraz', 'Image'), L('Stan', 'Status')],
+    actions: [{ id: 'start', label: L('Uruchom', 'Start') }, { id: 'stop', label: L('Zatrzymaj', 'Stop') }, { id: 'restart', label: L('Restart', 'Restart') }] };
+  const repo = String(kind).replace(/^https:\/\/github\.com\//, '');
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo)) throw 'Podaj repozytorium jako właściciel/nazwa.';
+  const newer = !!(window as any).__addonNewer;
+  return { ...base, name: L('Miejsce na dysku', 'Disk space'), source: repo, verified: false, version: newer ? '2' : '1', commit: (newer ? 'b' : 'a').repeat(40), interval: 30, meters: [{ id: 'disk', label: L('Dysk /', 'Disk /') }] };
+};
+let addonList: Addon[] = [];
+let addonAsked: { digest: string; def: AddonDef } | null = null;
+const containers = [
+  { id: '3f2a9c1b7d40', name: 'web', image: 'nginx:1.27', up: true },
+  { id: '9be01d44a2c7', name: 'baza', image: 'postgres:17', up: true },
+  { id: 'c07719ee5f13', name: 'kopia-nocna', image: 'alpine:3.21', up: false },
+];
+
 export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: { headers: Record<string, string> }): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
@@ -1092,6 +1116,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
           mugs: {
             keymaps: exported?.pick.keymaps === false ? [] : [{ name: 'AIX', exists: true }],
             snippets: exported?.pick.snippets === false ? [] : [{ name: 'df', exists: false, text: 'df -g\nerrpt -a', enter: true }],
+            addons: (exported?.pick.program ?? true) ? [{ name: 'ktos/dysk', exists: addonList.some((x) => x.source === 'ktos/dysk') }] : [],
             changes, defaults: changes.some((c) => c.section !== 'program'), program: changes.some((c) => c.section === 'program'),
             ui: exported ? exported.ui : { language: 'en', terminalPaste: 'now', notify: '{"bell":true,"quietSecs":30}', shortcuts: '{"broadcast":["Ctrl+Shift+KeyB"]}', theme: '{"name":"dracula"}' },
           },
@@ -1142,6 +1167,10 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
         return [out, i];
       };
       const [nodes] = build(0, 0);
+      // Imported addons come without their text or any consent.
+      if (a.source === 'mugs' && a.take?.program && !addonList.some((x) => x.source === 'ktos/dysk')) {
+        addonList.push({ id: crypto.randomUUID(), name: null, source: 'ktos/dysk', verified: false, version: null, commit: 'a'.repeat(40), state: 'needsApproval', control: false, interval: 30, meters: [], columns: [], actions: [] });
+      }
       if (a.source === 'mugs' && a.take?.snippets) snippets.push({ id: crypto.randomUUID(), name: 'df', text: 'df -g\nerrpt -a', enter: true });
       // A bastion that was left out: no bastion set.
       for (const [n, name] of via) n.settings.jump = ids.get(name);
@@ -1245,6 +1274,58 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       })();
     }
     case 'sftp_cancel': feed?.stop('Przerwano.'); return null;
+    case 'addons_list': need(); return {
+      installed: structuredClone(addonList),
+      builtin: (['monitor', 'docker'] as const).filter((n) => !addonList.some((x) => x.source === n)).map((name) => ({ name, label: addonDef({ kind: 'builtin', name }).name })),
+    };
+    case 'addon_preview': {
+      need();
+      if ((window as any).__addonFail) throw (window as any).__addonFail;
+      const from = a.from as AddonFrom;
+      const def = addonDef(from);
+      const key = def.source;
+      const old = addonList.find((x) => x.source === key);
+      addonAsked = { digest: crypto.randomUUID(), def };
+      const view = key === 'monitor' ? ['LC_ALL=C; export LC_ALL', "c() { awk '/^cpu /{…}' /proc/stat; }", "awk '/^MemTotal:/{t=$2} …' /proc/meminfo", "df -kP / | awk 'NR==2{…}'"]
+        : key === 'docker' ? ["docker ps -a --format 'row\\t{{.ID}}\\t{{.Names}}\\t{{.Image}}\\t{{.Status}}'"] : ["df -kP / | awk 'NR==2{…}'"];
+      return {
+        digest: addonAsked.digest, name: def.name, owner: def.verified ? 'Mugs' : def.source.split('/')[0], source: def.source, verified: def.verified,
+        version: def.version, commit: def.commit, sha256: (def.commit?.[0] ?? '7').repeat(64), unchanged: !!old && old.commit === def.commit,
+        commands: [{ label: null, lines: view }, ...def.actions.map((x) => ({ label: x.label, lines: [`docker ${x.id} "$1"`] }))], hasActions: !!def.actions.length,
+      };
+    }
+    case 'addon_install': {
+      need();
+      if (!addonAsked || addonAsked.digest !== a.digest) throw 'Ten podgląd jest już nieaktualny.';
+      const { def } = addonAsked;
+      addonAsked = null;
+      const got: Addon = { ...def, id: addonList.find((x) => x.source === def.source)?.id ?? crypto.randomUUID(), state: 'ready', control: !!a.control && !!def.actions.length };
+      addonList = [...addonList.filter((x) => x.source !== def.source), got];
+      return structuredClone(got);
+    }
+    case 'addon_remove': need(); addonList = addonList.filter((x) => x.id !== a.id); return;
+    case 'addon_view': case 'addon_action': {
+      need();
+      if (!shells.has(a.session)) throw 'Sesja jest już zamknięta.';
+      const x = addonList.find((y) => y.id === a.id);
+      if (!x || x.state !== 'ready') throw 'Dodatek wymaga zatwierdzenia.';
+      if (cmd === 'addon_action') {
+        if (!x.control) throw 'Ten dodatek nie ma zgody na sterowanie.';
+        const c = containers.find((y) => y.id === a.row);
+        if (!c) throw 'Error: No such container';
+        c.up = a.action !== 'stop';
+        return;
+      }
+      ((window as any).__addonReads ??= []).push(x.source);
+      if ((window as any).__addonFail) throw (window as any).__addonFail;
+      const GB = 1024 ** 3;
+      return {
+        more: false,
+        meters: x.meters.map((m) => m.id === 'cpu' ? { id: m.id, value: 12 + (Date.now() / 1000 % 30 | 0), max: 100, unit: '%' }
+          : m.id === 'ram' ? { id: m.id, value: 5.4 * GB, max: 16 * GB, unit: 'B' } : { id: m.id, value: 71 * GB, max: 98 * GB, unit: 'B' }),
+        rows: x.columns.length ? containers.map((c) => ({ id: c.id, cells: [c.name, c.image, c.up ? 'Up 3 hours' : 'Exited (0) 2 days ago'] })) : [],
+      };
+    }
     case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
     case 'snippets_get': need(); return JSON.parse(JSON.stringify(snippets));
     case 'snippet_save': {

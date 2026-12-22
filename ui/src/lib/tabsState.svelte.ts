@@ -30,6 +30,8 @@ export interface Tab {
   watchQuiet?: boolean;
   /** SSH: the file panel (set by the terminal view once connected). */
   files?: { open: boolean; toggle: () => void };
+  /** SSH: the addons panel. */
+  addons?: { open: boolean; toggle: () => void };
   /** Terminals: the type the server was told and columns × rows, for the pane header. */
   termType?: string;
   size?: string;
@@ -199,7 +201,7 @@ export class TabsState {
     if (t.again) return t.again();
     t.gen++;
     // What the old view set: the new one sets its own.
-    t.write = t.log = t.files = undefined;
+    t.write = t.log = t.files = t.addons = undefined;
     t.via = [];
     t.embedded = undefined;
     t.shares = undefined;
@@ -328,7 +330,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, addons: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

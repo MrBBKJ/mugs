@@ -279,8 +279,30 @@ export interface ImportPreview {
     ui: Record<string, string>;
     /** The file holds program settings. */
     program: boolean;
+    /** Come with the program settings; each must be allowed here again. */
+    addons: { name: string; exists: boolean }[];
   } | null;
 }
+
+/** An addon, asked for by where it comes from; the commands stay in the backend. */
+export type AddonFrom = { kind: 'builtin'; name: 'monitor' | 'docker' } | { kind: 'github'; repo: string } | { kind: 'installed'; id: string };
+export type Label = { pl: string; en: string };
+export interface Addon {
+  id: string; name: Label | null; source: string; verified: boolean; version: string | null; commit: string | null;
+  state: 'ready' | 'needsApproval'; control: boolean; interval: number;
+  meters: { id: string; label: Label }[]; columns: Label[]; actions: { id: string; label: Label }[];
+}
+/** What the user is asked to allow (`addon_install` takes only this, by `digest`). */
+export interface AddonPreview {
+  digest: string; name: Label; owner: string; source: string; verified: boolean; version: string; commit: string | null;
+  sha256: string; unchanged: boolean; commands: { label: Label | null; lines: string[] }[]; hasActions: boolean;
+}
+export interface AddonData {
+  meters: { id: string; value: number; max: number; unit: '%' | 'B' }[];
+  rows: { id: string; cells: string[] }[];
+  more: boolean;
+}
+export interface Addons { installed: Addon[]; builtin: { name: 'monitor' | 'docker'; label: Label }[] }
 
 /** A server folder in the file panel (`sftp::Listing`); `raw`/`path`: the server's bytes, base64. */
 export interface SftpListing {
@@ -631,6 +653,12 @@ export const api = {
     return call<{ sent: number; exists: string[]; total: number }>('sftp_upload', { id, dir, batch, replace, progress });
   },
   sftpCancel: (id: number) => call<void>('sftp_cancel', { id }),
+  addons: () => call<Addons>('addons_list'),
+  addonPreview: (from: AddonFrom) => call<AddonPreview>('addon_preview', { from }),
+  addonInstall: (digest: string, control: boolean) => call<Addon>('addon_install', { digest, control }),
+  addonRemove: (id: string) => call<void>('addon_remove', { id }),
+  addonView: (session: number, id: string) => call<AddonData>('addon_view', { session, id }),
+  addonAction: (session: number, id: string, action: string, row: string) => call<void>('addon_action', { session, id, action, row }),
   snippets: () => call<Snippet[]>('snippets_get'),
   snippetSave: (snippet: Omit<Snippet, 'id'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
   snippetDelete: (id: string) => call<void>('snippet_delete', { id }),

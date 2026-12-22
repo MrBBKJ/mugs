@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type SettingsTab = 'program' | 'wyglad' | 'hosty' | 'skroty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery' | 'oprogramie';
+  export type SettingsTab = 'program' | 'wyglad' | 'hosty' | 'skroty' | 'klawisze' | 'polecenia' | 'dodatki' | 'plik' | 'serwery' | 'oprogramie';
 </script>
 
 <script lang="ts">
@@ -11,6 +11,7 @@
   import FilePanel from './FilePanel.svelte';
   import KeysPanel from './KeysPanel.svelte';
   import SnippetsPanel from './SnippetsPanel.svelte';
+  import AddonsPanel from './AddonsPanel.svelte';
   import ProgramPanel from './ProgramPanel.svelte';
   import ThemePanel from './ThemePanel.svelte';
   import ShortcutsPanel from './ShortcutsPanel.svelte';
@@ -62,6 +63,7 @@
     { id: 'skroty', icon: 'command' },
     { id: 'klawisze', icon: 'keyboard' },
     { id: 'polecenia', icon: 'terminal' },
+    { id: 'dodatki', icon: 'puzzle' },
     { id: 'plik', icon: 'shield' },
     { id: 'serwery', icon: 'key' },
     { id: 'oprogramie', icon: 'logo' },
@@ -138,6 +140,9 @@
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-polecenia" aria-labelledby="settings-tab-polecenia" hidden={tab !== 'polecenia'}>
     <SnippetsPanel {targets} bind:dirty={snippetDirty} onchanged={() => (changed = true)} />
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-dodatki" aria-labelledby="settings-tab-dodatki" hidden={tab !== 'dodatki'}>
+    {#if tab === 'dodatki' || query}<AddonsPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-plik" aria-labelledby="settings-tab-plik" hidden={tab !== 'plik'}>
     <FilePanel {onswitched} folders={targets.filter((x) => x.folder).map((x) => ({ id: x.id, label: x.name }))}

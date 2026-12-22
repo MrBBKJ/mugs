@@ -12,6 +12,7 @@ import * as host from './locales/host.ts';
 import * as settings from './locales/settings.ts';
 import * as session from './locales/session.ts';
 import * as vault from './locales/vault.ts';
+import * as addons from './locales/addons.ts';
 
 export type Lang = 'pl' | 'en';
 export const LANGS: readonly Lang[] = ['pl', 'en'];
@@ -21,8 +22,8 @@ export type Msg = string | { one: string; few?: string; many?: string; other: st
 /** The English side of a dictionary: every Polish key, nothing more. */
 export type Dict<T> = { [K in keyof T]: Msg };
 
-const PL = { ...common.pl, ...main.pl, ...host.pl, ...settings.pl, ...session.pl, ...vault.pl };
-const EN: Dict<typeof PL> = { ...common.en, ...main.en, ...host.en, ...settings.en, ...session.en, ...vault.en };
+const PL = { ...common.pl, ...main.pl, ...host.pl, ...settings.pl, ...session.pl, ...vault.pl, ...addons.pl };
+const EN: Dict<typeof PL> = { ...common.en, ...main.en, ...host.en, ...settings.en, ...session.en, ...vault.en, ...addons.en };
 export type Key = keyof typeof PL;
 const DICTS: Record<Lang, Record<string, Msg>> = { pl: PL, en: EN };
 

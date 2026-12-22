@@ -4,7 +4,7 @@
   import { FitAddon } from '@xterm/addon-fit';
   import { SearchAddon } from '@xterm/addon-search';
   import '@xterm/xterm/css/xterm.css';
-  import { api, type Action, type Binding, type LookValues, type Opened } from './api';
+  import { api, type Action, type Addon, type Binding, type LookValues, type Opened } from './api';
   import { BASE_FONT,
     actionText, applyUdk, deviceAttributes, fits, fontFor, fontInstalled, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
     palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path, localStamp, SESSION_END, endLine, clearsScreen, intoHistory } from './vt';
@@ -23,9 +23,10 @@
   import TerminalSearch from './TerminalSearch.svelte';
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
+  import AddonView from './AddonView.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, addons = [], onaddons, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -51,6 +52,9 @@
     onbell?: () => void;
     /** SSH: the file panel (SFTP), for the tab bar and the tab menu. */
     onfiles?: (files: { open: boolean; toggle: () => void }) => void;
+    /** Allowed addons (SSH), and their panel for the tab bar. */
+    addons?: Addon[];
+    onaddons?: (panel: { open: boolean; toggle: () => void }) => void;
     /** Columns × rows now (for the pane header). */
     onsize?: (cols: number, rows: number) => void;
     /** The host's name, for the automatic log file. */
@@ -62,8 +66,10 @@
     ontrust?: () => void;
   } = $props();
 
-  /** The server's files beside the terminal (SSH only). */
-  let filesOpen = $state(false);
+  /** Beside the terminal (SSH only), one at a time: the server's files or an addon. */
+  let side = $state<'files' | 'addons' | null>(null);
+  // The last addon removed: the panel goes and does not come back by itself.
+  $effect(() => { if (!addons.length && untrack(() => side) === 'addons') side = null; });
 
   let box: HTMLDivElement;
   let view: HTMLDivElement;
@@ -681,7 +687,8 @@
   }
 
   $effect(() => { if (opened) onlog?.({ on: !!logging, toggle: toggleLog }); });
-  $effect(() => { if (opened?.protocol === 'ssh') onfiles?.({ open: filesOpen, toggle: () => (filesOpen = !filesOpen) }); });
+  $effect(() => { if (opened?.protocol === 'ssh') onfiles?.({ open: side === 'files', toggle: () => (side = side === 'files' ? null : 'files') }); });
+  $effect(() => { if (opened?.protocol === 'ssh') onaddons?.({ open: side === 'addons', toggle: () => (side = side === 'addons' ? null : 'addons') }); });
   // A paste shared from another pane was already confirmed there.
   $effect(() => { if (opened) onwriter?.((d, paste) => id !== null && (paste ? term.paste(d) : api.write(id, d))); });
 
@@ -710,7 +717,8 @@
     <div class={['term', { flash: flashing }]} bind:this={box}></div>
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     <!-- Not of a lost session; a new one reads its folder afresh. -->
-    {#if filesOpen && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} onclose={() => { filesOpen = false; term.focus(); }} />{/key}{/if}
+    {#if side === 'files' && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
+    {#if side === 'addons' && addons.length && opened && conn.stage === 'open'}{#key opened.id}<AddonView session={opened.id} {addons} {active} {locked} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
   </div>
   {#if review}
     <div class="review" role="status">

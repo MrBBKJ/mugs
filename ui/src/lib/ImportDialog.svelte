@@ -278,9 +278,15 @@
           <label class="chk"><input type="checkbox" bind:checked={takeDefaults} />{t('host.import.takeDefaults')}</label>
           {@render diff(defaultLines, takeDefaults)}
         {/if}
-        {#if programLines.length}
+        {#if programLines.length || x.addons.some((i) => !i.exists)}
           <label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>
-          {@render diff(programLines, takeProgram)}
+          {#if programLines.length}{@render diff(programLines, takeProgram)}{/if}
+        {/if}
+        {#if x.addons.length}
+          <details>
+            <summary>{t('addons.import', { n: x.addons.length })}{#if x.addons.some((i) => i.exists)} <span class="dup">{t('host.import.exists')}</span>{/if}</summary>
+            <ul class="skipped">{#each x.addons as i, n (n)}<li><bdi>{i.name}</bdi>{#if i.exists} <span class="dup">{t('host.import.exists')}</span>{/if}</li>{/each}</ul>
+          </details>
         {/if}
         {#if uiLines.length}
           <label class="chk"><input type="checkbox" bind:checked={takeUi} />{t('host.import.takeUi')}</label>
