@@ -39,6 +39,10 @@ pub(crate) struct Bundle {
     program: Option<Program>,
     #[serde(default)]
     pub ui: BTreeMap<String, String>,
+    /// Which add-ons were installed: where from and which version, never their text, level or
+    /// approval. They go with the program settings.
+    #[serde(default)]
+    pub addons: Vec<crate::addons::Exported>,
     /// The defaults were left out: the empty ones in `document` must replace nothing.
     #[serde(default)]
     no_defaults: bool,
@@ -238,6 +242,18 @@ pub(crate) fn build(
     })?;
     cut(&mut document, pick);
     check_limits(&document)?;
+    let addons = if pick.program {
+        crate::addons::export(&store.data)?
+    } else {
+        Vec::new()
+    };
+    // Also before writing, as the limits above: no file that would not be taken back.
+    crate::addons::check_exported(&addons).map_err(|()| {
+        trs!(
+            "Lista dodatków ma nieprawidłowy wpis: usuń go albo wyłącz ustawienia programu.",
+            "The list of add-ons has a bad entry: remove it or leave out the program settings."
+        )
+    })?;
     let bundle = Bundle {
         format: if pick.defaults && pick.program {
             1
@@ -255,6 +271,7 @@ pub(crate) fn build(
         } else {
             BTreeMap::new()
         },
+        addons,
         no_defaults: !pick.defaults,
     };
     Ok(Zeroizing::new(
@@ -518,6 +535,7 @@ pub(crate) fn open(bytes: &[u8], password: &str) -> Res<Option<Bundle>> {
     }
     let mut bundle: Bundle = serde_json::from_slice(&plain).map_err(|_| not_export())?;
     check_limits(&bundle.document)?;
+    crate::addons::check_exported(&bundle.addons).map_err(|()| not_export())?;
     bundle.document = std::mem::take(&mut bundle.document).upgraded();
     bundle.ui = clean_ui(std::mem::take(&mut bundle.ui));
     Ok(Some(bundle))
@@ -863,13 +881,20 @@ impl Bundle {
         out
     }
 
-    /// This computer's program settings become the file's, if `take` asks for it.
+    /// This computer's program settings become the file's and the file's add-ons are added
+    /// (not approved), if `take` asks for it.
     pub(crate) fn take_program(
         &self,
         take: Take,
     ) -> Option<impl FnOnce(&Store) -> Res<()> + use<>> {
         let program = self.program.clone().filter(|_| take.program);
-        program.map(|program| move |store: &Store| program.apply(store))
+        let addons = self.addons.clone();
+        program.map(|program| {
+            move |store: &Store| {
+                program.apply(store)?;
+                crate::addons::import(&store.data, &addons)
+            }
+        })
     }
 }
 
@@ -1104,6 +1129,7 @@ mod tests {
                 document,
                 program: Some(program.clone()),
                 ui: Default::default(),
+                addons: Vec::new(),
                 no_defaults: false,
             };
             key.seal(&serde_json::to_vec(&bundle).unwrap()).unwrap()
@@ -1549,5 +1575,37 @@ mod tests {
             (c.rdp_max_file_gb, c.auto_lock_minutes, c.update_check),
             (1, 15, true)
         );
+    }
+
+    #[test]
+    fn add_ons_go_with_the_program_settings_and_bring_no_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let there = store(&dir.path().join("there"));
+        let one = r#"[{"id":"00000000-0000-4000-8000-000000000001","source":"monitor",
+            "commit":null,"sha256":"SHA","control":true,"text":null}]"#;
+        let one = one.replace("SHA", &"a".repeat(64));
+        std::fs::write(here.data.join("plugins.json"), one).unwrap();
+        let plain = build(&here, here.session_now(), Default::default(), &Pick::all()).unwrap();
+        let key = vault::Key::new(PW.as_bytes()).unwrap();
+        let sealed = key.seal(&plain).unwrap();
+        let bundle = open(&sealed, PW).unwrap().unwrap();
+        assert_eq!(bundle.addons.len(), 1);
+        let take = Take {
+            program: true,
+            ..Take::default()
+        };
+        bundle.take_program(take).unwrap()(&there).unwrap();
+        let saved = std::fs::read_to_string(there.data.join("plugins.json")).unwrap();
+        assert!(saved.contains("\"control\": false") && !saved.contains("00000000-0000"));
+        assert!(!there.data.join("approvals").exists());
+        // A file of a version without add-ons.
+        let mut old: Value = serde_json::from_slice(&plain).unwrap();
+        old.as_object_mut().unwrap().remove("addons");
+        let sealed = key.seal(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(open(&sealed, PW).unwrap().unwrap().addons.is_empty());
+        old["addons"] = serde_json::json!([{"source": "monitor", "commit": null, "sha256": "x"}]);
+        let sealed = key.seal(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(open(&sealed, PW).is_err(), "a bad digest");
     }
 }

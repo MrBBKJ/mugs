@@ -286,8 +286,10 @@ pub struct Extras {
     snippets: Vec<Command>,
     /// Taking the file's defaults would change something here.
     defaults: bool,
-    /// Taking the file's program settings would change something here.
+    /// Taking the file's program settings (and add-ons) would change something here.
     program: bool,
+    /// The add-ons of the file; `exists`: installed here already.
+    addons: Vec<Named>,
     changes: Vec<crate::export::Change>,
     /// The page's own settings, for it to apply.
     ui: std::collections::BTreeMap<String, String>,
@@ -461,6 +463,18 @@ fn mugs_preview(
             exists,
         };
         let changes = bundle.changes(&o.doc, &store.data);
+        // An unreadable list here: importing says so.
+        let installed = crate::addons::export(&store.data).unwrap_or_default();
+        let addons: Vec<Named> = bundle
+            .addons
+            .iter()
+            .map(|a| {
+                let here = installed
+                    .iter()
+                    .any(|i| i.source.eq_ignore_ascii_case(&a.source));
+                named(&a.source, here)
+            })
+            .collect();
         preview.mugs = Some(Extras {
             keymaps: doc
                 .keymaps
@@ -484,7 +498,9 @@ fn mugs_preview(
                 })
                 .collect(),
             defaults: changes.iter().any(|c| c.section != "program"),
-            program: changes.iter().any(|c| c.section == "program"),
+            program: changes.iter().any(|c| c.section == "program")
+                || addons.iter().any(|a| !a.exists),
+            addons,
             changes,
             ui: bundle.ui.clone(),
         });

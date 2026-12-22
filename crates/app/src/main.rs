@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate lang;
 
+mod addons;
 mod approvals;
 mod charsets;
 mod codec;
@@ -225,6 +226,12 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             status::settings_host_check,
             updates::update_check,
             updates::update_open,
+            addons::addons_list,
+            addons::addon_preview,
+            addons::addon_install,
+            addons::addon_remove,
+            addons::addon_view,
+            addons::addon_action,
             file::settings_rdp_files,
             file::settings_rdp_scaling,
             shared_folders::rdp_folders,
@@ -760,6 +767,18 @@ mod ipc_tests {
                 json!({ "id": id, "path": null, "child": null }),
             ),
             ("sftp_cwd", json!({ "id": id })),
+            ("addons_list", json!({})),
+            (
+                "addon_preview",
+                json!({ "from": { "kind": "builtin", "name": "monitor" } }),
+            ),
+            ("addon_install", json!({ "digest": "", "control": false })),
+            ("addon_remove", json!({ "id": "" })),
+            ("addon_view", json!({ "session": id, "id": "" })),
+            (
+                "addon_action",
+                json!({ "session": id, "id": "", "action": "", "row": "" }),
+            ),
             ("sftp_take_drop", json!({ "id": id, "token": 1 })),
             ("sftp_offer", json!({ "id": id, "entries": [] })),
         ] {

@@ -246,10 +246,6 @@ fn stuck() -> &'static str {
     )
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a short queue; the one large request is sent once"
-)]
 enum Command {
     Text(String),
     /// Terminal: columns and rows. RDP: physical pixels and the scale factor in percent.
@@ -261,11 +257,22 @@ enum Command {
     Request(rdp_proto::Request),
     /// SSH: open a channel with the SFTP subsystem on this connection.
     Sftp(oneshot::Sender<Result<ssh::Stream, String>>),
-    /// SSH: run a command of ours on this connection; `None`: no usable answer.
-    Exec(&'static str, oneshot::Sender<Option<Vec<u8>>>),
+    /// SSH: run a command on this connection (see [`ssh::Input::exec`]).
+    Exec(Run, oneshot::Sender<Result<ssh::Ran, ssh::ExecError>>),
     /// Telnet: something harmless now and then, so firewalls and NAT keep an idle session
     /// (SSH has its own keepalive; RDP's TCP keepalive is in the RDP process).
     Keepalive,
+}
+
+/// What [`Sessions::exec`] runs.
+pub(crate) struct Run {
+    /// Fixed in the program, at most with a checked row id of an add-on: nothing else from the
+    /// page, the server or a file (that goes on `stdin`).
+    pub command: String,
+    pub stdin: Option<Vec<u8>>,
+    /// Most bytes of stdout.
+    pub limit: usize,
+    pub timeout: Duration,
 }
 
 fn lock(map: &Map) -> MutexGuard<'_, HashMap<u64, Arc<Live>>> {
@@ -365,14 +372,14 @@ impl Sessions {
         Ok(rx)
     }
 
-    /// Asks the session's writer to run `command` (see [`ssh::Input::exec`]).
+    /// Asks the session's writer to run a command (see [`ssh::Input::exec`]).
     pub(crate) fn exec(
         &self,
         id: u64,
-        command: &'static str,
-    ) -> Result<oneshot::Receiver<Option<Vec<u8>>>, String> {
+        run: Run,
+    ) -> Result<oneshot::Receiver<Result<ssh::Ran, ssh::ExecError>>, String> {
         let (tx, rx) = oneshot::channel();
-        self.send(id, Command::Exec(command, tx))?;
+        self.send(id, Command::Exec(run, tx))?;
         Ok(rx)
     }
 
@@ -581,9 +588,9 @@ impl Conn {
                 let _ = reply.send(stream);
                 true
             }
-            (Conn::Ssh(i), Command::Exec(command, reply)) => {
+            (Conn::Ssh(i), Command::Exec(r, reply)) => {
                 // Beside this loop, not in it: keys typed meanwhile must not wait.
-                let run = i.exec(command, 8 << 10, Duration::from_secs(10));
+                let run = i.exec(r.command, r.stdin, r.limit, r.timeout);
                 tauri::async_runtime::spawn(async move {
                     let _ = reply.send(run.await);
                 });

@@ -10,7 +10,7 @@ use russh::server::{
     self, Auth, ChannelOpenHandle, Msg, Session as ServerSession, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, Preferred, cipher, kex, mac};
-use ssh::{Error, Forward, Hop, HopError, KeyFile, Options, Output, Session, Target};
+use ssh::{Error, ExecError, Forward, Hop, HopError, KeyFile, Options, Output, Session, Target};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -19,6 +19,8 @@ struct EchoShell {
     term: String,
     /// Only shell channels echo; tunnel (direct-tcpip) channels carry raw bytes.
     shells: std::collections::HashSet<ChannelId>,
+    /// What an "echo" exec channel got so far.
+    echo: std::collections::HashMap<ChannelId, Vec<u8>>,
     /// Session channels not yet used, for a subsystem to take.
     channels: std::collections::HashMap<ChannelId, Channel<Msg>>,
     /// Keyboard-interactive lets anyone in after one round with no questions.
@@ -216,7 +218,8 @@ impl server::Handler for EchoShell {
         )
     }
 
-    /// `exec`: "say" answers, "no" is refused, "much" answers too much, the rest never end.
+    /// `exec`: "say" answers, "no" is refused, "much" answers too much, "echo ..." gives back
+    /// its stdin, the rest never end.
     async fn exec_request(
         &mut self,
         channel: ChannelId,
@@ -225,6 +228,10 @@ impl server::Handler for EchoShell {
     ) -> Result<(), Self::Error> {
         self.shells.remove(&channel);
         self.channels.remove(&channel);
+        if data.starts_with(b"echo") {
+            self.echo.insert(channel, data.to_vec());
+            return session.channel_success(channel);
+        }
         match data {
             b"no" => return session.channel_failure(channel),
             b"say" => session.data(channel, b"/srv\n".to_vec())?,
@@ -260,6 +267,10 @@ impl server::Handler for EchoShell {
         data: &[u8],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
+        if let Some(got) = self.echo.get_mut(&channel) {
+            got.push(b'|');
+            got.extend_from_slice(data);
+        }
         if self.shells.contains(&channel) {
             if data == b"exit\r" {
                 // Like a shell that ends: exit status, EOF, close.
@@ -268,6 +279,23 @@ impl server::Handler for EchoShell {
                 return session.close(channel);
             }
             session.data(channel, data.to_vec())?;
+        }
+        Ok(())
+    }
+
+    /// The end of an "echo" command's stdin: the command and what came in, more on stderr
+    /// than is kept, and exit code 3.
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        if let Some(got) = self.echo.remove(&channel) {
+            session.data(channel, got)?;
+            session.extended_data(channel, 1, vec![b'e'; ssh::MAX_STDERR + 100])?;
+            session.exit_status_request(channel, 3)?;
+            session.eof(channel)?;
+            session.close(channel)?;
         }
         Ok(())
     }
@@ -1185,11 +1213,25 @@ async fn exec_answers_within_its_limits_and_the_shell_stays() {
         .await
         .unwrap();
     let limit = Duration::from_millis(500);
-    let run = |c| session.input.exec(c, 64, limit);
-    assert_eq!(run("say").await.as_deref(), Some(&b"/srv\n"[..]));
-    assert_eq!(run("no").await, None, "refused");
-    assert_eq!(run("much").await, None, "over the limit");
-    assert_eq!(run("hang").await, None, "out of time");
+    let run = |c: &str| session.input.exec(c.into(), None, 64, limit);
+    assert_eq!(run("say").await.unwrap().out, b"/srv\n");
+    assert_eq!(run("no").await, Err(ExecError::Refused));
+    let refused = session
+        .input
+        .exec("no".into(), Some(b"x".to_vec()), 64, limit);
+    assert_eq!(refused.await, Err(ExecError::Refused), "with stdin too");
+    assert_eq!(run("much").await, Err(ExecError::TooLarge));
+    assert_eq!(run("hang").await, Err(ExecError::Timeout));
+    // Stdin, the argument in the command, stderr (cut) and the exit code.
+    let stdin = Some(b"{\nx\n}".to_vec());
+    let ran = session
+        .input
+        .exec("echo -- row1".into(), stdin, 64, limit)
+        .await
+        .unwrap();
+    assert_eq!(ran.out, b"echo -- row1|{\nx\n}");
+    assert_eq!(ran.err, vec![b'e'; ssh::MAX_STDERR]);
+    assert_eq!(ran.status, Some(3));
     session.input.send(b"still here").await.unwrap();
     read_until(&mut session.output, "still here").await;
 }

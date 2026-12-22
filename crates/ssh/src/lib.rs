@@ -1296,6 +1296,27 @@ impl Output {
     }
 }
 
+/// Most of a command's stderr that is kept.
+pub const MAX_STDERR: usize = 2 * 1024;
+
+/// What a command of [`Input::exec`] said.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    /// `None`: the server told no exit status (a signal, or it does not say).
+    pub status: Option<u32>,
+}
+
+/// Why [`Input::exec`] has no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecError {
+    Refused,
+    Timeout,
+    TooLarge,
+    Lost,
+}
+
 pub struct Input {
     handle: Arc<client::Handle<Client>>,
     /// Kept alive for the tunnel; disconnected after the target.
@@ -1330,38 +1351,67 @@ impl Input {
             .map_err(|_| Error::Network("the server refused SFTP".into()))
     }
 
-    /// Runs `command` on a channel of its own and gives its stdout. `None`: the server
-    /// refused, took longer than `timeout` or said more than `limit` bytes. The command is
-    /// fixed in the program (`&'static`): nothing from the page or the server goes into it.
-    /// The future holds no borrow, so that it can run beside the terminal.
+    /// Runs `command` on a channel of its own; `stdin` (if any) goes to it, then EOF. Stdout
+    /// over `limit` bytes and more than `timeout` are errors; of stderr the first
+    /// [`MAX_STDERR`] bytes are kept. The caller answers for `command`: nothing from the page or
+    /// the server may go into it unchecked. The future holds no borrow, so that it can run
+    /// beside the terminal.
     pub fn exec(
         &self,
-        command: &'static str,
+        command: String,
+        stdin: Option<Vec<u8>>,
         limit: usize,
         timeout: Duration,
-    ) -> impl Future<Output = Option<Vec<u8>>> + Send + use<> {
+    ) -> impl Future<Output = Result<Ran, ExecError>> + Send + use<> {
         let handle = self.handle.clone();
         async move {
             let until = tokio::time::Instant::now() + timeout;
-            let open = handle.channel_open_session();
-            let mut channel = tokio::time::timeout_at(until, open).await.ok()?.ok()?;
+            let mut channel =
+                match tokio::time::timeout_at(until, handle.channel_open_session()).await {
+                    Ok(Ok(channel)) => channel,
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return Err(ExecError::Refused),
+                    Ok(Err(_)) => return Err(ExecError::Lost),
+                    Err(_) => return Err(ExecError::Timeout),
+                };
             let run = async {
-                channel.exec(true, command).await.ok()?;
-                let mut out = Vec::new();
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|_| ExecError::Lost)?;
+                let mut ran = Ran::default();
+                let mut stdin = stdin;
                 loop {
-                    match channel.wait().await? {
-                        ChannelMsg::Failure => return None,
-                        ChannelMsg::Data { data } if out.len() + data.len() > limit => return None,
-                        ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                        ChannelMsg::Close => return Some(out),
+                    match channel.wait().await.ok_or(ExecError::Lost)? {
+                        ChannelMsg::Failure => return Err(ExecError::Refused),
+                        // Stdin only once the command runs: before, the server may give the
+                        // channel no window, and a refusal would look like a timeout.
+                        ChannelMsg::Success => {
+                            if let Some(bytes) = stdin.take() {
+                                // A shell may end before it has read everything.
+                                let _ = channel.data(&bytes[..]).await;
+                                let _ = channel.eof().await;
+                            }
+                        }
+                        ChannelMsg::Data { data } if ran.out.len() + data.len() > limit => {
+                            return Err(ExecError::TooLarge);
+                        }
+                        ChannelMsg::Data { data } => ran.out.extend_from_slice(&data),
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            let room = MAX_STDERR - ran.err.len();
+                            ran.err.extend_from_slice(&data[..data.len().min(room)]);
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => ran.status = Some(exit_status),
+                        ChannelMsg::Close => return Ok(ran),
                         _ => {}
                     }
                 }
             };
-            let out = tokio::time::timeout_at(until, run).await.ok().flatten();
+            let ran = tokio::time::timeout_at(until, run)
+                .await
+                .unwrap_or(Err(ExecError::Timeout));
             // A connection that takes nothing must not hold the answer back.
             let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
-            out
+            ran
         }
     }
 

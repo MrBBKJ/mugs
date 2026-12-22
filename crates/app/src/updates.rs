@@ -52,16 +52,16 @@ fn newer(current: &str, latest: Version) -> Option<String> {
         .then(|| format!("{}.{}.{}", latest.0, latest.1, latest.2))
 }
 
-/// The newest release; `None`: no network, or an answer this program does not know.
+/// For the program's own requests (GitHub): HTTPS only, no redirects followed, 15 s at most.
 #[expect(
     deprecated,
-    reason = "ring has no post-quantum keys, and the number of the newest version is no secret; \
-              the other provider needs a C compiler"
+    reason = "ring has no post-quantum keys, and nothing secret is asked or sent; the other \
+              provider needs a C compiler"
 )]
-fn latest() -> Option<Version> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+pub(crate) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .https_only(true)
-        // The redirect is the answer: the page itself is not loaded.
+        // A redirect is returned as the answer, not followed.
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(15)))
         .user_agent("Mugs")
@@ -73,8 +73,13 @@ fn latest() -> Option<Version> {
                 .build(),
         )
         .build()
-        .into();
-    let answer = agent.head(LATEST).call().ok()?;
+        .into()
+}
+
+/// The newest release; `None`: no network, or an answer this program does not know.
+fn latest() -> Option<Version> {
+    // The redirect is the answer: the page itself is not loaded.
+    let answer = agent().head(LATEST).call().ok()?;
     from_location(answer.headers().get("location")?.to_str().ok()?)
 }
 

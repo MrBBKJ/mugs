@@ -40,9 +40,15 @@ pub const DRIVES: &str = "drives";
 pub const PRINTERS: &str = "printers";
 /// Folders shared by the built-in client: their paths and what the server may do with them.
 pub const FOLDERS: &str = "rdp-folders";
+/// What an add-on runs on a server, and whether it may only look or also act.
+pub const ADDON: &str = "addon";
 
 /// The `file` of typed (quick) hosts: they are in no hosts file.
 const QUICK: &str = "quick";
+
+/// The `file` of add-on approvals: add-ons are this computer's, in no hosts file, so no sweep
+/// of one drops them.
+const ADDONS: &str = "addon";
 
 /// What tells one hosts file from another: its path (the document has no id of its own).
 pub fn file_tag(path: &Path) -> String {
@@ -277,6 +283,24 @@ pub fn shown(text: &str) -> String {
         }
     }
     out
+}
+
+/// The approval of one add-on as it is now. `sha256`: of the text that would run.
+pub fn addon_need(
+    id: Uuid,
+    source: &str,
+    commit: Option<&str>,
+    sha256: &str,
+    control: bool,
+) -> Need {
+    Need::new(
+        id,
+        ADDON,
+        0,
+        &[],
+        &(source, commit, sha256, control),
+        ADDONS,
+    )
 }
 
 /// Every approval the file's hosts, maps and defaults ask for, one per id and kind.
@@ -560,6 +584,35 @@ impl Approved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_add_on_approval_stays_until_its_content_or_level_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Approved::new(dir.path().join("approvals"));
+        let id = Uuid::new_v4();
+        let need = |commit, sha, control| addon_need(id, "o/r", Some(commit), sha, control);
+        a.approve(&[need("c1", "s1", false)]).unwrap();
+        let file = file_tag(Path::new("/x/hosts.mrmv"));
+        a.sweep(&Document::default(), &file, false).unwrap();
+        a.prune_map(Uuid::new_v4(), None, &file).unwrap();
+        let mut doc = Document::default();
+        let host = Node::host("h", "10.0.0.1");
+        let host_id = host.id;
+        doc.nodes.push(host);
+        let conn = crate::store::connection_in(&doc, host_id, &file).unwrap();
+        a.prune(&conn, &[]).unwrap();
+        a.moved(&file, &file_tag(Path::new("/y"))).unwrap();
+        assert!(a.has(&need("c1", "s1", false)).unwrap());
+        for other in [
+            need("c2", "s1", false),
+            need("c1", "s2", false),
+            need("c1", "s1", true),
+        ] {
+            assert!(!a.has(&other).unwrap());
+        }
+        a.revoke(id).unwrap();
+        assert!(!a.has(&need("c1", "s1", false)).unwrap());
+    }
 
     #[test]
     fn one_private_line_per_id_and_kind_the_rest_stays() {

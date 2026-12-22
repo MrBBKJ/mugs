@@ -89,6 +89,8 @@ pub struct Slot {
     partial: Mutex<Option<PathBuf>>,
     /// The server did not tell the shell's folder by `exec`: not asked again.
     no_exec: AtomicBool,
+    /// One add-on command at a time on this session ([`crate::addons`]).
+    pub(crate) addon: tokio::sync::Mutex<()>,
 }
 
 /// A local file or folder waiting to be sent.
@@ -250,6 +252,11 @@ const FLOW_WINDOW: Duration = Duration::from_secs(10);
 const MAX_AWAKE: Duration = Duration::from_secs(60 * 60);
 
 impl Slot {
+    /// An SSH session (it can run commands and open SFTP).
+    pub(crate) fn is_ssh(&self) -> bool {
+        self.charset.is_some()
+    }
+
     /// Where the upload reads item `item` of `batch` from, as the page sends it.
     fn feed(&self, batch: u64, item: usize, size: u64) -> DuplexStream {
         let (to, from) = tokio::io::duplex(PAGE_CHUNK);
@@ -641,10 +648,18 @@ pub async fn sftp_cwd(
     if slot.no_exec.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let out = sessions.exec(id, SHELL_CWD)?.await.ok().flatten();
-    let path = out
-        .as_deref()
-        .and_then(|o| server_folder(charset, o))
+    let run = crate::sessions::Run {
+        command: SHELL_CWD.into(),
+        stdin: None,
+        limit: 8 << 10,
+        timeout: Duration::from_secs(10),
+    };
+    let ran = sessions.exec(id, run)?.await;
+    let path = ran
+        .ok()
+        .and_then(Result::ok)
+        .as_ref()
+        .and_then(|r| server_folder(charset, &r.out))
         .map(b64);
     if path.is_none() {
         slot.no_exec.store(true, Ordering::Relaxed);
