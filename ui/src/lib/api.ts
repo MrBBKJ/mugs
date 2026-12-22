@@ -1,6 +1,7 @@
 import type { Offered } from './drop';
 import { localTarget } from './localHost';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { labels, locale, rows, t } from './i18n';
 
 export type Protocol = 'ssh' | 'telnet' | 'rdp';
@@ -514,6 +515,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown> | Uint8Array,
 
 export const api = {
   version: () => call<string>('app_version'),
+  isFullscreen: () => (inTauri ? getCurrentWindow().isFullscreen() : call<boolean>('window_is_fullscreen')),
+  setFullscreen: (on: boolean) => (inTauri ? getCurrentWindow().setFullscreen(on) : call<void>('window_set_fullscreen', { on })),
   status: () => call<Status>('vault_status'),
   create: (password: string) => call<void>('vault_create', { password }),
   /** `acceptOld`: open even a file sealed with a password this device knows was replaced. */

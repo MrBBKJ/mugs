@@ -99,6 +99,8 @@ export const pl = {
   'session.sftp.there.ok': 'Wyślij',
   // Pulpit zdalny
   'session.rdp.bar': 'Skróty i widok pulpitu',
+  'session.rdp.full': 'Pełny ekran',
+  'session.rdp.unfull': 'Zamknij pełny ekran',
   'session.rdp.send': 'Wyślij {keys}',
   'session.rdp.quality': 'Jakość',
   'session.rdp.qualityAsk': 'Przełączyć jakość na „{mode}”?',
@@ -249,6 +251,8 @@ export const en: Dict<typeof pl> = {
   'session.sftp.there.title': 'Upload to this folder?',
   'session.sftp.there.ok': 'Upload',
   'session.rdp.bar': 'Desktop shortcuts and view',
+  'session.rdp.full': 'Full screen',
+  'session.rdp.unfull': 'Exit full screen',
   'session.rdp.send': 'Send {keys}',
   'session.rdp.quality': 'Quality',
   'session.rdp.qualityAsk': 'Switch quality to “{mode}”?',

@@ -666,6 +666,7 @@ const rdpScalings = new Map<string, string>();
 (window as any).__weak = (on = true) => { for (const d of desks.values()) d.out(msg(9, on ? 1 : 0, 0, 0, 0)); };
 /** A print job of the server's that did not reach the printer (kind 10, the reason as text). */
 (window as any).__printFailed = (why = 'Office') => { for (const d of desks.values()) d.out(msg(10, 0, 0, 0, 0, enc.encode(why))); };
+(window as any).__leaveFullscreen = () => { (window as any).__fullscreen = false; window.dispatchEvent(new Event('resize')); };
 /** `__rdpImport = null`: the file picker is cancelled. */
 let rdpImports = 0;
 function rdpImport(parent: string | null): unknown {
@@ -831,6 +832,13 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
     case 'app_version': return '0.6.0-dev';
+    // `window.__fullscreenFail = 'text'` refuses; `window.__leaveFullscreen()`: the system's own exit.
+    case 'window_is_fullscreen': return !!(window as any).__fullscreen;
+    case 'window_set_fullscreen':
+      if ((window as any).__fullscreenFail) throw (window as any).__fullscreenFail;
+      (window as any).__fullscreen = a.on;
+      setTimeout(() => window.dispatchEvent(new Event('resize')));
+      return;
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };

@@ -12,6 +12,8 @@
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import AddonBar from './AddonBar.svelte';
+  import { ADDONS_ENABLED } from './addons';
+  import { fullScreen } from './fullscreen';
   import { feed } from './addonFeed.svelte';
   import SerialDialog from './SerialDialog.svelte';
   import WorkspaceDialog from './WorkspaceDialog.svelte';
@@ -201,6 +203,28 @@
     if (tree.filter) endSearch();
   }
   const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
+  /** The tab whose remote desktop fills the screen. Nothing of the layout changes meanwhile, so
+   *  leaving brings back the panel, the splits and the bars as they were. */
+  let full = $state<number | null>(null);
+  /** What waited already when it was entered: only something new ends it. */
+  let before = { waiting: 0, conflict: false };
+  function setFull(key: number, on: boolean) {
+    if (on) {
+      before = { waiting, conflict: conflictPending };
+      tabs.active = key;
+      full = key;
+    } else if (full === key) full = null;
+  }
+  // A question that needs the program around it: nobody is left with a bare screen.
+  $effect(() => {
+    if (full === null) return;
+    if (asking[0] || ask || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk
+      || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
+  });
+  const isFull = $derived(full !== null);
+  $effect(() => {
+    if (isFull) return untrack(() => fullScreen(() => (full = null), (why) => (fileState.notice = why)));
+  });
   /** Said in the status bar while such a session is on the screen (every pane of a split). */
   const shares = $derived(new Set(tabs.list.flatMap((t) => (t.status === 'open' && t.shares && tabs.shown.includes(t.key) ? [t.shares] : []))));
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
@@ -923,6 +947,8 @@
   /** Addons allowed to run. Read beside the tree: a broken addons file must not hide the hosts. */
   let addons = $state<Addon[]>([]);
   function readAddons() {
+    // Hidden: an empty list, so there is no button, panel or meter either.
+    if (!ADDONS_ENABLED) return;
     api.addons().then((l) => (addons = l.installed.filter((a) => a.state === 'ready')), () => (addons = []));
   }
 
@@ -1059,8 +1085,8 @@
 
 <svelte:window {onkeydown} onfocusin={focusIn} onfocusout={() => (sessionFocus = null)} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
 
-<div class={['shell', { collapsed: !sidebarOpen, sliding }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
-  <aside class="sidebar" id="sidebar" inert={!sidebarOpen} aria-hidden={!sidebarOpen}>
+<div class={['shell', { collapsed: !sidebarOpen, sliding, full: isFull }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
+  <aside class="sidebar" id="sidebar" inert={!sidebarOpen || isFull} aria-hidden={!sidebarOpen || isFull}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
       aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title={t('main.sidebar.widthTip')}
@@ -1229,19 +1255,19 @@
         {const pane = $derived(tabs.shown.indexOf(tab.key))}
         {const rect = $derived(tabs.layout ? tabs.geo.panes[pane]?.rect : undefined)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class={['slot', { off: pane < 0, focus: !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active }]} data-key={tab.key} style:--tab-color={tab.color}
-          style:inset={rect ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
+        <div class={['slot', { off: pane < 0 || (isFull && full !== tab.key), focus: !isFull && !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active }]} data-key={tab.key} style:--tab-color={tab.color}
+          style:inset={rect && full !== tab.key ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
           onpointerdown={() => { if (pane >= 0) tabs.active = tab.key; }}>
-          {#if tabs.layout && pane >= 0}
+          {#if tabs.layout && pane >= 0 && full !== tab.key}
             <PaneHead {tab} focused={tab.key === tabs.active} sharing={tabs.broadcast} onclose={() => tabs.close(tab.key)}
               ondragstart={(e) => startTabDrag(e, tab.key)} ondragend={endTabDrag} oncontextmenu={(e) => tabMenu(e, tab)} />
           {/if}
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
+            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
-            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
+            <Terminal host={tab.host} active={pane >= 0 && !isFull} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
@@ -1295,41 +1321,47 @@
     </div>
   </main>
 
+  <!-- Three groups: what is open, the meters (centred over the sessions, right of the tree), messages. -->
   <footer class="status">
-    {#if tabs.list.length}
-      <span class="mugs" title={t('main.openSessions', { n: tabs.list.length })}>
-        <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
-      </span>
-    {/if}
-    {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
-      {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
-      {#each addons.filter((a) => a.meters.length && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
-        <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) p.toggle(); }} />
+    <div class="left">
+      {#if tabs.list.length}
+        <span class="mugs" title={t('main.openSessions', { n: tabs.list.length })}>
+          <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
+        </span>
+      {/if}
+      {#each shares as kind (kind)}
+        {const full = $derived(t(kind === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders'))}
+        <span class="shares" role="status" title={full}>
+          <Icon name="alert" size={14} /><span aria-hidden="true">{t(kind === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</span>
+          <span class="unseen">{full}</span>
+        </span>
       {/each}
-    {/if}
-    {#each shares as kind (kind)}
-      {const full = $derived(t(kind === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders'))}
-      <span class="shares" role="status" title={full}>
-        <Icon name="alert" size={14} /><span aria-hidden="true">{t(kind === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</span>
-        <span class="unseen">{full}</span>
-      </span>
-    {/each}
-    {#if !sidebarOpen && conflictPending && !showConflict}
-      <span class="notice">{t('main.conflict')}
-        <button type="button" class="link" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button></span>
-    {/if}
-    {#if !sidebarOpen && error}<span class="notice msg error-text" role="alert" title={error}>{error}</span>{/if}
-    <span class="notice msg" role="status" title={saved}>{saved}</span>
-    {#if fileState.notice}
-      <span class="notice msg" title={fileState.notice}>{fileState.notice}</span>
-      <button class="dismiss" aria-label={t('main.dismiss')} onclick={() => (fileState.notice = '')}>×</button>
-    {/if}
-    <span class="spacer"></span>
-    {#if update.version}
-      <button type="button" class="link" title={t('main.update.title')}
-        onclick={() => api.updateOpen().catch((e) => (fileState.notice = String(e)))}>{t('main.update', { version: update.version })}</button>
-    {/if}
-    {#await version then v}<span>Mugs {v}</span>{/await}
+    </div>
+    <div class="meters">
+      {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
+        {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
+        {#each addons.filter((a) => a.meters.length && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
+          <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) p.toggle(); }} />
+        {/each}
+      {/if}
+    </div>
+    <div class="right">
+      {#if !sidebarOpen && conflictPending && !showConflict}
+        <span class="notice">{t('main.conflict')}
+          <button type="button" class="link" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button></span>
+      {/if}
+      {#if !sidebarOpen && error}<span class="notice msg error-text" role="alert" title={error}>{error}</span>{/if}
+      <span class="notice msg" role="status" title={saved}>{saved}</span>
+      {#if fileState.notice}
+        <span class="notice msg" title={fileState.notice}>{fileState.notice}</span>
+        <button class="dismiss" aria-label={t('main.dismiss')} onclick={() => (fileState.notice = '')}>×</button>
+      {/if}
+      {#if update.version}
+        <button type="button" class="link" title={t('main.update.title')}
+          onclick={() => api.updateOpen().catch((e) => (fileState.notice = String(e)))}>{t('main.update', { version: update.version })}</button>
+      {/if}
+      {#await version then v}<span>Mugs {v}</span>{/await}
+    </div>
   </footer>
 </div>
 
@@ -1416,6 +1448,10 @@
   .side-toggle[aria-expanded='false'] { color: var(--accent); }
   .link { min-height: 24px; height: auto; padding: 0 var(--space-1); border: 0; background: none; color: var(--accent); text-decoration: underline; cursor: pointer; }
   .error-text { color: var(--danger); }
+  /* A remote desktop on the whole screen: one cell, nothing of the program around it. */
+  .shell.full { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .shell.full > .sidebar, .full .tabbar, .full .status, .full .divider { display: none; }
+  .shell.full .sessions { grid-template-rows: minmax(0, 1fr); }
   .sidebar {
     display: grid; grid-template-rows: auto auto 1fr auto auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
     background: var(--surface); border-right: 1px solid var(--line); position: relative;
@@ -1520,9 +1556,25 @@
     font-size: var(--text-sm); color: var(--fg-muted); background: var(--surface); border-top: 1px solid var(--line);
   }
   .status { font-variant-numeric: tabular-nums; }
-  .status > * { white-space: nowrap; flex: none; }
-  .status > :global(button[title]:not(.link)), .status > .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .status .spacer { flex: 1 1 0; min-width: 0; }
+  /* With meters the sides share the free room equally, the left one starting from the tree's
+     width: that puts the meters in the middle of what is right of the tree. A long message is cut
+     short (its full text in the title); short of room the group leaves the middle, and last of
+     all its meters leave, a whole one at a time. */
+  .status { --side: var(--sidebar-w, 300px); }
+  .collapsed .status { --side: 0px; }
+  .status > div { display: flex; align-items: center; gap: 16px; }
+  .status > div > * { white-space: nowrap; flex: none; }
+  .status > .left { flex: none; }
+  .status > .right { flex: 1 1 0; min-width: 0; overflow: hidden; justify-content: flex-end; }
+  .status > .meters { flex: none; }
+  .status > .meters:empty { display: none; }
+  .status:has(> .meters > :global(button)) > .left { flex: 1 100 var(--side); min-width: max-content; }
+  .status:has(> .meters > :global(button)) > .meters { flex: 0 1 auto; min-width: 0; }
+  .status:has(> .meters > :global(button)) > .right { min-width: max-content; }
+  /* A message gives way before the meters do, down to a readable start. */
+  .status:has(> .meters > :global(button)):has(.msg:not(:empty)) > .right { min-width: 220px; }
+  .status .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .status .msg:empty { display: none; }
   .mugs { display: flex; align-items: center; gap: 6px; }
   .mugs :global(svg) { color: var(--accent); }
   .shares {

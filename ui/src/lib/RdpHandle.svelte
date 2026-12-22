@@ -6,7 +6,7 @@
   import { t } from './i18n';
 
   /** The desktop's area with a panel over its top edge: hidden until the mouse rests there. */
-  let { enabled, scaling, speed, slower, weakSeen = $bindable(), oncombo, onscaling, onspeed, onescape, children }: {
+  let { enabled, scaling, speed, slower, weakSeen = $bindable(), oncombo, onscaling, onspeed, onescape, full = false, shares, onfull, children }: {
     /** There is a desktop to act on; otherwise there is no handle at all. */
     enabled: boolean;
     scaling: RdpScaling;
@@ -20,6 +20,11 @@
     onspeed: (s: RdpSpeed) => void;
     /** Closed with Esc: the desktop gets the keyboard back. */
     onescape: () => void;
+    /** The desktop fills the screen. */
+    full?: boolean;
+    /** What the server has of this computer's disks: said here while the status bar is away. */
+    shares?: 'drives' | 'folders';
+    onfull: (on: boolean) => void;
     children: Snippet;
   } = $props();
 
@@ -28,7 +33,17 @@
   let open = $state(false);
   /** The mouse rested at the top edge. */
   let peek = $state(false);
-  const shown = $derived(open || peek || (slower !== null && !weakSeen));
+  /** Just gone full screen: the handle is the way out, so it shows itself once. */
+  let intro = $state(false);
+  $effect(() => {
+    if (!full) return;
+    intro = true;
+    const timer = setTimeout(() => (intro = false), 4000);
+    return () => { clearTimeout(timer); intro = false; };
+  });
+  const warned = $derived(full && shares ? t(shares === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders') : '');
+  const shown = $derived(open || peek || intro || (slower !== null && !weakSeen));
+  const name = $derived(t(slower ? 'session.rdp.weak' : 'session.rdp.bar'));
   let dwell: ReturnType<typeof setTimeout> | undefined;
   function disarm() {
     clearTimeout(dwell);
@@ -90,14 +105,19 @@
   {#if enabled}
     <div class="float">
       <!-- `mousedown` is stopped so that the desktop keeps the keyboard. -->
-      <button type="button" class={['handle', { shown, weak: slower }]} aria-expanded={open} aria-label={t(slower ? 'session.rdp.weak' : 'session.rdp.bar')}
-        title={slower ? t('session.rdp.weakTo', { mode: SPEEDS[slower] }) : t('session.rdp.bar')}
+      <button type="button" class={['handle', { shown, weak: slower || warned }]} aria-expanded={open} aria-label={warned ? `${name}. ${warned}` : name}
+        title={warned || (slower ? t('session.rdp.weakTo', { mode: SPEEDS[slower] }) : t('session.rdp.bar'))}
         onmousedown={(e) => e.preventDefault()} onclick={() => (open = !open)}>
-        <Icon name={slower ? 'alert' : 'keyboard'} />
+        <Icon name={slower || warned ? 'alert' : 'keyboard'} />
       </button>
       {#if open}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <div class="panel" role="group" aria-label={t('session.rdp.bar')} onmousedown={(e) => e.preventDefault()}>
+          {#if warned}
+            <div class="switch note" title={warned}><Icon name="alert" size={14} />{t(shares === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</div>
+          {/if}
+          <button type="button" class="switch plain" onclick={() => { onfull(!full); close(); }}>
+            <Icon name={full ? 'minimize' : 'maximize'} size={14} />{t(full ? 'session.rdp.unfull' : 'session.rdp.full')}</button>
           {#if slower}
             <button type="button" class="switch" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })}
               onclick={() => { onspeed(slower); close(); }}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
@@ -148,7 +168,7 @@
     transition: opacity var(--dur-fast) var(--ease), translate var(--dur-pop) var(--ease-move), background-color var(--dur-fast) var(--ease);
   }
   .handle.shown, .handle:focus-visible { opacity: 1; translate: 0 0; pointer-events: auto; }
-  .handle.weak, .switch { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
+  .handle.weak, .switch:not(.plain) { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
   .handle.weak:hover:not(:disabled), .switch:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
   .panel {
     width: 100%; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-2);
@@ -159,6 +179,7 @@
   @keyframes drop { from { opacity: 0; transform: translateY(-8px); } }
   .panel button { flex: none; min-width: 0; height: 28px; padding: 0 var(--space-1); font-size: var(--text-sm); white-space: nowrap; }
   .switch { display: flex; align-items: center; justify-content: center; gap: var(--space-2); }
+  .note { padding: var(--space-1); border: 1px solid; border-radius: var(--radius); text-align: center; }
   .combos { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-1); }
   .row { display: flex; align-items: center; gap: var(--space-2); }
   .what { display: grid; color: var(--fg-muted); }

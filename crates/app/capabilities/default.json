@@ -1,9 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: no Tauri core APIs; only the app's own commands (allowed for the local origin).",
+  "description": "Main window: the app's own commands (allowed for the local origin) and, of Tauri's core APIs, only full screen for the remote desktop.",
   "windows": [
     "main"
   ],
-  "permissions": []
+  "permissions": [
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen"
+  ]
 }

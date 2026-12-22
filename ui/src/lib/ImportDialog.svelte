@@ -7,6 +7,7 @@
   import { t } from './i18n';
   import { applyPrefs, changedPrefs } from './prefs';
   import { fileLine, prefLine, type Line } from './importChanges';
+  import { ADDONS_ENABLED } from './addons';
 
   /** Hosts from OpenSSH's ~/.ssh/config or an mRemoteNG file, into a new top-level folder or an existing one.
    *  `mugs`: an export file of Mugs (also the top level, and what it holds beside hosts). */
@@ -257,6 +258,7 @@
 
       {#if preview.mugs}
         {const x = $derived(preview.mugs)}
+        {const addons = $derived(ADDONS_ENABLED ? x.addons : [])}
         {#if x.keymaps.length}
           <details>
             <summary>{t('host.import.keymaps', { n: x.keymaps.length })}{#if x.keymaps.some((i) => i.exists)} <span class="dup">{t('host.import.exists')}</span>{/if}</summary>
@@ -278,14 +280,14 @@
           <label class="chk"><input type="checkbox" bind:checked={takeDefaults} />{t('host.import.takeDefaults')}</label>
           {@render diff(defaultLines, takeDefaults)}
         {/if}
-        {#if programLines.length || x.addons.some((i) => !i.exists)}
+        {#if programLines.length || addons.some((i) => !i.exists)}
           <label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>
           {#if programLines.length}{@render diff(programLines, takeProgram)}{/if}
         {/if}
-        {#if x.addons.length}
+        {#if addons.length}
           <details>
-            <summary>{t('addons.import', { n: x.addons.length })}{#if x.addons.some((i) => i.exists)} <span class="dup">{t('host.import.exists')}</span>{/if}</summary>
-            <ul class="skipped">{#each x.addons as i, n (n)}<li><bdi>{i.name}</bdi>{#if i.exists} <span class="dup">{t('host.import.exists')}</span>{/if}</li>{/each}</ul>
+            <summary>{t('addons.import', { n: addons.length })}{#if addons.some((i) => i.exists)} <span class="dup">{t('host.import.exists')}</span>{/if}</summary>
+            <ul class="skipped">{#each addons as i, n (n)}<li><bdi>{i.name}</bdi>{#if i.exists} <span class="dup">{t('host.import.exists')}</span>{/if}</li>{/each}</ul>
           </details>
         {/if}
         {#if uiLines.length}

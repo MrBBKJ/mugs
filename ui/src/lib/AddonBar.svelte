@@ -37,14 +37,21 @@
 
 {#if meters.length}
   <button type="button" title={[addon.name?.[language.lang] ?? addon.source, ...meters.map((m) => `${m.label}: ${m.text}`)].join('\n')} onclick={onopen}>
-    {#each meters as m, i (m.id)}{i ? ' · ' : ''}<span class={{ high: m.percent >= 90 }}>{m.label} {m.percent}%</span>{/each}
+    {#each meters as m, i (m.id)}<span class="meter">{i ? '· ' : ''}{m.label} <span class={['value', { high: m.percent >= 90 }]}>{m.percent}%</span></span>{/each}
   </button>
 {/if}
 
 <style>
+  /* One line high and wrapping: a meter that does not fit leaves whole, the last first. The empty
+     first item lets even the first one go. */
   button {
+    display: flex; flex-wrap: wrap; column-gap: var(--space-1); align-content: flex-start;
     height: 22px; min-width: 0; padding: 0 var(--space-1); border: 0; border-radius: var(--radius-sm); background: none;
-    color: inherit; font: inherit; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: inherit; font: inherit; font-weight: 400; overflow: hidden; white-space: nowrap; line-height: 22px;
   }
-  .high { color: var(--warn); font-weight: 600; }
+  button::before { content: ''; width: 0; height: 22px; margin-right: calc(-1 * var(--space-1)); }
+  .meter { height: 22px; }
+  /* A fixed width: nothing moves when a reading changes. */
+  .value { display: inline-block; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+  .high { color: var(--warn); }
 </style>

@@ -22,7 +22,7 @@
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false }: {
+  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false, full = false, shares, onfull }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -38,6 +38,10 @@
     onopened: (o: Opened) => void;
     /** The lock screen covers this. */
     locked?: boolean;
+    /** The desktop fills the screen (Main does it). */
+    full?: boolean;
+    shares?: 'drives' | 'folders';
+    onfull: (on: boolean) => void;
   } = $props();
 
   let box: HTMLDivElement;
@@ -491,7 +495,20 @@
     api.rdpEmbedPlace(embed, rect, desktop, focus && keyboard).catch(() => {});
   }
 
+  // Full screen only while there is a desktop here with the keyboard and a handle to leave by.
+  $effect(() => {
+    if (full && !(conn.stage === 'open' && active && keyboard && !locked && !keyAsked && !external && embed === null)) untrack(() => onfull(false));
+  });
+  // The button that switched it took the focus; the key grab follows the desktop's.
+  let wasFull = false;
+  $effect(() => {
+    if (full === wasFull) return;
+    wasFull = full;
+    untrack(() => tick().then(() => { if (active && keyboard && !locked && !keyAsked) canvas.focus(); }));
+  });
+
   onDestroy(() => {
+    if (full) onfull(false);
     acks.stop();
     // A focused canvas going away fires no blur: stop capturing system keys explicitly.
     release();
@@ -529,7 +546,7 @@
 <div class={['session', { hidden: !active }]}>
   <RdpHandle enabled={conn.stage === 'open' && active && !locked && !keyAsked && !external && embed === null}
     {scaling} {speed} slower={weak ? slower : null} bind:weakSeen oncombo={combo} onscaling={setScaling}
-    onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()}>
+    onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()} {full} {shares} {onfull}>
     <div class="screen" bind:this={box}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <canvas
