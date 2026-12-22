@@ -888,6 +888,23 @@ async fn a_default_key_logs_in_only_without_a_key_file_and_password() {
 }
 
 #[test]
+fn only_openssh_older_than_8_is_called_old() {
+    let old = |line: &str| ssh::old_openssh(line.as_bytes());
+    assert_eq!(
+        old("SSH-2.0-OpenSSH_7.4p1 Debian-10\r\n").as_deref(),
+        Some("7.4p1")
+    );
+    assert_eq!(
+        old("SSH-2.0-OpenSSH_for_Windows_7.7").as_deref(),
+        Some("7.7")
+    );
+    assert_eq!(old("SSH-2.0-OpenSSH_8.0"), None);
+    assert_eq!(old("SSH-2.0-OpenSSH_10.0p2"), None);
+    assert_eq!(old("SSH-2.0-dropbear_2019.78"), None);
+    assert_eq!(old("SSH-2.0-OpenSSH_<b>"), None);
+}
+
+#[test]
 fn unusable_key_files_are_refused_with_a_reason() {
     let dir = tempfile::tempdir().unwrap();
     let load = |path: std::path::PathBuf| {

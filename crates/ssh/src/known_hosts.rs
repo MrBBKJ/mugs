@@ -1,5 +1,6 @@
 //! Host keys recorded in OpenSSH `known_hosts` files: the app's own file (written here, mode
-//! 0600, each learned line tagged with the tree host's id) and, when a host allows it, the
+//! 0600, each learned line tagged with the tree host's id, or one tag
+//! for all typed hosts) and, when a host allows it, the
 //! user's `~/.ssh/known_hosts` (only read).
 //!
 //! Unlike russh's helpers, a file that exists but cannot be read is an error (the connect is
@@ -15,7 +16,7 @@ use sha1::Sha1;
 
 /// Larger files are refused (an OpenSSH known_hosts of thousands of hosts is far smaller).
 pub const MAX_FILE: u64 = 8 * 1024 * 1024;
-/// Comment that ties a learned line to the tree host it was accepted for.
+/// Comment that ties a learned line to the tree host (or typed hosts) it was accepted for.
 const ID_TAG: &str = "mrm-host=";
 
 /// One recorded key for the host asked about.

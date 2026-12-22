@@ -3,6 +3,7 @@ import { PROTOCOLS, type TreeNode } from './api';
 import { TAB_COLORS } from './vt';
 import { t } from './i18n';
 import { localTarget } from './localHost';
+import { quickHosts } from './quick';
 import type { TabStatus } from './connection.svelte';
 import {
   balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
@@ -158,7 +159,7 @@ export class TabsState {
   add(host: string): number {
     const key = this.next++;
     const local = localTarget(host);
-    if (!local) remember(host);
+    if (!local && !quickHosts.has(host)) remember(host);
     const n = this.info(host);
     this.list.push({
       key, host,

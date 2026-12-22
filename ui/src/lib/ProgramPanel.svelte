@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { notifyPrefs, setNotifyPrefs, QUIET_CHOICES, type NotifyPrefs } from './notify';
   import { onDestroy, onMount } from 'svelte';
   import { ACTIONS, EVERYWHERE, actionLabel, comboOf, fixedKeys, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
   import { t } from './i18n';
@@ -100,6 +101,12 @@
   }
   window.addEventListener('keydown', capture, true);
   onDestroy(() => window.removeEventListener('keydown', capture, true));
+
+  let notify = $state(notifyPrefs());
+  function setNotify(change: Partial<NotifyPrefs>) {
+    notify = { ...notify, ...change };
+    setNotifyPrefs(notify);
+  }
 </script>
 
 {#snippet folderRow(kind: 'log' | 'download', name: string, path: string | null | undefined, none: string)}
@@ -144,6 +151,29 @@
         <option value="on">{t('settings.gpu.on')}</option>
         <option value="off">{t('settings.gpu.off')}</option>
       </select>
+    </div>
+  </section>
+
+  <section class="set">
+    <h3>{t('settings.notify')}</h3>
+    {#each ['ended', 'waiting', 'bell', 'quiet'] as const as kind (kind)}
+      <div class="set-row">
+        <label class="name" for="pp-notify-{kind}">{t(`settings.notify.${kind}`)}</label>
+        <select id="pp-notify-{kind}" value={notify[kind] ? 'on' : 'off'} onchange={(e) => setNotify({ [kind]: e.currentTarget.value === 'on' })}>
+          <option value="on">{t('settings.notify.on')}</option>
+          <option value="off">{t('settings.notify.off')}</option>
+        </select>
+      </div>
+    {/each}
+    <div class="set-row">
+      <label class="name" for="pp-notify-secs">{t('settings.notify.after')}</label>
+      <select id="pp-notify-secs" value={String(notify.quietSecs)} onchange={(e) => setNotify({ quietSecs: Number(e.currentTarget.value) })}>
+        {#each QUIET_CHOICES as secs (secs)}<option value={String(secs)}>{secs} s</option>{/each}
+      </select>
+    </div>
+    <div class="set-row">
+      <span class="name">{t('settings.notify.test')}</span>
+      <button type="button" onclick={() => api.notifyTest().catch((e) => (error = String(e)))}>{t('settings.notify.send')}</button>
     </div>
   </section>
 

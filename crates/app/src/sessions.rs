@@ -665,6 +665,8 @@ pub struct Opened {
     answerback: Option<String>,
     /// Old SSH algorithms are allowed on at least one hop: show a warning.
     legacy_ssh: bool,
+    /// SSH: the server's OpenSSH is older than 8.0 (its version): show a warning.
+    old_openssh: Option<String>,
     /// Bastion names, outermost first.
     via: Vec<String>,
     /// RDP desktop size in pixels.
@@ -755,7 +757,6 @@ fn user_known_hosts() -> Option<PathBuf> {
 }
 
 fn ssh_hop(
-    id: Uuid,
     hop: Hop,
     one_time: Option<Zeroizing<String>>,
     trust: Option<String>,
@@ -781,7 +782,7 @@ fn ssh_hop(
         }),
         legacy: hop.legacy_ssh,
         trust,
-        id: Some(id.to_string()),
+        id: Some(hop.key_tag),
         user_known_hosts: if hop.user_known_hosts {
             user_known_hosts()
         } else {
@@ -1032,6 +1033,7 @@ pub async fn session_open_local(
         nrcs: None,
         answerback: None,
         legacy_ssh: false,
+        old_openssh: None,
         via: Vec::new(),
         width: None,
         height: None,
@@ -1183,7 +1185,6 @@ async fn open(
     let mut chain = Vec::new();
     for (hop, id) in hops.into_iter().zip(&ids) {
         chain.push(ssh_hop(
-            *id,
             hop,
             passwords.remove(id),
             trust.get(id).cloned(),
@@ -1245,6 +1246,7 @@ async fn open(
     let rdp_files = Arc::new(crate::rdp_files::RdpFiles::new(file_tx));
     // Per hop in `ids` order: the server accepted our password (see `Opened::password_used`).
     let mut used = Vec::new();
+    let mut old_openssh = None;
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
@@ -1293,7 +1295,6 @@ async fn open(
         }
         Protocol::Ssh => {
             chain.push(ssh_hop(
-                host,
                 target,
                 passwords.remove(&host),
                 trust.get(&host).cloned(),
@@ -1301,6 +1302,7 @@ async fn open(
             )?);
             let s = ssh::connect(&chain, &opts).await.map_err(hop_error)?;
             used = s.password_used;
+            old_openssh = s.old_openssh;
             (Conn::Ssh(s.input), Out::Ssh(s.output))
         }
         _ => {
@@ -1348,6 +1350,7 @@ async fn open(
         nrcs: conn.nrcs,
         answerback: conn.answerback,
         legacy_ssh,
+        old_openssh,
         via,
         width: desktop.map(|d| d.0),
         height: desktop.map(|d| d.1),
@@ -1960,6 +1963,7 @@ mod approval_tests {
             legacy_ssh: false,
             user_known_hosts: false,
             ssh_key: None,
+            key_tag: String::new(),
         };
         let ssh = hop(Protocol::Ssh);
         let run =
@@ -2016,6 +2020,7 @@ mod approval_tests {
             legacy_ssh: false,
             user_known_hosts: false,
             ssh_key: None,
+            key_tag: String::new(),
         };
         let target = rdp("10.0.0.2");
         let all = mstsc::Extras {

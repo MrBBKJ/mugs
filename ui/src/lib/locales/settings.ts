@@ -2,6 +2,17 @@
 import type { Dict, Msg } from '../i18n.ts';
 
 export const pl = {
+  'settings.search': 'Szukaj ustawienia',
+  'settings.notify': 'Powiadomienia systemowe',
+  'settings.notify.ended': 'Koniec połączenia',
+  'settings.notify.waiting': 'Połączenie czeka na odpowiedź',
+  'settings.notify.bell': 'Dzwonek z serwera',
+  'settings.notify.quiet': 'Cisza w obserwowanej sesji',
+  'settings.notify.after': 'Cisza po',
+  'settings.notify.on': 'Włączone',
+  'settings.notify.off': 'Wyłączone',
+  'settings.notify.test': 'Próbne powiadomienie',
+  'settings.notify.send': 'Wyślij',
   // Program i skróty → Ogólne, Foldery
   'settings.general': 'Ogólne',
   'settings.general.about': 'Działa tylko na tym komputerze',
@@ -298,6 +309,17 @@ export const pl = {
 } as const satisfies Record<string, Msg>;
 
 export const en: Dict<typeof pl> = {
+  'settings.search': 'Search settings',
+  'settings.notify': 'System notifications',
+  'settings.notify.ended': 'Connection ended',
+  'settings.notify.waiting': 'A connect waits for an answer',
+  'settings.notify.bell': 'Server bell',
+  'settings.notify.quiet': 'A watched session went quiet',
+  'settings.notify.after': 'Quiet after',
+  'settings.notify.on': 'On',
+  'settings.notify.off': 'Off',
+  'settings.notify.test': 'Test notification',
+  'settings.notify.send': 'Send',
   'settings.general': 'General',
   'settings.general.about': 'Applies only to this computer',
   'settings.language': 'Language',

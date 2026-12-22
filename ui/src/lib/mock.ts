@@ -201,6 +201,8 @@ const rdpDefaults: S = {};
 const defaultsOf = (g: Group) => (g === 'rdp' ? rdpDefaults : defaults);
 const groupOf = (p?: Protocol): Group => (p === 'rdp' ? 'rdp' : 'terminal');
 const roots: N[] = [];
+/** Hosts from the quick connect field, by id. */
+const quick = new Map<string, any>();
 
 function path(id: string, nodes = roots, acc: N[] = []): N[] | null {
   for (const n of nodes) {
@@ -208,7 +210,7 @@ function path(id: string, nodes = roots, acc: N[] = []): N[] | null {
     const p = path(id, n.children, [...acc, n]);
     if (p) return p;
   }
-  return null;
+  return nodes === roots && !acc.length && quick.has(id) ? [quick.get(id)] : null;
 }
 
 /** A host: own, then its group's defaults. No host: that group's defaults (or, with
@@ -560,6 +562,7 @@ function openSession(a: Record<string, any>): unknown {
     id, protocol: e.protocol.value, keys: resolve(e.keymap.value), look: lookValues(e.look), udk: e.udk.value,
     nrcs: e.nrcs?.value ?? null, answerback: e.answerback?.value ?? null,
     legacySsh: e.legacySsh.value && e.protocol.value === 'ssh', via,
+    oldOpenssh: e.protocol.value === 'ssh' && host.address?.includes('stary') ? '7.4p1' : null,
     width: null, height: null, external: false, embed: null,
     terminalType, screen: sc.mode !== 'fit' ? { cols: sc.cols, rows: sc.rows, mode: sc.mode } : null, columnSwitch: e.columnSwitch.value,
     autoReconnect: e.autoReconnect.value, loginCommands: a.approve === 'skip' ? null : typed,
@@ -771,9 +774,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         pendingOpens.set(a.attempt, () => { clearTimeout(timer); reject({ kind: 'cancelled' }); });
       });
     }
+    case 'quick_host': {
+      const id = `quick-${a.user ?? ''}@${a.address}:${a.port ?? ''}`;
+      quick.set(id, { id, name: a.address, folder: false, address: a.address, children: [], settings: { protocol: a.protocol, port: a.port ?? (a.protocol === 'ssh' ? 22 : 23), username: a.user } });
+      return id;
+    }
     case 'serial_ports': return ['/dev/ttyUSB0'];
     case 'session_open_local': return openLocal(a);
     case 'window_notify': ((window as any).__notes ??= []).push([a.title, a.body]); return;
+    case 'window_notify_test': ((window as any).__notes ??= []).push(['Mugs', 'test']); return;
     case 'session_cancel': pendingOpens.get(a.attempt)?.(); pendingOpens.delete(a.attempt); return;
     case 'clipboard_text': return (window as any).__clip ?? navigator.clipboard.readText();
     case 'clipboard_set': (window as any).__clip = a.text; return;

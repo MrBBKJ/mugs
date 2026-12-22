@@ -2,6 +2,13 @@
 import type { Dict, Msg } from '../i18n.ts';
 
 export const pl = {
+  'main.quick': 'Połącz szybko: user@host, Enter',
+  'main.quickShort': 'Szybkie łączenie',
+  'main.notify.quiet': 'Sesja ucichła.',
+  'main.notify.bell': 'Dzwonek.',
+  'main.outdated': 'Stary serwer',
+  'main.warn.openssh': 'Serwer ma stary OpenSSH {version}. Zaktualizuj go.',
+  'main.warn.opensshShort': 'Stary OpenSSH {version}',
   // Pasek stanu: liczba otwartych sesji
   'main.mugs': { one: '{n} kubek na stole', few: '{n} kubki na stole', many: '{n} kubków na stole', other: '{n} kubka na stole' },
   'main.openSessions': { one: '{n} otwarta sesja', few: '{n} otwarte sesje', many: '{n} otwartych sesji', other: '{n} otwartej sesji' },
@@ -213,6 +220,13 @@ export const pl = {
 } as const satisfies Record<string, Msg>;
 
 export const en: Dict<typeof pl> = {
+  'main.quick': 'Quick connect: user@host, Enter',
+  'main.quickShort': 'Quick connect',
+  'main.notify.quiet': 'The session went quiet.',
+  'main.notify.bell': 'Bell.',
+  'main.outdated': 'Old server',
+  'main.warn.openssh': 'The server runs an old OpenSSH {version}. Update it.',
+  'main.warn.opensshShort': 'Old OpenSSH {version}',
   'main.mugs': { one: '{n} mug on the table', other: '{n} mugs on the table' },
   'main.openSessions': { one: '{n} open session', other: '{n} open sessions' },
   'main.waitingSuffix': ', {n} waiting for you',

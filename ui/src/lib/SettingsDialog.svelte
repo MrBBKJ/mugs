@@ -3,7 +3,8 @@
 </script>
 
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import SettingsSearch from './SettingsSearch.svelte';
   import Tabs from './Tabs.svelte';
   import HostForm from './HostForm.svelte';
   import KeymapPanel from './KeymapPanel.svelte';
@@ -28,7 +29,7 @@
     onswitched: () => void;
   } = $props();
 
-  let dialog: HTMLDialogElement;
+  let dialog = $state() as HTMLDialogElement;
   // svelte-ignore state_referenced_locally
   let tab = $state<string>(start);
   let changed = false;
@@ -63,6 +64,20 @@
 
   onMount(() => dialog.showModal());
 
+  let query = $state('');
+  /** Shows the found setting: its tab, its part of the defaults, the field itself. */
+  async function goTo(id: string, el: HTMLElement) {
+    tab = id;
+    const part = el.closest<HTMLElement>('[data-view]')?.dataset.view;
+    if (part) view = part as DefaultsView;
+    await tick();
+    for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true;
+    el.scrollIntoView({ block: 'center' });
+    const field = el instanceof HTMLLabelElement ? (el.control as HTMLElement | null) : el.parentElement?.querySelector<HTMLElement>('select, input, button');
+    field?.focus({ preventScroll: true });
+    el.animate([{ background: 'var(--selection)' }, { background: 'var(--selection)', offset: 0.6 }, { background: 'transparent' }], 1600);
+  }
+
   function close() {
     if ((keymapDirty || defaultsDirty) && !askClose) {
       askClose = true;
@@ -78,6 +93,7 @@
 <dialog bind:this={dialog} class:wide={tab === 'klawisze'} aria-labelledby="settings-title" oncancel={(e) => { e.preventDefault(); close(); }}>
   <header>
     <h2 id="settings-title">{t('settings.title')}</h2>
+    <SettingsSearch root={dialog} {tabs} bind:query ongo={goTo} />
     <button type="button" class="x" aria-label={t('settings.closeSettings')} title={t('settings.closeEsc')} onclick={close}>×</button>
   </header>
   <div class="layout" class:stacked class:compact data-tabs-host>
@@ -88,7 +104,7 @@
     <ThemePanel bind:dirty={lookDirty} onsaved={() => (changed = true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-program" aria-labelledby="settings-tab-program" hidden={tab !== 'program'}>
-    {#if tab === 'program'}<ProgramPanel />{/if}
+    {#if tab === 'program' || query}<ProgramPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-hosty" aria-labelledby="settings-tab-hosty" hidden={tab !== 'hosty'}>
     <div class="defaults">
@@ -115,7 +131,7 @@
     <FilePanel {onswitched} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
-    {#if tab === 'serwery'}<KeysPanel />{/if}
+    {#if tab === 'serwery' || query}<KeysPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-oprogramie" aria-labelledby="settings-tab-oprogramie" hidden={tab !== 'oprogramie'}>
     {#if tab === 'oprogramie'}<AboutPanel />{/if}
@@ -148,7 +164,7 @@
   }
   header { display: flex; align-items: center; padding: 12px 16px 12px 24px; }
   h2 { margin: 0; font-size: var(--text-lg); }
-  .x { margin-left: auto; width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }
+  .x { margin-left: var(--space-2); width: 32px; height: 32px; padding: 0; border: 0; background: none; font-size: 20px; color: var(--fg-muted); }
   .x:hover { color: var(--fg); background: var(--muted); }
   .defaults { padding: var(--space-4) var(--space-5) 0; }
   .defaults [hidden] { display: none; }
@@ -159,7 +175,7 @@
   .layout.stacked { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .stacked .side { padding: 4px 12px 0; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
   .stacked .side :global(.tabs) { border-bottom: 0; }
-  .panel { flex: 1; min-height: 0; overflow: auto; }
+  .panel { position: relative; flex: 1; min-height: 0; overflow: auto; }
   /* Settings read as one column, not as a stretched form; the key maps keep the whole width for the keyboard. */
   .panel:not(#settings-panel-klawisze) > :global(*) { max-width: 720px; }
   .panel[hidden] { display: none; }

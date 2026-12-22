@@ -313,6 +313,8 @@ export interface OpenOptions {
 
 export interface Opened {
   id: number;
+  /** SSH: the server's OpenSSH version, when it is older than 8.0. */
+  oldOpenssh?: string | null;
   /** `local` / `serial`: a terminal on this computer. */
   protocol: Protocol | 'local' | 'serial';
   keys: Resolved;
@@ -499,6 +501,9 @@ export const api = {
     });
   },
   serialPorts: () => call<string[]>('serial_ports'),
+  /** A host typed into the quick connect field (kept in memory only): the id to connect to. */
+  quickHost: (protocol: 'ssh' | 'telnet', user: string | null, address: string, port: number | null) =>
+    call<string>('quick_host', { protocol, user, address, port }),
   /** Abandons a connect in progress: its sockets close, `openSession` rejects with `cancelled`. */
   cancelOpen: (attempt: number) => call<void>('session_cancel', { attempt }),
   write: (id: number, data: string) => call<void>('session_write', { id, data }),
@@ -510,6 +515,7 @@ export const api = {
   attention: () => call<void>('window_attention'),
   /** A system notification when the window is not in front. */
   notify: (title: string, body: string) => call<void>('window_notify', { title, body }),
+  notifyTest: () => call<void>('window_notify_test'),
   resize: (id: number, cols: number, rows: number, scale?: number) =>
     call<void>('session_resize', { id, cols, rows, scale: scale ?? null }),
   ack: (id: number, bytes: number) => call<void>('session_ack', { id, bytes }),

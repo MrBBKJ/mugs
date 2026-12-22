@@ -57,8 +57,9 @@ pub struct Hop {
     /// Fingerprint the user accepted for THIS host's unknown key (never shared between hops,
     /// so a bastion cannot answer in the name of the host behind it).
     pub trust: Option<String>,
-    /// The tree host's id: a key learned for it is tagged with it, so another host with the
-    /// same address (behind another bastion) does not share it.
+    /// The tree host's id (or one tag shared by all typed hosts): a key learned for it is
+    /// tagged with it, so another host with the same address (behind another bastion) does not
+    /// share it.
     pub id: Option<String>,
     /// Also trust the keys in this file (the user's `~/.ssh/known_hosts`); only read.
     pub user_known_hosts: Option<PathBuf>,
@@ -85,8 +86,8 @@ pub struct Options {
     /// The app's own known_hosts file (OpenSSH format).
     pub known_hosts: PathBuf,
     pub use_agent: bool,
-    /// Tried last, and only for a hop with neither a key file nor a password (like OpenSSH's
-    /// `~/.ssh/id_*`). Missing or passphrase-protected files are skipped.
+    /// The usual `~/.ssh/id_*` keys: tried before the agent, and only for a hop with neither a
+    /// key file nor a password. Missing or passphrase-protected files are skipped.
     pub default_keys: Vec<PathBuf>,
     pub cols: u32,
     pub rows: u32,
@@ -191,7 +192,12 @@ struct Client {
     trust: Option<String>,
     verdict: KeyVerdict,
     remote: Remote,
+    /// The server's identification line, once keys are exchanged.
+    server: Server,
 }
+
+/// The last identification line received: the target's, as it is connected last.
+type Server = Arc<Mutex<Vec<u8>>>;
 
 /// Channels the server tries to open towards us (X11, agent, forwarding...) are refused:
 /// nothing here requests them, and accepting them would let a server pile up channels.
@@ -204,6 +210,19 @@ async fn refuse(reply: client::ChannelOpenHandle) -> Result<(), russh::Error> {
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        _names: &russh::Names,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        *self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.remote_sshid().to_vec();
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -460,11 +479,28 @@ fn legacy_preferred() -> Preferred {
     }
 }
 
+/// The version, if the identification line names an OpenSSH older than 8.0: those are long
+/// out of upstream support (a distribution may still patch its own).
+pub fn old_openssh(sshid: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(sshid).ok()?;
+    let rest = text.trim_end().split_once("OpenSSH_")?.1;
+    let rest = rest.strip_prefix("for_Windows_").unwrap_or(rest);
+    let version = rest.split_whitespace().next()?;
+    let major: u32 = version.split(['.', 'p']).next()?.parse().ok()?;
+    (major < 8
+        && version.len() <= 16
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.'))
+    .then(|| version.to_string())
+}
+
 /// Connects through `hops` (bastions first, target last), checking each host key and
 /// logging in on each, then starts a PTY shell on the target.
 pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> {
     let remote = Remote::default();
-    let (mut handles, password_used) = connect_chain(hops, opts, &remote).await?;
+    let server = Server::default();
+    let (mut handles, password_used) = connect_chain(hops, opts, &remote, &server).await?;
     let last = hops.len().saturating_sub(1);
     let at = |e| HopError {
         hop: last,
@@ -493,8 +529,14 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
     let (read, write) = channel.split();
     let handle = Arc::new(handle);
     let (listeners, notes) = start_forwards(&handle, &remote, &opts.forwards, opts.timeout).await;
+    let old_openssh = old_openssh(
+        &server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     Ok(Session {
         password_used,
+        old_openssh,
         output: Output {
             read,
             ended: false,
@@ -749,7 +791,8 @@ pub async fn tunnel(
     port: u16,
     opts: &Options,
 ) -> Result<(russh::ChannelStream<client::Msg>, Bastions), HopError> {
-    let (handles, password_used) = connect_chain(bastions, opts, &Remote::default()).await?;
+    let (handles, password_used) =
+        connect_chain(bastions, opts, &Remote::default(), &Server::default()).await?;
     let target = bastions.len();
     let last = handles.last().ok_or(HopError {
         hop: 0,
@@ -775,6 +818,7 @@ async fn connect_chain(
     hops: &[Hop],
     opts: &Options,
     remote: &Remote,
+    server: &Server,
 ) -> Result<(Vec<client::Handle<Client>>, Vec<bool>), HopError> {
     // Every key first: a missing passphrase is asked before anything goes over the network.
     let keys = hops
@@ -796,9 +840,16 @@ async fn connect_chain(
         } else {
             Remote::default()
         };
-        let (handle, used) = connect_hop(hop, key.as_ref(), handles.last(), opts, table)
-            .await
-            .map_err(|error| HopError { hop: i, error })?;
+        let (handle, used) = connect_hop(
+            hop,
+            key.as_ref(),
+            handles.last(),
+            opts,
+            table,
+            server.clone(),
+        )
+        .await
+        .map_err(|error| HopError { hop: i, error })?;
         handles.push(handle);
         password_used.push(used);
     }
@@ -811,6 +862,7 @@ async fn connect_hop(
     via: Option<&client::Handle<Client>>,
     opts: &Options,
     remote: Remote,
+    server: Server,
 ) -> Result<(client::Handle<Client>, bool), Error> {
     let t = &hop.target;
     let verdict = KeyVerdict::default();
@@ -823,6 +875,7 @@ async fn connect_hop(
         trust: hop.trust.clone(),
         verdict: verdict.clone(),
         remote,
+        server,
     };
     let config = Arc::new(client::Config {
         keepalive_interval: opts.keepalive,
@@ -978,7 +1031,7 @@ fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
 
 /// The key file first, then agent keys, then the stored password (plain, then
 /// keyboard-interactive, which many older servers such as AIX use for passwords). With no key
-/// file and no password, the default keys.
+/// file and no password, the default keys come before the agent's.
 async fn login(
     h: &mut client::Handle<Client>,
     user: &str,
@@ -992,25 +1045,25 @@ async fn login(
     {
         return Login::WithoutPassword;
     }
+    // With no key file and no password the default keys go before the agent: an agent holding
+    // many keys would use up the server's MaxAuthTries before they were tried.
+    if key.is_none() && password.is_none() {
+        for path in default_keys {
+            let file = KeyFile {
+                path: path.clone(),
+                passphrase: None,
+            };
+            if let Ok(key) = load_key(&file)
+                && key_login(h, user, &key).await
+            {
+                return Login::WithoutPassword;
+            }
+        }
+    }
     if use_agent && agent_login(h, user).await {
         return Login::WithoutPassword;
     }
     let Some(password) = password else {
-        // Not after a chosen key file, and never before a password: each try counts against
-        // the server's MaxAuthTries.
-        if key.is_none() {
-            for path in default_keys {
-                let file = KeyFile {
-                    path: path.clone(),
-                    passphrase: None,
-                };
-                if let Ok(key) = load_key(&file)
-                    && key_login(h, user, &key).await
-                {
-                    return Login::WithoutPassword;
-                }
-            }
-        }
         return Login::Failed {
             password_sent: false,
         };
@@ -1198,6 +1251,8 @@ pub struct Session {
     /// Per hop (bastions first): the server accepted the stored password. `false` when a key
     /// or the agent logged in, even if a password was given (it was never checked).
     pub password_used: Vec<bool>,
+    /// The target runs this old OpenSSH (see [`old_openssh`]).
+    pub old_openssh: Option<String>,
     pub output: Output,
     pub input: Input,
 }

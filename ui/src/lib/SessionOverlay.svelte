@@ -8,6 +8,7 @@
   import { commandRows } from './commandRows';
   import { exposed, parseForwards } from './forwards';
   import { t } from './i18n';
+  import { quickHosts } from './quick';
 
   let { conn, cert = false, ongiveup }: {
     conn: Connection;
@@ -28,6 +29,7 @@
   $effect(() => {
     const p = conn.problem;
     if (p?.kind !== 'needUser' && p?.kind !== 'authFailed' && p?.kind !== 'keyPassphrase') { who = ''; return; }
+    if (quickHosts.has(p.hostId)) { who = quickHosts.get(p.hostId)!.name; return; }
     let current = true;
     api.details(p.hostId).then((d) => { if (current) who = `${d.own.username ? `${d.own.username}@` : ''}${d.address ?? ''}`; }).catch(() => (who = ''));
     return () => (current = false);
@@ -211,7 +213,7 @@
           <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
         {/if}
         <PasswordField id="ov-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both} bind:value={password} bind:input={pwEl} />
-        <label class="chk"><input type="checkbox" bind:checked={save} />{t('session.login.save')}</label>
+        {#if !quickHosts.has(problem.hostId)}<label class="chk"><input type="checkbox" bind:checked={save} />{t('session.login.save')}</label>{/if}
         {@render actions(t('session.connect'))}
       </form>
     {:else if conn.stage === 'passphrase' && problem?.kind === 'keyPassphrase'}

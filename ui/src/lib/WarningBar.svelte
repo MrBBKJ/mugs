@@ -10,6 +10,7 @@
     [
       opened?.protocol === 'telnet' && t('main.warn.telnet'),
       opened?.legacySsh && t('main.warn.legacy'),
+      opened?.oldOpenssh && t('main.warn.openssh', { version: opened.oldOpenssh }),
     ].filter(Boolean).join(' '),
   );
   // A narrow pane shows these instead of a cut-off sentence (container query below).
@@ -17,13 +18,14 @@
     [
       opened?.protocol === 'telnet' && t('main.warn.telnetShort'),
       opened?.legacySsh && t('main.warn.legacyShort'),
+      opened?.oldOpenssh && t('main.warn.opensshShort', { version: opened.oldOpenssh }),
     ].filter(Boolean).join('. '),
   );
 </script>
 
 {#if warning || opened?.via.length}
   <div class="bar" class:warn={!!warning} role="status">
-    {#if warning}<span class="chip"><Icon name="lockOpen" size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : 'main.weaker')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
+    {#if warning}<span class="chip"><Icon name={opened?.protocol === 'telnet' || opened?.legacySsh ? 'lockOpen' : 'alert'} size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : opened?.legacySsh ? 'main.weaker' : 'main.outdated')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
     {#if opened?.via.length}<span class="via" title={opened.via.join(' → ')}>{t('main.warn.via', { hosts: opened.via.join(' → ') })}</span>{/if}
   </div>
 {/if}

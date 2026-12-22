@@ -55,6 +55,8 @@ pub struct Store {
     /// One edit writes at a time; held while writing the file, which happens without `open`
     /// locked, so a hung network share cannot hold up locking. Lock order: `writing`, `open`.
     writing: Mutex<()>,
+    /// Hosts typed into the quick connect field: never written to the file.
+    quick: Mutex<std::collections::HashMap<Uuid, model::Node>>,
 }
 
 /// Field order matters: on drop the key is wiped first, then the documents.
@@ -82,6 +84,7 @@ impl Store {
             open: Arc::default(),
             file: crate::file::FileState::new(&config),
             writing: Mutex::new(()),
+            quick: Default::default(),
             data,
         }
     }
@@ -399,6 +402,8 @@ pub struct Hop {
     pub user_known_hosts: bool,
     /// Private key file for SSH (path on this computer).
     pub ssh_key: Option<String>,
+    /// What a learned SSH key is tied to in `known_hosts`: the tree host's id, or [`QUICK_TAG`].
+    pub key_tag: String,
 }
 
 pub struct Connection {
@@ -439,6 +444,69 @@ pub struct Connection {
     pub column_switch: bool,
 }
 
+/// Quick hosts remembered at most (one per thing typed).
+const MAX_QUICK: usize = 256;
+
+/// The `known_hosts` tag of every typed host: the lookup is by address and port first, so a
+/// key trusted there holds whatever user is typed. Not a UUID: no node in the file can have it.
+const QUICK_TAG: &str = "quick";
+
+/// The same for the same target, stable across builds (FNV-1a). Anyone can compute it, so
+/// [`Store::quick_node`] refuses a node of the file with the same id.
+fn quick_id(text: &str) -> Uuid {
+    let hash = text
+        .bytes()
+        .fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128, |h, b| {
+            (h ^ u128::from(b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+        });
+    Uuid::from_u128(hash)
+}
+
+/// A terminal host from the quick connect field; returns the id to connect to.
+#[tauri::command]
+pub fn quick_host(
+    store: State<'_, Store>,
+    protocol: Protocol,
+    user: Option<String>,
+    address: String,
+    port: Option<u16>,
+) -> Res<Uuid> {
+    store.require_unlocked()?;
+    if protocol == Protocol::Rdp {
+        return Err(trs!(
+            "Szybkie łączenie działa dla SSH i Telnet.",
+            "Quick connect works for SSH and Telnet."
+        )
+        .into());
+    }
+    let address = model::check_address(&address)
+        .map_err(tree_error)?
+        .to_string();
+    let user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    if user
+        .as_ref()
+        .is_some_and(|u| u.len() > 128 || u.chars().any(char::is_control))
+    {
+        return Err(trs!("Zła nazwa użytkownika.", "Invalid user name.").into());
+    }
+    let port = port.unwrap_or(protocol.default_port());
+    let id = quick_id(&format!(
+        "{protocol:?}\n{}\n{address}\n{port}",
+        user.as_deref().unwrap_or_default()
+    ));
+    let mut node = model::Node::host(&address, &address);
+    node.id = id;
+    node.settings.protocol = Some(protocol);
+    node.settings.port = Some(port);
+    node.settings.username = user;
+    let mut quick = store.quick();
+    if quick.len() >= MAX_QUICK {
+        quick.clear();
+    }
+    quick.insert(id, node);
+    Ok(id)
+}
+
 /// What a terminal that is no host in the file takes from the defaults.
 pub struct TerminalDefaults {
     pub keys: model::Resolved,
@@ -449,6 +517,29 @@ pub struct TerminalDefaults {
 }
 
 impl Store {
+    fn quick(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, model::Node>> {
+        self.quick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The typed host with this id, if it is one. An id that the file has too is refused: that
+    /// node (from whoever can write the file) would take over the connection.
+    fn quick_node(
+        quick: Option<model::Node>,
+        doc: &Document,
+        id: Uuid,
+    ) -> Res<Option<model::Node>> {
+        if quick.is_some() && doc.find(id).is_some() {
+            return Err(trs!(
+                "Plik hostów zawiera wpis o identyfikatorze szybkiego połączenia. Połączenie odrzucone.",
+                "The hosts file has an entry with the id of a quick connection. Connection refused."
+            )
+            .into());
+        }
+        Ok(quick)
+    }
+
     pub fn terminal_defaults(&self) -> Res<TerminalDefaults> {
         self.with_open(|o| {
             let e = o
@@ -466,11 +557,27 @@ impl Store {
     }
 
     pub fn connection(&self, id: Uuid) -> Res<Connection> {
+        let quick = self.quick().get(&id).cloned();
         self.with_open(|o| {
-            let doc = &o.doc;
+            // A typed host connects as if it stood in the tree, with the defaults.
+            let with_quick;
+            let quick = Self::quick_node(quick, &o.doc, id)?;
+            let typed = quick.is_some();
+            let doc = match quick {
+                Some(node) => {
+                    let mut doc = o.doc.clone();
+                    doc.add(None, node).map_err(tree_error)?;
+                    with_quick = doc;
+                    &with_quick
+                }
+                None => &o.doc,
+            };
             let mut ids = doc.jump_chain(id).map_err(tree_error)?;
             ids.push(id);
-            let hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
+            let mut hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
+            if let Some(target) = hops.last_mut().filter(|_| typed) {
+                target.key_tag = QUICK_TAG.into();
+            }
             let e = doc
                 .effective(Some(id), false)
                 .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
@@ -541,6 +648,7 @@ fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
         legacy_ssh: e.legacy_ssh.value,
         user_known_hosts: e.user_known_hosts.value,
         ssh_key: e.ssh_key.map(|k| k.value.to_string()),
+        key_tag: id.to_string(),
     })
 }
 
@@ -1660,10 +1768,15 @@ pub fn snippet_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
 /// Current appearance of a host, for open sessions after its settings change.
 #[tauri::command]
 pub fn session_look(store: State<'_, Store>, host: Uuid) -> Res<LookValues> {
+    let quick = store.quick().get(&host).cloned();
     store.with_open(|o| {
+        // A typed host is not in the tree: it has the defaults.
+        let id = Store::quick_node(quick, &o.doc, host)?
+            .is_none()
+            .then_some(host);
         let e = o
             .doc
-            .effective(Some(host), false)
+            .effective(id, false)
             .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
         Ok(LookValues::from(&e.look))
     })
@@ -2127,6 +2240,9 @@ mod tests {
         });
         let hops = |id: Uuid| {
             let c = store.connection(id).unwrap();
+            // Each hop's keys stay tied to its own node of the file.
+            let tags = c.hops.iter().map(|h| h.key_tag.clone()).collect::<Vec<_>>();
+            assert_eq!(tags, c.ids.iter().map(Uuid::to_string).collect::<Vec<_>>());
             let hops = c
                 .hops
                 .iter()

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { notifyPrefs, tell } from './notify';
+  import { parseQuick, quickHosts } from './quick';
   import Icon from './Icon.svelte';
   import TreeItem from './TreeItem.svelte';
   import { ms, still } from './motion';
@@ -15,7 +17,7 @@
   import type { TabStatus } from './connection.svelte';
   import { SHELL_HOST } from './localHost';
   import RdpClientDialog from './RdpClientDialog.svelte';
-  import { onDestroy, onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack, tick } from 'svelte';
   import { WINDOWS } from './combo';
   import ConflictDialog from './ConflictDialog.svelte';
   import SettingsDialog, { type SettingsTab } from './SettingsDialog.svelte';
@@ -115,7 +117,26 @@
   });
   const version = api.version().catch(() => '?');
 
-  const tabs = new TabsState((host) => index.get(host));
+  const tabs = new TabsState((host) => quickHosts.get(host) ?? index.get(host));
+
+  /** The quick connect field and what it could not take. */
+  let quickText = $state('');
+  let quickBad = $state(false);
+  async function quickConnect() {
+    const to = parseQuick(quickText);
+    if (!to) {
+      quickBad = !!quickText.trim();
+      return;
+    }
+    try {
+      const id = await api.quickHost(to.protocol, to.user, to.address, to.port);
+      quickHosts.set(id, { name: (to.user ? `${to.user}@` : '') + to.address, address: to.address, protocol: to.protocol });
+      quickText = '';
+      tabs.connect(id);
+    } catch (e) {
+      error = String(e);
+    }
+  }
   let views: HTMLDivElement;
 
   const tree = new TreeState(
@@ -135,6 +156,19 @@
     }
     tree.live = live;
   });
+  /** The search takes the field's place only while it is used. */
+  let searchOpen = $state(false);
+  const searching = $derived(searchOpen || !!tree.filter);
+  async function openSearch() {
+    searchOpen = true;
+    await tick();
+    search?.focus();
+    search?.select();
+  }
+  function closeSearch() {
+    searchOpen = false;
+    if (tree.filter) endSearch();
+  }
   const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
   let restorable = $state(lastTabs());
@@ -169,12 +203,12 @@
   const recent = $derived(tabs.list.length ? [] : recentHosts().filter((r) => index.get(r.id)?.folder === false).slice(0, 6));
   /** The tree as shown: everything, or only what the search finds. */
   const visible = $derived(filterTree(nodes, tree.filter));
-  let search: HTMLInputElement;
+  let search = $state<HTMLInputElement>();
   function searchKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       if (tree.filter) tree.filter = '';
-      else search.blur();
+      else searchOpen = false;
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const first = hostsOf(visible)[0];
@@ -371,7 +405,8 @@
   function moreMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
     const r = b.getBoundingClientRect();
-    menu = { x: r.left, y: r.bottom + 4, label: t('main.menu.tree'), back: b, items: treeItems() };
+    const items: MenuItem[] = [{ label: t('main.newFolder'), icon: 'folderPlus', action: () => create(true) }, 'separator', ...treeItems()];
+    menu = { x: r.left, y: r.bottom + 4, label: t('main.menu.tree'), back: b, items };
   }
 
   /** A copy right after the original (with its password, copied by the backend), selected. */
@@ -416,12 +451,6 @@
 
   /** Arrows, Home and End move between the tab bar's entries (Enter or Space then opens one). */
   let tabStrip: HTMLDivElement | undefined;
-  /** The New host label's own width, so it slides out exactly that far (in any language). */
-  let newHostLabel = $state<HTMLElement>();
-  $effect(() => {
-    void t('main.newHost');
-    newHostLabel?.parentElement?.style.setProperty('--label-w', `${newHostLabel.scrollWidth}px`);
-  });
   /** A tab closed (or moved): the others glide to their new places instead of jumping (FLIP:
    *  where each was before the change, then from there to where it is). */
   let tabLefts = new Map<Element, number>();
@@ -701,8 +730,6 @@
     };
   }
 
-  /** How long without output counts as "gone quiet" (a long command finished). */
-  const QUIET_MS = 10_000;
   const quietTimers = new Map<number, ReturnType<typeof setTimeout>>();
   function watchQuiet(tab: Tab) {
     tab.watchQuiet = true;
@@ -717,14 +744,15 @@
       now.activity = 'quiet';
       say(t('main.quiet', { name: now.title }));
       api.attention().catch(() => {});
-    }, QUIET_MS));
+      tell('quiet', now.title, t('main.notify.quiet'));
+    }, notifyPrefs().quietSecs * 1000));
   }
   /** A session that was open and no longer is, or one that asks something: told to a user
    *  who is elsewhere (the backend checks the window's focus). */
   function status(tab: Tab, s: TabStatus) {
     const ended = tab.status === 'open' && s !== 'open';
-    if (s === 'waiting' && tab.status !== 'waiting') api.notify(tab.title, t('main.notify.waiting')).catch(() => {});
-    else if (ended) api.notify(tab.title, t('main.notify.ended')).catch(() => {});
+    if (s === 'waiting' && tab.status !== 'waiting') tell('waiting', tab.title, t('main.notify.waiting'));
+    else if (ended) tell('ended', tab.title, t('main.notify.ended'));
     tab.status = s;
   }
   function output(tab: Tab) {
@@ -735,6 +763,8 @@
   let windowFocused = $state(document.hasFocus());
   function bell(tab: Tab) {
     if (tab.key === tabs.active && windowFocused) return;
+    // A server that keeps ringing notifies once, until the tab is looked at.
+    if (tab.activity !== 'bell') tell('bell', tab.title, t('main.notify.bell'));
     tab.activity = 'bell';
     api.attention().catch(() => {});
   }
@@ -876,7 +906,7 @@
     const act: Record<ActionId, () => void> = {
       search: () => {
         if (!sidebarOpen) toggleSidebar();
-        queueMicrotask(() => { search?.focus(); search?.select(); });
+        openSearch();
       },
       find: () => {}, // a terminal tab's own (Terminal.svelte)
       newHost: () => create(false),
@@ -935,27 +965,36 @@
     <div class="brand" role="toolbar" aria-label={t('main.sidebar.hosts')}>
       <span class="logo" aria-hidden="true"><Icon name="logo" size={21} stroke={1.75} /></span>
       <span class="app-name" title={t('main.sidebar.about')}>Mugs</span>
-      <button class="icon" title={t('main.newFolder')} aria-label={t('main.newFolder')} onclick={() => create(true)}><Icon name="folderPlus" /></button>
-      <button class="icon" title="{t('main.sidebar.edit')} (F2)" aria-label={t('main.sidebar.edit')} disabled={!tree.selected}
-        onclick={edit}><Icon name="pencil" /></button>
+      <!-- While searching, the same button leads back to quick connect. -->
+      <button type="button" class="icon" title={searching ? t('main.quickShort') : withKeys(t('main.search.label'), 'search')}
+        aria-label={searching ? t('main.quickShort') : t('main.search.label')}
+        onmousedown={(e) => e.preventDefault()} onclick={() => (searching ? closeSearch() : openSearch())}>
+        <Icon name={searching ? 'plug' : 'search'} /></button>
+      <button type="button" class="icon" title={t('main.thisComputer')} aria-label={t('main.thisComputer')} aria-haspopup="menu"
+        aria-expanded={menu?.label === t('main.thisComputer')} onclick={computerMenu}><Icon name="terminal" /></button>
+      <button type="button" class="icon" title={withKeys(t('main.newHost'), 'newHost')} aria-label={t('main.newHost')}
+        onclick={() => create(false)}><Icon name="plus" /></button>
       <button class="icon" title={t('main.sidebar.moreTip')} aria-label={t('main.menu.tree')} aria-haspopup="menu"
         aria-expanded={menu?.label === t('main.menu.tree')} onclick={moreMenu}><Icon name="more" /></button>
     </div>
     <div class="find-row">
-      <div class="search">
-        <Icon name="search" size={14} />
-        <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
-          aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
-          spellcheck="false" onkeydown={searchKey} />
-        {#if !tree.filter && shortcuts.label('search')}<kbd aria-hidden="true">{shortcuts.label('search')}</kbd>{/if}
-        {#if tree.filter}
+      {#if searching}
+        <div class="search">
+          <Icon name="search" size={14} />
+          <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
+            aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
+            spellcheck="false" onkeydown={searchKey} onblur={() => { if (!tree.filter) searchOpen = false; }} />
           <button class="icon" type="button" title={t('main.search.all')} aria-label={t('main.search.clear')}
-            onclick={endSearch}><Icon name="x" size={14} /></button>
-        {/if}
-      </div>
-      <!-- The main action, small until wanted: the label slides out on hover or keyboard focus. -->
-      <button class="primary new-host" title={withKeys(t('main.newHost'), 'newHost')} onclick={() => create(false)}>
-        <Icon name="plus" size={16} /><span class="label" bind:this={newHostLabel}>{t('main.newHost')}</span></button>
+            onmousedown={(e) => e.preventDefault()} onclick={closeSearch}><Icon name="x" size={14} /></button>
+        </div>
+      {:else}
+        <form class="search quick" class:bad={quickBad} onsubmit={(e) => { e.preventDefault(); quickConnect(); }}>
+          <Icon name="plug" size={14} />
+          <input bind:value={quickText} placeholder="user@host" aria-label={t('main.quick')} aria-invalid={quickBad} title={t('main.quick')}
+            maxlength="400" autocomplete="off" autocapitalize="off" spellcheck="false" oninput={() => (quickBad = false)} />
+          <button class="icon go" type="submit" disabled={!quickText.trim()} title={t('main.connect')} aria-label={t('main.connect')}><Icon name="arrowRight" size={14} /></button>
+        </form>
+      {/if}
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1052,9 +1091,6 @@
           aria-label={t('main.snippets')} title={t('main.snippets.tip')} onclick={snippetMenu}><Icon name="terminal" size={16} />
           <span class="btn-label">{t('main.snippets')}</span> <Icon name="chevronDown" size={14} /></button>
       {/if}
-      <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.thisComputer')}
-        aria-label={t('main.thisComputer')} title={t('main.thisComputer')} onclick={computerMenu}><Icon name="plug" size={16} />
-        <span class="btn-label">{t('main.thisComputer')}</span> <Icon name="chevronDown" size={14} /></button>
       {#if tabs.broadcast}
         <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
           title={t('main.broadcast.tip')}
@@ -1090,7 +1126,7 @@
             <RdpView host={tab.host} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
-              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
+              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
@@ -1257,19 +1293,8 @@
     background: var(--accent); color: var(--on-accent);
   }
   .app-name { flex: 1; min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .find-row { display: flex; align-items: center; gap: 8px; margin: 12px 16px 8px; }
-  .find-row .search { flex: 1; min-width: 0; margin: 0; }
-  .new-host {
-    flex: none; display: flex; align-items: center; height: 34px; min-width: 34px; padding: 0 8px;
-    transition: padding var(--dur-pop) var(--ease-move), filter var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
-  }
-  .new-host .label {
-    max-width: 0; overflow: hidden; white-space: nowrap; opacity: 0; padding-left: 0;
-    transition: max-width var(--dur-pop) var(--ease-move), padding var(--dur-pop) var(--ease-move), opacity var(--dur-fast) var(--ease);
-  }
-  /* Opens after a moment, so a pointer passing over it does not make the search box twitch. */
-  .new-host:is(:hover, :focus-visible) { padding: 0 12px 0 9px; transition-delay: 60ms; }
-  .new-host:is(:hover, :focus-visible) .label { max-width: calc(var(--label-w, 7em) + 6px); opacity: 1; padding-left: 6px; transition-delay: 60ms; }
+  .find-row { margin: 4px 16px 8px; }
+  .find-row .search { margin: 0; }
   .side-foot { display: flex; align-items: center; gap: 4px; padding: 12px 16px; border-top: 1px solid var(--line); }
   .side-foot button:not(.icon) { display: flex; align-items: center; gap: 8px; background: none; }
   .search {
@@ -1282,11 +1307,11 @@
   .search:has(input:focus-visible) { outline: 2px solid var(--ring, var(--accent)); outline-offset: 1px; }
   .search input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; outline: 0; background: none; color: var(--fg); font: inherit; }
   .search input::-webkit-search-cancel-button { display: none; }
+  .quick { padding-right: 4px; }
+  .quick.bad { border-color: var(--danger); }
+  .quick .go:not(:disabled) { color: var(--accent); }
+  .quick .go:disabled { opacity: .4; }
   .search .icon { width: 24px; height: 24px; }
-  kbd {
-    font: 500 12px var(--font-ui); color: var(--fg-muted); border: 1px solid var(--border); border-radius: var(--radius-sm);
-    padding: 1px 6px; white-space: nowrap;
-  }
   .tree { overflow: auto; padding: 4px 8px; border: 1px solid transparent; }
   .tree.drop { border-color: var(--accent); }
   .tree ul { margin: 0; padding: 0; }

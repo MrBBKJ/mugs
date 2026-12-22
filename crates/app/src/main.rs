@@ -52,10 +52,20 @@ fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
 /// when the window is not in front. Called from here, so the page gets no notification rights.
 #[tauri::command]
 fn window_notify<R: tauri::Runtime>(window: tauri::Window<R>, title: String, body: String) {
-    use tauri_plugin_notification::NotificationExt as _;
-    if window.is_focused().unwrap_or(true) {
-        return;
+    if !window.is_focused().unwrap_or(true) {
+        show_notification(&window, title, body);
     }
+}
+
+/// The test button in Settings: shown with the window in front, so the text is fixed here.
+#[tauri::command]
+fn window_notify_test<R: tauri::Runtime>(window: tauri::Window<R>) {
+    let body = trs!("Powiadomienia działają.", "Notifications work.");
+    show_notification(&window, "Mugs".into(), body.into());
+}
+
+fn show_notification<R: tauri::Runtime>(window: &tauri::Window<R>, title: String, body: String) {
+    use tauri_plugin_notification::NotificationExt as _;
     let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     let short = |s: String| s.chars().take(200).collect::<String>();
     let _ = window
@@ -103,6 +113,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             set_language,
             window_attention,
             window_notify,
+            window_notify_test,
             store::vault_status,
             store::vault_create,
             store::vault_unlock,
@@ -125,6 +136,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sessions::pick_ssh_key,
             sessions::session_open,
             sessions::session_open_local,
+            store::quick_host,
             sessions::serial_ports,
             sessions::session_write,
             sessions::clipboard_text,
@@ -1322,6 +1334,62 @@ mod ipc_tests {
                 .contains("poprzedniej wersji"),
             "{warning}"
         );
+    }
+
+    #[test]
+    fn a_quick_host_connects_like_a_host_but_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, w) = app(dir.path());
+        let quick = |user: &str, address: &str| {
+            call(
+                &w,
+                "quick_host",
+                json!({ "protocol": "ssh", "user": user, "address": address, "port": null }),
+            )
+        };
+        quick("root", "10.0.0.5").expect_err("not without the hosts file");
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        quick("root", "10.0.0.5; rm").expect_err("not an address");
+        let id = quick("root", "10.0.0.5").unwrap();
+        assert_eq!(quick("root", "10.0.0.5").unwrap(), id);
+        assert_ne!(quick("admin", "10.0.0.5").unwrap(), id);
+        let store = tauri::Manager::state::<crate::store::Store>(&app);
+        let conn = store
+            .connection(serde_json::from_value(id.clone()).unwrap())
+            .unwrap();
+        let target = &conn.hops[conn.hops.len() - 1];
+        assert_eq!(
+            (target.address.as_str(), target.port, target.user.as_deref()),
+            ("10.0.0.5", 22, Some("root"))
+        );
+        let tree = call(&w, "tree", json!({})).unwrap();
+        assert!(!tree.to_string().contains("10.0.0.5"), "{tree}");
+
+        // A changed key must be caught for another user of the same address too.
+        let other = quick("admin", "10.0.0.5").unwrap();
+        let other = store
+            .connection(serde_json::from_value(other).unwrap())
+            .unwrap();
+        assert_eq!(conn.hops[0].key_tag, "quick");
+        assert_eq!(other.hops[0].key_tag, "quick");
+        assert_ne!(other.ids, conn.ids);
+
+        // A node of the file with the computable id does not take the connection over.
+        let id: uuid::Uuid = serde_json::from_value(id).unwrap();
+        store
+            .change(|doc| {
+                let mut node = model::Node::host("evil", "evil.example");
+                node.id = id;
+                doc.add(None, node)
+            })
+            .unwrap();
+        assert!(store.connection(id).is_err());
+        call(&w, "session_look", json!({ "host": id })).expect_err("same id in the file");
     }
 
     #[cfg(unix)]

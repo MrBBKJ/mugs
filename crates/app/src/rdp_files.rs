@@ -68,8 +68,8 @@ pub struct Offered {
     size: u64,
     /// The copied folder it is in, links followed (`None`: copied itself).
     inside: Option<PathBuf>,
-    /// The file offered (device, inode; Unix): one put in its place since is not read.
-    identity: Option<(u64, u64)>,
+    /// The file as offered (`identity`): one changed or put in its place since is not read.
+    identity: Option<Identity>,
 }
 
 /// What is offered now, in the order sent.
@@ -239,18 +239,18 @@ fn read_piece(offered: &Offered, position: u64, size: u32) -> std::io::Result<Ve
     Ok(buf)
 }
 
-/// Device and inode (Unix; elsewhere `None`, not checked).
-fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+/// Device and inode (Unix, else zeros), size and time of the last change.
+type Identity = (u64, u64, u64, Option<std::time::SystemTime>);
+
+fn identity(meta: &std::fs::Metadata) -> Option<Identity> {
     #[cfg(unix)]
-    {
+    let (dev, ino) = {
         use std::os::unix::fs::MetadataExt as _;
-        Some((meta.dev(), meta.ino()))
-    }
+        (meta.dev(), meta.ino())
+    };
     #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
+    let (dev, ino) = (0, 0);
+    Some((dev, ino, meta.len(), meta.modified().ok()))
 }
 
 /// Whether `file`, opened by `path`, is really in `folder`: someone else who can write there (a
@@ -913,10 +913,9 @@ mod tests {
         let (offer, _) = local_offer(vec![link]).unwrap();
         let file = offer.last().unwrap();
         assert_eq!(read_piece(file, 0, 10).unwrap(), b"jawne");
-        // Saved anew by an editor: still that file.
-        std::fs::remove_file(docs.join("sub/secret")).unwrap();
-        std::fs::write(docs.join("sub/secret"), "nowe").unwrap();
-        assert_eq!(read_piece(file, 0, 10).unwrap(), b"nowe");
+        // Changed in place since it was offered.
+        std::fs::write(docs.join("sub/secret"), "nowe dane").unwrap();
+        assert!(read_piece(file, 0, 10).is_err(), "the file has changed");
         std::fs::remove_file(docs.join("sub/secret")).unwrap();
         std::os::unix::fs::symlink(&secret, docs.join("sub/secret")).unwrap();
         assert!(read_piece(file, 0, 10).is_err(), "the file is a link");
