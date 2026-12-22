@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deliverDrop } from './lib/drop';
   import { api, when, type Status } from './lib/api';
   import { fileState } from './lib/fileState.svelte';
   import Unlock from './lib/Unlock.svelte';
@@ -63,6 +64,9 @@
       case 'quitAsked':
         quitAsk = e.sessions;
         break;
+      case 'dropped':
+        deliverDrop(document, e);
+        break;
       case 'unreadable':
         fileState.notice = t('main.file.unreadable');
         break;
@@ -81,7 +85,7 @@
 </script>
 
 <!-- Files dragged in from outside must never navigate the webview (the backend also blocks it). -->
-<svelte:window ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()}
+<svelte:window ondragover={(e) => { e.preventDefault(); if (e.dataTransfer?.types.includes('Files')) e.dataTransfer.dropEffect = 'copy'; }} ondrop={(e) => e.preventDefault()}
   onkeydowncapture={activity} onpointerdowncapture={activity} onwheelcapture={activity} />
 
 {#if quitAsk !== null}

@@ -169,6 +169,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sftp::sftp_download,
             sftp::sftp_pick_upload,
             sftp::sftp_upload,
+            sftp::sftp_take_drop,
+            sftp::sftp_forget,
             sftp::sftp_cancel,
             store::session_look,
             sessions::rdp_input,
@@ -228,10 +230,13 @@ fn main() {
             desktop_entry::integrate_appimage();
             // The window is made here, not from the config, to refuse `window.open` and
             // target=_blank: WebView2 would otherwise open its own browser window.
-            let window = app.config().app.windows.first().cloned().ok_or(trs!(
+            let mut window = app.config().app.windows.first().cloned().ok_or(trs!(
                 "brak okna w tauri.conf.json",
                 "no window in tauri.conf.json"
             ))?;
+            // Files dropped from the file manager, with their paths. On Windows and macOS this
+            // takes every drag from the page too (tabs, the tree), so only on Linux.
+            window.drag_drop_enabled = cfg!(target_os = "linux");
             let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 // WebView2 "Suggestions" would keep what is typed in fields (a password shown
@@ -241,7 +246,22 @@ fn main() {
                 .build()?;
             // Closing with sessions open: the page asks first (when the user wants that).
             let handle = app.handle().clone();
+            #[cfg(target_os = "linux")]
+            let own_drag = drag_from_page(&main)?;
+            #[cfg(not(target_os = "linux"))]
+            let own_drag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             main.on_window_event(move |event| {
+                if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
+                    paths,
+                    position,
+                }) = event
+                {
+                    // A drag begun in the page could name any file as what it carries.
+                    if !own_drag.load(std::sync::atomic::Ordering::Acquire) {
+                        files_dropped(&handle, paths.clone(), (position.x, position.y));
+                    }
+                    return;
+                }
                 let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                     return;
                 };
@@ -281,6 +301,37 @@ fn main() {
                 }
             }
         });
+}
+
+/// Whether the drag now over the window began in the window itself.
+#[cfg(target_os = "linux")]
+fn drag_from_page(
+    main: &tauri::WebviewWindow,
+) -> tauri::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    use gtk::prelude::*;
+    let own = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = own.clone();
+    main.with_webview(move |w| {
+        w.inner().connect_drag_motion(move |_, drag, _, _, _| {
+            seen.store(
+                drag.drag_get_source_widget().is_some(),
+                std::sync::atomic::Ordering::Release,
+            );
+            false
+        });
+    })?;
+    Ok(own)
+}
+
+/// Holds the dropped paths and tells the page where they landed; only with the file unlocked.
+fn files_dropped(app: &tauri::AppHandle, paths: Vec<std::path::PathBuf>, (x, y): (f64, f64)) {
+    let store = app.state::<store::Store>();
+    if store.require_unlocked().is_err() {
+        return;
+    }
+    let token = app.state::<sessions::Sessions>().dropped.put(paths);
+    // On Linux the position is in the web view's logical pixels, whatever its type says.
+    store.file.emit(file::FileEvent::Dropped { token, x, y });
 }
 
 /// The app's config, assets and icons. Generated in one place: on macOS the macro also embeds
@@ -600,6 +651,18 @@ mod ipc_tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("tylko w sesjach SSH"), "{e}");
+        // Locked: no listing, and nothing dropped is taken.
+        call(&w, "vault_lock", json!({})).unwrap();
+        for (command, body) in [
+            (
+                "sftp_list",
+                json!({ "id": id, "path": null, "child": null }),
+            ),
+            ("sftp_take_drop", json!({ "id": id, "token": 1 })),
+        ] {
+            let e = call(&w, command, body).unwrap_err();
+            assert!(e.to_string().contains("zablokowany"), "{e}");
+        }
         let e = call(&w, "sftp_cancel", json!({ "id": 999_999 })).unwrap_err();
         assert!(e.to_string().contains("zamknięta"), "{e}");
     }

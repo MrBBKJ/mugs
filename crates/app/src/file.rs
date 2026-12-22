@@ -343,6 +343,9 @@ pub enum FileEvent {
     OtherVersion,
     /// The window is closing with sessions open: ask, then `app_quit`.
     QuitAsked { sessions: usize },
+    /// Files were dropped on the window at `x`, `y` (CSS pixels): the file panel
+    /// under them takes them with `sftp_take_drop`.
+    Dropped { token: u64, x: f64, y: f64 },
 }
 
 /// Outcome of looking at the vault file.

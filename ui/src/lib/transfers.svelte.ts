@@ -15,7 +15,7 @@ export class Transfers {
   error = $state('');
   done = $state('');
   /** Server files the running upload would replace: asked first. */
-  replaceAsk = $state<string[] | null>(null);
+  replaceAsk = $state<{ names: string[]; total: number } | null>(null);
   /** Counts finished uploads, with the folder of the last: the panel reads it again. */
   uploaded = $state({ n: 0, dir: '' });
   waiting = $derived(this.jobs.slice(1));
@@ -32,6 +32,8 @@ export class Transfers {
   }
 
   remove(n: number) {
+    const job = this.jobs.find((j, i) => i > 0 && j.n === n);
+    if (job) api.sftpForget(this.id, job.batch).catch(() => {});
     this.jobs = this.jobs.filter((j, i) => i === 0 || j.n !== n);
   }
 
@@ -40,7 +42,10 @@ export class Transfers {
     asking.splice(asking.indexOf(this), 1);
     const job = this.jobs[0];
     if (yes && job?.kind === 'upload') job.replace = true;
-    else this.jobs.shift();
+    else {
+      if (job) api.sftpForget(this.id, job.batch).catch(() => {});
+      this.jobs.shift();
+    }
     this.run();
   }
 
@@ -57,8 +62,8 @@ export class Transfers {
           this.done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
         } else {
           const r = await api.sftpUpload(this.id, job.dir, job.batch, job.replace, show);
-          if (r.exists.length) {
-            this.replaceAsk = r.exists;
+          if (r.total) {
+            this.replaceAsk = { names: r.exists, total: r.total };
             asking.push(this);
             break;
           }

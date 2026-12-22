@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_FILES, barSummary, bytes, clipItems } from './fmt.ts';
+import { MAX_FILES, barSummary, bytes, clipItems, jobLabel, others } from './fmt.ts';
 
 const MAX_FILE = 4 * 2 ** 30;
 const f = (path: string, size: number, is_dir = false) => {
@@ -45,4 +45,9 @@ test('a copied folder counts as one, with everything in it', () => {
   const sum = barSummary(files);
   assert.deepEqual([sum.first, sum.rest, sum.total], ['plan', 'i 1 inny', '35 B']);
   assert.equal(barSummary(Array.from({ length: MAX_FILES + 1 }, () => f('plan/x', 1))).tooMany, true);
+});
+
+test('a job is named by its first item and how many more', () => {
+  assert.equal(jobLabel('a.txt', 1), 'a.txt');
+  assert.equal(jobLabel('a.txt', 3), `a.txt ${others(2)}`);
 });

@@ -267,6 +267,8 @@ export interface SftpListing {
   entries: { raw: string; name: string; dir: boolean; link: boolean; size: number | null; modified: number | null }[];
   more: boolean;
 }
+/** A batch waiting for upload: the first name and how many (0: cancelled). */
+export interface SftpPick { batch: number; name: string; count: number }
 export interface SftpProgress { file: string; index: number; count: number; done: number; total: number | null }
 
 /** Limits checked by the backend too (`model::notes`). */
@@ -373,7 +375,9 @@ export type FileEvent =
   /** Another (newer) program version wrote the file: changes paused, nothing overwritten. */
   | { kind: 'otherVersion' }
   /** The window is closing with sessions open: ask, then `appQuit`. */
-  | { kind: 'quitAsked'; sessions: number };
+  | { kind: 'quitAsked'; sessions: number }
+  /** Files dropped on the window at `x`, `y` (CSS pixels). */
+  | { kind: 'dropped'; token: number; x: number; y: number };
 
 export interface VersionView { savedBy: string; savedAt: number; hosts: number }
 /** Two versions of the file, neither continuing the other: the user keeps one. Names only. */
@@ -556,10 +560,12 @@ export const api = {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };
     return call<{ saved: number; folder: string; skipped: string[] }>('sftp_download', { id, batch, dir, names, progress });
   },
-  sftpPickUpload: (id: number) => call<{ batch: number; files: { name: string; size: number }[] }>('sftp_pick_upload', { id }),
+  sftpPickUpload: (id: number) => call<SftpPick>('sftp_pick_upload', { id }),
+  sftpTakeDrop: (id: number, token: number) => call<SftpPick>('sftp_take_drop', { id, token }),
+  sftpForget: (id: number, batch: number) => call<void>('sftp_forget', { id, batch }),
   sftpUpload: (id: number, dir: string, batch: number, replace: boolean, onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };
-    return call<{ sent: number; exists: string[] }>('sftp_upload', { id, dir, batch, replace, progress });
+    return call<{ sent: number; exists: string[]; total: number }>('sftp_upload', { id, dir, batch, replace, progress });
   },
   sftpCancel: (id: number) => call<void>('sftp_cancel', { id }),
   snippets: () => call<Snippet[]>('snippets_get'),

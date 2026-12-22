@@ -36,7 +36,9 @@ const sftpFs: Record<string, FakeEntry[]> = {
 };
 /** This computer's own settings (config.json). */
 const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, updateCheck: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16, hostCheckMinutes: 0 };
-let sftpPicked: { name: string; size: number }[] = [];
+let sftpPicked: { name: string; size: number; dir?: boolean }[] = [];
+let dropped: typeof sftpPicked = [];
+let dropToken = 0;
 const VT_KEYS = [
   ...Array.from({ length: 20 }, (_, i) => `f${i + 1}`), 'help', 'do',
   ...Array.from({ length: 15 }, (_, i) => `udk-f${i + 6}`),
@@ -108,6 +110,10 @@ let fileEvents: { onmessage: (e: unknown) => void } | null = null;
 const now = () => Math.floor(Date.now() / 1000);
 /** Dev helpers: `__conflict()` simulates another computer's edit, `__fileEvent(e)` any event. */
 (window as any).__fileEvent = (e: unknown) => fileEvents?.onmessage(e);
+(window as any).__dropFiles = (x: number, y: number, items: typeof dropped = [{ name: 'zdjecia', size: 0, dir: true }, { name: 'notatki.txt', size: 120 }]) => {
+  dropped = items;
+  fileEvents?.onmessage({ kind: 'dropped', token: ++dropToken, x, y });
+};
 let conflict: unknown = null;
 // `__demo()`: a host tree and shells with believable output, for the README screenshots.
 (window as any).__demo = () => {
@@ -1021,16 +1027,24 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       const ms = (window as any).__sftpMs;
       return ms ? new Promise((done) => setTimeout(() => done(result), ms)) : result;
     }
-    case 'sftp_pick_upload': sftpPicked = [{ name: 'raport.txt', size: 2048 }]; return { batch: 1, files: sftpPicked };
+    case 'sftp_pick_upload': sftpPicked = [{ name: 'raport.txt', size: 2048 }]; return { batch: 1, name: 'raport.txt', count: 1 };
+    // `__dropFiles(x, y, items)`: what was dropped, taken by the panel under the point.
+    case 'sftp_take_drop': {
+      if (a.token !== dropToken || !dropped.length) throw 'Nie ma czego wysłać (dowiązania są pomijane).';
+      sftpPicked = dropped;
+      dropped = [];
+      return { batch: 1, name: sftpPicked[0].name, count: sftpPicked.length };
+    }
+    case 'sftp_forget': return null;
     case 'sftp_upload': {
       const dir = atob(a.dir);
       const list = sftpFs[dir] ?? [];
       const exists = sftpPicked.filter((p) => list.some((e) => e.name === p.name)).map((p) => p.name);
-      if (exists.length && !a.replace) return { sent: 0, exists };
-      for (const p of sftpPicked) if (!list.some((e) => e.name === p.name)) list.push({ name: p.name, size: p.size });
-      const sent = sftpPicked.length;
+      if (exists.length && !a.replace) return { sent: 0, exists: exists.slice(0, 5), total: exists.length };
+      for (const p of sftpPicked) if (!list.some((e) => e.name === p.name)) list.push({ name: p.name, size: p.size, dir: p.dir });
+      const sent = sftpPicked.filter((p) => !p.dir).length;
       sftpPicked = [];
-      return { sent, exists: [] };
+      return { sent, exists: [], total: 0 };
     }
     case 'sftp_cancel': return null;
     case 'snippets_get': need(); return JSON.parse(JSON.stringify(snippets));

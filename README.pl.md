@@ -25,7 +25,7 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
 ## Co potrafi
 
 - **SSH:** plik klucza, agent SSH albo hasło; bastiony; włączany świadomie tryb starych algorytmów
-  dla dawnych serwerów; panel plików SFTP obok sesji; przekierowanie portów dla hosta, lokalne
+  dla dawnych serwerów; panel plików SFTP obok sesji (na Linuksie pliki i foldery można na niego przeciągnąć); przekierowanie portów dla hosta, lokalne
   (`-L`) i zdalne (`-R`); samoczynne ponowne łączenie.
 - **Telnet:** własny klient RFC 854 z negocjacją typu terminala i rozmiaru okna, z widocznym
   ostrzeżeniem.

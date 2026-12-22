@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { slideIn } from './motion';
-  import { api, type SftpListing, type SftpProgress } from './api';
+  import { api, type SftpListing, type SftpPick, type SftpProgress } from './api';
   import Icon from './Icon.svelte';
-  import { bytes, others } from './fmt';
+  import { bytes, jobLabel } from './fmt';
   import { locale, t } from './i18n';
   import { transfers } from './transfers.svelte';
 
@@ -40,7 +40,8 @@
     const { n, dir } = queue.uploaded;
     if (n === seen) return;
     seen = n;
-    untrack(() => { if (listing?.path === dir) load(dir); });
+    // Not behind the lock screen: the server's folder is not read then.
+    untrack(() => { if (listing?.path === dir && !panel.closest('[inert]')) load(dir); });
   });
 
   const date = (t: number | null) =>
@@ -62,7 +63,7 @@
     try {
       const batch = await api.sftpPickDownload(id);
       if (batch === null) return;
-      queue.add({ kind: 'download', dir, batch, names, label: first + (names.length > 1 ? ` ${others(names.length - 1)}` : '') });
+      queue.add({ kind: 'download', dir, batch, names, label: jobLabel(first, names.length) });
       picked = new Set();
     } catch (e) {
       error = String(e);
@@ -71,20 +72,29 @@
 
   const percent = (p: SftpProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : null);
 
-  async function upload() {
+  /** Queues what `pick` gives, into the folder on screen now. */
+  async function upload(pick: () => Promise<SftpPick>) {
     if (!listing) return;
     error = '';
     const dir = listing.path;
     try {
-      const { batch, files } = await api.sftpPickUpload(id);
-      if (files.length) queue.add({ kind: 'upload', dir, batch, replace: false, label: files[0].name + (files.length > 1 ? ` ${others(files.length - 1)}` : '') });
+      const { batch, name, count } = await pick();
+      if (count) queue.add({ kind: 'upload', dir, batch, replace: false, label: jobLabel(name, count) });
     } catch (e) {
       error = String(e);
     }
   }
+
+  let panel: HTMLElement;
+  // Sent by App to the panel under files dropped from the file manager.
+  onMount(() => {
+    const drop = (e: Event) => upload(() => api.sftpTakeDrop(id, (e as CustomEvent<number>).detail));
+    panel.addEventListener('filedrop', drop);
+    return () => panel.removeEventListener('filedrop', drop);
+  });
 </script>
 
-<aside class="files" aria-label={t('session.sftp')} transition:slideIn>
+<aside class="files" data-filedrop bind:this={panel} aria-label={t('session.sftp')} transition:slideIn>
   <div class="bar">
     <button type="button" class="icon" title={t('session.sftp.up')} aria-label={t('session.sftp.up')} disabled={busy || !listing?.parent}
       onclick={() => load(listing!.parent)}><Icon name="arrowUp" size={16} /></button>
@@ -92,7 +102,7 @@
     <button type="button" class="icon" title={t('session.sftp.refresh')} aria-label={t('session.sftp.refresh')} disabled={busy || !listing}
       onclick={() => load(listing!.path)}><Icon name="refresh" size={16} /></button>
     <button type="button" class="icon" title={t('session.sftp.upload')} aria-label={t('session.sftp.upload')} disabled={!listing}
-      onclick={upload}><Icon name="upload" size={16} /></button>
+      onclick={() => upload(() => api.sftpPickUpload(id))}><Icon name="upload" size={16} /></button>
     <button type="button" class="icon" title={t('session.sftp.close')} aria-label={t('session.sftp.close')} onclick={onclose}>
       <Icon name="x" size={16} /></button>
   </div>

@@ -25,7 +25,7 @@ Settings. [Polski opis](README.pl.md)
 ## Features
 
 - **SSH:** key file, SSH agent or password; jump hosts; an opt-in mode with legacy algorithms
-  for old servers; SFTP file panel next to the session; port forwarding per host, local (`-L`)
+  for old servers; SFTP file panel next to the session (on Linux files and folders can be dragged onto it); port forwarding per host, local (`-L`)
   and remote (`-R`); automatic reconnect.
 - **Telnet:** own RFC 854 client with terminal type and window size negotiation, shown with a
   warning.

@@ -48,6 +48,12 @@ vault = { version = "0.6.0", path = "../vault" }
 yubikey = { version = "0.6.0", path = "../yubikey" }
 zeroize = { version = "1.9.2", features = ["serde"] }
 
+# The same as wry uses: to tell a drag begun in the page from one of the file manager.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+libc = "0.2.191"
+webkit2gtk = "3"
+
 [lints]
 workspace = true
 

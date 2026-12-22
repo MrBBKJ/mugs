@@ -46,6 +46,9 @@ const GB = 2 ** 30;
 /** "i 2 inne", "and 2 more". */
 export const others = (n: number) => t('session.others', { n });
 
+/** A queued transfer: the first name, and how many more. */
+export const jobLabel = (first: string, count: number) => first + (count > 1 ? ` ${others(count - 1)}` : '');
+
 /** Size as shown: a server can claim any number, so past the limit it says "ponad 16 GB". */
 export const sizeText = (b: number, l = DEFAULT_LIMITS) => (b > l.totalGb * GB ? t('session.over', { gb: l.totalGb }) : bytes(b));
 

@@ -41,6 +41,8 @@ pub struct Sessions {
     grab: std::sync::OnceLock<keygrab::Grab>,
     /// Connects in progress, by the UI's attempt number: firing one abandons that connect.
     pending: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// Files dropped on the window, not yet taken by a file panel.
+    pub(crate) dropped: crate::sftp::Dropped,
 }
 
 /// The map owns the only command sender and `_stop`: removing the entry (tab closed, file
@@ -277,6 +279,7 @@ impl Sessions {
             grab_target: Arc::default(),
             grab: std::sync::OnceLock::new(),
             pending: Mutex::default(),
+            dropped: Default::default(),
         }
     }
 
@@ -419,6 +422,7 @@ impl Sessions {
     /// The hosts file was locked: sessions go on, but session logs stop and offers of local
     /// files to RDP servers end (nothing more leaves or is saved without the password).
     pub fn locked(&self) {
+        self.dropped.clear();
         // No session gets the captured system keys behind the lock screen (the canvas takes
         // them back on focus after unlocking).
         *self

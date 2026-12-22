@@ -1228,9 +1228,10 @@
 
 {#if asking[0]}
   {const q = $derived(asking[0])}
-  {const names = $derived(q.replaceAsk ?? [])}
+  {const names = $derived(q.replaceAsk?.names ?? [])}
+  {const total = $derived(q.replaceAsk?.total ?? 0)}
   <ConfirmDialog title={t('session.sftp.replace.title')}
-    text={t('session.sftp.replace.text', { names: names.slice(0, 5).join(', ') + (names.length > 5 ? ' ' + others(names.length - 5) : '') })}
+    text={t('session.sftp.replace.text', { names: names.join(', ') + (total > names.length ? ' ' + others(total - names.length) : '') })}
     ok={t('session.sftp.replace.ok')} onanswer={(yes) => q.answerReplace(yes)} />
 {/if}
 

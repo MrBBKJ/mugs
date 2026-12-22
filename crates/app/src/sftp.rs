@@ -6,7 +6,7 @@
 //! readable by this user, never into the program's or a hidden folder) and a file that did
 //! not finish is removed. Uploads never replace a server file unless the user said so.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -37,10 +37,13 @@ const MAX_NAME: usize = 4096;
 /// Replies read for one folder: a server that keeps answering with nothing new must not hold
 /// the listing forever.
 const MAX_ROUNDS: usize = 1000;
-/// Files in one download or upload.
-const MAX_FILES: usize = 1000;
-/// Bytes in one download or upload.
-const MAX_TRANSFER: u64 = 64 << 30;
+/// Files and folders waiting for upload in one session, all batches together: each holds its
+/// paths in memory.
+const MAX_QUEUED: usize = 100_000;
+/// Bytes saved from a server file that does not say its size (it could go on forever).
+const MAX_UNSIZED: u64 = 64 << 30;
+/// Names of files to be replaced that the question gets.
+const SHOWN_EXISTS: usize = 5;
 /// Read size: a server that allows less just sends less.
 const CHUNK: u32 = 128 * 1024;
 /// Write size every server must take (the SFTP draft guarantees about 32 KB packets); more only
@@ -62,10 +65,12 @@ pub struct Slot {
     /// The host's character set (for names); `None`: not an SSH session.
     charset: Option<Charset>,
     sftp: tokio::sync::Mutex<Option<Arc<RawSftpSession>>>,
-    /// Local files picked for uploads (picked in Rust, never named by the page), one entry
-    /// per pick, so that a later one cannot change what a waiting upload sends.
-    picked: Mutex<Vec<(u64, Vec<PathBuf>)>>,
+    /// Local files picked or dropped for uploads (never named by the page), and download
+    /// folders: one entry per pick, so that a later one cannot change what a waiting job does.
+    picked: Mutex<Vec<(u64, Arc<Vec<Item>>)>>,
     batch: AtomicU64,
+    /// Server files the user was asked about replacing, by batch: only they are cut.
+    asked: Mutex<Vec<(u64, HashSet<Vec<u8>>)>>,
     /// Raised to stop the transfer in progress.
     cancel: AtomicU64,
     busy: AtomicBool,
@@ -76,21 +81,161 @@ pub struct Slot {
     partial: Mutex<Option<PathBuf>>,
 }
 
+/// A local file or folder waiting to be sent.
+struct Item {
+    local: PathBuf,
+    /// Where it goes under the server folder.
+    rel: PathBuf,
+    dir: bool,
+    /// The file as it was when picked (see [`identity`]).
+    id: Option<(u64, u64)>,
+}
+
+/// Which file this is, so that one swapped in under the same path while the upload waited is
+/// not sent. shortcut: Unix only (std has no stable file id on Windows); use
+/// `GetFileInformationByHandle` there if the swap matters.
+fn identity(m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// Files dropped on the window, held until the page says which file panel was under them.
+/// Only the last drop, taken once.
+#[derive(Default)]
+pub struct Dropped(Mutex<(u64, Vec<PathBuf>)>);
+
+impl Dropped {
+    /// The token [`sftp_take_drop`] takes them with.
+    pub fn put(&self, mut paths: Vec<PathBuf>) -> u64 {
+        // What is not a `file://` address arrives as a relative path that means nothing.
+        paths.retain(|p| p.is_absolute());
+        let mut d = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        d.0 += 1;
+        d.1 = paths;
+        d.0
+    }
+
+    fn take(&self, token: u64) -> Vec<PathBuf> {
+        let mut d = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if d.0 == token {
+            std::mem::take(&mut d.1)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = Vec::new();
+    }
+}
+
+/// `roots` and everything in their folders, a folder always before what is in it. Links and
+/// special files are left out; a folder that cannot be read or too many entries fail it all.
+fn walk(roots: Vec<PathBuf>, room: usize) -> Res<Vec<Item>> {
+    /// `at`: where it is looked at; `local`: its path, kept for the upload.
+    fn add(items: &mut Vec<Item>, at: &Path, local: PathBuf, rel: PathBuf, room: usize) -> Res<()> {
+        let m = std::fs::symlink_metadata(at).map_err(|e| format!("{}: {e}", local.display()))?;
+        if m.is_dir() || m.is_file() {
+            if items.len() >= room {
+                return Err(too_many());
+            }
+            items.push(Item {
+                dir: m.is_dir(),
+                id: identity(&m),
+                local,
+                rel,
+            });
+        }
+        Ok(())
+    }
+    let mut items = Vec::new();
+    for root in roots {
+        let rel = root.file_name().map(PathBuf::from).unwrap_or_default();
+        add(&mut items, &root, root.clone(), rel, room)?;
+    }
+    let mut at = 0;
+    while at < items.len() {
+        if items[at].dir {
+            let (dir, rel) = (items[at].local.clone(), items[at].rel.clone());
+            let failed = |e| format!("{}: {e}", dir.display());
+            // Read, and its entries looked at, through the folder held open (`from`).
+            let (_held, from) = open_folder(&dir, items[at].id).map_err(failed)?;
+            for entry in std::fs::read_dir(&from).map_err(failed)? {
+                let name = entry.map_err(failed)?.file_name();
+                let local = dir.join(&name);
+                add(&mut items, &from.join(&name), local, rel.join(&name), room)?;
+            }
+        }
+        at += 1;
+    }
+    Ok(items)
+}
+
+/// The folder that was found at `dir`, not a link or another one put in its place since: held
+/// open, and the path that reads through that handle whatever happens to `dir` meanwhile.
+#[cfg(target_os = "linux")]
+fn open_folder(dir: &Path, id: Option<(u64, u64)>) -> std::io::Result<(std::fs::File, PathBuf)> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    if identity(&held.metadata()?) != id {
+        return Err(changed_folder());
+    }
+    let through = format!("/proc/self/fd/{}", held.as_raw_fd()).into();
+    Ok((held, through))
+}
+
+/// shortcut: checked by path, then read by path (files are dropped on Linux only, see
+/// `main`); hold the folder open here too before turning native drop on elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn open_folder(dir: &Path, id: Option<(u64, u64)>) -> std::io::Result<((), PathBuf)> {
+    let now = std::fs::symlink_metadata(dir)?;
+    if !now.is_dir() || identity(&now) != id {
+        return Err(changed_folder());
+    }
+    Ok(((), dir.into()))
+}
+
+fn changed_folder() -> std::io::Error {
+    std::io::Error::other(trs!(
+        "Folder zmienił się podczas czytania.",
+        "A folder changed while it was read."
+    ))
+}
+
+fn too_many() -> String {
+    tr!(
+        "Za dużo plików w kolejce (najwyżej {MAX_QUEUED}).",
+        "Too many files queued (at most {MAX_QUEUED})."
+    )
+}
+
 /// Bytes moved since `start`, and until when the transfer counts as active.
 #[derive(Default)]
 struct Flow {
     start: Option<Instant>,
     bytes: u64,
     active_until: Option<Instant>,
-    /// How long this transfer has held off the auto-lock so far (at most [`MAX_AWAKE`]).
-    awake: Duration,
+    /// When the transfer started: past [`MAX_AWAKE`] from then it no longer counts.
+    began: Option<Instant>,
 }
 
 /// A transfer keeps the file unlocked only while at least this much moves per window: a
 /// server that sends a byte now and then must not hold off the auto-lock forever.
 const FLOW_BYTES: u64 = 64 * 1024;
 const FLOW_WINDOW: Duration = Duration::from_secs(10);
-/// A transfer holds off the auto-lock for at most this long in all: a server feeding just
+/// A transfer holds off the auto-lock for at most this long from its start: a server feeding just
 /// enough bytes cannot keep the file open for days. The transfer itself goes on after a lock.
 const MAX_AWAKE: Duration = Duration::from_secs(60 * 60);
 
@@ -127,7 +272,10 @@ impl Slot {
 
     /// `n` more bytes went one way or the other.
     fn moved(&self, n: u64) {
-        let now = Instant::now();
+        self.moved_at(Instant::now(), n);
+    }
+
+    fn moved_at(&self, now: Instant, n: u64) {
         let mut f = self.flow.lock().unwrap_or_else(PoisonError::into_inner);
         if f.start.is_none_or(|s| now.duration_since(s) > FLOW_WINDOW) {
             f.start = Some(now);
@@ -135,12 +283,10 @@ impl Slot {
         }
         f.bytes += n;
         if f.bytes >= FLOW_BYTES {
-            let until = now + FLOW_WINDOW;
-            let from = f.active_until.map_or(now, |u| u.max(now));
-            f.awake += until.saturating_duration_since(from);
-            if f.awake <= MAX_AWAKE {
-                f.active_until = Some(until);
-            }
+            // The end is fixed by the clock, not by the time counted as active: bursts far
+            // apart, each restarting the idle time, would otherwise go on for days.
+            let end = *f.began.get_or_insert(now) + MAX_AWAKE;
+            f.active_until = Some(end.min(now + FLOW_WINDOW));
             f.start = Some(now);
             f.bytes = 0;
         }
@@ -377,10 +523,12 @@ fn trim_end(p: &[u8]) -> &[u8] {
 #[tauri::command]
 pub async fn sftp_list(
     sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
     id: u64,
     path: Option<String>,
     child: Option<String>,
 ) -> Res<Listing> {
+    store.require_unlocked()?;
     let mut path = path.as_deref().map(unb64).transpose()?.unwrap_or_default();
     if let Some(child) = child.as_deref().map(unb64).transpose()? {
         path = SftpString::from(path).join(child).into_bytes();
@@ -440,7 +588,10 @@ impl<'a> Busy<'a> {
                 )
             })?;
         // Each transfer starts with its own flow and auto-lock allowance.
-        *slot.flow.lock().unwrap_or_else(PoisonError::into_inner) = Flow::default();
+        *slot.flow.lock().unwrap_or_else(PoisonError::into_inner) = Flow {
+            began: Some(Instant::now()),
+            ..Flow::default()
+        };
         Ok(Busy(slot))
     }
 }
@@ -516,22 +667,19 @@ async fn download_one(
     remote: SftpString,
     dir: &Path,
     name: &str,
-    total: &mut u64,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<PathBuf> {
     let partial = Mutex::default();
-    download_into(raw, remote, dir, name, total, on, progress, &partial).await
+    download_into(raw, remote, dir, name, on, progress, &partial).await
 }
 
 /// `partial`: holds the file while it is written.
-#[allow(clippy::too_many_arguments)]
 async fn download_into(
     raw: &RawSftpSession,
     remote: SftpString,
     dir: &Path,
     name: &str,
-    total: &mut u64,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     partial: &Mutex<Option<PathBuf>>,
@@ -546,7 +694,7 @@ async fn download_into(
         .and_then(|a| a.attrs.size);
     // The file as it was at `stat` (as the RDP sibling: never past the size given); a growing
     // file is cut there. shortcut: no size (or 0, e.g. /proc files) reads to the end, bounded
-    // only by MAX_TRANSFER; refuse or cap harder if a server is seen abusing that.
+    // only by MAX_UNSIZED; refuse or cap harder if a server is seen abusing that.
     let limit = size.filter(|&n| n > 0).unwrap_or(u64::MAX);
     let handle = raw
         .open(remote, OpenFlags::READ, FileAttributes::empty())
@@ -597,11 +745,10 @@ async fn download_into(
             let room = usize::try_from(limit - offset).unwrap_or(usize::MAX);
             let data = &data[..data.len().min(asked as usize).min(room)];
             offset += data.len() as u64;
-            *total += data.len() as u64;
-            if *total > MAX_TRANSFER {
+            if limit == u64::MAX && offset > MAX_UNSIZED {
                 return Err(trs!(
-                    "Za dużo danych naraz (najwyżej 64 GB).",
-                    "Too much data at once (at most 64 GB)."
+                    "Plik bez podanego rozmiaru ma ponad 64 GB.",
+                    "A file with no size given is over 64 GB."
                 )
                 .into());
             }
@@ -652,24 +799,24 @@ pub async fn sftp_download(
     names: Vec<String>,
     progress: Channel<Progress>,
 ) -> Res<Downloaded> {
+    // Taken first: whatever fails, the page drops the job and nothing else would free it.
+    let taken = sessions.sftp_slot(id)?.take_pick(batch);
     store.require_unlocked()?;
-    if names.is_empty() || names.len() > MAX_FILES {
+    if names.is_empty() || names.len() > MAX_ENTRIES {
         return Err(tr!(
-            "Wybierz od 1 do {MAX_FILES} plików.",
-            "Choose 1 to {MAX_FILES} files."
+            "Wybierz od 1 do {MAX_ENTRIES} plików.",
+            "Choose 1 to {MAX_ENTRIES} files."
         ));
     }
     let dir = SftpString::from(unb64(&dir)?);
     let names = names.iter().map(|n| unb64(n)).collect::<Res<Vec<_>>>()?;
     let (slot, raw) = session(&sessions, id).await?;
     let charset = slot.charset.expect("checked in session");
-    let local = {
-        let mut all = slot.picked.lock().unwrap_or_else(PoisonError::into_inner);
-        all.iter()
-            .position(|(b, _)| *b == batch)
-            .and_then(|i| all.remove(i).1.pop())
-    };
-    let Some(local) = local else {
+    let Some(local) = taken
+        .as_deref()
+        .and_then(|t| t.first())
+        .map(|i| i.local.clone())
+    else {
         return Err(trs!("Najpierw wybierz folder.", "Choose the folder first.").into());
     };
     // Again: the folder may have changed while the download waited.
@@ -681,7 +828,7 @@ pub async fn sftp_download(
         slot: &slot,
         generation: slot.cancel.load(Ordering::Acquire),
     };
-    let (mut saved, mut skipped, mut total) = (0, Vec::new(), 0u64);
+    let (mut saved, mut skipped) = (0, Vec::new());
     let mut last = Instant::now() - PROGRESS_EVERY;
     for (index, raw_name) in names.iter().enumerate() {
         let name = shown(charset, raw_name);
@@ -710,29 +857,20 @@ pub async fn sftp_download(
             }
         };
         let on = || go.on();
-        download_into(
-            &raw,
-            remote,
-            &local,
-            &name,
-            &mut total,
-            &on,
-            &mut report,
-            &slot.partial,
-        )
-        .await
-        // The channel may be what broke: the next transfer opens a new one.
-        .inspect_err(|_| forget_channel(&slot))
-        .map_err(|e| {
-            if saved > 0 {
-                tr!(
-                    "{e} Zapisano wcześniej plików: {saved}.",
-                    "{e} Files saved before: {saved}."
-                )
-            } else {
-                e
-            }
-        })?;
+        download_into(&raw, remote, &local, &name, &on, &mut report, &slot.partial)
+            .await
+            // The channel may be what broke: the next transfer opens a new one.
+            .inspect_err(|_| forget_channel(&slot))
+            .map_err(|e| {
+                if saved > 0 {
+                    tr!(
+                        "{e} Zapisano wcześniej plików: {saved}.",
+                        "{e} Files saved before: {saved}."
+                    )
+                } else {
+                    e
+                }
+            })?;
         saved += 1;
     }
     Ok(Downloaded {
@@ -742,29 +880,57 @@ pub async fn sftp_download(
     })
 }
 
-/// Picks kept at most; the oldest is forgotten first.
-const MAX_PICKS: usize = 32;
-
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Pick {
     /// What [`sftp_upload`] is told to send.
     batch: u64,
-    files: Vec<Picked>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Picked {
+    /// The first picked or dropped name, and how many there are (0: the user cancelled).
     name: String,
-    size: u64,
+    count: usize,
 }
 
-fn keep_pick(slot: &Slot, batch: u64, paths: Vec<PathBuf>) {
-    let mut all = slot.picked.lock().unwrap_or_else(PoisonError::into_inner);
-    all.push((batch, paths));
-    let extra = all.len().saturating_sub(MAX_PICKS);
-    all.drain(..extra);
+impl Slot {
+    /// Entries still free for new batches.
+    fn room(&self) -> usize {
+        let all = self.picked.lock().unwrap_or_else(PoisonError::into_inner);
+        MAX_QUEUED.saturating_sub(all.iter().map(|(_, i)| i.len()).sum())
+    }
+
+    fn keep_pick(&self, items: Vec<Item>) -> Res<Pick> {
+        let top = || items.iter().filter(|i| i.rel.components().count() == 1);
+        let name = top()
+            .next()
+            .map(|i| i.rel.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let count = top().count();
+        let batch = self.batch.fetch_add(1, Ordering::AcqRel);
+        if count > 0 {
+            let mut all = self.picked.lock().unwrap_or_else(PoisonError::into_inner);
+            if all.iter().map(|(_, i)| i.len()).sum::<usize>() + items.len() > MAX_QUEUED {
+                return Err(too_many());
+            }
+            all.push((batch, Arc::new(items)));
+        }
+        Ok(Pick { batch, name, count })
+    }
+
+    fn take_pick(&self, batch: u64) -> Option<Arc<Vec<Item>>> {
+        let mut all = self.picked.lock().unwrap_or_else(PoisonError::into_inner);
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(b, _)| *b != batch);
+        let at = all.iter().position(|(b, _)| *b == batch)?;
+        Some(all.remove(at).1)
+    }
+}
+
+/// A queued job the user removed, or did not let replace.
+#[tauri::command]
+pub fn sftp_forget(sessions: State<'_, Sessions>, id: u64, batch: u64) -> Res<()> {
+    sessions.sftp_slot(id)?.take_pick(batch);
+    Ok(())
 }
 
 /// The folder a download goes to, settled when it is queued (the set one, else asked), so
@@ -781,10 +947,16 @@ pub async fn sftp_pick_download<R: Runtime>(
     let Some(local) = crate::file::download_folder(&app, &store).await else {
         return Ok(None);
     };
+    // Again: the file may have been locked while the system's window was open.
+    store.require_unlocked()?;
     crate::rdp_files::check_save_folder(&store, &local)?;
-    let batch = slot.batch.fetch_add(1, Ordering::AcqRel);
-    keep_pick(&slot, batch, vec![local]);
-    Ok(Some(batch))
+    let item = Item {
+        local,
+        rel: "folder".into(),
+        dir: true,
+        id: None,
+    };
+    Ok(Some(slot.keep_pick(vec![item])?.batch))
 }
 
 /// Local files for the next upload, picked in the system's window (only plain files).
@@ -808,34 +980,49 @@ pub async fn sftp_pick_upload<R: Runtime>(
         .pick_files(move |p| {
             let _ = tx.send(p);
         });
-    let paths: Vec<PathBuf> = rx
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    let paths = rx.await.ok().flatten().unwrap_or_default();
+    store.require_unlocked()?;
+    let items = paths
         .into_iter()
         .filter_map(|p| p.into_path().ok())
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
-        .take(MAX_FILES)
-        .collect();
-    let picked = paths
-        .iter()
-        .map(|p| Picked {
-            name: p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+        .filter_map(|local| {
+            let m = std::fs::metadata(&local).ok().filter(|m| m.is_file())?;
+            Some(Item {
+                rel: local.file_name()?.into(),
+                dir: false,
+                id: identity(&m),
+                local,
+            })
         })
         .collect();
-    let batch = slot.batch.fetch_add(1, Ordering::AcqRel);
-    if !paths.is_empty() {
-        keep_pick(&slot, batch, paths);
+    slot.keep_pick(items)
+}
+
+/// The files and folders dropped on the window (`token`: from the drop event), queued for
+/// this session's upload.
+#[tauri::command]
+pub async fn sftp_take_drop(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+    token: u64,
+) -> Res<Pick> {
+    store.require_unlocked()?;
+    let slot = sessions.sftp_slot(id)?;
+    let roots = sessions.dropped.take(token);
+    let room = slot.room();
+    let items = tauri::async_runtime::spawn_blocking(move || walk(roots, room))
+        .await
+        .map_err(|e| e.to_string())??;
+    store.require_unlocked()?;
+    if items.is_empty() {
+        return Err(trs!(
+            "Nie ma czego wysłać (dowiązania są pomijane).",
+            "Nothing to send (links are skipped)."
+        )
+        .into());
     }
-    Ok(Pick {
-        batch,
-        files: picked,
-    })
+    slot.keep_pick(items)
 }
 
 /// Sends `local` to the server as `remote`. Without `replace` an existing server file is never
@@ -843,9 +1030,9 @@ pub async fn sftp_pick_upload<R: Runtime>(
 async fn upload_one(
     raw: &RawSftpSession,
     local: &Path,
+    picked: Option<(u64, u64)>,
     remote: SftpString,
     replace: bool,
-    total: &mut u64,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<()> {
@@ -853,7 +1040,19 @@ async fn upload_one(
     // A regular file only (one replaced by a FIFO since it was picked would hang the upload).
     let file = vault::open_file(local).map_err(|e| format!("{}: {e}", local.display()))?;
     let mut file = tokio::fs::File::from_std(file);
-    let size = file.metadata().await.ok().map(|m| m.len());
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("{}: {e}", local.display()))?;
+    // The file picked, not one a link or a swapped folder leads to now.
+    if identity(&meta) != picked {
+        return Err(trs!(
+            "Plik zmienił się od wybrania.",
+            "The file changed after it was picked."
+        )
+        .into());
+    }
+    let size = Some(meta.len());
     let flags = OpenFlags::WRITE
         | OpenFlags::CREATE
         | if replace {
@@ -889,14 +1088,6 @@ async fn upload_one(
             if n == 0 {
                 break;
             }
-            *total += n as u64;
-            if *total > MAX_TRANSFER {
-                return Err(trs!(
-                    "Za dużo danych naraz (najwyżej 64 GB).",
-                    "Too much data at once (at most 64 GB)."
-                )
-                .to_string());
-            }
             while acks.len() >= depth(acked, started, chunk)
                 && let Some((sent, ack)) = acks.pop_front()
             {
@@ -930,15 +1121,182 @@ async fn upload_one(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Uploaded {
     sent: usize,
-    /// Already on the server (nothing was sent): ask, then call again with `replace`.
+    /// Already on the server (nothing was sent): ask, then call again with `replace`. The
+    /// first few names, and how many there are.
     exists: Vec<String>,
+    total: usize,
+    /// Full server paths of all of them.
+    #[serde(skip)]
+    asked: HashSet<Vec<u8>>,
 }
 
-/// Sends the picked files into server folder `dir` (base64 bytes).
+/// The server paths (relative) of `items`. Each name exactly as it is here, and no two alike:
+/// a name the host's character set cannot hold would land (or replace a file) under another.
+fn remote_names(charset: Charset, items: &[Item]) -> Res<Vec<Vec<u8>>> {
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .map(|item| {
+            let mut path = Vec::new();
+            let mut good = true;
+            for part in item.rel.iter() {
+                let name = part.to_str().unwrap_or_default();
+                let bytes = codec::encode(charset, name);
+                // A Windows server takes `\\` as a separator: no way out of the folder.
+                good &= !name.is_empty()
+                    && !name.split('\\').any(|p| p == "..")
+                    && codec::decode_whole(charset, &bytes) == name
+                    && !bytes.contains(&b'/');
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(&bytes);
+            }
+            if !good || path.is_empty() || !seen.insert(path.clone()) {
+                let name = item.rel.to_string_lossy();
+                return Err(tr!(
+                    "Nazwy „{name}” nie da się zapisać w kodowaniu serwera.",
+                    "The name “{name}” cannot be written in the server's character set."
+                ));
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+/// What is already on the server where `items` go. A folder there is joined, not replaced; a
+/// file where a folder should be (or the other way) fails before anything is sent.
+async fn taken_names(
+    raw: &RawSftpSession,
+    dir: &SftpString,
+    items: &[Item],
+    names: &[Vec<u8>],
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut FileProgress<'_>,
+) -> Res<Vec<usize>> {
+    // Folders not there yet: nothing under them can be, so it is not asked about.
+    let mut missing: HashSet<&[u8]> = HashSet::new();
+    let mut taken = Vec::new();
+    for (i, (item, name)) in items.iter().zip(names).enumerate() {
+        on()?;
+        // Thousands of questions to the server take a while: shown, so it can be stopped.
+        progress(&item.rel, i, items.len(), 0, None);
+        let parent = name.iter().rposition(|&b| b == b'/').map(|at| &name[..at]);
+        let found = if parent.is_some_and(|p| missing.contains(p)) {
+            None
+        } else {
+            match raw.lstat(dir.join(name)).await {
+                Ok(a) => Some(a.attrs),
+                Err(SftpError::Status(_)) => None,
+                Err(e) => return Err(error(e)),
+            }
+        };
+        let Some(found) = found else {
+            if item.dir {
+                missing.insert(name);
+            }
+            continue;
+        };
+        // A link to a folder is a folder to put files in.
+        let is_dir = found.file_type().is_dir()
+            || (found.file_type().is_symlink()
+                && raw
+                    .stat(dir.join(name))
+                    .await
+                    .is_ok_and(|a| a.attrs.file_type().is_dir()));
+        if item.dir != is_dir {
+            let name = item.rel.display();
+            return Err(tr!(
+                "Na serwerze „{name}” jest czymś innym (plik albo folder).",
+                "On the server “{name}” is something else (a file or a folder)."
+            ));
+        }
+        if !item.dir {
+            taken.push(i);
+        }
+    }
+    Ok(taken)
+}
+
+/// The file, which of how many, bytes done, its size.
+type FileProgress<'a> = dyn FnMut(&Path, usize, usize, u64, Option<u64>) + Send + 'a;
+
+async fn send_items(
+    raw: &RawSftpSession,
+    charset: Charset,
+    dir: &SftpString,
+    items: &[Item],
+    // The server files the user agreed to replace (`None`: not asked yet).
+    approved: Option<&HashSet<Vec<u8>>>,
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut FileProgress<'_>,
+) -> Res<Uploaded> {
+    let names = remote_names(charset, items)?;
+    let taken = taken_names(raw, dir, items, &names, on, progress).await?;
+    let full = |i: usize| dir.join(&names[i]).into_bytes();
+    // Also asked again when a file appeared since the question.
+    if taken
+        .iter()
+        .any(|&i| !approved.is_some_and(|a| a.contains(&full(i))))
+    {
+        return Ok(Uploaded {
+            sent: 0,
+            total: taken.len(),
+            asked: taken.iter().map(|&i| full(i)).collect(),
+            // As the server names them.
+            exists: taken
+                .iter()
+                .take(SHOWN_EXISTS)
+                .map(|&i| shown(charset, &names[i]))
+                .collect(),
+        });
+    }
+    let count = items.iter().filter(|i| !i.dir).count();
+    let mut sent = 0;
+    for (item, name) in items.iter().zip(&names) {
+        on()?;
+        let remote = dir.join(name);
+        let result = if item.dir {
+            match raw.mkdir(remote.clone(), FileAttributes::empty()).await {
+                Ok(_) => Ok(()),
+                // Already there is fine.
+                Err(e) => match raw.stat(remote).await {
+                    Ok(a) if a.attrs.file_type().is_dir() => Ok(()),
+                    _ => Err(error(e)),
+                },
+            }
+        } else {
+            let mut report = |done, size| progress(&item.rel, sent, count, done, size);
+            // Cut only what was asked about; anything else must be new.
+            let replace = approved.is_some_and(|a| a.contains(remote.as_bytes()));
+            upload_one(raw, &item.local, item.id, remote, replace, on, &mut report).await
+        };
+        result.map_err(|e| {
+            let name = item.rel.display();
+            if sent > 0 {
+                tr!(
+                    "„{name}”: {e} Wysłano wcześniej plików: {sent}.",
+                    "“{name}”: {e} Files sent before: {sent}."
+                )
+            } else {
+                tr!("„{name}”: {e}", "“{name}”: {e}")
+            }
+        })?;
+        sent += usize::from(!item.dir);
+    }
+    Ok(Uploaded {
+        sent,
+        exists: Vec::new(),
+        total: 0,
+        asked: HashSet::new(),
+    })
+}
+
+/// Sends a picked or dropped batch into server folder `dir` (base64 bytes).
 #[tauri::command]
 pub async fn sftp_upload(
     sessions: State<'_, Sessions>,
@@ -949,110 +1307,87 @@ pub async fn sftp_upload(
     replace: bool,
     progress: Channel<Progress>,
 ) -> Res<Uploaded> {
-    store.require_unlocked()?;
-    let dir = SftpString::from(unb64(&dir)?);
-    let (slot, raw) = session(&sessions, id).await?;
-    let charset = slot.charset.expect("checked in session");
-    let picked = slot
-        .picked
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|(b, _)| *b == batch)
-        .map(|(_, paths)| paths.clone())
-        .unwrap_or_default();
-    if picked.is_empty() {
-        return Err(trs!(
-            "Najpierw wybierz pliki do wysłania.",
-            "Choose the files to send first."
-        )
-        .into());
-    }
-    // Each name exactly as it is here, and no two alike on the server: a name the host's
-    // character set cannot hold would land (or replace a file) under another one.
-    let mut names: Vec<(String, Vec<u8>)> = Vec::with_capacity(picked.len());
-    for p in &picked {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let bytes = codec::encode(charset, name);
-        let back = codec::decode_whole(charset, &bytes);
-        if name.is_empty() || back != name || names.iter().any(|(_, b)| *b == bytes) {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            return Err(tr!(
-                "Nazwy „{name}” nie da się zapisać w kodowaniu serwera.",
-                "The name “{name}” cannot be written in the server's character set."
-            ));
-        }
-        names.push((name.to_string(), bytes));
-    }
-    if !replace {
-        let mut exists = Vec::new();
-        for (_, bytes) in &names {
-            if raw.lstat(dir.join(bytes)).await.is_ok() {
-                // As the server names it.
-                exists.push(shown(charset, bytes));
+    let result = async {
+        store.require_unlocked()?;
+        let dir = SftpString::from(unb64(&dir)?);
+        let (slot, raw) = session(&sessions, id).await?;
+        let charset = slot.charset.expect("checked in session");
+        let items = slot
+            .picked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(b, _)| *b == batch)
+            .map(|(_, items)| items.clone());
+        let Some(items) = items else {
+            return Err(trs!(
+                "Najpierw wybierz pliki do wysłania.",
+                "Choose the files to send first."
+            )
+            .into());
+        };
+        // Before the look at the server: it can take long, and Stop has to work.
+        let _busy = Busy::take(&slot)?;
+        let go = Go {
+            sessions: &sessions,
+            id,
+            slot: &slot,
+            generation: slot.cancel.load(Ordering::Acquire),
+        };
+        let mut last = Instant::now() - PROGRESS_EVERY;
+        let (mut current, mut seen) = (usize::MAX, 0u64);
+        let mut report = |file: &Path, index, count, done: u64, size| {
+            if index != current {
+                (current, seen) = (index, 0);
             }
-        }
-        if !exists.is_empty() {
-            return Ok(Uploaded { sent: 0, exists });
-        }
-    }
-    let _busy = Busy::take(&slot)?;
-    let go = Go {
-        sessions: &sessions,
-        id,
-        slot: &slot,
-        generation: slot.cancel.load(Ordering::Acquire),
-    };
-    let (mut sent, mut total) = (0, 0u64);
-    let mut last = Instant::now() - PROGRESS_EVERY;
-    for (index, (path, (name, bytes))) in picked.iter().zip(&names).enumerate() {
-        let mut seen = 0u64;
-        let mut report = |done: u64, size| {
             slot.moved(done.saturating_sub(seen));
             seen = done;
             if last.elapsed() >= PROGRESS_EVERY {
                 last = Instant::now();
                 let _ = progress.send(Progress {
-                    file: name.clone(),
+                    file: file.display().to_string(),
                     index,
-                    count: names.len(),
+                    count,
                     done,
                     total: size,
                 });
             }
         };
         let on = || go.on();
-        upload_one(
+        let approved = replace.then(|| {
+            let asked = slot.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked
+                .iter()
+                .find(|(b, _)| *b == batch)
+                .map(|(_, names)| names.clone())
+                .unwrap_or_default()
+        });
+        let mut done = send_items(
             &raw,
-            path,
-            dir.join(bytes),
-            replace,
-            &mut total,
+            charset,
+            &dir,
+            &items,
+            approved.as_ref(),
             &on,
             &mut report,
         )
         .await
-        .inspect_err(|_| forget_channel(&slot))
-        .map_err(|e| {
-            if sent > 0 {
-                tr!(
-                    "„{name}”: {e} Wysłano wcześniej plików: {sent}.",
-                    "“{name}”: {e} Files sent before: {sent}."
-                )
-            } else {
-                tr!("„{name}”: {e}", "“{name}”: {e}")
-            }
-        })?;
-        sent += 1;
+        .inspect_err(|_| forget_channel(&slot))?;
+        if done.total > 0 {
+            let mut asked = slot.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.retain(|(b, _)| *b != batch);
+            asked.push((batch, std::mem::take(&mut done.asked)));
+        }
+        Ok(done)
     }
-    slot.picked
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|(b, _)| *b != batch);
-    Ok(Uploaded {
-        sent,
-        exists: Vec::new(),
-    })
+    .await;
+    // Kept only while the question about replacing waits.
+    if !matches!(&result, Ok(u) if u.total > 0)
+        && let Ok(slot) = sessions.sftp_slot(id)
+    {
+        slot.take_pick(batch);
+    }
+    result
 }
 
 /// Stops the transfer in progress (the unfinished file is removed).
@@ -1092,6 +1427,18 @@ mod tests {
         limits: bool,
         /// `stat` gives this size whatever the file holds (a server that sends more).
         stat_size: Option<u64>,
+        /// Folders made with `mkdir` (or put there by a test).
+        dirs: std::collections::HashSet<Vec<u8>>,
+    }
+
+    fn dir_attrs() -> FileAttributes {
+        let mut a = FileAttributes::empty();
+        a.permissions = Some(FileMode::DIR.bits() | 0o755);
+        a
+    }
+
+    fn id_of(p: &Path) -> Option<(u64, u64)> {
+        identity(&std::fs::metadata(p).unwrap())
     }
 
     struct Server(Arc<Mutex<Fs>>);
@@ -1168,6 +1515,10 @@ mod tests {
                     id,
                     attrs: file_attrs(fs.stat_size.map_or(d.len(), |n| n as usize)),
                 }),
+                None if fs.dirs.contains(path.as_bytes()) => Ok(Attrs {
+                    id,
+                    attrs: dir_attrs(),
+                }),
                 None if path.as_bytes() == b"/home/sub" => Ok(Attrs {
                     id,
                     attrs: FileAttributes::dummy(),
@@ -1177,6 +1528,18 @@ mod tests {
         }
         async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
             self.stat(id, path).await
+        }
+        async fn mkdir(
+            &mut self,
+            id: u32,
+            path: SftpString,
+            _: FileAttributes,
+        ) -> Result<Status, StatusCode> {
+            let mut fs = self.0.lock().unwrap();
+            if fs.files.contains_key(path.as_bytes()) || !fs.dirs.insert(path.as_bytes().to_vec()) {
+                return Err(StatusCode::Failure);
+            }
+            Ok(ok(id))
         }
         async fn open(
             &mut self,
@@ -1291,10 +1654,14 @@ mod tests {
         let busy = Busy::take(&slot).unwrap();
         slot.moved(FLOW_BYTES);
         assert!(slot.busy());
-        slot.flow.lock().unwrap().awake = MAX_AWAKE;
-        slot.flow.lock().unwrap().active_until = None;
-        slot.moved(FLOW_BYTES);
-        assert!(!slot.busy(), "allowance used up");
+        // Bursts far apart still end [`MAX_AWAKE`] after the start.
+        let began = slot.flow.lock().unwrap().began.unwrap();
+        for minutes in (0..=600).step_by(14) {
+            let at = began + Duration::from_secs(minutes * 60);
+            slot.moved_at(at, FLOW_BYTES);
+            let until = slot.flow.lock().unwrap().active_until.unwrap();
+            assert!(until <= began + MAX_AWAKE);
+        }
         drop(busy);
         let _next = Busy::take(&slot).unwrap();
         slot.moved(FLOW_BYTES);
@@ -1435,14 +1802,13 @@ mod tests {
         let (_, raw) = connect(&[(b".bashrc", b"echo hi"), (b"../x", b"y"), (b"big", &big)]).await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x"), "mine").unwrap();
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         let p = download_one(
             &raw,
             "/home/.bashrc".into(),
             dir.path(),
             ".bashrc",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1467,7 +1833,6 @@ mod tests {
             "/home/../x".into(),
             dir.path(),
             "../x",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1492,7 +1857,6 @@ mod tests {
             "/home/big".into(),
             dir.path(),
             "big",
-            &mut total,
             &stop,
             &mut quiet,
         )
@@ -1509,37 +1873,21 @@ mod tests {
         let data: Vec<u8> = (0..CHUNK as usize * 3).map(|i| i as u8).collect();
         let (fs, raw) = connect(&[(b"big", &data)]).await;
         let dir = tempfile::tempdir().unwrap();
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         for size in [CHUNK as u64 + 5, 3] {
             fs.lock().unwrap().stat_size = Some(size);
-            let p = download_one(
-                &raw,
-                "/home/big".into(),
-                dir.path(),
-                "big",
-                &mut total,
-                &on,
-                &mut quiet,
-            )
-            .await
-            .unwrap();
+            let p = download_one(&raw, "/home/big".into(), dir.path(), "big", &on, &mut quiet)
+                .await
+                .unwrap();
             assert_eq!(std::fs::read(&p).unwrap(), &data[..size as usize]);
         }
         // Reads that give more than asked are cut too.
         fs.lock().unwrap().read_extra = 100;
         fs.lock().unwrap().stat_size = Some(10);
-        let p = download_one(
-            &raw,
-            "/home/big".into(),
-            dir.path(),
-            "big",
-            &mut total,
-            &on,
-            &mut quiet,
-        )
-        .await
-        .unwrap();
+        let p = download_one(&raw, "/home/big".into(), dir.path(), "big", &on, &mut quiet)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), &data[..10]);
     }
 
@@ -1549,14 +1897,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("report.txt");
         std::fs::write(&local, "mine".repeat(20_000)).unwrap();
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         let e = upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/report.txt".into(),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1569,9 +1917,9 @@ mod tests {
         upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/report.txt".into(),
             true,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1584,9 +1932,9 @@ mod tests {
         upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/new.txt".into(),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1605,9 +1953,9 @@ mod tests {
             upload_one(
                 &raw,
                 &local,
+                id_of(&local),
                 "/home/half.txt".into(),
                 false,
-                &mut total,
                 &stop,
                 &mut quiet
             )
@@ -1622,6 +1970,205 @@ mod tests {
         );
     }
 
+    async fn send(
+        raw: &RawSftpSession,
+        items: &[Item],
+        approved: Option<&HashSet<Vec<u8>>>,
+        on: &(dyn Fn() -> Res<()> + Sync),
+    ) -> Res<Uploaded> {
+        let dir = SftpString::from("/home");
+        let mut quiet = |_: &Path, _, _, _, _| {};
+        send_items(raw, Charset::UTF8, &dir, items, approved, on, &mut quiet).await
+    }
+
+    /// `drop/a.txt`, `drop/deep/b.txt`, `drop/empty/` and (Unix) a link and a socket.
+    fn dropped_folder() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drop");
+        std::fs::create_dir_all(root.join("deep")).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("deep/b.txt"), "b").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+            std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+        }
+        (tmp, root)
+    }
+
+    #[test]
+    fn a_dropped_folder_is_walked_without_links_or_special_files() {
+        let (_tmp, root) = dropped_folder();
+        let items = walk(vec![root.clone()], 100).unwrap();
+        let mut rels: Vec<_> = items
+            .iter()
+            .map(|i| (i.rel.to_str().unwrap().replace('\\', "/"), i.dir))
+            .collect();
+        assert_eq!(
+            rels[0],
+            ("drop".into(), true),
+            "a folder before what is in it"
+        );
+        rels.sort();
+        let want = [
+            ("drop", true),
+            ("drop/a.txt", false),
+            ("drop/deep", true),
+            ("drop/deep/b.txt", false),
+            ("drop/empty", true),
+        ];
+        assert_eq!(rels, want.map(|(n, d)| (n.to_string(), d)));
+        assert!(walk(vec![root.clone()], 3).is_err(), "never cut short");
+        assert!(walk(vec![root.join("gone")], 100).is_err());
+        #[cfg(unix)]
+        assert!(walk(vec![root.join("link")], 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropped_paths_are_taken_once_and_batches_are_capped() {
+        let drops = Dropped::default();
+        let here = std::env::temp_dir();
+        let old = drops.put(vec![here.clone()]);
+        let token = drops.put(vec![here.clone(), "relative/junk".into()]);
+        assert!(drops.take(old).is_empty(), "only the last drop");
+        assert_eq!(drops.take(token), [here]);
+        assert!(drops.take(token).is_empty());
+
+        let slot = Slot::default();
+        let items = |n| {
+            (0..n)
+                .map(|i| Item {
+                    local: "x".into(),
+                    rel: format!("{i}").into(),
+                    dir: false,
+                    id: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = slot.keep_pick(items(MAX_QUEUED - 1)).unwrap();
+        slot.keep_pick(items(1)).unwrap();
+        assert_eq!(slot.room(), 0);
+        assert!(slot.keep_pick(items(1)).is_err());
+        assert!(slot.take_pick(first.batch).is_some());
+        assert_eq!(slot.room(), MAX_QUEUED - 1);
+    }
+
+    #[test]
+    fn a_backslash_name_never_leads_out_of_the_folder() {
+        let named = |n: &str| {
+            let item = Item {
+                local: "x".into(),
+                rel: n.into(),
+                dir: false,
+                id: None,
+            };
+            remote_names(Charset::UTF8, &[item])
+        };
+        for bad in [r"..\x", r"a\..\..\x", r"a\.."] {
+            assert!(named(bad).is_err(), "{bad}");
+        }
+        assert_eq!(named(r"a\b..c").unwrap(), [br"a\b..c".to_vec()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_is_read_through_its_handle_not_a_swapped_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, other) = (tmp.path().join("dir"), tmp.path().join("other"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(dir.join("mine"), "").unwrap();
+        std::fs::write(other.join("secret"), "").unwrap();
+        let id = identity(&std::fs::metadata(&dir).unwrap());
+        let (_held, from) = open_folder(&dir, id).unwrap();
+        std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&from)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["mine"]);
+        assert!(open_folder(&dir, id).is_err(), "a link");
+        assert!(open_folder(&other, id).is_err(), "another folder");
+    }
+
+    #[tokio::test]
+    async fn folders_upload_with_their_structure_and_ask_once() {
+        let (fs, raw) = connect(&[]).await;
+        let (_tmp, root) = dropped_folder();
+        let items = walk(vec![root], 100).unwrap();
+        let on = || Ok(());
+        let done = send(&raw, &items, None, &on).await.unwrap();
+        assert_eq!((done.sent, done.total), (2, 0));
+        {
+            let fs = fs.lock().unwrap();
+            assert_eq!(fs.files[b"/home/drop/deep/b.txt".as_slice()], b"b");
+            assert!(fs.dirs.contains(b"/home/drop/empty".as_slice()));
+        }
+        // Again: the folders are joined, the files asked about together, nothing sent.
+        fs.lock()
+            .unwrap()
+            .files
+            .insert(b"/home/drop/a.txt".to_vec(), b"theirs".to_vec());
+        let mut asked = 0;
+        let mut count = |_: &Path, _, _, _, _| asked += 1;
+        let dir = SftpString::from("/home");
+        let done = send_items(&raw, Charset::UTF8, &dir, &items, None, &on, &mut count)
+            .await
+            .unwrap();
+        assert_eq!((done.sent, done.total), (0, 2));
+        assert_eq!(asked, items.len(), "the look at the server shows progress");
+        assert_eq!(
+            fs.lock().unwrap().files[b"/home/drop/a.txt".as_slice()],
+            b"theirs"
+        );
+        // A yes for one of them only (the other appeared later): asked again, nothing cut.
+        let mut one = done.asked.clone();
+        one.remove(b"/home/drop/a.txt".as_slice());
+        let again = send(&raw, &items, Some(&one), &on).await.unwrap();
+        assert_eq!((again.sent, again.total), (0, 2));
+        assert_eq!(
+            fs.lock().unwrap().files[b"/home/drop/a.txt".as_slice()],
+            b"theirs"
+        );
+        let done = send(&raw, &items, Some(&again.asked), &on).await.unwrap();
+        assert_eq!(done.sent, 2);
+        assert_eq!(
+            fs.lock().unwrap().files[b"/home/drop/a.txt".as_slice()],
+            b"a"
+        );
+        // Stop works while the server is still being looked at.
+        let stop = || Err("Przerwano.".to_string());
+        assert!(send(&raw, &items, None, &stop).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_where_a_folder_goes_fails_before_anything_is_sent() {
+        let (fs, raw) = connect(&[(b"drop/deep", b"a file")]).await;
+        fs.lock().unwrap().dirs.insert(b"/home/drop".to_vec());
+        let (_tmp, root) = dropped_folder();
+        let items = walk(vec![root], 100).unwrap();
+        assert!(send(&raw, &items, None, &|| Ok(())).await.is_err());
+        let fs = fs.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert_eq!(fs.dirs.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_swapped_after_the_pick_is_not_sent() {
+        let (fs, raw) = connect(&[]).await;
+        let (tmp, root) = dropped_folder();
+        let items = walk(vec![root.clone()], 100).unwrap();
+        let secret = tmp.path().join("secret");
+        std::fs::write(&secret, "key").unwrap();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("a.txt")).unwrap();
+        assert!(send(&raw, &items, None, &|| Ok(())).await.is_err());
+        assert!(!fs.lock().unwrap().files.values().any(|d| d == b"key"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn many_requests_in_flight_keep_files_whole_and_in_order() {
         // Several windows and an odd end, over a link with a delay (the requests overlap).
@@ -1631,20 +2178,12 @@ mod tests {
         let (fs, raw) = connect_over(&[(b"big", &data)], Duration::from_millis(1), None).await;
         fs.lock().unwrap().limits = true;
         let dir = tempfile::tempdir().unwrap();
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         let mut down = async |name: &str| {
-            let p = download_one(
-                &raw,
-                "/home/big".into(),
-                dir.path(),
-                name,
-                &mut total,
-                &on,
-                &mut quiet,
-            )
-            .await
-            .unwrap();
+            let p = download_one(&raw, "/home/big".into(), dir.path(), name, &on, &mut quiet)
+                .await
+                .unwrap();
             std::fs::read(p).unwrap() == data
         };
         assert!(down("a").await, "plain");
@@ -1661,14 +2200,14 @@ mod tests {
         fs.lock().unwrap().read_extra = 0;
 
         let local = dir.path().join("a");
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/up".into(),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1680,9 +2219,9 @@ mod tests {
         let e = upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/up2".into(),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1710,26 +2249,18 @@ mod tests {
         fs.lock().unwrap().limits = true;
         raw.set_timeout(REQUEST_SECS);
         let dir = tempfile::tempdir().unwrap();
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
-        let p = download_one(
-            &raw,
-            "/home/big".into(),
-            dir.path(),
-            "big",
-            &mut total,
-            &on,
-            &mut quiet,
-        )
-        .await
-        .unwrap();
+        let p = download_one(&raw, "/home/big".into(), dir.path(), "big", &on, &mut quiet)
+            .await
+            .unwrap();
         assert!(std::fs::read(&p).unwrap() == data);
         upload_one(
             &raw,
             &p,
+            id_of(&p),
             "/home/up".into(),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1754,14 +2285,12 @@ mod tests {
                 }
             }
         };
-        let mut total = 0;
         let mut quiet = |_, _| {};
         let e = download_one(
             &raw,
             "/home/big".into(),
             dir.path(),
             "big",
-            &mut total,
             &stop_at(5),
             &mut quiet,
         )
@@ -1773,9 +2302,9 @@ mod tests {
         let e = upload_one(
             &raw,
             &local,
+            id_of(&local),
             "/home/half".into(),
             false,
-            &mut total,
             &stop_at(5),
             &mut quiet,
         )
@@ -1789,17 +2318,9 @@ mod tests {
         );
         // Late answers to what was stopped go nowhere: the next transfer is whole.
         let on = || Ok(());
-        let p = download_one(
-            &raw,
-            "/home/big".into(),
-            dir.path(),
-            "big",
-            &mut total,
-            &on,
-            &mut quiet,
-        )
-        .await
-        .unwrap();
+        let p = download_one(&raw, "/home/big".into(), dir.path(), "big", &on, &mut quiet)
+            .await
+            .unwrap();
         assert!(std::fs::read(p).unwrap() == data);
     }
 
@@ -1890,14 +2411,13 @@ mod tests {
 
         let local = tempfile::tempdir().unwrap();
         let remote = |n: &[u8]| SftpString::from(dir.as_bytes()).join(n);
-        let (mut total, on) = (0, || Ok(()));
+        let on = || Ok(());
         let mut quiet = |_, _| {};
         let p = download_one(
             &raw,
             remote(b".bashrc"),
             local.path(),
             ".bashrc",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1909,7 +2429,6 @@ mod tests {
             remote(b"\xb1\xe6.txt"),
             local.path(),
             "ąć.txt",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1922,7 +2441,6 @@ mod tests {
             remote(b"duzy.bin"),
             local.path(),
             "duzy.bin",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1954,7 +2472,6 @@ mod tests {
                 remote(b"duzy.bin"),
                 local.path(),
                 "duzy.bin",
-                &mut total,
                 &stop,
                 &mut quiet
             )
@@ -1970,9 +2487,9 @@ mod tests {
         upload_one(
             &raw,
             &up,
+            id_of(&up),
             remote(b"wyslany.bin"),
             false,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -1985,9 +2502,9 @@ mod tests {
             upload_one(
                 &raw,
                 &up,
+                id_of(&up),
                 remote(b"istniejacy.txt"),
                 false,
-                &mut total,
                 &on,
                 &mut quiet
             )
@@ -1999,7 +2516,6 @@ mod tests {
             remote(b"istniejacy.txt"),
             local.path(),
             "istniejacy.txt",
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -2013,9 +2529,9 @@ mod tests {
         upload_one(
             &raw,
             &up,
+            id_of(&up),
             remote(b"istniejacy.txt"),
             true,
-            &mut total,
             &on,
             &mut quiet,
         )
@@ -2042,9 +2558,9 @@ mod tests {
             upload_one(
                 &raw,
                 &up,
+                id_of(&up),
                 remote(b"polowa.bin"),
                 false,
-                &mut total,
                 &stop,
                 &mut quiet
             )
