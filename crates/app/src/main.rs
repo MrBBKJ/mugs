@@ -840,7 +840,9 @@ mod ipc_tests {
         let p = preview(json!("Export password 1!")).unwrap();
         assert_eq!(p["rows"][0]["exists"], true);
         assert_eq!(p["mugs"]["ui"]["language"], "en");
-        assert_eq!(p["mugs"]["program"], true);
+        // The same settings as here: nothing to take.
+        assert_eq!(p["mugs"]["program"], false);
+        assert_eq!(p["mugs"]["changes"], json!([]));
         let apply = || {
             call(
                 &w,

@@ -3,6 +3,7 @@
 // terminal or a remote desktop every key goes to the server); `EVERYWHERE` ones work in a session too.
 import { MAC, comboOf, shown, usable, type Combo } from './combo';
 import { t } from './i18n';
+import { parseShortcuts } from './prefKeys';
 
 export { MAC, comboOf, shown, usable, type Combo };
 
@@ -82,21 +83,14 @@ export const TREE_KEYS = MAC ? { edit: 'Fn F2', remove: '⌘⌫' } : { edit: 'F2
 
 const STORE = 'shortcuts';
 
+export const defaultKeys = () => Object.fromEntries(ACTIONS.map((a) => [a.id, [...a.keys]])) as Record<ActionId, Combo[]>;
+
 function load(): Record<ActionId, Combo[]> {
-  const keys = Object.fromEntries(ACTIONS.map((a) => [a.id, [...a.keys]])) as Record<ActionId, Combo[]>;
   try {
-    const saved = JSON.parse(localStorage.getItem(STORE) ?? '{}') as Record<string, unknown>;
-    for (const a of ACTIONS) {
-      const v = saved[a.id];
-      // Only well-formed entries (the storage may hold anything).
-      if (Array.isArray(v) && v.length <= 4 && v.every((c) => typeof c === 'string' && /^[A-Za-z0-9+]{1,40}$/.test(c) && !usable(c))) {
-        keys[a.id] = v as Combo[];
-      }
-    }
+    return parseShortcuts(localStorage.getItem(STORE), defaultKeys()) as Record<ActionId, Combo[]>;
   } catch {
-    // No storage, or garbage in it: the defaults.
+    return defaultKeys(); // no storage
   }
-  return keys;
 }
 
 class Shortcuts {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pickedIds, selectAll, state, toggleRow, treeRows } from './importSelect.ts';
+import { pickOnly, pickedIds, selectAll, state, toggleRow, treeRows } from './importSelect.ts';
 
 // prod/ (web, db), standalone host
 const rows = [{ depth: 0, folder: true }, { depth: 1, folder: false }, { depth: 1, folder: false }, { depth: 0, folder: false }];
@@ -29,4 +29,14 @@ test('export: an empty folder can be picked, partly picked folders are not liste
   assert.deepEqual(pickedIds(tree, new Set([2])), ['empty']);
   assert.deepEqual(pickedIds(tree, new Set([1, 2])), ['prod', 'web', 'empty']);
   assert.deepEqual(pickedIds(tree, new Set()), []);
+});
+
+test('export of one folder takes all in it, nothing beside it', () => {
+  const n = (id: string, folder = false, children: any[] = []) => ({ id, folder, children });
+  const tree = treeRows([n('prod', true, [n('web'), n('sub', true, [n('db')]), n('empty', true)]), n('solo')]);
+  const ids = (id: string) => [...pickOnly(tree, id)].map((i) => tree[i].node.id);
+  assert.deepEqual(ids('prod'), ['web', 'db', 'empty']);
+  assert.deepEqual(ids('sub'), ['db']);
+  assert.deepEqual(ids('solo'), ['solo']);
+  assert.deepEqual(ids('gone'), []);
 });

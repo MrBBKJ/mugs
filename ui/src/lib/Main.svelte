@@ -22,6 +22,7 @@
   import ConflictDialog from './ConflictDialog.svelte';
   import SettingsDialog, { type SettingsTab } from './SettingsDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
+  import ExportDialog from './ExportDialog.svelte';
   import StartScreen from './StartScreen.svelte';
   import TabEntry from './TabEntry.svelte';
   import PaneHead from './PaneHead.svelte';
@@ -52,6 +53,7 @@
       editor = null;
       settings = null;
       importing = false;
+      exporting = null;
       menu = null;
       askRdpClient = false;
       wasLocked = true;
@@ -95,6 +97,8 @@
   /** The settings window, on this tab; `null`: closed. */
   let settings = $state<SettingsTab | null>(null);
   let importing = $state(false);
+  /** The host or folder whose export window is open. */
+  let exporting = $state<string | null>(null);
   /** Another version of the file waits for the user's choice (edits are refused meanwhile). */
   let conflictPending = $state(false);
   let showConflict = $state(false);
@@ -406,6 +410,7 @@
             { ...fixed(t('main.rename'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
             sortItem(node, !node.children?.length),
+            { label: t('settings.file.export'), icon: 'upload', action: () => (exporting = node.id) },
             'separator',
             { ...fixed(t('main.remove'), TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ]
@@ -416,6 +421,7 @@
             { ...fixed(t('main.edit'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
             { label: t('main.copyAddress'), icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
+            { label: t('settings.file.export'), icon: 'upload', action: () => (exporting = node.id) },
             'separator',
             { ...fixed(t('main.remove'), TREE_KEYS.remove), icon: 'trash', danger: true, action: () => askRemove(node.id) },
           ];
@@ -928,7 +934,7 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || ask || showConflict || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || ask || showConflict || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -1266,11 +1272,16 @@
 {#if importing}
   <ImportDialog folders={folderChoices(null)} onclose={async (folder, message) => {
     importing = false;
-    if (!folder) return;
+    // No message: closed without importing. The tree is read either way (hosts may be in while
+    // the program settings failed to save).
+    if (message) settingsRevision.n++;
     await reload();
-    tree.selected = folder;
+    if (folder) tree.selected = folder;
     if (message) say(message);
   }} />
+{/if}
+{#if exporting}
+  <ExportDialog only={exporting} onclose={() => (exporting = null)} ondone={() => say(t('settings.file.exported'))} />
 {/if}
 {#if settings}
   <SettingsDialog start={settings} hosts={hostList} {targets}

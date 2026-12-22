@@ -284,9 +284,11 @@ pub struct Command {
 pub struct Extras {
     keymaps: Vec<Named>,
     snippets: Vec<Command>,
+    /// Taking the file's defaults would change something here.
     defaults: bool,
-    /// The file has program settings to take.
+    /// Taking the file's program settings would change something here.
     program: bool,
+    changes: Vec<crate::export::Change>,
     /// The page's own settings, for it to apply.
     ui: std::collections::BTreeMap<String, String>,
 }
@@ -458,7 +460,7 @@ fn mugs_preview(
             name: shown(name),
             exists,
         };
-        let d = &doc.defaults;
+        let changes = bundle.changes(&o.doc, &store.data);
         preview.mugs = Some(Extras {
             keymaps: doc
                 .keymaps
@@ -481,8 +483,9 @@ fn mugs_preview(
                     enter: s.enter,
                 })
                 .collect(),
-            defaults: !(d.is_empty() && doc.rdp_defaults.is_empty()),
-            program: bundle.has_program(),
+            defaults: changes.iter().any(|c| c.section != "program"),
+            program: changes.iter().any(|c| c.section == "program"),
+            changes,
             ui: bundle.ui.clone(),
         });
         Ok(())

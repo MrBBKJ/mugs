@@ -1,15 +1,16 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, type ExportPick, type TreeNode } from './api';
   import Icon from './Icon.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
-  import { pickedIds, selectAll, state as pickState, toggleRow, treeRows } from './importSelect';
+  import { pickOnly, pickedIds, selectAll, state as pickState, toggleRow, treeRows } from './importSelect';
   import { t } from './i18n';
   import { collectPrefs } from './prefs';
 
-  /** An export file: which hosts and which parts go into it, then the passwords. */
-  let { onclose, ondone }: { onclose: () => void; ondone: () => void } = $props();
+  /** An export file: which hosts and which parts go into it, then the passwords.
+   *  `only`: from the tree's menu, that host or folder and no settings unless ticked. */
+  let { onclose, ondone, only }: { onclose: () => void; ondone: () => void; only?: string } = $props();
 
   /** `null` until the tree is read: an export before that would silently leave the hosts out. */
   let rows = $state.raw<ReturnType<typeof treeRows<TreeNode>> | null>(null);
@@ -19,10 +20,15 @@
   let parts = $state({ passwords: true, defaults: true, keymaps: true, snippets: true, program: true });
 
   onMount(async () => {
+    if (only) parts.defaults = parts.keymaps = parts.snippets = parts.program = false;
     try {
       const tree = treeRows(await api.tree());
-      picked = selectAll(tree);
+      picked = only ? pickOnly(tree, only) : selectAll(tree);
       rows = tree;
+      if (only) {
+        await tick();
+        document.querySelector('.tree label:not(.all) input:checked')?.scrollIntoView({ block: 'nearest' });
+      }
     } catch (e) {
       loadError = String(e);
     }

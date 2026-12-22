@@ -19,6 +19,12 @@ export function toggleRow(rows: Row[], sel: Set<number>, i: number): Set<number>
   return next;
 }
 
+/** Only the node `id`, a folder with all that is in it (nothing when it is not there). */
+export function pickOnly(rows: (Row & { node: { id: string } })[], id: string): Set<number> {
+  const i = rows.findIndex((r) => r.node.id === id);
+  return i < 0 ? new Set() : toggleRow(rows, new Set(), i);
+}
+
 /** `true` all picked, `false` none, `null` some (for an indeterminate box). */
 export function state(rows: Row[], sel: Set<number>, i?: number): boolean | null {
   const hs = i === undefined ? [...selectAll(rows)] : hostsAt(rows, i);

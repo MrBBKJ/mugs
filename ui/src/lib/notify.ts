@@ -1,5 +1,6 @@
 // System notifications: which events tell the user, on this computer only.
 import { api } from './api';
+import { parseNotify } from './prefKeys';
 
 export interface NotifyPrefs {
   /** A connection that was open ended. */
@@ -17,17 +18,13 @@ export interface NotifyPrefs {
 export const QUIET_CHOICES = [5, 10, 30, 60];
 
 const KEY = 'notify';
-const DEFAULTS: NotifyPrefs = { ended: true, waiting: true, bell: false, quiet: true, quietSecs: 10 };
+export const NOTIFY_DEFAULTS: NotifyPrefs = { ended: true, waiting: true, bell: false, quiet: true, quietSecs: 10 };
 
 export function notifyPrefs(): NotifyPrefs {
   try {
-    const stored = JSON.parse(localStorage.getItem(KEY) ?? '{}');
-    const out = { ...DEFAULTS };
-    for (const k of ['ended', 'waiting', 'bell', 'quiet'] as const) if (typeof stored[k] === 'boolean') out[k] = stored[k];
-    if (QUIET_CHOICES.includes(stored.quietSecs)) out.quietSecs = stored.quietSecs;
-    return out;
+    return parseNotify(localStorage.getItem(KEY), NOTIFY_DEFAULTS, QUIET_CHOICES);
   } catch {
-    return { ...DEFAULTS };
+    return { ...NOTIFY_DEFAULTS };
   }
 }
 

@@ -251,6 +251,10 @@ export interface ExportPick {
   nodes: string[] | null; passwords: boolean; defaults: boolean; keymaps: boolean; snippets: boolean; program: boolean;
 }
 export type ImportSource = 'ssh-config' | 'mremoteng' | 'mugs';
+/** `field`: the serde name in `model::Settings` ("appearance.<field>") or of a program setting.
+ *  `null`: not set; both `null`: only that it changes (the password).
+ *  `keymap`: a built-in's id, or `{ custom: name }`. */
+export interface ImportChange { section: 'terminal' | 'rdp' | 'program'; field: string; from: unknown; to: unknown }
 /** What an import file holds (`import::Preview`); passwords never, only whether a host has one. */
 export interface ImportPreview {
   hash: string;
@@ -268,6 +272,8 @@ export interface ImportPreview {
     keymaps: { name: string; exists: boolean }[];
     snippets: { name: string; exists: boolean; text: string; enter: boolean }[];
     defaults: boolean;
+    /** What taking the file's defaults and program settings would change here. */
+    changes: ImportChange[];
     /** The page's own settings (`prefs.ts`). */
     ui: Record<string, string>;
     /** The file holds program settings. */
@@ -721,6 +727,11 @@ export const NRCS = labels<Nrcs>({
   'swiss': 'common.nrcs.swiss',
 });
 export const CURSOR_STYLES = labels<CursorStyle>({ block: 'common.cursor.block', underline: 'common.cursor.underline', bar: 'common.cursor.bar' });
+
+export const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
+export const SOUNDS = labels<RdpSound>({ local: 'host.sound.local', server: 'host.sound.server', off: 'host.sound.off' });
+export const SPEEDS = labels<RdpSpeed>({ lan: 'host.rdpSpeed.lan', broadband: 'host.rdpSpeed.broadband', modem: 'host.rdpSpeed.modem' });
+export const RDP_COLORS = labels<string>({ '32': 'host.rdpColors.32', '24': 'host.rdpColors.24', '16': 'host.rdpColors.16' });
 
 /**
  * Terminal types (TERM sent to the server), in families. The terminal itself covers the DEC VT

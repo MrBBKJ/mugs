@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use model::{Document, KeyMap, Kind, NO_JUMP, Node, Settings, Snippet};
+use model::{Document, KeyMap, KeyMapDef, Kind, NO_JUMP, Node, Settings, Snippet};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::{AppHandle, Runtime, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -95,10 +96,9 @@ impl Program {
         }
     }
 
-    /// Writes them here; a value this program does not allow leaves the one set here, and so
-    /// does one that protects less (auto lock, update check, server files to the clipboard).
-    fn apply(&self, store: &Store) -> Res<()> {
-        let mut c = Config::load(&store.data);
+    /// Puts them into `c`; a value this program does not allow leaves the one set there, and
+    /// so does one that protects less (auto lock, update check, server files to the clipboard).
+    fn merge(&self, c: &mut Config) {
         // 0 is "never": the weakest.
         let strength = |m: u32| if m == 0 { u32::MAX } else { m };
         if crate::file::AUTO_LOCK_CHOICES.contains(&self.auto_lock_minutes)
@@ -117,6 +117,11 @@ impl Program {
         if c.host_check_minutes != 0 && crate::status::CHOICES.contains(&self.host_check_minutes) {
             c.host_check_minutes = self.host_check_minutes;
         }
+    }
+
+    fn apply(&self, store: &Store) -> Res<()> {
+        let mut c = Config::load(&store.data);
+        self.merge(&mut c);
         c.save(&store.data)?;
         store
             .file
@@ -342,8 +347,8 @@ fn inherits_jump(nodes: &[Node], keep: &HashSet<Uuid>) -> bool {
     })
 }
 
-/// Takes what the user did not tick off the nodes that came only as a way to a chosen one
-/// (a chosen node's folders stay whole). Returns whether anything chosen is in `nodes`.
+/// Takes what the user did not tick off the nodes that came only as a way to a chosen one. A
+/// chosen node's folders keep what it inherits, not their notes. Returns whether anything chosen is in `nodes`.
 fn scrub(nodes: &mut [Node], chosen: &HashSet<Uuid>) -> bool {
     let mut any = false;
     for n in nodes {
@@ -351,11 +356,16 @@ fn scrub(nodes: &mut [Node], chosen: &HashSet<Uuid>) -> bool {
             Kind::Folder { children } => scrub(children, chosen),
             Kind::Host { .. } => false,
         };
-        if below || chosen.contains(&n.id) {
+        if chosen.contains(&n.id) {
             any = true;
             continue;
         }
         n.notes.clear();
+        if below {
+            any = true;
+            continue;
+        }
+        n.settings.ssh_forwards = None;
         n.settings.password = None;
         n.settings.login_commands = None;
         n.settings.answerback = None;
@@ -522,6 +532,13 @@ fn each(nodes: &mut [Node], f: &mut impl FnMut(&mut Node)) {
     }
 }
 
+/// A key map's name when one of that name is here already.
+fn imported_name(name: &str) -> String {
+    let suffix = " (import)";
+    let keep = model::MAX_KEYMAP_NAME - suffix.len();
+    format!("{}{suffix}", name.chars().take(keep).collect::<String>())
+}
+
 /// Puts the bundle's key maps into `doc` and gives everything in it new ids. Returns the nodes
 /// (to be placed in the tree by the caller) and the old → new node ids.
 fn renew(doc: &mut Document, from: &mut Document) -> Res<HashMap<Uuid, Uuid>> {
@@ -537,12 +554,7 @@ fn renew(doc: &mut Document, from: &mut Document) -> Res<HashMap<Uuid, Uuid>> {
             .into());
         }
         if doc.keymaps.iter().any(|m| m.name == map.name) {
-            let suffix = " (import)";
-            let keep = model::MAX_KEYMAP_NAME - suffix.len();
-            map.name = format!(
-                "{}{suffix}",
-                map.name.chars().take(keep).collect::<String>()
-            );
+            map.name = imported_name(&map.name);
         }
         map.id = Uuid::new_v4();
         maps.insert(old, map.id);
@@ -625,6 +637,120 @@ fn take_defaults(doc: &mut Document, from: &Document) -> Res<[Settings; 2]> {
         *doc.defaults_of_mut(group) = new;
     }
     Ok(theirs)
+}
+
+/// A value an import would change, for the preview. `None`: not set here (or the password).
+#[derive(Serialize, Debug, PartialEq)]
+pub(crate) struct Change {
+    pub section: &'static str,
+    /// The serde name in [`Settings`] ("appearance.<field>") or [`Program`].
+    pub field: String,
+    pub from: Option<Value>,
+    pub to: Option<Value>,
+}
+
+/// Settings by field name, without the password; the appearance's fields one by one.
+fn fields(s: &Settings) -> BTreeMap<String, Value> {
+    let mut s = s.clone();
+    s.password = None;
+    let appearance = serde_json::to_value(std::mem::take(&mut s.appearance));
+    let mut out: BTreeMap<String, Value> = object(serde_json::to_value(s)).collect();
+    out.extend(object(appearance).map(|(k, v)| (format!("appearance.{k}"), v)));
+    out
+}
+
+fn object(v: serde_json::Result<Value>) -> impl Iterator<Item = (String, Value)> {
+    match v {
+        Ok(Value::Object(o)) => o,
+        _ => Default::default(),
+    }
+    .into_iter()
+}
+
+/// Text from a file as it can be read ([`crate::approvals::shown`]).
+fn readable(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(crate::approvals::shown(&s)),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, readable(v))).collect()),
+        v => v,
+    }
+}
+
+/// An own map's name in a [`Change`], so that one called "vt220" is not the built-in.
+fn custom_name(name: &str) -> Value {
+    serde_json::json!({ "custom": name })
+}
+
+/// A key map as (what it does, what it is called): an import gives it a new id and maybe a
+/// new name.
+fn map_of(s: &Settings, maps: &[KeyMapDef]) -> (Option<Value>, Option<Value>) {
+    let Some(KeyMap::Custom(id)) = s.keymap else {
+        let built_in = s.keymap.and_then(|k| serde_json::to_value(k).ok());
+        return (built_in.clone(), built_in);
+    };
+    let Some(map) = maps.iter().find(|m| m.id == id) else {
+        return (None, None);
+    };
+    let mut content = serde_json::to_value(map).ok();
+    if let Some(o) = content.as_mut().and_then(Value::as_object_mut) {
+        o.retain(|k, _| k != "id" && k != "name");
+    }
+    (content, Some(custom_name(&map.name)))
+}
+
+/// What [`take_defaults`] would change in `doc`, tried on a copy. Empty when the import
+/// would refuse the file's defaults.
+fn default_changes(doc: &Document, from: &Document, out: &mut Vec<Change>) {
+    let copy = |d: &Document| Document {
+        defaults: d.defaults.clone(),
+        rdp_defaults: d.rdp_defaults.clone(),
+        keymaps: d.keymaps.clone(),
+        ..Document::new()
+    };
+    let (mut after, mut theirs) = (copy(doc), copy(from));
+    if renew(&mut after, &mut theirs)
+        .and_then(|_| take_defaults(&mut after, &theirs))
+        .is_err()
+    {
+        return;
+    }
+    for (group, section) in [
+        (model::Group::Terminal, "terminal"),
+        (model::Group::Rdp, "rdp"),
+    ] {
+        let (old, new) = (doc.defaults_of(group), after.defaults_of(group));
+        let mut push = |field: &str, from: Option<Value>, to: Option<Value>| {
+            out.push(Change {
+                section,
+                field: field.to_string(),
+                from: from.map(readable),
+                to: to.map(readable),
+            });
+        };
+        if old.password != new.password {
+            push("password", None, None);
+        }
+        let (mut a, mut b) = (fields(old), fields(new));
+        a.remove("keymap");
+        b.remove("keymap");
+        let names: std::collections::BTreeSet<String> = a.keys().chain(b.keys()).cloned().collect();
+        for f in names {
+            if a.get(&f) != b.get(&f) {
+                push(&f, a.remove(&f), b.remove(&f));
+            }
+        }
+        let (was, was_name) = map_of(old, &doc.keymaps);
+        let (will, will_name) = map_of(new, &after.keymaps);
+        // The same map from an earlier import of this file is no change either.
+        let (_, file_name) = map_of(from.defaults_of(group), &from.keymaps);
+        let earlier = file_name
+            .as_ref()
+            .and_then(|v| v["custom"].as_str())
+            .map(|n| custom_name(&imported_name(n)));
+        if was != will || (was_name != file_name && was_name != earlier) {
+            push("keymap", was_name, will_name);
+        }
+    }
 }
 
 /// Adds the bundle to `doc`; `pick` leaves only the chosen nodes. Returns the folder the hosts
@@ -710,8 +836,31 @@ pub(crate) fn add(
 }
 
 impl Bundle {
-    pub(crate) fn has_program(&self) -> bool {
-        self.program.is_some()
+    /// What taking the file's defaults and program settings would change here; writes nothing.
+    pub(crate) fn changes(&self, doc: &Document, data: &Path) -> Vec<Change> {
+        let mut out = Vec::new();
+        if !self.no_defaults {
+            default_changes(doc, &self.document, &mut out);
+        }
+        if let Some(program) = &self.program {
+            let mut c = Config::load(data);
+            let before = serde_json::to_value(Program::of(&c));
+            program.merge(&mut c);
+            let mut after: BTreeMap<String, Value> =
+                object(serde_json::to_value(Program::of(&c))).collect();
+            for (field, from) in object(before) {
+                let to = after.remove(&field);
+                if to.as_ref() != Some(&from) {
+                    out.push(Change {
+                        section: "program",
+                        field,
+                        from: Some(from),
+                        to,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// This computer's program settings become the file's, if `take` asks for it.
@@ -1044,7 +1193,10 @@ mod tests {
             program: true,
             snippets: true,
         };
-        assert_eq!(bundle.take_program(take).is_some(), bundle.has_program());
+        assert_eq!(
+            bundle.take_program(take).is_some(),
+            bundle.program.is_some()
+        );
         there
             .change_with(|d| add(d, bundle, take, Ok, None, None))
             .unwrap();
@@ -1060,6 +1212,7 @@ mod tests {
         let other = Node::host("other", "10.0.0.4");
         middle.settings.password = Some(Secret::new("secret-middle".into()));
         middle.notes = "note-middle".into();
+        middle.settings.ssh_forwards = Some("-L 8080:forward-middle:80".into());
         middle.settings.login_commands = Some("login-middle".into());
         middle.settings.answerback = Some("answer-middle".into());
         middle.settings.username = Some("root".into());
@@ -1090,6 +1243,8 @@ mod tests {
                 });
             }
             let mut folder = Node::folder("dom");
+            folder.notes = "note-folder".into();
+            folder.settings.terminal_type = Some("vt220".into());
             if let Kind::Folder { children } = &mut folder.kind {
                 children.extend([first, middle, target, other]);
             }
@@ -1156,14 +1311,21 @@ mod tests {
             "note-middle",
             "login-middle",
             "answer-middle",
+            "forward-middle",
+            "note-folder",
         ] {
             assert!(!plain.contains(left), "{left}");
         }
+        // What a chosen host inherits from the folder stays (moved into it on load).
+        let chosen = find(&bundle.document.nodes, "target");
+        assert_eq!(chosen.settings.terminal_type.as_deref(), Some("vt220"));
         let bastion = find(&bundle.document.nodes, "middle");
         assert_eq!(bastion.settings.username.as_deref(), Some("root"));
         assert!(plain.contains("secret-target"));
         let (plain, _) = picked(&here, only(vec![target, middle]));
-        assert!(plain.contains("secret-middle") && plain.contains("note-middle"));
+        for kept in ["secret-middle", "note-middle", "forward-middle"] {
+            assert!(plain.contains(kept), "{kept}");
+        }
     }
 
     #[test]
@@ -1208,7 +1370,7 @@ mod tests {
             },
         );
         assert_eq!(bundle.format, FORMAT);
-        assert!(!bundle.has_program() && bundle.ui.is_empty());
+        assert!(!bundle.program.is_some() && bundle.ui.is_empty());
         let (_dir, _there, doc) = imported(bundle);
         assert_eq!(doc.defaults.encoding.as_deref(), Some("windows-1250"));
         assert_eq!(doc.defaults.jump, None);
@@ -1255,8 +1417,137 @@ mod tests {
         let key = vault::Key::new(PW.as_bytes()).unwrap();
         let bytes = key.seal(old.to_string().as_bytes()).unwrap();
         let bundle = open(&bytes, PW).unwrap().unwrap();
-        assert!(bundle.has_program());
+        assert!(bundle.program.is_some());
         let (_dir, _there, doc) = imported(bundle);
         assert_eq!(doc.defaults.encoding.as_deref(), Some("ISO-8859-2"));
+    }
+
+    #[test]
+    fn the_preview_lists_what_the_import_really_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        fill_in(&here);
+        let map = here.with_open(|o| Ok(o.doc.keymaps[0].id)).unwrap();
+        here.change(|d| {
+            d.defaults.keymap = Some(KeyMap::Custom(map));
+            d.rdp_defaults.rdp_clipboard = Some(false);
+            Ok(())
+        })
+        .unwrap();
+        let bytes = exported(&here, &dir.path().join("out.mugs"));
+        let changes =
+            |s: &Store, b: &Bundle| s.with_open(|o| Ok(b.changes(&o.doc, &s.data))).unwrap();
+        let mut bundle = open(&bytes, PW).unwrap().unwrap();
+        assert_eq!(
+            changes(&here, &bundle),
+            [],
+            "the same file, its own map too"
+        );
+
+        let secret = Some(Secret::new("tajne-domyslne".into()));
+        let d = &mut bundle.document.defaults;
+        d.password = secret;
+        d.jump = Some(Uuid::new_v4());
+        d.login_commands = Some("a\\b\nc".into());
+        bundle.document.rdp_defaults.rdp_clipboard = Some(true);
+        d.appearance.font_size = Some(20);
+        bundle.document.keymaps[0].bindings.clear();
+        let program = bundle.program.as_mut().unwrap();
+        (program.auto_lock_minutes, program.update_check) = (0, false);
+        program.host_check_minutes = 5;
+        program.rdp_max_file_gb = 1;
+
+        let list = changes(&here, &bundle);
+        let names: Vec<_> = list.iter().map(|c| (c.section, c.field.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("terminal", "appearance.fontSize"),
+                ("terminal", "login_commands"),
+                ("terminal", "keymap"),
+                ("rdp", "rdp_clipboard"),
+                ("program", "rdpMaxFileGb"),
+            ],
+            "no weaker program value, no jump, the password is never taken"
+        );
+        assert_eq!(list[1].to, Some(Value::from("a\\\\b\\nc")));
+        assert_eq!(list[2].from, Some(custom_name("moja")));
+        assert_eq!(list[2].to, Some(custom_name("moja (import)")));
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(!json.contains("tajne"));
+        let before = Config::load(&here.data);
+        assert_eq!(
+            before.rdp_max_file_gb,
+            Program::of(&Config::default()).rdp_max_file_gb
+        );
+
+        // A password that would change is named, never shown.
+        here.with_open(|o| {
+            o.doc.defaults.password = Some(Secret::new("tajne-tutaj".into()));
+            Ok(())
+        })
+        .unwrap();
+        let list = changes(&here, &bundle);
+        assert_eq!((list[0].field.as_str(), &list[0].from), ("password", &None));
+        assert!(!serde_json::to_string(&list).unwrap().contains("tajne"));
+
+        // The list is what the import then does.
+        let take = Take {
+            defaults: true,
+            program: true,
+            snippets: false,
+        };
+        let program = bundle.take_program(take).unwrap();
+        let again: Bundle = serde_json::from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+        let old = here.with_open(|o| Ok(o.doc.clone())).unwrap();
+        let old_program = serde_json::to_value(Program::of(&Config::load(&here.data))).unwrap();
+        here.change_with(|d| add(d, bundle, take, Ok, Some("Import"), None))
+            .unwrap();
+        program(&here).unwrap();
+        let after = here.with_open(|o| Ok(o.doc.clone())).unwrap();
+        // Every change that happened, and no other, was listed.
+        let mut happened = Vec::new();
+        for (section, was, is) in [
+            ("terminal", &old.defaults, &after.defaults),
+            ("rdp", &old.rdp_defaults, &after.rdp_defaults),
+        ] {
+            if was.password != is.password {
+                happened.push((section, "password".to_string()));
+            }
+            let (a, b) = (fields(was), fields(is));
+            let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            happened.extend(
+                names
+                    .into_iter()
+                    .filter(|&f| a.get(f) != b.get(f))
+                    .map(|f| (section, f.clone())),
+            );
+        }
+        let new_program = serde_json::to_value(Program::of(&Config::load(&here.data))).unwrap();
+        happened.extend(
+            object(Ok(new_program))
+                .filter(|(k, v)| old_program.get(k) != Some(v))
+                .map(|(k, _)| ("program", k)),
+        );
+        happened.sort();
+        let mut listed: Vec<_> = list.iter().map(|c| (c.section, c.field.clone())).collect();
+        listed.sort();
+        assert_eq!(happened, listed);
+        assert_eq!(changes(&here, &again), [], "nothing left to take");
+        assert_eq!(after.defaults.appearance.font_size, Some(20));
+        assert_eq!(
+            after
+                .defaults
+                .login_commands
+                .as_deref()
+                .map(crate::approvals::shown),
+            Some("a\\\\b\\nc".into())
+        );
+        assert_eq!((after.defaults.jump, after.defaults.password), (None, None));
+        let c = Config::load(&here.data);
+        assert_eq!(
+            (c.rdp_max_file_gb, c.auto_lock_minutes, c.update_check),
+            (1, 15, true)
+        );
     }
 }

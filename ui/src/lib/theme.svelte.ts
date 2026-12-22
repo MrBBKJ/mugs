@@ -1,5 +1,6 @@
 // The program's colour theme: chosen on each computer (kept in this window's storage, not
 // in the hosts file). Terminals with the "Jak motyw programu" colours follow it.
+import { parseTheme } from './prefKeys';
 import { appScheme, SCHEMES, type Palette } from './vt';
 import { t } from './i18n';
 
@@ -19,7 +20,6 @@ export const THEMES: { id: ThemeName; label: string }[] = [
 const DEFAULT_CUSTOM: CustomTheme = { bg: '#1e1e2e', surface: '#27273a', fg: '#e4e4ef', accent: '#7aa2f7' };
 /** Grafit's four colours (its page colours are in app.css, worked out as for an own theme). */
 const GRAPHITE: CustomTheme = { bg: '#212121', surface: '#191919', fg: '#e4e4ef', accent: '#e49c19' };
-const HEX = /^#[0-9a-f]{6}$/i;
 
 export const theme = $state({
   name: 'system' as ThemeName,
@@ -103,11 +103,11 @@ export function saveTheme() {
 /** The saved theme (only known names and `#rrggbb` colours). */
 function readTheme() {
   try {
-    const t = JSON.parse(localStorage.getItem('theme') ?? '{}');
-    if (THEMES.some((x) => x.id === t.name)) theme.name = t.name;
-    for (const k of ['bg', 'surface', 'fg', 'accent'] as const) if (HEX.test(t.custom?.[k])) theme.custom[k] = t.custom[k];
+    const t = parseTheme(localStorage.getItem('theme'), THEMES.map((x) => x.id), theme);
+    theme.name = t.name as ThemeName;
+    Object.assign(theme.custom, t.custom);
   } catch {
-    // nothing saved, or storage not available
+    // storage not available
   }
 }
 

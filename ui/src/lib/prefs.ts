@@ -1,10 +1,11 @@
 // This window's settings as they travel in an export file, and back.
 import { language } from './language.svelte';
-import { notifyPrefs, setNotifyPrefs } from './notify';
+import { NOTIFY_DEFAULTS, QUIET_CHOICES, notifyPrefs, setNotifyPrefs } from './notify';
 import { pasting } from './pasting.svelte';
-import { pickPrefs } from './prefKeys';
-import { shortcuts } from './shortcuts.svelte';
-import { reloadTheme, theme } from './theme.svelte';
+import { pickPrefs, prefChanges } from './prefKeys';
+import { LANGS } from './i18n';
+import { defaultKeys, shortcuts } from './shortcuts.svelte';
+import { THEMES, reloadTheme, theme } from './theme.svelte';
 
 export function collectPrefs(): Record<string, string> {
   return {
@@ -29,4 +30,13 @@ export function applyPrefs(from: Record<string, unknown>) {
   language.reload();
   setNotifyPrefs(notifyPrefs());
   pasting.reload();
+}
+
+/** What `applyPrefs(from)` would change here. */
+export function changedPrefs(from: Record<string, unknown>) {
+  return prefChanges(
+    { theme, shortcuts: shortcuts.keys, language: language.pref, notify: notifyPrefs(), terminalPaste: pasting.ask ? 'ask' : 'now' },
+    from,
+    { themes: THEMES.map((x) => x.id), shortcuts: defaultKeys(), langs: LANGS, notify: NOTIFY_DEFAULTS, quiet: QUIET_CHOICES },
+  );
 }

@@ -5,11 +5,13 @@
   import Icon from './Icon.svelte';
   import { selectAll, state as pickState, toggleRow } from './importSelect';
   import { t } from './i18n';
-  import { applyPrefs } from './prefs';
+  import { applyPrefs, changedPrefs } from './prefs';
+  import { fileLine, prefLine, type Line } from './importChanges';
 
   /** Hosts from OpenSSH's ~/.ssh/config or an mRemoteNG file, into a new top-level folder or an existing one.
    *  `mugs`: an export file of Mugs (also the top level, and what it holds beside hosts). */
   let { folders, onclose, mugs = false }: {
+    /** Straight to an export file of Mugs (from Settings): no other sources, cancelling the file closes. */
     mugs?: boolean;
     folders: { id: string; label: string }[];
     onclose: (folder: string | null, message?: string) => void;
@@ -22,6 +24,7 @@
   });
 
   let source = $state<ImportSource | null>(null);
+  const bundle = $derived(source === 'mugs' || mugs);
   /** `null`: OpenSSH's own ~/.ssh/config. */
   let path = $state<string | null>(null);
   let preview = $state<ImportPreview | null>(null);
@@ -44,6 +47,16 @@
   let picked = $state<Set<number>>(new Set());
 
   const hostsN = (n: number) => t('host.import.hosts', { n });
+
+  /** A newly chosen source or file: nothing chosen for the last one carries over. */
+  function start(s: ImportSource, p: string | null) {
+    preview = null;
+    picked = new Set();
+    parent = folder = password = '';
+    withPasswords = true;
+    takeDefaults = takeProgram = takeUi = takeSnippets = false;
+    load(s, p);
+  }
 
   async function load(s: ImportSource, p: string | null) {
     source = s;
@@ -71,8 +84,7 @@
     try {
       const p = await api.importPick(s);
       if (p) {
-        password = '';
-        await load(s, p);
+        start(s, p);
       } else if (mugs && !preview) {
         onclose(null);
       }
@@ -90,14 +102,14 @@
       const id = await api.importApply({
         source, picked: path !== null, password: password || null, hash: preview.hash,
         // An export file always brings its passwords.
-        withPasswords: mugs || (withPasswords && preview.passwords === 'read'),
+        withPasswords: bundle || (withPasswords && preview.passwords === 'read'),
         folder: parent || noHosts ? null : folder.trim(), parent: !noHosts && parent && parent !== TOP ? parent : null,
         selected: preview.hosts ? selected : null,
-        take: mugs ? { defaults: takeDefaults, program: takeProgram, snippets: takeSnippets } : undefined,
+        take: bundle ? { defaults: takeDefaults, program: takeProgram, snippets: takeSnippets } : undefined,
       });
       if (ui && takeUi) applyPrefs(ui);
       const into = parent === TOP ? t('host.import.top') : parent ? folders.find((f) => f.id === parent)?.label ?? '' : folder.trim();
-      onclose(id, noHosts ? t('host.import.plain') : t('host.import.done', { hosts: hostsN(count), folder: into }));
+      onclose(id, noHosts ? t('host.import.imported') : t('host.import.done', { hosts: hostsN(count), folder: into }));
     } catch (e) {
       error = String(e);
     } finally {
@@ -116,24 +128,42 @@
     return { update: (n: boolean | null) => { node.indeterminate = n === null; } };
   }
   /** An export file with no hosts to take: only its maps, commands and settings. */
-  const noHosts = $derived(mugs && !count);
+  const noHosts = $derived(bundle && !count);
   const withPassword = $derived(preview?.rows.filter((r) => r.hasPassword).length ?? 0);
+  const changes = $derived(preview?.mugs?.changes ?? []);
+  const defaultLines = $derived(changes.filter((c) => c.section !== 'program').map(fileLine));
+  const programLines = $derived(changes.filter((c) => c.section === 'program').map(fileLine));
+  const uiLines = $derived(preview?.mugs ? changedPrefs(preview.mugs.ui).map(prefLine) : []);
 </script>
+
+{#snippet diff(lines: Line[], open: boolean)}
+  <details class="diff" {open}>
+    <summary>{t('host.import.changes', { n: lines.length })}</summary>
+    <ul class="skipped">
+      {#each lines as l, n (n)}
+        <li>{#if l.section === 'rdp'}<span class="group">RDP</span>{/if}<strong>{l.name}</strong>:
+          {#if l.from === l.to}{t('host.import.changed')}{:else}<bdi>{l.from}</bdi> → <bdi>{l.to}</bdi>{/if}</li>
+      {/each}
+    </ul>
+  </details>
+{/snippet}
 
 <dialog bind:this={dialog} class={{ loaded: !!preview }} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); onclose(null); }}>
   <header>
-    <h2 id="import-title">{t(mugs ? 'host.import.fileTitle' : 'host.import.title')}</h2>
+    <h2 id="import-title">{t(bundle ? 'host.import.fileTitle' : 'host.import.title')}</h2>
     <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={() => onclose(null)}><Icon name="x" size={16} /></button>
   </header>
   <div class="body">
     {#if !mugs}
     <div class="sources" role="radiogroup" aria-label={t('host.import.source')}>
-      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !path} class="src" onclick={() => { password = ''; load('ssh-config', null); }}>
+      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !path} class="src" disabled={busy} onclick={() => start('ssh-config', null)}>
         ~/.ssh/config<small>{source === 'ssh-config' && !path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.defaultFile')}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !!path} class="src" onclick={() => pick('ssh-config')}>
+      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !!path} class="src" disabled={busy} onclick={() => pick('ssh-config')}>
         {t('host.import.otherFile')}<small>{source === 'ssh-config' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.pickFile')}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'mremoteng'} class="src" onclick={() => pick('mremoteng')}>
+      <button type="button" role="radio" aria-checked={source === 'mremoteng'} class="src" disabled={busy} onclick={() => pick('mremoteng')}>
         mRemoteNG…<small>{source === 'mremoteng' && preview?.hosts ? hostsN(preview.hosts) : 'confCons.xml'}</small></button>
+      <button type="button" role="radio" aria-checked={source === 'mugs'} class="src" disabled={busy} onclick={() => pick('mugs')}>
+        Mugs…<small>{source === 'mugs' && preview?.hosts ? hostsN(preview.hosts) : t('host.import.exportFile')}</small></button>
     </div>
     {/if}
 
@@ -143,13 +173,13 @@
     {#if preview && source}
       {#if preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword'}
         <form class="ask" onsubmit={(e) => { e.preventDefault(); load(source!, path); }}>
-          <input type="password" aria-label={t(mugs ? 'host.import.filePassword' : 'host.import.password')} placeholder={t(mugs ? 'host.import.filePassword' : 'host.import.password')} bind:this={passwordInput} bind:value={password} autocomplete="off" />
+          <input type="password" aria-label={t(bundle ? 'host.import.filePassword' : 'host.import.password')} placeholder={t(bundle ? 'host.import.filePassword' : 'host.import.password')} bind:this={passwordInput} bind:value={password} autocomplete="off" />
           <button type="submit" disabled={!password}>{t('host.import.read')}</button>
           {#if preview.passwords === 'wrongPassword'}<span class="error" role="alert">{t('host.import.wrongPassword')}</span>{/if}
         </form>
       {:else if preview.passwords === 'unsupported'}
         <p class="warn" role="note">{t('host.import.unsupported')}</p>
-      {:else if preview.passwords === 'read' && withPassword && !mugs}
+      {:else if preview.passwords === 'read' && withPassword && !bundle}
         <label class="chk"><input type="checkbox" bind:checked={withPasswords} />{t('host.import.withPasswords', { hosts: hostsN(withPassword) })}</label>
       {/if}
 
@@ -203,9 +233,18 @@
           </details>
           <label class="chk"><input type="checkbox" bind:checked={takeSnippets} />{t('host.import.takeSnippets')}</label>
         {/if}
-        {#if x.defaults}<label class="chk"><input type="checkbox" bind:checked={takeDefaults} />{t('host.import.takeDefaults')}</label>{/if}
-        {#if x.program}<label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>{/if}
-        {#if Object.keys(x.ui).length}<label class="chk"><input type="checkbox" bind:checked={takeUi} />{t('host.import.takeUi')}</label>{/if}
+        {#if defaultLines.length}
+          <label class="chk"><input type="checkbox" bind:checked={takeDefaults} />{t('host.import.takeDefaults')}</label>
+          {@render diff(defaultLines, takeDefaults)}
+        {/if}
+        {#if programLines.length}
+          <label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>
+          {@render diff(programLines, takeProgram)}
+        {/if}
+        {#if uiLines.length}
+          <label class="chk"><input type="checkbox" bind:checked={takeUi} />{t('host.import.takeUi')}</label>
+          {@render diff(uiLines, takeUi)}
+        {/if}
       {/if}
 
       {#if preview.skipped.length}
@@ -222,14 +261,14 @@
         <label for="imp-parent">{t('host.import.into')}</label>
         <select id="imp-parent" bind:value={parent}>
           <option value="">{t('host.newFolder')}</option>
-          {#if mugs}<option value={TOP}>{t('host.import.top')}</option>{/if}
+          {#if bundle}<option value={TOP}>{t('host.import.top')}</option>{/if}
           {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
         </select>
         {#if !parent}<input id="imp-folder" aria-label={t('host.import.folderName')} placeholder={t('host.newFolder')} bind:value={folder} required maxlength="200" />{/if}
       {/if}
       <span class="actions">
       <button type="button" onclick={() => onclose(null)}>{t('host.cancel')}</button>
-      <button type="button" class="primary" disabled={busy || (!noHosts && !parent && !folder.trim()) || (!count && !mugs)} onclick={apply}>{noHosts ? t('host.import.plain') : t('host.import.apply', { hosts: hostsN(count) })}</button>
+      <button type="button" class="primary" disabled={busy || (!noHosts && !parent && !folder.trim()) || (!count && !bundle)} onclick={apply}>{noHosts ? t('host.import.plain') : t('host.import.apply', { hosts: hostsN(count) })}</button>
       </span>
     </footer>
   {/if}
@@ -241,7 +280,7 @@
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; flex-direction: column; }
-  /* Fits its content; the table scrolls inside once it is taller than the window. */
+  /* Fits its content; a long table scrolls inside. */
   header { display: flex; align-items: center; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6); border-bottom: 1px solid var(--line); }
   header h2 { margin: 0; flex: 1; font-size: var(--text-lg); font-weight: 600; }
   .x { width: var(--control-h); height: var(--control-h); }
@@ -249,7 +288,7 @@
   .body { flex: 1 1 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
   .hint { margin: 0; }
   .pad { padding: var(--space-2) var(--space-3); }
-  .sources { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); }
+  .sources { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
   .src {
     height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
@@ -261,7 +300,7 @@
   .warn { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: var(--text-help); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; }
   .chk input, td input[type='checkbox'], th input[type='checkbox'] { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
-  .table { flex: 0 1 auto; min-height: 96px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); }
+  .table { flex: none; max-height: 40vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); }
   table { border-collapse: collapse; width: 100%; font-size: var(--text-help); }
   th, td { text-align: left; padding: 0 var(--space-2); height: var(--control-h); border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--fg-muted); font-weight: 500; }
@@ -283,5 +322,10 @@
   footer label { font-weight: 400; white-space: nowrap; }
   footer button { white-space: nowrap; }
   .actions { display: flex; gap: var(--space-2); margin-left: auto; }
+  /* Under its box, lined up with the box's text. */
+  .diff { margin: calc(-1 * var(--space-2)) 0 0 26px; font-size: var(--text-sm); }
+  .diff li { overflow-wrap: anywhere; }
+  .group { margin-right: var(--space-2); font-weight: 600; }
+  @media (max-width: 640px) { .sources { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .skipped { margin: var(--space-2) 0 0; padding-left: 18px; font-size: var(--text-sm); color: var(--fg-muted); }
 </style>

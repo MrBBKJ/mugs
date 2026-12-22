@@ -981,6 +981,22 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       need();
       if (a.source === 'mugs') {
         const base = { hash: 'h1', more: false, skipped: [], mugs: null };
+        // As the backend: only what differs from here; the file's parts follow the last export made here.
+        const changes = [
+          ...((exported?.pick.defaults ?? true) ? [
+            { section: 'terminal', field: 'password', from: null, to: null },
+            { section: 'terminal', field: 'legacy_ssh', from: null, to: true },
+            { section: 'terminal', field: 'screen', from: { mode: 'fit' }, to: { mode: 'fixed', cols: 132, rows: 40 } },
+            { section: 'terminal', field: 'appearance.colors', from: { scheme: 'app' }, to: { scheme: 'dracula' } },
+            { section: 'terminal', field: 'keymap', from: 'vt100', to: { custom: 'AIX (import)' } },
+            { section: 'rdp', field: 'rdp_sound', from: 'local', to: 'off' },
+            { section: 'rdp', field: 'new_field', from: 1, to: 2 },
+          ] : []),
+          ...((exported?.pick.program ?? true) ? [
+            { section: 'program', field: 'rdpMaxFileGb', from: 4, to: 8 },
+            { section: 'program', field: 'confirmQuit', from: false, to: true },
+          ] : []),
+        ];
         if (a.password !== 'Eksport1!') return { ...base, rows: [], hosts: 0, folders: 0, passwords: a.password ? 'wrongPassword' : 'needPassword' };
         const rows = importRows(a.source).map(({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via }, i) =>
           ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via, exists: i === 1 }));
@@ -990,7 +1006,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
           mugs: {
             keymaps: exported?.pick.keymaps === false ? [] : [{ name: 'AIX', exists: true }],
             snippets: exported?.pick.snippets === false ? [] : [{ name: 'df', exists: false, text: 'df -g\nerrpt -a', enter: true }],
-            defaults: exported?.pick.defaults ?? true, program: exported?.pick.program ?? true, ui: exported ? exported.ui : { language: 'en' },
+            changes, defaults: changes.some((c) => c.section !== 'program'), program: changes.some((c) => c.section === 'program'),
+            ui: exported ? exported.ui : { language: 'en', terminalPaste: 'now', notify: '{"bell":true,"quietSecs":30}', shortcuts: '{"broadcast":["Ctrl+Shift+KeyB"]}', theme: '{"name":"dracula"}' },
           },
         };
       }
@@ -1012,7 +1029,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       if (a.hash !== 'h1') throw 'Plik zmienił się od podglądu. Wczytaj go jeszcze raz.';
       const rows = importRows(a.source);
       const keep = a.selected == null ? null : new Set<number>(a.selected);
-      if (keep && !keep.size) throw 'Zaznacz co najmniej jeden host.';
+      if (keep && !keep.size && a.source !== 'mugs') throw 'Zaznacz co najmniej jeden host.';
       if (keep && [...keep].some((i) => !rows[i] || rows[i].folder)) throw 'Zaznaczenie nie pasuje do pliku. Wczytaj go jeszcze raz.';
       // Rows in preorder: a folder takes the rows below it with a greater depth.
       const ids = new Map<string, string>();
@@ -1039,6 +1056,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         return [out, i];
       };
       const [nodes] = build(0, 0);
+      if (a.source === 'mugs' && a.take?.snippets) snippets.push({ id: crypto.randomUUID(), name: 'df', text: 'df -g\nerrpt -a', enter: true });
       // A bastion that was left out: no bastion set.
       for (const [n, name] of via) n.settings.jump = ids.get(name);
       if (a.parent != null) {

@@ -1,14 +1,14 @@
 // The language the program speaks, chosen in Settings → Program (this computer only, like the theme).
 import { LANGS, systemLang, useLanguage, type Lang } from './i18n.ts';
 import { api } from './api';
+import { parseLanguage } from './prefKeys';
 
 export type LangPref = 'system' | Lang;
 const STORE = 'language';
 
 function saved(): LangPref {
   try {
-    const v = localStorage.getItem(STORE);
-    return v === 'system' || LANGS.includes(v as Lang) ? (v as LangPref) : 'system';
+    return parseLanguage(localStorage.getItem(STORE), LANGS) as LangPref;
   } catch {
     return 'system';
   }

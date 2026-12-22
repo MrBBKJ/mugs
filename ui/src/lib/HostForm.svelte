@@ -9,7 +9,7 @@
   import { fromAction } from 'svelte/attachments';
   import { slideMark, still } from './motion';
   import { onMount, tick, untrack } from 'svelte';
-  import {
+  import { BELLS, RDP_COLORS as COLORS, SOUNDS, SPEEDS,
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
     RDP_BACKENDS, RESIZE_MODES, SCREEN_LIMITS, screenText, type ResizeMode, TERMINAL_GROUPS, TERMINAL_TYPE_PATTERN, TERMINAL_TYPES, TERMINAL_UNSUPPORTED,
     type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs, type Protocol,
@@ -25,7 +25,7 @@
   import Icon from './Icon.svelte';
   import ForwardsEditor from './ForwardsEditor.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
-  import { labels, rows, t } from './i18n';
+  import { rows, t } from './i18n';
 
   let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal') }: {
     mode: EditorMode;
@@ -199,10 +199,6 @@
   let rdpSecurityKeys = $state<Tri>('');
   let rdpColors = $state<'' | '16' | '24' | '32'>('');
   let rdpSpeed = $state<'' | RdpSpeed>('');
-  const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
-  const SOUNDS = labels<RdpSound>({ local: 'host.sound.local', server: 'host.sound.server', off: 'host.sound.off' });
-  const SPEEDS = labels<RdpSpeed>({ lan: 'host.rdpSpeed.lan', broadband: 'host.rdpSpeed.broadband', modem: 'host.rdpSpeed.modem' });
-  const COLORS = labels<string>({ '32': 'host.rdpColors.32', '24': 'host.rdpColors.24', '16': 'host.rdpColors.16' });
   /** A number field: a number, or `null` to inherit. */
   const num = (v: number | null) => (typeof v === 'number' && !Number.isNaN(v) ? v : null);
   let userKnownHosts = $state<Tri>('');
