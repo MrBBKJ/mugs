@@ -52,7 +52,8 @@ Interfejs po polsku i angielsku: domyślnie w języku systemu, do zmiany w Ustaw
   Na macOS skróty pokazują klawisze Maca (⌘ ⌥ ⇧).
 
 To, co host robi sam po zalogowaniu (jego polecenia i przekierowanie portów), i to, co serwer RDP
-dostaje z tego komputera (karty inteligentne; z klientem Windows także dyski i drukarki), działa na
+dostaje z tego komputera (karty inteligentne, a na Linuksie i macOS także drukarki; z klientem
+Windows dyski i drukarki), działa na
 danym komputerze dopiero, gdy na to zezwolisz. Po każdej zmianie Mugs pyta znowu.
 
 Hasła nigdy nie trafiają do interfejsu ani do dziennika. Dane z serwerów (schowek RDP, Telnet,
@@ -78,7 +79,7 @@ Paczki każdej wersji są na stronie [Releases](../../releases), razem z sumami 
 
 - **Linux:** `.deb` i `.AppImage` (`PKGBUILD` dla Arch Linux jest w `packaging/arch`). Żeby obraz RDP
   liczyła karta graficzna, doinstaluj `gstreamer1.0-plugins-bad` (gdy go brakuje, Mugs poda nazwę
-  pakietu); bez tego liczy go procesor
+  pakietu); bez tego liczy go procesor. Drukarki na serwerze RDP wymagają `lp` z CUPS
 - **Windows:** instalator `.exe`
 - **macOS:** `.dmg` dla Apple Silicon i Intel
 

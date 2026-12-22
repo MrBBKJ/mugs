@@ -112,7 +112,7 @@ impl Refuser {
 }
 
 /// The answer that fits the request, with nothing but `status`.
-fn refused(io: DeviceIoRequest, status: NtStatus) -> RdpdrPdu {
+pub fn refused(io: DeviceIoRequest, status: NtStatus) -> RdpdrPdu {
     let done = |io| DeviceIoResponse::new(io, status);
     match io.major_function {
         MajorFunction::Create => RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {

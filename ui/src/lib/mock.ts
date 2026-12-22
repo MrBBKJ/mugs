@@ -2,6 +2,7 @@
 // Mirrors the JSON shapes of crates/app/src/store.rs; not used in Tauri or release builds.
 import type { ClipFile } from './fmt';
 import { fontInstalled } from './vt';
+import { WINDOWS } from './combo';
 import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
 import { MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
@@ -663,6 +664,8 @@ const rdpScalings = new Map<string, string>();
 (window as any).__qualities = [] as unknown[];
 /** The server says the link is weak (kind 9), or good again with `false`. */
 (window as any).__weak = (on = true) => { for (const d of desks.values()) d.out(msg(9, on ? 1 : 0, 0, 0, 0)); };
+/** A print job of the server's that did not reach the printer (kind 10, the reason as text). */
+(window as any).__printFailed = (why = 'Office') => { for (const d of desks.values()) d.out(msg(10, 0, 0, 0, 0, enc.encode(why))); };
 /** `__rdpImport = null`: the file picker is cancelled. */
 let rdpImports = 0;
 function rdpImport(parent: string | null): unknown {
@@ -741,7 +744,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   // As the backend: this computer's smart cards (with Windows' own client also its drives and
   // printers) go to the server only as approved, asked before connecting.
   const windows = e.rdpBackend.value !== 'builtin';
-  const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [windows && e.rdpPrinters.value, 'printers']] as const)
+  const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [(windows || !WINDOWS) && e.rdpPrinters.value, 'printers']] as const)
     .filter(([on]) => on).map(([, r]) => r);
   const folders = !windows && e.rdpDrives.value ? shareViews(a.host) : [];
   if ((resources.length || folders.length) && a.approve !== 'skip') {

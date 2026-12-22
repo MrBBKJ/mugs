@@ -1220,6 +1220,7 @@ struct RdpHost {
     smart_cards: bool,
     security_keys: bool,
     drives: bool,
+    printers: bool,
     folders: Vec<crate::shared_folders::Folder>,
 }
 
@@ -1236,6 +1237,7 @@ impl RdpHost {
             smart_cards: conn.rdp_smart_cards,
             security_keys: conn.rdp_security_keys,
             drives: conn.rdp_drives,
+            printers: conn.rdp_printers,
             folders: conn.rdp_folders.clone(),
         })
     }
@@ -1253,7 +1255,8 @@ impl RdpHost {
             && (&self.address, self.port, self.backend) == (&then.address, then.port, then.backend)
             && (self.clipboard, self.smart_cards, self.security_keys)
                 == (then.clipboard, then.smart_cards, then.security_keys)
-            && (self.drives, &self.folders) == (then.drives, &then.folders)
+            && (self.drives, self.printers) == (then.drives, then.printers)
+            && self.folders == then.folders
     }
 }
 
@@ -1637,6 +1640,12 @@ async fn open(
                 // passes them.
                 security_keys: conn.rdp_security_keys,
                 drives: shared.clone(),
+                // Only CUPS here: the built-in client on Windows shares no printer.
+                printers: if conn.rdp_printers && !cfg!(windows) {
+                    rdp::printers().await
+                } else {
+                    Vec::new()
+                },
                 write_limit: crate::file::Config::load(&store.data).rdp_limits().total,
             };
             let then = RdpHost::of(&store.connection(host).map_err(failed)?);
@@ -1954,6 +1963,7 @@ struct Rdp {
     smart_cards: bool,
     security_keys: bool,
     drives: Vec<rdp_proto::SharedFolder>,
+    printers: Vec<String>,
     write_limit: u64,
 }
 
@@ -2036,6 +2046,7 @@ async fn open_rdp(
         smart_cards: rdp.smart_cards,
         security_keys: rdp.security_keys,
         drives: rdp.drives,
+        printers: rdp.printers,
         write_limit: rdp.write_limit,
     };
     match rdp::open(connect).await.map_err(failed)? {
@@ -2630,6 +2641,15 @@ mod approval_tests {
         assert!(skipped.rdp_smart_cards && !skipped.rdp_drives);
         let conn = connect(&a, &doc, id, true, Some(&c.digest)).unwrap();
         assert!(conn.rdp_drives && conn.rdp_backend == model::RdpBackend::Embedded);
+        // Printers: the built-in client passes them on Linux and macOS, not on Windows.
+        let mut printing = Document::new();
+        let pid = add(&mut printing, "pulpit", "10.0.0.2", Protocol::Rdp);
+        printing.rdp_defaults.rdp_printers = Some(true);
+        connect(&a, &printing, pid, true, None).expect("nothing shared on Windows");
+        let c = connect(&a, &printing, pid, false, None).err().unwrap();
+        assert_eq!(c.resources, ["printers"]);
+        let skipped = connect(&a, &printing, pid, false, Some("skip")).unwrap();
+        assert!(!skipped.rdp_printers);
         // Not Windows: the choice of client does nothing there.
         let mut other = doc.clone();
         other.rdp_defaults.rdp_backend = Some(model::RdpBackend::System);

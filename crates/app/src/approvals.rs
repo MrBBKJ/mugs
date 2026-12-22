@@ -185,11 +185,12 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                 if client {
                     out.push(need(RDP_CLIENT, &format!("{:?}", conn.rdp_backend)));
                 }
-                // Drives and printers: only Windows' own client passes them.
+                // Drives: only Windows' own client passes them. Printers: it does, and
+                // elsewhere the built-in one too.
                 for (on, kind) in [
                     (conn.rdp_smart_cards, SMART_CARDS),
                     (client && conn.rdp_drives, DRIVES),
-                    (client && conn.rdp_printers, PRINTERS),
+                    ((client || !windows) && conn.rdp_printers, PRINTERS),
                 ] {
                     if on {
                         out.push(need(kind, ""));

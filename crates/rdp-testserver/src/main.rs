@@ -3,7 +3,7 @@
 //! sound (one PCM block, `image::SERVER_SOUND`, as soon as a client takes sound), and optionally
 //! a clipboard that offers files or an image.
 //!
-//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles|drives]` (`tiles`: the picture comes as
+//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles|drives|printer]` (`tiles`: the picture comes as
 //! [`TILES`] x [`TILES`] touching squares, each its own update). It listens on a free port of 127.0.0.1
 //! and reports on stdout, one line each:
 //! - `port <n>` first, once it listens;
@@ -14,6 +14,8 @@
 //! - `display suppressed` / `display resumed`: the client's Suppress Output. Suppressed, the
 //!   bitmap is sent once more all the same (the client must not pass it on).
 //! - `drive <text>`: what was done with the client's shared folder.
+//!
+//! `printer`: one PDF is printed on the client's first printer.
 //!
 //! It ends when its standard input closes (the test drops it).
 
@@ -425,6 +427,7 @@ impl ironrdp_server::SoundServerFactory for SoundFactory {
 /// What came of each step is reported.
 #[derive(Debug)]
 struct Shared {
+    printer: bool,
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     device: u32,
     /// The request being waited for.
@@ -457,8 +460,21 @@ impl Shared {
 ironrdp_core::impl_as_any!(Shared);
 
 impl RdpdrServerBackend for Shared {
+    fn capabilities(&self) -> efs::Capabilities {
+        let mut capabilities = efs::Capabilities::new();
+        capabilities.add_drive();
+        if self.printer {
+            capabilities.add_printer();
+        }
+        capabilities
+    }
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {
-        if let Some(first) = devices.first() {
+        let wanted = if self.printer {
+            efs::DeviceType::Print
+        } else {
+            efs::DeviceType::Filesystem
+        };
+        if let Some(first) = devices.iter().find(|d| d.device_type() == wanted) {
             self.device = first.device_id();
             self.step = 1;
             self.open(
@@ -474,6 +490,15 @@ impl RdpdrServerBackend for Shared {
     fn on_create_complete(&mut self, r: &efs::DeviceCreateResponse) -> PduResult<()> {
         let status = u32::from(r.device_io_reply.io_status);
         self.file = r.file_id;
+        if self.printer {
+            self.send(RdpdrServerMessage::Write {
+                device_id: self.device,
+                file_id: self.file,
+                data: b"%PDF-1.7\n%%EOF\n".to_vec(),
+                offset: 0,
+            });
+            return Ok(());
+        }
         match self.step {
             1 => self.send(RdpdrServerMessage::Read {
                 device_id: self.device,
@@ -513,6 +538,9 @@ impl RdpdrServerBackend for Shared {
         Ok(())
     }
     fn on_close_complete(&mut self, _: &efs::DeviceCloseResponse) -> PduResult<()> {
+        if self.printer {
+            return Ok(());
+        }
         self.step = 3;
         self.open(
             r"\..\x",
@@ -577,7 +605,7 @@ impl RdpdrServerBackend for Shared {
     }
 }
 
-struct SharedFactory(Option<mpsc::UnboundedSender<ServerEvent>>);
+struct SharedFactory(Option<mpsc::UnboundedSender<ServerEvent>>, bool);
 
 impl ironrdp_server::ServerEventSender for SharedFactory {
     fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
@@ -589,6 +617,7 @@ impl ironrdp_server::RdpdrServerFactory for SharedFactory {
     fn build_backend(&self) -> Box<dyn RdpdrServerBackend> {
         Box::new(Shared {
             events: self.0.clone(),
+            printer: self.1,
             device: 0,
             step: 0,
             file: 0,
@@ -605,8 +634,9 @@ async fn main() -> anyhow::Result<()> {
     let mode = args.next();
     let tiles = mode.as_deref() == Some("tiles");
     let drives = mode.as_deref() == Some("drives");
+    let printer = mode.as_deref() == Some("printer");
     let offer = match mode.as_deref() {
-        None | Some("tiles" | "drives") => None,
+        None | Some("tiles" | "drives" | "printer") => None,
         Some("files") => Some(Offer::Files),
         Some("image") => Some(Offer::Image),
         Some(other) => anyhow::bail!("unknown offer {other}"),
@@ -618,28 +648,27 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = identity.make_acceptor()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let mut server =
-        RdpServer::builder()
-            .with_addr(([127, 0, 0, 1], port))
-            .with_hybrid(acceptor, identity.pub_key)
-            .with_input_handler(Input)
-            .with_display_handler(Display::new(tiles))
-            // The protocol's largest desktop: the test chooses the size.
-            .with_honor_client_desktop_size(Some(DesktopSize {
-                width: 8192,
-                height: 8192,
-            }))
-            .with_sound_factory(Some(Box::new(SoundFactory(None))))
-            .with_rdpdr_factory(drives.then(|| {
-                Box::new(SharedFactory(None)) as Box<dyn ironrdp_server::RdpdrServerFactory>
-            }))
-            .with_cliprdr_factory(offer.map(|offer| {
-                Box::new(ClipFactory {
-                    events: None,
-                    offer,
-                }) as Box<dyn ironrdp_server::CliprdrServerFactory>
-            }))
-            .build();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], port))
+        .with_hybrid(acceptor, identity.pub_key)
+        .with_input_handler(Input)
+        .with_display_handler(Display::new(tiles))
+        // The protocol's largest desktop: the test chooses the size.
+        .with_honor_client_desktop_size(Some(DesktopSize {
+            width: 8192,
+            height: 8192,
+        }))
+        .with_sound_factory(Some(Box::new(SoundFactory(None))))
+        .with_rdpdr_factory((drives || printer).then(|| {
+            Box::new(SharedFactory(None, printer)) as Box<dyn ironrdp_server::RdpdrServerFactory>
+        }))
+        .with_cliprdr_factory(offer.map(|offer| {
+            Box::new(ClipFactory {
+                events: None,
+                offer,
+            }) as Box<dyn ironrdp_server::CliprdrServerFactory>
+        }))
+        .build();
     server.set_credentials(Some(Credentials {
         username: "admin".into(),
         password: "secret".into(),

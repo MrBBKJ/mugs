@@ -213,6 +213,9 @@ pub struct Connect {
     pub drives: Vec<SharedFolder>,
     /// Most bytes the server may write into them in this session.
     pub write_limit: u64,
+    /// Print queues of this computer (CUPS) the server gets as printers (the RDPDR channel),
+    /// the first one as the default; empty: none.
+    pub printers: Vec<String>,
 }
 
 /// One folder shared with the server.
@@ -355,6 +358,8 @@ pub enum Event {
     MayReconnect,
     /// The server measured the link and it became weak, or good again. Last, as above.
     WeakLink(bool),
+    /// A document the server printed here did not reach the queue of this name. Last, as above.
+    PrintFailed(String),
 }
 
 /// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
@@ -444,7 +449,8 @@ impl Wipe for Event {
             | Event::SecurityKeyStopped(_)
             | Event::SecurityKeyDone(_)
             | Event::MayReconnect
-            | Event::WeakLink(_) => true,
+            | Event::WeakLink(_)
+            | Event::PrintFailed(_) => true,
         }
     }
 }
@@ -600,6 +606,7 @@ mod tests {
             security_keys: false,
             drives: Vec::new(),
             write_limit: 0,
+            printers: Vec::new(),
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -734,6 +741,7 @@ mod tests {
             security_keys: false,
             drives: Vec::new(),
             write_limit: 0,
+            printers: Vec::new(),
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }

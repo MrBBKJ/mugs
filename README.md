@@ -50,8 +50,9 @@ Settings. [Polski opis](README.pl.md)
   inside a session too. macOS shows its own keys (⌘ ⌥ ⇧).
 
 What a host does by itself after login (its commands and port forwarding), and what an RDP server
-gets from this computer (smart cards; with the Windows client also drives and printers), works on
-a computer only after you allow it there, and Mugs asks again when any of it changes.
+gets from this computer (smart cards and, on Linux and macOS, printers; with the Windows client also
+drives and printers), works on a computer only after you allow it there, and Mugs asks again when any
+of it changes.
 
 Passwords never reach the interface or the logs. Data from servers (RDP clipboard, Telnet, synced
 files) is treated as untrusted and size-limited.
@@ -76,7 +77,7 @@ Packages for each version are on the [Releases](../../releases) page, with SHA-2
 
 - **Linux:** `.deb` and `.AppImage` (an Arch Linux `PKGBUILD` is in `packaging/arch`). For RDP video
   on the graphics card install `gstreamer1.0-plugins-bad` (Mugs names the package if it is missing);
-  without it the processor does the work
+  without it the processor does the work. Printers on an RDP server need CUPS' `lp`
 - **Windows:** installer `.exe`
 - **macOS:** `.dmg` for Apple Silicon and Intel
 

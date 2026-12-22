@@ -27,6 +27,8 @@ pub const PLUGIN: u8 = 7;
 pub const SECURITY_KEY: u8 = 8;
 /// The server measured the link: x = 1 weak (suggest a slower mode), 0 good again.
 pub const WEAK_LINK: u8 = 9;
+/// A print job was lost; the data is the queue's name (UTF-8).
+pub const PRINT_FAILED: u8 = 10;
 /// Largest desktop side the webview will size a canvas for (as in the RDP process).
 const MAX_SIDE: u16 = 8192;
 
@@ -49,6 +51,42 @@ fn exe() -> Result<PathBuf, String> {
             path.display()
         ))
     }
+}
+
+/// Print queues of this computer (CUPS), the system's default one first; none when `lpstat`
+/// is missing, fails or takes too long.
+pub async fn printers() -> Vec<String> {
+    async fn lpstat(arg: &str) -> String {
+        let mut command = Command::new("/usr/bin/lpstat");
+        command.arg(arg).env("LC_ALL", "C").stdin(Stdio::null());
+        // An AppImage's own libraries are not for the system's programs.
+        if std::env::var_os("APPIMAGE").is_some() {
+            command.env_remove("LD_LIBRARY_PATH");
+        }
+        let output = command.kill_on_drop(true).output();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), output).await {
+            Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            _ => String::new(),
+        }
+    }
+    let (all, default) = tokio::join!(lpstat("-e"), lpstat("-d"));
+    queues(&all, &default)
+}
+
+/// `lpstat -e` (a name per line) and `lpstat -d`. A name that `lp` could take for an option
+/// is left out.
+fn queues(all: &str, default: &str) -> Vec<String> {
+    let mut names: Vec<String> = all
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.starts_with('-'))
+        .map(String::from)
+        .collect();
+    let default = default.trim().strip_prefix("system default destination: ");
+    if let Some(i) = names.iter().position(|n| Some(n.as_str()) == default) {
+        names[..=i].rotate_right(1);
+    }
+    names
 }
 
 /// Pinned RDP server keys, one `host:port SHA256:...` per line.
@@ -473,6 +511,9 @@ pub async fn next(
             Event::SecurityKeyDone(id) => keys.done(id),
             Event::MayReconnect => reconnect(),
             Event::WeakLink(weak) => return Some(frame(WEAK_LINK, weak.into(), 0, 0, 0, &[])),
+            Event::PrintFailed(queue) => {
+                return Some(frame(PRINT_FAILED, 0, 0, 0, 0, queue.as_bytes()));
+            }
             // An error comes first, then `Closed` with the general reason; both are shown.
             Event::Error { message } => *ended = Some(shown_reason(&message)),
             Event::Closed { reason } => {
@@ -631,6 +672,18 @@ pub async fn close(stdin: &mut ChildStdin, child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_queues_start_with_the_default_one() {
+        let all = "one\n-o\ntwo\nthree\n";
+        let default = "system default destination: three\n";
+        assert_eq!(queues(all, default), ["three", "one", "two"]);
+        assert_eq!(
+            queues(all, "no system default destination\n"),
+            ["one", "two", "three"]
+        );
+        assert!(queues("", default).is_empty());
+    }
 
     #[test]
     fn each_card_gets_the_command_of_the_distribution() {

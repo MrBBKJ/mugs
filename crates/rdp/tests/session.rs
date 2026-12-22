@@ -220,6 +220,7 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         security_keys: true,
         drives: Vec::new(),
         write_limit: 0,
+        printers: Vec::new(),
     })
 }
 
@@ -649,6 +650,32 @@ async fn connected(port: u16) -> Proc {
     // Display control opens a moment after logon.
     tokio::time::sleep(Duration::from_millis(500)).await;
     p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_print_job_for_a_queue_that_is_not_there_is_reported() {
+    let (srv, _seen, _said) = start(Some("printer")).await;
+    let port = srv.port;
+    let mut p = spawn();
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    let mut p = spawn();
+    let Request::Connect(mut c) = connect(port, "secret", None, Some(fingerprint)) else {
+        unreachable!()
+    };
+    c.smart_cards = false;
+    // No such queue: the real `lp` (or none at all) fails, and nothing is printed.
+    c.printers = vec!["mugs-test-no-such-queue".into()];
+    p.send(Request::Connect(c)).await;
+    assert!(matches!(p.next().await, Event::Connected { .. }));
+    loop {
+        if let Event::PrintFailed(queue) = p.next().await {
+            assert_eq!(queue, "mugs-test-no-such-queue");
+            break;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

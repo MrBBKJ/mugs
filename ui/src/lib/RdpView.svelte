@@ -280,6 +280,8 @@
         break;
       // The link became weak (x = 1) or good again.
       case 9: weak = x === 1; break;
+      // A page the server printed did not reach this computer's printer: why.
+      case 10: fileState.notice = t('session.rdp.printFailed', { name: new TextDecoder().decode(bytes.subarray(12)) }); break;
       case 5: {
         // The server copied files: their list (JSON). Nothing is saved until asked.
         try {

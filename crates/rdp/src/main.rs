@@ -13,6 +13,7 @@ mod devices;
 mod dib;
 mod drives;
 mod graphics;
+mod printers;
 mod sound;
 mod tls;
 mod webauthn;
@@ -162,7 +163,11 @@ async fn run_main() {
         }
     };
 
-    let reason = run(connect, requests, locked, &events).await;
+    let printing = printers::Budget::default();
+    let reason = run(connect, requests, locked, printing.clone(), &events).await;
+    // A document still on its way to `lp` must not be cut by the end of this process.
+    // shortcut: not when the app kills it (a closed tab), and only this long.
+    let _ = tokio::task::spawn_blocking(move || printing.wait(Duration::from_secs(10))).await;
     let _ = events.send(Event::Closed { reason }).await;
     drop(events);
     let _ = writer.await;
@@ -185,6 +190,8 @@ async fn run(
     mut requests: mpsc::UnboundedReceiver<Request>,
     // The hosts file is locked (set as soon as the app says so).
     locked: Arc<AtomicBool>,
+    // Print jobs' counters, kept over a reconnect.
+    printing: printers::Budget,
     events: &mpsc::Sender<Event>,
 ) -> String {
     let mut size = DesktopSize {
@@ -197,7 +204,7 @@ async fn run(
     let (sound_tx, mut sound) = mpsc::channel(sound::QUEUE);
     // Smart cards only for a host where the user turned them on.
     let cards = c.smart_cards.then(scard::open).flatten();
-    // Smart card answers and those about shared folders wait for the session loop.
+    // Smart card answers, and refusals about folders and printers, wait for the session loop.
     let cards_ready = std::sync::Arc::new(tokio::sync::Notify::new());
     // Shared folders, opened once; the limits are kept over a reconnect too.
     let roots = drives::open_roots(&c.drives);
@@ -206,6 +213,8 @@ async fn run(
         limit: c.write_limit,
         queued: Arc::default(),
     };
+    // Print jobs that were lost, by their printer's name.
+    let (failed_tx, mut failed) = mpsc::unbounded_channel();
     let mut keys = webauthn::Keys::new();
     let mut reconnecting = false;
     // Not shown in the app (kept over a reconnect).
@@ -231,8 +240,18 @@ async fn run(
             Arc::clone(&locked),
             budget.clone(),
         );
-        let devices =
-            (cards.is_some() || drives.is_some()).then(|| devices::SafeRdpdr::new(cards, drives));
+        // Their device ids follow the folders'.
+        let printers = printers::Printers::new(
+            &c.printers,
+            drives::FIRST_DEVICE + u32::try_from(roots.len()).unwrap_or(0),
+            printers::lp(),
+            cards_ready.clone(),
+            Arc::clone(&locked),
+            printing.clone(),
+            failed_tx.clone(),
+        );
+        let devices = (cards.is_some() || drives.is_some() || printers.is_some())
+            .then(|| devices::SafeRdpdr::new(cards, drives, printers));
         // The whole connect, not only TCP: a server that goes quiet after the TCP handshake
         // must not hang the tab (the app waits `connect_timeout` + 60 s).
         let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
@@ -316,6 +335,7 @@ async fn run(
                 &*locked,
                 c.quality,
                 &mut weak,
+                &mut failed,
             ),
             events,
         )
@@ -586,7 +606,7 @@ async fn connect(
     }
     // Sound off for this host: no RDPSND channel (and the client info says no playback). But
     // a server talks on RDPDR only with RDPSND there too (MS-RDPEFS, Appendix A <1>): with
-    // smart cards or shared folders it is there, and what comes on it is dropped.
+    // smart cards, shared folders or printers it is there, and what comes on it is dropped.
     if c.sound {
         connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone(), low));
     } else if devices.is_some() {
@@ -683,7 +703,7 @@ const MAX_CHANNEL_MESSAGE: usize = clipboard::MAX_DIB_BYTES + 64 * 1024;
 /// Largest dynamic-channel message a server may announce: a part of the picture on the graphics
 /// channel, compressed (the largest desktop is 256 MB uncompressed).
 const MAX_DYNAMIC_MESSAGE: usize = 32 * 1024 * 1024;
-/// Largest request about a shared folder (a write): 64 of them may wait.
+/// Largest request about a shared folder or a printer (a write): 64 of the folders' may wait.
 const MAX_FOLDER_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// What IronRDP holds while joining static channel messages, counted before it sees each piece:
@@ -695,9 +715,9 @@ struct ChannelGuard {
     /// Per static channel: bytes since the last piece marked last; `None` while a message
     /// announced as too large is left out.
     held: std::collections::HashMap<u16, Option<usize>>,
-    /// The channel of shared folders: its requests are smaller (they wait in a queue), and
-    /// one left out is still answered.
-    folders: Option<(u16, Arc<drives::Refuser>)>,
+    /// The channel of shared folders and printers: its requests are smaller (folders' wait
+    /// in a queue), and one left out is still answered.
+    devices: Option<(u16, Arc<devices::Refuser>)>,
 }
 
 impl ChannelGuard {
@@ -733,8 +753,8 @@ impl ChannelGuard {
         let total = u32::from_le_bytes([total[0], total[1], total[2], total[3]]);
         let first = flags[0] & 0x01 != 0; // CHANNEL_FLAG_FIRST
         let last = flags[0] & 0x02 != 0; // CHANNEL_FLAG_LAST
-        let folders = self.folders.as_ref().filter(|f| f.0 == channel);
-        let most = if folders.is_some() {
+        let devices = self.devices.as_ref().filter(|d| d.0 == channel);
+        let most = if devices.is_some() {
             MAX_FOLDER_MESSAGE
         } else {
             MAX_CHANNEL_MESSAGE
@@ -745,10 +765,12 @@ impl ChannelGuard {
             *held = Some(0);
             if usize::try_from(total).map_or(true, |t| t > most) {
                 // CHANNEL_PACKET_COMPRESSED (second byte 0x20): no header to read.
-                if let Some((_, refuser)) = folders
-                    && flags[2] & 0x20 == 0
-                {
-                    refuser.refuse(data);
+                if let Some((_, refuser)) = devices {
+                    if flags[2] & 0x20 == 0 {
+                        refuser.refuse(data);
+                    } else {
+                        refuser.lost();
+                    }
                 }
                 if !last {
                     *held = None;
@@ -1072,7 +1094,7 @@ async fn session(
     local: &clipboard::Local,
     // What comes off this loop besides notes: sound to play, smart card answers to send, and
     // requests for a security key.
-    (sound, cards_ready, keys, hidden, locked, quality, weak): (
+    (sound, cards_ready, keys, hidden, locked, quality, weak, failed): (
         &mut mpsc::Receiver<sound::Block>,
         &tokio::sync::Notify,
         &mut webauthn::Keys,
@@ -1081,6 +1103,7 @@ async fn session(
         &AtomicBool,
         Quality,
         &mut bool,
+        &mut mpsc::UnboundedReceiver<String>,
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
@@ -1107,9 +1130,9 @@ async fn session(
         io: result.io_channel_id,
         message: result.message_channel_id,
         held: std::collections::HashMap::new(),
-        folders: None,
+        devices: None,
     };
-    let folders = result
+    let rdpdr = result
         .static_channels
         .get_channel_id_by_type::<devices::SafeRdpdr>();
     let mut stage = ActiveStageBuilder {
@@ -1123,7 +1146,7 @@ async fn session(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
-    guard.folders = folders.zip(
+    guard.devices = rdpdr.zip(
         stage
             .get_svc_processor_mut::<devices::SafeRdpdr>()
             .and_then(devices::SafeRdpdr::refuser),
@@ -1430,6 +1453,11 @@ async fn session(
                     Vec::new()
                 }
                 () = cards_ready.notified() => devices::replies(&mut stage)?,
+                // Never `None`: `run` keeps a sender.
+                Some(printer) = failed.recv() => {
+                    let _ = events.send(Event::PrintFailed(printer)).await;
+                    Vec::new()
+                }
                 // What waited for its turn goes even when the server has gone quiet.
                 () = tokio::time::sleep_until(sent + every), if changed.is_some() && !every.is_zero() => Vec::new(),
                 note = notes.recv() => match note {
@@ -1865,7 +1893,7 @@ mod tests {
             io: 1003,
             message: None,
             held: std::collections::HashMap::new(),
-            folders: None,
+            devices: None,
         };
         // CHANNEL_PDU_HEADER: total length (as announced), flags; then the data.
         let piece = |total: usize, flags: u32, data: &[u8]| {

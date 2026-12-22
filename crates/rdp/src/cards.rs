@@ -1517,8 +1517,11 @@ mod tests {
     #[test]
     fn the_channel_offers_the_device_and_answers_calls_from_the_wire() {
         let fake = Arc::new(Fake::default());
-        let mut channel =
-            SafeRdpdr::new(Some(Cards::new(fake, Arc::default(), Arc::default())), None);
+        let mut channel = SafeRdpdr::new(
+            Some(Cards::new(fake, Arc::default(), Arc::default())),
+            None,
+            None,
+        );
         let send = |channel: &mut SafeRdpdr, id: &[u8; 2], body: &[&[u8]]| {
             let pdu = [b"rD", &id[..], &body.concat()].concat();
             channel.process(&pdu).unwrap()

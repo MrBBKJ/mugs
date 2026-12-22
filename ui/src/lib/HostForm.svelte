@@ -909,7 +909,8 @@
   {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
     t('host.clipboard.on'), t('host.clipboard.off'))}
   <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); whole drives
-       and printers only through Windows' own client, chosen folders only through the built-in one. -->
+       only through Windows' own client, chosen folders only through the built-in one; printers through
+       Windows' own client, or outside Windows through the built-in one. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
   {#if !windowsClient && (rdpSound || inherited!.rdpSound.value) === 'server'}<p class="hint">{t('host.sound.builtinHint')}</p>{/if}
   {#if windowsClient}
@@ -920,6 +921,9 @@
     {#if !defaults && (fromTri(rdpDrives) ?? inherited!.rdpDrives.value)}
       <span class="label">{t('host.share.list')}</span>
       <RdpFolders host={selfId} label={t('host.share.list')} />
+    {/if}
+    {#if !WINDOWS}
+      {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
     {/if}
   {/if}
   {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}

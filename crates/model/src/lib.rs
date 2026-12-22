@@ -172,7 +172,8 @@ pub struct Settings {
     /// RDP: this computer's drives on the server (Windows' own client only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_drives: Option<bool>,
-    /// RDP: this computer's printers on the server (Windows' own client only).
+    /// RDP: this computer's printers on the server (Windows' own client; on Linux and macOS
+    /// the built-in one too, with CUPS' `lp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_printers: Option<bool>,
     /// RDP: this computer's smart cards, a YubiKey too, on the server.

@@ -47,7 +47,8 @@
     busy = true;
     try {
       const a = await api.addonInstall(c.preview.digest, control);
-      done = t('addons.added', { name: nameOf(a) });
+      // An approval or a new level installs nothing: the row shows the change.
+      if (c.ok !== t('addons.approve')) done = t('addons.added', { name: nameOf(a) });
       repo = '';
     } catch (e) {
       error = String(e);
@@ -87,6 +88,11 @@
         {:else if !a.verified}
           <button type="button" disabled={busy} aria-label={t('addons.named', { action: t('addons.update'), name })}
             onclick={() => ask({ kind: 'github', repo: a.source }, t('addons.update'), a)}>{t('addons.update')}</button>
+        {/if}
+        <!-- Built-in ones only: the backend answers an approved GitHub one with its newest commit. -->
+        {#if a.state === 'ready' && a.verified && a.actions.length}
+          <button type="button" disabled={busy} aria-label={t('addons.named', { action: t('addons.access'), name })}
+            onclick={() => ask({ kind: 'installed', id: a.id }, t('addons.approve'), a)}>{t('addons.access')}</button>
         {/if}
         <button type="button" class="danger" disabled={busy} aria-label={t('addons.named', { action: t('addons.remove'), name })}
           onclick={() => (removing = a)}>{t('addons.remove')}</button>
