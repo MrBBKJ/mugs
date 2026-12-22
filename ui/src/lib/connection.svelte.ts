@@ -1,5 +1,7 @@
+import { untrack } from 'svelte';
 import { api, type OpenError } from './api';
-import { dropPassword, forget, remember, takeAll, type PendingSave } from './loginSave';
+import { dropPassword, forget, remember, spend, takeAll, type PendingSave } from './loginSave';
+import { answersRevision } from './revision.svelte';
 import { t } from './i18n';
 
 export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
@@ -13,7 +15,8 @@ const RETRY_AFTER = [5, 10, 20, 30, 60];
 export type TabStatus = 'connecting' | 'waiting' | 'open' | 'closed' | 'error';
 
 /** Connect/retry state shared by terminal and RDP views: host keys and one-time passwords
- * are gathered over retries, one decision per host on the way. */
+ * are gathered over retries, one decision per host on the way, and dropped once used (`spend`).
+ * Made while a component starts (it watches `answersRevision`). */
 export class Connection {
   stage = $state<Stage>('connecting');
   problem = $state<OpenError | null>(null);
@@ -21,14 +24,14 @@ export class Connection {
   /** `saveLogin` failed after a good connect (a short text, never the password). */
   saveError = $state('');
   readonly trust: Record<string, string> = {};
-  /** The answer to what the host wants to run by itself; only `'skip'` is kept for this view's reconnects. */
+  /** The answer to what the host wants to run by itself; only `'skip'` (no consent) is kept for this view's reconnects. */
   approve: string | undefined;
   /** Set when the view is gone; a session that connects afterwards must be closed. */
   destroyed = false;
   readonly passwords: Record<string, string> = {};
-  /** Passphrases of SSH key files, per host; kept only while the view lives. */
+  /** Passphrases of SSH key files, per host. */
   readonly passphrases: Record<string, string> = {};
-  /** User names typed for hosts without one; asked again by every new view. */
+  /** User names typed for hosts without one; asked again by every new view and after a lock or edit. */
   readonly users: Record<string, string> = {};
   /** "Zapisz w hoście" ticked in a login window: saved only after a connect worked. */
   private readonly pending: PendingSave = {};
@@ -48,7 +51,19 @@ export class Connection {
     private readonly onstatus: (s: TabStatus) => void,
     /** One connection attempt using `trust` / `passwords`; throws an OpenError. */
     private readonly attempt: () => Promise<void>,
-  ) {}
+  ) {
+    $effect(() => {
+      void answersRevision.n;
+      untrack(() => this.forget());
+    });
+  }
+
+  /** The file was locked or a host may have changed: nothing typed or agreed to before counts. */
+  private forget() {
+    spend(this, false);
+    for (const k of Object.keys(this.users)) delete this.users[k];
+    takeAll(this.pending, []);
+  }
 
   private set(s: Stage) {
     this.stage = s;
@@ -67,14 +82,15 @@ export class Connection {
     try {
       await this.attempt();
       this.retries = 0;
-      // Approved and remembered by now: sent again on a later reconnect, it would undo a newer approval.
-      if (this.approve !== 'skip') this.approve = undefined;
+      // Used up: a later reconnect asks again (a removed server key or a changed host must not get them).
+      spend(this, false);
       this.set('open');
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
       for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
     } catch (e) {
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
+      spend(this, ['unknownHostKey', 'confirmRun', 'authFailed', 'keyPassphrase', 'needUser'].includes(err.kind));
       if (err.kind === 'unknownHostKey') this.set('trust');
       else if (err.kind === 'confirmRun') this.set('confirm');
       else if (err.kind === 'hostKeyChanged') this.set('changed');
@@ -176,8 +192,6 @@ export class Connection {
     clearInterval(this.retryTimer);
     this.cancel();
     this.destroyed = true;
-    for (const k of Object.keys(this.passwords)) delete this.passwords[k];
-    for (const k of Object.keys(this.passphrases)) delete this.passphrases[k];
-    takeAll(this.pending, []);
+    this.forget();
   }
 }

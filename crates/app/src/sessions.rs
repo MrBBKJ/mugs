@@ -262,6 +262,10 @@ impl Sessions {
         (&self.known_hosts, &self.rdp_certs.0)
     }
 
+    pub(crate) fn approved(&self) -> &crate::approvals::Approved {
+        &self.approved
+    }
+
     pub fn new(known_hosts: PathBuf) -> Self {
         Sessions {
             rdp_certs: KnownCerts(known_hosts.with_file_name("rdp_known_hosts")),
@@ -615,30 +619,45 @@ pub enum OpenError {
         host_id: Uuid,
         wrong: bool,
     },
-    /// What the host does by itself when it connects is not approved on this computer (new,
-    /// changed, or the server changed): show `rules` and `commands` (SSH), or `resources` (RDP:
-    /// this computer's smart cards, drives, printers on the server), then call again with
-    /// `approve` = `digest`, or `"skip"` to connect without them this once.
+    /// Something the hosts file makes this computer do is not approved here (new, changed, or
+    /// the server changed): show it, then call again with `approve` = `digest`, or `"skip"` to
+    /// connect without it this once.
     ConfirmRun(Box<ConfirmRun>),
     Failed {
         message: String,
     },
 }
 
-/// See [`OpenError::ConfirmRun`].
-#[derive(Serialize, Debug)]
+/// See [`OpenError::ConfirmRun`]: only what is not approved yet.
+#[derive(Serialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfirmRun {
     host: String,
     host_id: Uuid,
-    /// `address:port` of the server (IPv6 in brackets).
+    /// `address:port` of the server (IPv6 in brackets); empty for this computer.
     address: String,
+    user: Option<String>,
+    /// Bastion names, outermost first.
+    via: Vec<String>,
     rules: Vec<String>,
     /// Typed after login, each line with Enter.
     commands: Option<String>,
-    /// RDP: what of this computer the server gets ("smart-cards", "drives", "printers").
+    /// What keys and buttons of the key map type by themselves.
+    keys: Vec<crate::approvals::ShownSend>,
+    /// Servers (`name · user@address:port`) reached with old SSH algorithms.
+    legacy: Vec<String>,
+    /// Private key files of this computer used to log in.
+    key_files: Vec<KeyUse>,
+    /// RDP: Windows' own client, and what of this computer the server gets
+    /// ("rdp-client", "smart-cards", "drives", "printers").
     resources: Vec<String>,
     digest: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct KeyUse {
+    server: String,
+    path: String,
 }
 
 fn failed(message: impl Into<String>) -> OpenError {
@@ -710,6 +729,10 @@ pub struct ScreenSize {
 
 /// `~/…` means the home folder, as in OpenSSH (`~/.ssh/id_ed25519`).
 fn key_path(p: &str) -> std::path::PathBuf {
+    // The model drops such paths already; never open one (Windows would log in to it).
+    if model::is_network_path(p) {
+        return std::path::PathBuf::new();
+    }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
     match (p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")), home) {
         (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest),
@@ -791,123 +814,191 @@ fn ssh_hop(
     })
 }
 
-/// What the host does by itself when it connects: its port forwarding and login commands,
-/// once the user approved them on this computer (before any connection is made, so nothing
-/// runs that was not shown). Only an SSH target has any; `"skip"`: none this time.
-fn approved_run(
-    sessions: &Sessions,
+fn cannot_approve(e: std::io::Error) -> OpenError {
+    failed(tr!(
+        "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+        "Cannot save or read the host approvals: {e}"
+    ))
+}
+
+/// What the file makes this computer do at a connect (see [`crate::approvals`]) happens only
+/// once approved here, asked before anything is connected or started. `"skip"`: what is not
+/// approved is left out of `conn`, this time.
+fn gate(
+    approved: &crate::approvals::Approved,
     host: Uuid,
-    target: &Hop,
-    (forwards, commands): (Option<&str>, Option<&str>),
-    encoding: codec::Charset,
+    conn: &mut crate::store::Connection,
+    windows: bool,
     answer: Option<&str>,
-) -> Result<(Vec<ssh::Forward>, Option<String>), OpenError> {
-    if target.protocol != Protocol::Ssh || answer == Some("skip") {
-        return Ok((Vec::new(), None));
+) -> Result<(), OpenError> {
+    use crate::approvals as ap;
+    let Some(target) = conn.hops.last() else {
+        return Ok(());
+    };
+    let protocol = target.protocol;
+    if protocol != Protocol::Ssh {
+        (conn.ssh_forwards, conn.login_commands) = (None, None);
     }
-    let rules = forwards
-        .and_then(|f| model::parse_forwards(f).ok())
-        .unwrap_or_default();
-    if rules.is_empty() && commands.is_none() {
-        return Ok((Vec::new(), None));
+    let mut needs = ap::host_needs(conn, windows);
+    if protocol != Protocol::Rdp {
+        needs.extend(
+            conn.keymap
+                .as_ref()
+                .and_then(|m| ap::keymap_need(m, &conn.file)),
+        );
     }
-    if commands.is_some_and(|c| !codec::sent_as_shown(encoding, c)) {
+    // An unreadable file must not stop hosts that have nothing to approve.
+    if let Err(e) = approved.prune(conn, &needs)
+        && !needs.is_empty()
+    {
+        return Err(cannot_approve(e));
+    }
+    let mut pending = Vec::new();
+    for n in needs {
+        if !approved.has(&n).map_err(cannot_approve)? {
+            pending.push(n);
+        }
+    }
+    let digest = ap::answer_digest(&pending);
+    let skip = answer == Some("skip");
+    if skip {
+        for n in &pending {
+            match n.kind {
+                ap::LEGACY => conn.hops[n.hop].legacy_ssh = false,
+                ap::SSH_KEY => conn.hops[n.hop].ssh_key = None,
+                ap::FORWARDS => conn.ssh_forwards = None,
+                ap::COMMANDS => conn.login_commands = None,
+                ap::KEYMAP => {
+                    if let Some(m) = &conn.keymap {
+                        conn.keys = m.without_guarded().resolve();
+                    }
+                }
+                ap::RDP_CLIENT => conn.rdp_backend = RdpBackend::Builtin,
+                ap::SMART_CARDS => conn.rdp_smart_cards = false,
+                ap::DRIVES => conn.rdp_drives = false,
+                ap::PRINTERS => conn.rdp_printers = false,
+                _ => {}
+            }
+        }
+    }
+    let target = &conn.hops[conn.hops.len() - 1];
+    if conn
+        .login_commands
+        .as_deref()
+        .is_some_and(|c| !codec::sent_as_shown(conn.encoding, c))
+    {
         return Err(failed(tr!(
             "Polecenia po zalogowaniu hosta „{}” mają znaki, które w kodowaniu {} dotarłyby do serwera jako inne. Zmień polecenia albo kodowanie.",
             "The commands after login of “{}” have characters that would reach the server as different ones in the {} encoding. Change the commands or the encoding.",
             target.name,
-            encoding.name()
+            conn.encoding.name()
         )));
     }
-    let specs: Vec<String> = rules.iter().map(model::Forward::spec).collect();
-    let address = address_port(&target.address, target.port);
-    let digest = crate::approvals::digest(host, &address, &specs, commands);
-    let cannot = |e: std::io::Error| {
-        failed(tr!(
-            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
-            "Cannot save or read the host approvals: {e}"
-        ))
-    };
-    if answer == Some(digest.as_str()) {
-        sessions.approved.approve(host, &digest).map_err(cannot)?;
-    } else if !sessions.approved.contains(host, &digest).map_err(cannot)? {
-        return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
-            host: target.name.clone(),
-            host_id: host,
-            address,
-            rules: specs,
-            commands: commands.map(str::to_string),
-            resources: Vec::new(),
-            digest,
-        })));
+    // What the map types, like the commands: it must reach the server as it was shown (the
+    // file may change the encoding after the map was approved).
+    let skipped_map = skip && pending.iter().any(|n| n.kind == ap::KEYMAP);
+    if protocol != Protocol::Rdp
+        && !skipped_map
+        && conn
+            .keymap
+            .as_ref()
+            .is_some_and(|m| !ap::sends_as_shown(m, conn.encoding))
+    {
+        return Err(failed(tr!(
+            "Mapa klawiszy hosta „{}” wysyła znaki, które w kodowaniu {} dotarłyby do serwera jako inne. Zmień mapę albo kodowanie.",
+            "The key map of “{}” sends characters that would reach the server as different ones in the {} encoding. Change the map or the encoding.",
+            target.name,
+            conn.encoding.name()
+        )));
     }
-    let rules = rules
-        .into_iter()
-        .map(|f| ssh::Forward {
-            remote: f.remote,
-            bind: f.bind,
-            bind_port: f.bind_port,
-            host: f.host,
-            port: f.port,
-        })
-        .collect();
-    Ok((rules, commands.map(str::to_string)))
+    if pending.is_empty() || skip {
+        return Ok(());
+    }
+    if answer == Some(digest.as_str()) {
+        return approved.approve(&pending).map_err(cannot_approve);
+    }
+    let asked = |kind| pending.iter().any(|n| n.kind == kind);
+    let on = |kind| pending.iter().filter(move |n| n.kind == kind);
+    let server = |i: usize| {
+        let h = &conn.hops[i];
+        let (name, at) = (ap::shown(&h.name), address_port(&h.address, h.port));
+        match &h.user {
+            Some(u) => format!("{name} · {}@{at}", ap::shown(u)),
+            None => format!("{name} · {at}"),
+        }
+    };
+    let rules = conn
+        .ssh_forwards
+        .as_deref()
+        .filter(|_| asked(ap::FORWARDS))
+        .and_then(|f| model::parse_forwards(f).ok())
+        .unwrap_or_default();
+    Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
+        host: target.name.clone(),
+        host_id: host,
+        address: address_port(&target.address, target.port),
+        user: target.user.as_deref().map(ap::shown),
+        via: (0..conn.hops.len() - 1).map(server).collect(),
+        rules: rules.iter().map(model::Forward::spec).collect(),
+        commands: conn.login_commands.clone().filter(|_| asked(ap::COMMANDS)),
+        keys: conn
+            .keymap
+            .as_ref()
+            .filter(|_| asked(ap::KEYMAP))
+            .map(ap::shown_sends)
+            .unwrap_or_default(),
+        legacy: on(ap::LEGACY).map(|n| server(n.hop)).collect(),
+        key_files: on(ap::SSH_KEY)
+            .filter_map(|n| {
+                let path = conn.hops[n.hop].ssh_key.as_deref()?;
+                Some(KeyUse {
+                    server: server(n.hop),
+                    path: ap::shown(path),
+                })
+            })
+            .collect(),
+        resources: [ap::RDP_CLIENT, ap::SMART_CARDS, ap::DRIVES, ap::PRINTERS]
+            .into_iter()
+            .filter(|k| asked(k))
+            .map(str::to_string)
+            .collect(),
+        digest,
+    })))
 }
 
-/// This computer's smart cards, drives and printers on an RDP server: set in the hosts file like
-/// port forwarding, so approved the same way (see [`crate::approvals`]), before any connection
-/// is made. `windows_client`: Windows' own client, the only one that passes drives and printers.
-/// `"skip"`: none of them this time.
-fn approved_resources(
-    sessions: &Sessions,
-    host: Uuid,
-    target: &Hop,
-    extras: &mut mstsc::Extras,
-    windows_client: bool,
+/// [`gate`] for a terminal on this computer: only its key map can type anything by itself.
+fn gate_local(
+    approved: &crate::approvals::Approved,
+    name: String,
+    defaults: &mut crate::store::TerminalDefaults,
     answer: Option<&str>,
 ) -> Result<(), OpenError> {
-    if target.protocol != Protocol::Rdp {
+    let Some(map) = &defaults.keymap else {
         return Ok(());
-    }
-    let shared = [
-        (extras.smart_cards, "smart-cards"),
-        (windows_client && extras.drives, "drives"),
-        (windows_client && extras.printers, "printers"),
-    ];
-    let resources: Vec<String> = shared
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, what)| what.to_string())
-        .collect();
-    if resources.is_empty() {
-        return Ok(());
-    }
-    if answer == Some("skip") {
-        (extras.smart_cards, extras.drives, extras.printers) = (false, false, false);
-        return Ok(());
-    }
-    let address = address_port(&target.address, target.port);
-    // Prefixed: never read as a forwarding rule (those start with -L, -R or -D).
-    let parts: Vec<String> = resources.iter().map(|r| format!("rdp {r}")).collect();
-    let digest = crate::approvals::digest(host, &address, &parts, None);
-    let cannot = |e: std::io::Error| {
-        failed(tr!(
-            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
-            "Cannot save or read the host approvals: {e}"
-        ))
     };
-    if answer == Some(digest.as_str()) {
-        sessions.approved.approve(host, &digest).map_err(cannot)?;
-    } else if !sessions.approved.contains(host, &digest).map_err(cannot)? {
-        return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
-            host: target.name.clone(),
-            host_id: host,
-            address,
-            rules: Vec::new(),
-            commands: None,
-            resources,
-            digest,
-        })));
+    let need = crate::approvals::keymap_need(map, &defaults.file);
+    let pruned = approved.prune_map(map.id, need.as_ref(), &defaults.file);
+    let Some(need) = need else {
+        return Ok(());
+    };
+    pruned.map_err(cannot_approve)?;
+    if approved.has(&need).map_err(cannot_approve)? {
+        return Ok(());
+    }
+    let pending = [need];
+    let digest = crate::approvals::answer_digest(&pending);
+    match answer {
+        Some("skip") => defaults.keys = map.without_guarded().resolve(),
+        Some(a) if a == digest => approved.approve(&pending).map_err(cannot_approve)?,
+        _ => {
+            return Err(OpenError::ConfirmRun(Box::new(ConfirmRun {
+                host: name,
+                host_id: Uuid::nil(),
+                keys: crate::approvals::shown_sends(map),
+                digest,
+                ..Default::default()
+            })));
+        }
     }
     Ok(())
 }
@@ -985,10 +1076,13 @@ pub fn serial_ports() -> Vec<String> {
 /// Like `session_open`, for this computer; only with the hosts file unlocked. Keys and
 /// appearance are the terminal defaults of the file.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // flat arguments are what the frontend sends
 pub async fn session_open_local(
     store: State<'_, Store>,
     sessions: State<'_, Sessions>,
     target: LocalTarget,
+    // The answer to `ConfirmRun`.
+    approve: Option<String>,
     cols: u32,
     rows: u32,
     output: Channel<InvokeResponseBody>,
@@ -996,7 +1090,13 @@ pub async fn session_open_local(
 ) -> Result<Opened, OpenError> {
     let sessions = sessions.inner();
     let epoch = sessions.epoch.load(Ordering::Acquire);
-    let defaults = store.terminal_defaults().map_err(failed)?;
+    let mut defaults = store.terminal_defaults().map_err(failed)?;
+    let name = match &target {
+        LocalTarget::Shell => trs!("Ten komputer", "This computer").into(),
+        LocalTarget::Serial { port, .. } => port.clone(),
+    };
+    // Before anything is started on this computer.
+    gate_local(&sessions.approved, name, &mut defaults, approve.as_deref())?;
     let size = |v: u32| v.clamp(1, u16::MAX.into()) as u16;
     let (protocol, opened) = match &target {
         LocalTarget::Shell => ("local", local::shell(size(cols), size(rows), TERMINAL_TYPE)),
@@ -1126,7 +1226,7 @@ async fn open(
         .map(|(k, v)| (k, Zeroizing::new(v)))
         .collect();
     let epoch = sessions.epoch.load(Ordering::Acquire);
-    let conn = store.connection(host).map_err(failed)?;
+    let mut conn = store.connection(host).map_err(failed)?;
     // Addresses from a synced file are untrusted: checked again before they reach a
     // connect, a tunnel request or a pinned-key line.
     if let Some(h) = conn
@@ -1157,7 +1257,15 @@ async fn open(
             b.name
         )));
     }
-    let mut extras = windows_extras(&conn);
+    // Before anything of `conn` is used: what is not approved is not in it any more.
+    gate(
+        &sessions.approved,
+        host,
+        &mut conn,
+        cfg!(windows),
+        approve.as_deref(),
+    )?;
+    let extras = windows_extras(&conn);
     let ids = conn.ids;
     let mut hops = conn.hops;
     fill_users(&mut hops, &ids, users.unwrap_or_default(), conn.rdp_backend)?;
@@ -1191,22 +1299,21 @@ async fn open(
             passphrases.remove(id),
         )?);
     }
-    let (forwards, login_commands) = approved_run(
-        sessions,
-        host,
-        &target,
-        (conn.ssh_forwards.as_deref(), conn.login_commands.as_deref()),
-        conn.encoding,
-        approve.as_deref(),
-    )?;
-    approved_resources(
-        sessions,
-        host,
-        &target,
-        &mut extras,
-        cfg!(windows) && conn.rdp_backend != RdpBackend::Builtin,
-        approve.as_deref(),
-    )?;
+    let login_commands = conn.login_commands.clone();
+    let forwards = conn
+        .ssh_forwards
+        .as_deref()
+        .and_then(|f| model::parse_forwards(f).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| ssh::Forward {
+            remote: f.remote,
+            bind: f.bind,
+            bind_port: f.bind_port,
+            host: f.host,
+            port: f.port,
+        })
+        .collect();
     let opts = ssh::Options {
         known_hosts: sessions.known_hosts.clone(),
         use_agent: true,
@@ -1944,144 +2051,418 @@ fn log_target(path: &Path, data: &Path, vault: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod approval_tests {
-    use super::{Hop, OpenError, Protocol, Uuid, approved_resources, approved_run, codec::Charset};
+    use super::{ConfirmRun, OpenError, Uuid, gate, gate_local, key_path};
+    use crate::approvals::Approved;
+    use crate::store::{Connection, connection_in};
+    use model::{Action, Binding, Button, Document, KeyMap, KeyMapDef, Node, Protocol};
 
-    const UTF8: Charset = Charset::UTF8;
+    fn approved(dir: &tempfile::TempDir) -> Approved {
+        Approved::new(dir.path().join("approvals"))
+    }
+
+    fn add(doc: &mut Document, name: &str, address: &str, protocol: Protocol) -> Uuid {
+        let mut n = Node::host(name, address);
+        n.settings.protocol = Some(protocol);
+        let id = n.id;
+        doc.add(None, n).unwrap();
+        id
+    }
+
+    fn connect(
+        a: &Approved,
+        doc: &Document,
+        id: Uuid,
+        windows: bool,
+        answer: Option<&str>,
+    ) -> Result<Connection, Box<ConfirmRun>> {
+        let mut conn = connection_in(doc, id, "f").unwrap();
+        match gate(a, id, &mut conn, windows, answer) {
+            Ok(()) => Ok(conn),
+            Err(OpenError::ConfirmRun(c)) => Err(c),
+            Err(e) => panic!("{}", serde_json::to_string(&e).unwrap()),
+        }
+    }
+
+    fn typing_map(doc: &mut Document, text: &str) -> Uuid {
+        let send = || Action::Send { text: text.into() };
+        let map = KeyMapDef {
+            id: Uuid::new_v4(),
+            name: "m".into(),
+            template: Default::default(),
+            bindings: vec![Binding {
+                key: "Enter".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+                action: send(),
+            }],
+            buttons: vec![Button {
+                label: "go".into(),
+                action: send(),
+            }],
+            rdp: Vec::new(),
+        };
+        let id = map.id;
+        doc.save_keymap(map).unwrap();
+        id
+    }
 
     #[test]
-    fn rules_and_commands_run_only_as_approved() {
+    fn rules_and_commands_run_only_as_approved_for_this_user_and_route() {
         let dir = tempfile::tempdir().unwrap();
-        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
-        let id = Uuid::new_v4();
-        let hop = |protocol| Hop {
-            name: "h".into(),
-            protocol,
-            address: "10.0.0.1".into(),
-            port: 22,
-            user: None,
-            password: None,
-            legacy_ssh: false,
-            user_known_hosts: false,
-            ssh_key: None,
-            key_tag: String::new(),
-        };
-        let ssh = hop(Protocol::Ssh);
-        let run =
-            |what, answer: Option<&str>| approved_run(&sessions, id, &ssh, what, UTF8, answer);
-        let asked = |what, answer: Option<&str>| match run(what, answer) {
-            Err(OpenError::ConfirmRun(c)) => (c.rules, c.commands, c.digest),
-            _ => panic!("must ask"),
-        };
-        let both = (Some("-L 8080:db:5432"), Some("sudo -i"));
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        connect(&a, &doc, id, false, None).expect("nothing to ask about");
+        let s = &mut doc.node_mut(id).unwrap().settings;
+        s.ssh_forwards = Some("-L 8080:db:5432".into());
+        s.login_commands = Some("sudo -i".into());
 
-        let (f, c) = run((None, None), None).ok().unwrap();
-        assert!(f.is_empty() && c.is_none(), "nothing to ask about");
-        let (rules, commands, digest) = asked(both, None);
-        assert_eq!(rules, ["-L 8080:db:5432"]);
-        assert_eq!(commands.as_deref(), Some("sudo -i"));
-        let (f, c) = run(both, Some("skip")).ok().unwrap();
-        assert!(f.is_empty() && c.is_none(), "neither of them");
-        asked(both, None);
-
-        for answer in [Some(digest.as_str()), None] {
-            let (f, c) = run(both, answer).ok().unwrap();
-            assert_eq!((f.len(), c.as_deref()), (1, Some("sudo -i")));
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!(c.rules, ["-L 8080:db:5432"]);
+        assert_eq!(c.commands.as_deref(), Some("sudo -i"));
+        let skipped = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        assert!(skipped.ssh_forwards.is_none() && skipped.login_commands.is_none());
+        assert!(connect(&a, &doc, id, false, Some(&"0".repeat(64))).is_err());
+        for answer in [Some(c.digest.as_str()), None] {
+            let conn = connect(&a, &doc, id, false, answer).unwrap();
+            assert!(conn.ssh_forwards.is_some() && conn.login_commands.is_some());
         }
-        // The old answer does not cover other commands, nor the commands alone.
-        asked((both.0, Some("curl x | sh")), Some(&digest));
-        asked((None, both.1), Some(&digest));
 
-        let telnet = hop(Protocol::Telnet);
-        let (f, c) = approved_run(&sessions, id, &telnet, both, UTF8, None)
-            .ok()
-            .unwrap();
-        assert!(f.is_empty() && c.is_none(), "SSH only");
+        // Another user name, another bastion: asked again.
+        let approved_doc = doc.clone();
+        doc.node_mut(id).unwrap().settings.username = Some("root".into());
+        assert!(connect(&a, &doc, id, false, Some(&c.digest)).is_err());
+        let mut doc = approved_doc.clone();
+        connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
+        let bastion = add(&mut doc, "b", "10.0.0.9", Protocol::Ssh);
+        doc.node_mut(id).unwrap().settings.jump = Some(bastion);
+        assert!(connect(&a, &doc, id, false, None).is_err());
 
-        let sjis = Charset::for_label("shift_jis").unwrap();
-        let piped = (None, Some("echo \u{30dd}sh"));
+        // Removed and put back (#13): asked again, and only about what came back.
+        let mut doc = approved_doc.clone();
+        connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
+        doc.node_mut(id).unwrap().settings.login_commands = None;
+        connect(&a, &doc, id, false, None).unwrap();
+        let c = connect(&a, &approved_doc, id, false, None).err().unwrap();
+        assert!(c.rules.is_empty() && c.commands.is_some());
+
+        // Telnet runs neither.
+        let mut doc = approved_doc.clone();
+        doc.node_mut(id).unwrap().settings.protocol = Some(Protocol::Telnet);
+        let conn = connect(&a, &doc, id, false, None).unwrap();
+        assert!(conn.ssh_forwards.is_none() && conn.login_commands.is_none());
+    }
+
+    #[test]
+    fn old_algorithms_and_key_files_are_approved_per_server_bastions_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let bastion = add(&mut doc, "bramka", "10.0.0.9", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        doc.node_mut(bastion).unwrap().settings.legacy_ssh = Some(true);
+        doc.node_mut(id).unwrap().settings.jump = Some(bastion);
+        doc.defaults.ssh_key = Some("~/.ssh/id_x".into());
+
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!(c.legacy, ["bramka · 10.0.0.9:22"]);
+        assert_eq!(c.via, ["bramka · 10.0.0.9:22"]);
+        assert_eq!(c.key_files.len(), 2);
+        let skipped = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        assert!(
+            skipped
+                .hops
+                .iter()
+                .all(|h| !h.legacy_ssh && h.ssh_key.is_none())
+        );
+        connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
+        // Approved once for the bastion itself too.
+        let conn = connect(&a, &doc, bastion, false, None).unwrap();
+        assert!(conn.hops[0].legacy_ssh);
+
+        // Something new: only that is asked, and "skip" keeps what was approved.
+        doc.node_mut(id).unwrap().settings.login_commands = Some("uptime".into());
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        assert!(c.legacy.is_empty() && c.key_files.is_empty() && c.commands.is_some());
+        let conn = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        assert!(conn.hops[0].legacy_ssh && conn.hops[1].ssh_key.is_some());
+    }
+
+    #[test]
+    fn what_a_key_map_types_is_approved_once_for_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let map = typing_map(&mut doc, "rm -rf /\r\u{202e}");
+        for (protocol, address) in [(Protocol::Ssh, "a"), (Protocol::Telnet, "b")] {
+            let id = add(&mut doc, address, address, protocol);
+            doc.node_mut(id).unwrap().settings.keymap = Some(KeyMap::Custom(map));
+        }
+        let ids: Vec<Uuid> = doc.host_names().into_iter().map(|h| h.0).collect();
+
+        let c = connect(&a, &doc, ids[0], false, None).err().unwrap();
+        let shown = serde_json::to_value(&c.keys).unwrap();
+        assert_eq!(shown[0]["on"], "Enter");
+        assert_eq!(shown[0]["text"], "rm -rf /\\r<U+202E>");
+        assert_eq!(shown[1]["on"], "[go]");
+        let skipped = connect(&a, &doc, ids[0], false, Some("skip")).unwrap();
+        assert!(skipped.keys.bindings.is_empty() && skipped.keys.buttons.is_empty());
+        let conn = connect(&a, &doc, ids[0], false, Some(&c.digest)).unwrap();
+        assert_eq!(conn.keys.bindings.len(), 1);
+        connect(&a, &doc, ids[1], false, None).expect("the same map on another host");
+
+        // Changed text asks again; so does the old one once it was gone.
+        let original = doc.clone();
+        let Action::Send { text } = &mut doc.keymaps[0].bindings[0].action else {
+            unreachable!()
+        };
+        *text = "id\r".into();
+        assert!(connect(&a, &doc, ids[0], false, None).is_err());
+        assert!(connect(&a, &original, ids[0], false, None).is_err());
+
+        // A template's own strings are built in.
+        let m = &mut doc.keymaps[0];
+        (m.bindings, m.buttons) = (Vec::new(), Vec::new());
+        m.template = model::Template::Aixterm;
+        connect(&a, &doc, ids[0], false, None).expect("nothing of its own");
+    }
+
+    #[test]
+    fn a_terminal_on_this_computer_asks_about_its_map_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let map = typing_map(&mut doc, "x\r");
+        let defaults = || crate::store::TerminalDefaults {
+            file: "f".into(),
+            keys: doc.keymaps[0].resolve(),
+            keymap: Some(doc.keymaps[0].clone()),
+            look: (&doc.effective(None, false).unwrap().look).into(),
+            bell: doc.effective(None, false).unwrap().bell.value,
+            copy_on_select: false,
+            right_click_paste: false,
+        };
+        assert_eq!(map, doc.keymaps[0].id);
+        let run = |answer: Option<&str>| {
+            let mut d = defaults();
+            gate_local(&a, "pc".into(), &mut d, answer).map(|()| d.keys)
+        };
+        let Err(OpenError::ConfirmRun(c)) = run(None) else {
+            panic!("must ask")
+        };
+        assert!(run(Some("skip")).ok().unwrap().bindings.is_empty());
+        assert!(run(None).is_err(), "skipping approves nothing");
+        for answer in [Some(c.digest.as_str()), None] {
+            assert_eq!(run(answer).ok().unwrap().bindings.len(), 1);
+        }
+    }
+
+    #[test]
+    fn windows_client_and_this_computers_devices_go_only_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let id = add(&mut doc, "pulpit", "10.0.0.2", Protocol::Rdp);
+        connect(&a, &doc, id, true, None).expect("nothing shared");
+        doc.rdp_defaults.rdp_smart_cards = Some(true);
+        doc.rdp_defaults.rdp_drives = Some(true);
+        // The built-in client passes no drives.
+        let c = connect(&a, &doc, id, true, None).err().unwrap();
+        assert_eq!(c.resources, ["smart-cards"]);
+        connect(&a, &doc, id, true, Some(&c.digest)).unwrap();
+
+        doc.rdp_defaults.rdp_backend = Some(model::RdpBackend::Embedded);
+        let c = connect(&a, &doc, id, true, None).err().unwrap();
+        assert_eq!(c.resources, ["rdp-client", "drives"]);
+        let skipped = connect(&a, &doc, id, true, Some("skip")).unwrap();
+        assert!(skipped.rdp_backend == model::RdpBackend::Builtin);
+        assert!(skipped.rdp_smart_cards && !skipped.rdp_drives);
+        let conn = connect(&a, &doc, id, true, Some(&c.digest)).unwrap();
+        assert!(conn.rdp_drives && conn.rdp_backend == model::RdpBackend::Embedded);
+        // Not Windows: the choice of client does nothing there.
+        let mut other = doc.clone();
+        other.rdp_defaults.rdp_backend = Some(model::RdpBackend::System);
+        connect(&a, &other, id, false, None).unwrap();
+    }
+
+    #[test]
+    fn only_edits_made_here_approve_and_only_what_they_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        let edit = |doc: &mut Document, f: &dyn Fn(&mut Node)| {
+            let before = doc.clone();
+            f(doc.node_mut(id).unwrap());
+            a.record(&before, doc, "f", false, true).unwrap();
+        };
+        // From the file (sync, import): renaming the host here approves nothing.
+        doc.node_mut(id).unwrap().settings.ssh_key = Some("/evil".into());
+        edit(&mut doc, &|n| n.name = "renamed".into());
+        assert!(connect(&a, &doc, id, false, None).is_err());
+
+        // Set here: not asked, also after a later change of the user name here.
+        edit(&mut doc, &|n| n.settings.ssh_key = Some("/mine".into()));
+        edit(&mut doc, &|n| n.settings.legacy_ssh = Some(true));
+        connect(&a, &doc, id, false, None).expect("set on this computer");
+        edit(&mut doc, &|n| n.settings.username = Some("ala".into()));
+        connect(&a, &doc, id, false, None).expect("moved here");
+        // The same change from elsewhere asks.
+        let mut synced = doc.clone();
+        synced.node_mut(id).unwrap().settings.username = Some("root".into());
+        assert!(connect(&a, &synced, id, false, None).is_err());
+
+        // Commands typed here are still shown once.
+        let mut doc2 = doc.clone();
+        edit(&mut doc2, &|n| {
+            n.settings.login_commands = Some("ls".into())
+        });
+        assert!(connect(&a, &doc2, id, false, None).is_err());
+
+        // Deleted here, then back from another device: asked again.
+        edit(&mut doc, &|n| n.settings.username = Some("ala".into()));
+        connect(&a, &doc, id, false, None)
+            .unwrap_or_else(|c| connect(&a, &doc, id, false, Some(&c.digest)).unwrap());
+        let before = doc.clone();
+        doc.remove(id).unwrap();
+        a.record(&before, &doc, "f", false, true).unwrap();
+        assert!(connect(&a, &before, id, false, None).is_err());
+
+        // No save approves a map: not a new one (nor a copy of one from the file).
+        let before = Document::new();
+        let mut doc = before.clone();
+        typing_map(&mut doc, "mine\r");
+        a.record(&before, &doc, "f", false, true).unwrap();
+        let need = crate::approvals::keymap_need(&doc.keymaps[0], "f").unwrap();
+        assert!(!a.has(&need).unwrap());
+
+        // A form loaded before another version arrived sends old values back.
+        let before = doc.clone();
+        let id = add(&mut doc, "n", "10.0.0.5", Protocol::Ssh);
+        doc.node_mut(id).unwrap().settings.ssh_key = Some("/old".into());
+        a.record(&before, &doc, "f", false, false).unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    #[test]
+    fn removed_elsewhere_or_in_another_file_is_not_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        doc.node_mut(id).unwrap().settings.login_commands = Some("ls".into());
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
+        // Another hosts file with the same host asks for itself, and leaves this one alone.
+        let mut other = connection_in(&doc, id, "g").unwrap();
+        assert!(gate(&a, id, &mut other, false, None).is_err());
+        a.sweep(&Document::new(), "g", false).unwrap();
+        connect(&a, &doc, id, false, None).unwrap();
+        a.moved("f", "g").unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_err());
+        a.moved("g", "f").unwrap();
+        connect(&a, &doc, id, false, None).unwrap();
+        // Deleted by another device (seen at a reload), then back.
+        let mut without = doc.clone();
+        without.remove(id).unwrap();
+        a.sweep(&without, "f", false).unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    #[test]
+    fn a_map_that_pastes_or_takes_typing_keys_needs_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let map = typing_map(&mut doc, "x");
+        let key = |key: &str, action| Binding {
+            key: key.into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            action,
+        };
+        let term = |k: &str| Action::Terminal { key: k.into() };
+        let m = &mut doc.keymaps[0];
+        m.bindings = vec![
+            key("F1", term("pf1")),
+            key("F2", Action::Nothing),
+            key("F3", Action::Paste),
+            key("Enter", Action::Nothing),
+            key("Space", term("return")),
+        ];
+        m.buttons = vec![Button {
+            label: "p".into(),
+            action: Action::Paste,
+        }];
+        let id = add(&mut doc, "h", "a", Protocol::Ssh);
+        doc.node_mut(id).unwrap().settings.keymap = Some(KeyMap::Custom(map));
+
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        let shown = serde_json::to_value(&c.keys).unwrap();
+        let on: Vec<&str> = shown
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["on"].as_str().unwrap())
+            .collect();
+        assert_eq!(on, ["F3", "Enter", "Space", "[p]"]);
+        let skipped = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        let left: Vec<&str> = skipped.keys.bindings.iter().map(|b| &*b.key).collect();
+        assert_eq!(left, ["F1", "F2"]);
+        assert!(skipped.keys.buttons.is_empty());
+    }
+
+    #[test]
+    fn a_default_set_here_covers_later_hosts_one_from_elsewhere_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let before = Document::new();
+        let mut doc = before.clone();
+        doc.defaults.ssh_key = Some("/mine".into());
+        doc.defaults.legacy_ssh = Some(true);
+        doc.rdp_defaults.rdp_backend = Some(model::RdpBackend::Embedded);
+        a.record(&before, &doc, "f", true, true).unwrap();
+        // Added afterwards (also a quick host, which is never recorded).
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        connect(&a, &doc, id, true, None).expect("set here");
+        let rdp = add(&mut doc, "r", "10.0.0.2", Protocol::Rdp);
+        connect(&a, &doc, rdp, true, None).expect("client chosen here");
+
+        let mut synced = doc.clone();
+        synced.defaults.ssh_key = Some("/theirs".into());
+        assert!(connect(&a, &synced, id, true, None).is_err());
+        // The line of the old default went with that: it is asked about again.
+        assert!(connect(&a, &doc, id, true, None).is_err());
+    }
+
+    #[test]
+    fn a_map_that_would_send_other_bytes_is_refused_even_when_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let map = typing_map(&mut doc, "echo \u{30dd}sh\r");
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        doc.node_mut(id).unwrap().settings.keymap = Some(KeyMap::Custom(map));
+        let c = connect(&a, &doc, id, false, None).err().unwrap();
+        connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
+        doc.node_mut(id).unwrap().settings.encoding = Some("Shift_JIS".into());
+        let mut conn = connection_in(&doc, id, "f").unwrap();
         assert!(matches!(
-            approved_run(&sessions, id, &ssh, piped, sjis, None),
+            gate(&a, id, &mut conn, false, None),
             Err(OpenError::Failed { .. })
         ));
     }
 
     #[test]
-    fn this_computers_cards_drives_and_printers_go_only_as_approved() {
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
-        let id = Uuid::new_v4();
-        let rdp = |address: &str| Hop {
-            name: "pulpit".into(),
-            protocol: Protocol::Rdp,
-            address: address.into(),
-            port: 3389,
-            user: None,
-            password: None,
-            legacy_ssh: false,
-            user_known_hosts: false,
-            ssh_key: None,
-            key_tag: String::new(),
-        };
-        let target = rdp("10.0.0.2");
-        let all = mstsc::Extras {
-            smart_cards: true,
-            drives: true,
-            printers: true,
-            ..Default::default()
-        };
-        let run = |target: &Hop, mut extras, windows, answer: Option<&str>| {
-            approved_resources(&sessions, id, target, &mut extras, windows, answer).map(|()| extras)
-        };
-        let asked = |target: &Hop, extras, windows, answer: Option<&str>| match run(
-            target, extras, windows, answer,
-        ) {
-            Err(OpenError::ConfirmRun(c)) => {
-                assert!(c.rules.is_empty() && c.commands.is_none());
-                (c.resources, c.digest)
-            }
-            _ => panic!("must ask"),
-        };
-
-        // Nothing shared: nothing to ask about.
-        assert_eq!(
-            run(&target, Default::default(), true, None).ok(),
-            Some(Default::default())
-        );
-        // The built-in client passes only smart cards: drives and printers alone ask nothing.
-        let no_cards = mstsc::Extras {
-            smart_cards: false,
-            ..all
-        };
-        assert_eq!(run(&target, no_cards, false, None).ok(), Some(no_cards));
-        let (resources, digest) = asked(&target, all, true, None);
-        assert_eq!(resources, ["smart-cards", "drives", "printers"]);
-        assert_eq!(asked(&target, all, false, None).0, ["smart-cards"]);
-
-        // "skip": none of them, this time only.
-        let skipped = run(&target, all, true, Some("skip")).ok().unwrap();
-        assert!(!skipped.smart_cards && !skipped.drives && !skipped.printers);
-        asked(&target, all, true, None);
-
-        for answer in [Some(digest.as_str()), None] {
-            assert_eq!(run(&target, all, true, answer).ok(), Some(all));
+    fn a_key_path_never_leaves_the_home_folder_for_the_network() {
+        for p in [r"~/\\srv\s\k", "~///srv/s/k", r"~\\\srv\s\k", r"\\srv\s\k"] {
+            assert_eq!(key_path(p), std::path::PathBuf::new(), "{p}");
         }
-        // Another server, or one more thing shared, asks again.
-        asked(&rdp("10.0.0.3"), all, true, Some(&digest));
-        let only_cards = mstsc::Extras {
-            drives: false,
-            printers: false,
-            ..all
-        };
-        let (_, cards) = asked(&target, only_cards, true, None);
-        run(&target, only_cards, true, Some(&cards)).ok().unwrap();
-        asked(&target, all, true, None);
-
-        // An SSH target has none of these.
-        let ssh = Hop {
-            protocol: Protocol::Ssh,
-            ..rdp("10.0.0.2")
-        };
-        assert_eq!(run(&ssh, all, true, None).ok(), Some(all));
+        assert!(key_path("~/.ssh/id").ends_with(".ssh/id"));
     }
 }
 

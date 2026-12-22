@@ -1160,6 +1160,21 @@ mod ipc_tests {
             open(Value::Null).to_string().contains("klucz SSH"),
             "remembered"
         );
+        // Without the pinned key it may be another server: its approvals go too.
+        let pin = format!(
+            "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDFTPYb4wG7bevSXeoaW3FCr6tsqHuK3EnTqBVW9t2fo mrm-host={}\n",
+            fw.as_str().unwrap()
+        );
+        std::fs::write(dir.path().join("known_hosts"), pin).unwrap();
+        let listed = call(&w, "known_keys_list", json!({})).unwrap();
+        call(
+            &w,
+            "known_keys_remove",
+            json!({ "kind": "ssh", "line": 1, "host": listed[0]["host"],
+                "fingerprint": listed[0]["fingerprint"] }),
+        )
+        .unwrap();
+        assert_eq!(open(Value::Null)["kind"], "confirmRun", "key removed");
         call(
             &w,
             "node_save",
@@ -1171,6 +1186,53 @@ mod ipc_tests {
         )
         .unwrap();
         assert_eq!(open(Value::Null)["kind"], "confirmRun", "commands added");
+
+        // A key path set here is approved, unless the form is older than the document; an RDP
+        // certificate removed takes the approvals of its hosts.
+        let version = call(&w, "node_details", json!({ "id": fw })).unwrap()["version"].clone();
+        for (key, version, asked) in [("/nie/ma/a", json!(0), true), ("/nie/ma/b", version, false)]
+        {
+            call(
+                &w,
+                "node_save",
+                json!({ "input": { "id": fw, "parent": null, "folder": false, "name": "h",
+                    "address": "127.0.0.1", "version": version, "settings": { "protocol": "ssh",
+                    "username": "ala", "password": { "action": "keep" }, "sshKey": key } } }),
+            )
+            .unwrap();
+            assert_eq!(open(Value::Null)["kind"] == "confirmRun", asked, "{key}");
+        }
+
+        let pc = host(
+            json!(null),
+            json!({ "protocol": "rdp", "rdpSmartCards": true }),
+        )
+        .unwrap();
+        let approvals = dir.path().join("approvals");
+        let pc_id = pc.as_str().unwrap();
+        let line = format!("{pc_id} smart-cards {} x\n", "0".repeat(64));
+        std::fs::write(&approvals, &line).unwrap();
+        std::fs::write(
+            dir.path().join("rdp_known_hosts"),
+            format!("127.0.0.1:3389 SHA256:{}\n", "A".repeat(43)),
+        )
+        .unwrap();
+        let listed = call(&w, "known_keys_list", json!({})).unwrap();
+        let shown = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["kind"] == "rdp")
+            .unwrap()
+            .clone();
+        call(
+            &w,
+            "known_keys_remove",
+            json!({ "kind": "rdp", "line": shown["line"], "host": shown["host"],
+                "fingerprint": shown["fingerprint"] }),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&approvals).unwrap(), "");
 
         // Schema 5: "no bastion" (nil id), "no tab colour", the RDP clipboard switch.
         let none = uuid::Uuid::nil().to_string();
@@ -1412,7 +1474,28 @@ mod ipc_tests {
             json!({ "password": "Master password 123!" }),
         )
         .unwrap();
-        let opened = open().unwrap();
+        // A map that types by itself is asked about before anything is started, also one saved
+        // here.
+        let map = json!({ "id": null, "name": "m", "template": "xterm", "bindings": [],
+            "buttons": [{ "label": "go", "action": { "kind": "send", "text": "x\r" } }], "rdp": [] });
+        let map = call(&w, "keymap_save", json!({ "map": map })).unwrap();
+        let settings = json!({ "password": { "action": "keep" }, "keymap": { "custom": map } });
+        call(
+            &w,
+            "defaults_save",
+            json!({ "group": "terminal", "settings": settings }),
+        )
+        .unwrap();
+        let asked = open().unwrap_err();
+        assert_eq!(asked["kind"], "confirmRun", "{asked}");
+        assert_eq!(asked["keys"][0]["text"], "x\\r");
+        let opened = call(
+            &w,
+            "session_open_local",
+            json!({ "target": { "kind": "shell" }, "approve": asked["digest"], "cols": 80,
+                "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+        )
+        .unwrap();
         assert_eq!(opened["protocol"], "local");
         let id = opened["id"].clone();
         let mark = dir.path().join("mark");

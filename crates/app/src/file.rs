@@ -601,6 +601,7 @@ impl Store {
             }
         }
         self.file.touch();
+        self.replaced();
         let shadow = shadow_bytes
             .and_then(|b| key.open(&b).ok())
             .and_then(|p| parse(&p).ok());
@@ -699,6 +700,7 @@ impl Store {
             Relation::Newer => {
                 let _ = vault::write_file(&self.shadow(), &open.disk.bytes);
                 open.doc = theirs;
+                self.replaced();
                 // Continues ours: whatever conflicted with the file is settled there.
                 if open.conflict.as_ref().is_some_and(|c| c.copy.is_none()) {
                     open.conflict = None;
@@ -867,6 +869,8 @@ impl Store {
             {
                 next.history.push(v);
             }
+            // A pick is not an edit of a form: what was loaded before is out of date.
+            self.replaced();
             let saved = self
                 .keep_aside(&open.key, &dropped, label)
                 .and_then(|()| self.save(open, next, None));
@@ -1685,6 +1689,7 @@ impl Store {
 pub async fn vault_move<R: Runtime>(
     app: AppHandle<R>,
     store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
     local: bool,
 ) -> Res<bool> {
     let dir = if local {
@@ -1734,6 +1739,9 @@ pub async fn vault_move<R: Runtime>(
         }
         Ok(())
     })?;
+    // Failing only means being asked again.
+    let tag = crate::approvals::file_tag;
+    let _ = sessions.approved().moved(&tag(&old), &tag(&target));
     let _ = std::fs::remove_file(&old);
     // Its last seen version under the old path would keep today's key past a later
     // password change; the new path has its own now.

@@ -27,3 +27,20 @@ export function takeAll(p: PendingSave, passwordUsed: string[]): { hostId: strin
   for (const k of Object.keys(p)) delete p[k];
   return out;
 }
+
+/** What the user typed or agreed to for one connect. */
+export interface Answers {
+  trust: Record<string, string>;
+  passwords: Record<string, string>;
+  passphrases: Record<string, string>;
+  approve: string | undefined;
+}
+
+/** After an attempt. `asks`: it ended in another question, so what is already answered goes
+ * with the next try (RDP remembers a certificate only once connected). An approval is kept by
+ * the backend before connecting, so only `'skip'` stays. */
+export function spend(a: Answers, asks: boolean) {
+  if (a.approve !== 'skip') a.approve = undefined;
+  if (asks) return;
+  for (const r of [a.trust, a.passwords, a.passphrases]) for (const k of Object.keys(r)) delete r[k];
+}

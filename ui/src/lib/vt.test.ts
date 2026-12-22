@@ -143,3 +143,10 @@ test('keyboard pictures: no key twice, no overlaps, every VT key is a real termi
     ...[6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map((n) => `udk-f${n}`)];
   for (const id of all) assert.ok(shown.has(id), id);
 });
+
+test('C1 and invisible characters are written out and read back', () => {
+  const text = 'a\u009b\u202e\u200b\u2028\u{e0041}ż';
+  assert.equal(formatSend(text), 'a\\u{9B}\\u{202E}\\u{200B}\\u{2028}\\u{E0041}ż');
+  assert.equal(parseSend(formatSend(text)), text);
+  for (const bad of ['\\u', '\\u{}', '\\u{110000}', '\\u{D800}', '\\u{41', '\\u41']) assert.throws(() => parseSend(bad), bad);
+});

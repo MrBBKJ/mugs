@@ -1,16 +1,24 @@
-//! What a host does by itself when it connects (port forwarding, commands typed after login,
-//! and for RDP this computer's smart cards, drives and printers on the server) comes from the
-//! hosts file, which another device in the sync (or whoever shares the file) may have changed.
-//! It runs only once the user approved exactly that, for this server, on this computer: one
-//! line `host-id digest` per host in `approvals`, beside `known_hosts` and never synced. Any
-//! change to it or to the server asks again.
+//! What the hosts file makes this computer do at a connect (port forwarding, commands typed
+//! after login, keys of an own map that type text, old SSH algorithms, a private key file of
+//! this computer, Windows' RDP client, this computer's smart cards, drives and printers on the
+//! server) comes from a file that another device in the sync (or whoever shares it) may have
+//! changed. It happens only once the user approved exactly that on this computer: one line
+//! `id kind digest file` in `approvals`, beside `known_hosts` and never synced. `id` is the
+//! host (for a key map: the map; nil: the default settings), `file` the hosts file it was
+//! approved in (by its path); a new kind asks only about hosts that have it.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use model::{Action, KeyMapDef};
+use model::{Document, Group, Protocol, RdpBackend, Settings};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+
+use crate::store::Connection;
 
 /// Far more than one line per host of any real tree; a larger file is not this program's.
 const MAX_FILE: u64 = 1024 * 1024;
@@ -21,17 +29,273 @@ pub struct Approved {
     write: Mutex<()>,
 }
 
-/// What an approval covers: the host, the server it reaches (`address:port`), the forwarding
-/// rules, each as [`model::Forward::spec`], and the login commands. 64 hex digits.
-pub fn digest(host: Uuid, server: &str, rules: &[String], commands: Option<&str>) -> String {
-    let mut h = Sha256::new();
-    // The count keeps a rule and a command that reads like one apart.
-    h.update(format!("{host}\n{server}\n{}\n", rules.len()));
-    for part in rules.iter().map(String::as_str).chain(commands) {
-        h.update(part);
-        h.update("\n");
+pub const FORWARDS: &str = "forwards";
+pub const COMMANDS: &str = "commands";
+pub const KEYMAP: &str = "keymap";
+pub const LEGACY: &str = "legacy-ssh";
+pub const SSH_KEY: &str = "ssh-key";
+pub const RDP_CLIENT: &str = "rdp-client";
+pub const SMART_CARDS: &str = "smart-cards";
+pub const DRIVES: &str = "drives";
+pub const PRINTERS: &str = "printers";
+
+/// The `file` of typed (quick) hosts: they are in no hosts file.
+const QUICK: &str = "quick";
+
+/// What tells one hosts file from another: its path (the document has no id of its own).
+pub fn file_tag(path: &Path) -> String {
+    hex(path.to_string_lossy().as_bytes())
+}
+
+/// One thing to approve.
+pub struct Need {
+    pub id: Uuid,
+    pub kind: &'static str,
+    /// Which hop of the connection it is about.
+    pub hop: usize,
+    /// What is approved, without the server it is approved for.
+    payload: String,
+    file: String,
+    digest: String,
+    /// The line of the default settings that approves it too: set there on this computer.
+    by_default: Option<String>,
+}
+
+impl Need {
+    /// `route`: user and `address:port` of every server up to the one it is about.
+    fn new(
+        id: Uuid,
+        kind: &'static str,
+        hop: usize,
+        route: &[(Option<&str>, &str, u16)],
+        payload: &impl Serialize,
+        file: &str,
+    ) -> Need {
+        let payload = serde_json::to_string(payload).expect("plain data");
+        let digest = hex(&serde_json::to_vec(&(id, kind, route, &payload)).expect("plain data"));
+        Need {
+            id,
+            kind,
+            hop,
+            payload,
+            file: file.into(),
+            digest,
+            by_default: None,
+        }
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+
+    fn line(&self) -> String {
+        format!("{} {} {} {}", self.id, self.kind, self.digest, self.file)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What answers one question: exactly these.
+pub fn answer_digest(pending: &[Need]) -> String {
+    let all: Vec<&str> = pending.iter().map(|n| n.digest.as_str()).collect();
+    hex(all.join("\n").as_bytes())
+}
+
+/// The options of the default settings that need approval. Approved there (set on this
+/// computer), they need none for the hosts that take them, also ones added later.
+pub fn default_needs(doc: &Document, file: &str) -> Vec<Need> {
+    let (t, r) = (&doc.defaults, &doc.rdp_defaults);
+    let need = |kind, payload: &str| Need::new(Uuid::nil(), kind, 0, &[], &payload, file);
+    let legacy = (t.legacy_ssh == Some(true)).then(|| need(LEGACY, ""));
+    let key = t.ssh_key.as_deref().map(|k| need(SSH_KEY, k));
+    let client = r
+        .rdp_backend
+        .filter(|b| *b != RdpBackend::Builtin)
+        .map(|b| need(RDP_CLIENT, &format!("{b:?}")));
+    [legacy, key, client].into_iter().flatten().collect()
+}
+
+/// What a connection needs approved, the key map aside. `windows`: this is Windows, where the
+/// file can choose Windows' own RDP client (which does not check the app's known certificates).
+pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
+    let route: Vec<_> = conn
+        .hops
+        .iter()
+        .map(|h| (h.user.as_deref(), h.address.as_str(), h.port))
+        .collect();
+    let mut out = Vec::new();
+    for (i, (h, &id)) in conn.hops.iter().zip(&conn.ids).enumerate() {
+        let file = if h.key_tag == crate::store::QUICK_TAG {
+            QUICK
+        } else {
+            &conn.file
+        };
+        let need = |kind, payload: &str| Need::new(id, kind, i, &route[..=i], &payload, file);
+        let target = i + 1 == conn.hops.len();
+        match h.protocol {
+            Protocol::Ssh => {
+                if h.legacy_ssh {
+                    out.push(need(LEGACY, ""));
+                }
+                if let Some(k) = &h.ssh_key {
+                    out.push(need(SSH_KEY, k));
+                }
+                if target {
+                    let rules: Vec<String> = conn
+                        .ssh_forwards
+                        .as_deref()
+                        .and_then(|f| model::parse_forwards(f).ok())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(model::Forward::spec)
+                        .collect();
+                    if !rules.is_empty() {
+                        out.push(need(FORWARDS, &rules.join("\n")));
+                    }
+                    if let Some(c) = &conn.login_commands {
+                        out.push(need(COMMANDS, c));
+                    }
+                }
+            }
+            Protocol::Rdp if target => {
+                let client = windows && conn.rdp_backend != RdpBackend::Builtin;
+                if client {
+                    out.push(need(RDP_CLIENT, &format!("{:?}", conn.rdp_backend)));
+                }
+                // Drives and printers: only Windows' own client passes them.
+                for (on, kind) in [
+                    (conn.rdp_smart_cards, SMART_CARDS),
+                    (client && conn.rdp_drives, DRIVES),
+                    (client && conn.rdp_printers, PRINTERS),
+                ] {
+                    if on {
+                        out.push(need(kind, ""));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for n in &mut out {
+        n.by_default = conn
+            .defaults
+            .iter()
+            .find(|d| d.kind == n.kind && d.payload == n.payload)
+            .map(Need::line);
+    }
+    out
+}
+
+/// What of an own map needs a yes (see [`KeyMapDef::guarded`]): the key or `[button]`, and
+/// what it does.
+fn guarded(map: &KeyMapDef) -> Vec<(String, &Action)> {
+    let keys = map.bindings.iter().filter(|b| map.guarded(b)).map(|b| {
+        let mods = [
+            (b.ctrl, "Ctrl+"),
+            (b.alt, "Alt+"),
+            (b.shift, "Shift+"),
+            (b.meta, "Meta+"),
+        ];
+        let mods: String = mods.iter().filter(|m| m.0).map(|m| m.1).collect();
+        (format!("{mods}{}", b.key), &b.action)
+    });
+    let buttons = map
+        .buttons
+        .iter()
+        .filter(|b| KeyMapDef::guarded_button(b))
+        .map(|b| (format!("[{}]", b.label), &b.action));
+    keys.chain(buttons).collect()
+}
+
+/// The approval of what a map does; one for every host of the file that uses the map.
+pub fn keymap_need(map: &KeyMapDef, file: &str) -> Option<Need> {
+    let all = guarded(map);
+    (!all.is_empty()).then(|| Need::new(map.id, KEYMAP, 0, &[], &all, file))
+}
+
+pub fn sends_as_shown(map: &KeyMapDef, charset: crate::codec::Charset) -> bool {
+    guarded(map).iter().all(|(_, a)| match a {
+        Action::Send { text } => crate::codec::sent_as_shown(charset, text),
+        _ => true,
+    })
+}
+
+#[derive(Serialize, Debug)]
+pub struct ShownSend {
+    on: String,
+    text: String,
+}
+
+pub fn shown_sends(map: &KeyMapDef) -> Vec<ShownSend> {
+    guarded(map)
+        .into_iter()
+        .map(|(on, action)| ShownSend {
+            on,
+            text: match action {
+                Action::Send { text } => shown(text),
+                Action::Paste => trs!("wklej schowek", "paste the clipboard").into(),
+                Action::Copy => trs!("kopiuj", "copy").into(),
+                Action::Nothing => trs!("nic", "nothing").into(),
+                Action::Terminal { key } => format!("→ {}", shown(key)),
+            },
+        })
+        .collect()
+}
+
+/// Text from the file as it can be read: control and invisible characters written out.
+pub fn shown(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\x1b' => out.push_str("\\e"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '^' => out.push_str("\\^"),
+            '\x7f' => out.push_str("^?"),
+            c if c < ' ' => out.extend(['^', char::from(c as u8 + 64)]),
+            c if model::hidden_char(c) => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Every approval the file's hosts, maps and defaults ask for, one per id and kind.
+fn all_needs(doc: &Document, file: &str, windows: bool) -> HashMap<(Uuid, &'static str), Need> {
+    let hosts = doc
+        .host_names()
+        .into_iter()
+        .filter_map(|(id, _)| crate::store::connection_in(doc, id, file).ok())
+        .flat_map(|c| host_needs(&c, windows));
+    hosts
+        .chain(default_needs(doc, file))
+        .chain(doc.keymaps.iter().filter_map(|m| keymap_need(m, file)))
+        .map(|n| ((n.id, n.kind), n))
+        .collect()
+}
+
+/// An edit on this computer set this option of the host (itself or in its defaults): the
+/// user's own choice. Forms send every field back, so an unchanged value is not one.
+fn set_here(before: &Document, after: &Document, n: &Need) -> bool {
+    let value = |s: &Settings| match n.kind {
+        LEGACY => s.legacy_ssh.map(|v| v.to_string()),
+        SSH_KEY => s.ssh_key.clone(),
+        RDP_CLIENT => s.rdp_backend.map(|v| format!("{v:?}")),
+        _ => None,
+    };
+    if n.id.is_nil() {
+        let group = if n.kind == RDP_CLIENT {
+            Group::Rdp
+        } else {
+            Group::Terminal
+        };
+        return value(after.defaults_of(group)) != value(before.defaults_of(group));
+    }
+    let own = after.find(n.id).and_then(|node| value(&node.settings));
+    own.is_some() && before.find(n.id).and_then(|o| value(&o.settings)) != own
 }
 
 impl Approved {
@@ -59,33 +323,170 @@ impl Approved {
         Ok(text)
     }
 
-    /// The user approved `digest` for `host` on this computer.
-    pub fn contains(&self, host: Uuid, digest: &str) -> std::io::Result<bool> {
-        let line = format!("{host} {digest}");
-        Ok(self.read()?.lines().any(|l| l.trim() == line))
+    pub fn has(&self, need: &Need) -> std::io::Result<bool> {
+        let line = need.line();
+        let text = self.read()?;
+        Ok(text
+            .lines()
+            .any(|l| l == line || Some(l) == need.by_default.as_deref()))
     }
 
-    /// Records the approval; the host's earlier one goes.
-    pub fn approve(&self, host: Uuid, digest: &str) -> std::io::Result<()> {
-        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                trs!("nieprawidłowa zgoda", "invalid approval"),
-            ));
-        }
+    /// Drops the lines `gone` picks (id, kind, file, whole line) and records `add`, one line
+    /// per id, kind and file, in one write.
+    fn update(
+        &self,
+        gone: impl Fn(Uuid, &str, &str, &str) -> bool,
+        add: &[&Need],
+    ) -> std::io::Result<()> {
         let _one = self.write.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = host.to_string();
-        let mut text: String = self
-            .read()?
+        let old = self.read()?;
+        let mut text: String = old
             .lines()
-            .filter(|l| !l.is_empty() && l.split(' ').next() != Some(id.as_str()))
+            .filter(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                // Anything else is from an older version: it covers nothing now.
+                let [id, kind, _, file] = f[..] else {
+                    return false;
+                };
+                Uuid::parse_str(id).is_ok_and(|id| {
+                    !gone(id, kind, file, l)
+                        && !add
+                            .iter()
+                            .any(|n| n.id == id && n.kind == kind && n.file == file)
+                })
+            })
             .map(|l| format!("{l}\n"))
             .collect();
-        text.push_str(&format!("{id} {digest}\n"));
+        for n in add {
+            text.push_str(&n.line());
+            text.push('\n');
+        }
+        if text == old {
+            return Ok(());
+        }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         vault::write_atomic(&self.path, text.as_bytes(), &self.path, None)
+    }
+
+    /// The user approved these on this computer.
+    pub fn approve(&self, needs: &[Need]) -> std::io::Result<()> {
+        self.update(|_, _, _, _| false, &needs.iter().collect::<Vec<_>>())
+    }
+
+    /// Every approval of this host goes.
+    pub fn revoke(&self, id: Uuid) -> std::io::Result<()> {
+        self.update(|i, _, _, _| i == id, &[])
+    }
+
+    /// The hosts file is now at another path: its approvals go with it.
+    pub fn moved(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let _one = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = self.read()?;
+        let text: String = old
+            .lines()
+            .map(|l| match l.strip_suffix(from) {
+                Some(head) => format!("{head}{to}\n"),
+                None => format!("{l}\n"),
+            })
+            .collect();
+        if text == old {
+            return Ok(());
+        }
+        vault::write_atomic(&self.path, text.as_bytes(), &self.path, None)
+    }
+
+    /// The document of `file` as it is now: approvals of that file that nothing in it asks for
+    /// (removed or changed here or elsewhere) go. Never adds one.
+    pub fn sweep(&self, doc: &Document, file: &str, windows: bool) -> std::io::Result<()> {
+        if self.read()?.is_empty() {
+            return Ok(());
+        }
+        let current: HashSet<String> = all_needs(doc, file, windows)
+            .values()
+            .map(Need::line)
+            .collect();
+        self.update(|_, _, f, line| f == file && !current.contains(line), &[])
+    }
+
+    /// At a connect: approvals that no longer match what the host (or its map) asks for go,
+    /// so that putting it back asks again. A bastion is only judged by what it is used for.
+    pub fn prune(&self, conn: &Connection, needs: &[Need]) -> std::io::Result<()> {
+        let map = conn.keymap.as_ref().map(|m| m.id);
+        let last = conn.ids.last().copied();
+        let quick = conn
+            .hops
+            .last()
+            .is_some_and(|h| h.key_tag == crate::store::QUICK_TAG);
+        self.update(
+            |id, kind, file, line| {
+                let ours = file == conn.file || (quick && file == QUICK && Some(id) == last);
+                if !ours {
+                    return false;
+                }
+                if id.is_nil() {
+                    return !conn.defaults.iter().any(|d| d.line() == line);
+                }
+                let judged = if kind == KEYMAP {
+                    Some(id) == map
+                        && conn
+                            .hops
+                            .last()
+                            .is_some_and(|h| h.protocol != Protocol::Rdp)
+                } else {
+                    Some(id) == last
+                        || (conn.ids.contains(&id) && (kind == LEGACY || kind == SSH_KEY))
+                };
+                judged && !needs.iter().any(|n| n.line() == line)
+            },
+            &[],
+        )
+    }
+
+    /// [`Approved::prune`] for a terminal on this computer: only the map it uses is judged.
+    pub fn prune_map(&self, map: Uuid, need: Option<&Need>, file: &str) -> std::io::Result<()> {
+        let keep = need.map(Need::line);
+        self.update(
+            |id, kind, f, line| {
+                id == map && kind == KEYMAP && f == file && keep.as_deref() != Some(line)
+            },
+            &[],
+        )
+    }
+
+    /// The user changed `file` from `before` to `after` on this computer: what was approved
+    /// and only moved (address, user name) stays approved, and an SSH key, old algorithms or
+    /// RDP client set here are approved; what is gone goes. A key map is never approved by a
+    /// save. `from_current`: the edit was made looking at the current document; a form loaded
+    /// before another version arrived sends old values back, which approves nothing.
+    pub fn record(
+        &self,
+        before: &Document,
+        after: &Document,
+        file: &str,
+        windows: bool,
+        from_current: bool,
+    ) -> std::io::Result<()> {
+        if from_current {
+            let old = all_needs(before, file, windows);
+            let new = all_needs(after, file, windows);
+            let mut add = Vec::new();
+            for (key, n) in &new {
+                if n.kind == KEYMAP {
+                    continue;
+                }
+                let carried = match old.get(key) {
+                    Some(o) => o.payload == n.payload && self.has(o)?,
+                    None => false,
+                };
+                if carried || set_here(before, after, n) {
+                    add.push(n);
+                }
+            }
+            self.update(|_, _, _, _| false, &add)?;
+        }
+        self.sweep(after, file, windows)
     }
 }
 
@@ -94,58 +495,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_approval_covers_exactly_this_on_this_server_and_replaces_the_last() {
+    fn one_private_line_per_id_and_kind_the_rest_stays() {
         let dir = tempfile::tempdir().unwrap();
-        let a = Approved::new(dir.path().join("approvals"));
+        let path = dir.path().join("approvals");
         let (h, other) = (Uuid::new_v4(), Uuid::new_v4());
-        let rules = vec!["-L 8080:db:5432".to_string()];
-        let d = digest(h, "10.0.0.1:22", &rules, None);
-        assert_eq!(d.len(), 64);
-        for changed in [
-            digest(other, "10.0.0.1:22", &rules, None),
-            digest(h, "10.0.0.2:22", &rules, None),
-            digest(h, "10.0.0.1:2222", &rules, None),
-            digest(h, "10.0.0.1:22", &["-R 8080:db:5432".to_string()], None),
-            digest(
-                h,
-                "10.0.0.1:22",
-                &[rules[0].clone(), "-L 1:a:1".into()],
-                None,
-            ),
-            digest(h, "10.0.0.1:22", &rules, Some("sudo -i")),
-            digest(h, "10.0.0.1:22", &[], Some(&rules[0])),
-        ] {
-            assert_ne!(changed, d);
-        }
-
-        assert!(!a.contains(h, &d).unwrap(), "no file: nothing approved");
-        a.approve(h, &d).unwrap();
-        a.approve(other, &digest(other, "x:22", &rules, None))
+        // A line from before kinds covers nothing and goes with the next write.
+        std::fs::write(&path, format!("{h} {}\n", "a".repeat(64))).unwrap();
+        let a = Approved::new(path.clone());
+        let need = |id, kind, what: &str| Need::new(id, kind, 0, &[(None, "x", 22)], &what, "f");
+        let (one, two) = (need(h, FORWARDS, "a"), need(h, FORWARDS, "b"));
+        let new_kind = need(h, "plugins", "p");
+        a.approve(&[need(h, FORWARDS, "a"), need(other, FORWARDS, "a")])
             .unwrap();
-        assert!(a.contains(h, &d).unwrap());
-        assert!(!a.contains(other, &d).unwrap(), "per host");
-
-        let newer = digest(h, "10.0.0.1:22", &[], None);
-        a.approve(h, &newer).unwrap();
-        assert!(
-            !a.contains(h, &d).unwrap(),
-            "the old rules need asking again"
-        );
-        assert!(a.contains(h, &newer).unwrap());
-        assert!(
-            a.contains(other, &digest(other, "x:22", &rules, None))
-                .unwrap()
-        );
-
-        assert!(a.approve(h, "not a digest").is_err());
-        assert!(a.approve(h, &format!("{d}\n{other} {d}")).is_err());
+        a.approve(std::slice::from_ref(&new_kind)).unwrap();
+        assert!(a.has(&one).unwrap() && a.has(&new_kind).unwrap());
+        a.approve(std::slice::from_ref(&two)).unwrap();
+        assert!(!a.has(&one).unwrap() && a.has(&two).unwrap());
+        assert!(a.has(&need(other, FORWARDS, "a")).unwrap(), "per host");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+        a.revoke(h).unwrap();
+        assert!(!a.has(&two).unwrap() && !a.has(&new_kind).unwrap());
+        assert!(a.has(&need(other, FORWARDS, "a")).unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.path().join("approvals"))
-                .unwrap()
-                .permissions()
-                .mode();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "private: {mode:o}");
         }
     }

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use tauri::State;
+use uuid::Uuid;
 
 use crate::sessions::Sessions;
 use crate::store::Store;
@@ -163,7 +164,40 @@ pub fn known_keys_remove(
         "rdp" => ("rdp", rdp_file),
         _ => return Err(trs!("Nieznany rodzaj klucza.", "Unknown key type.").into()),
     };
-    remove(kind, path, line, &host, fingerprint.as_deref())
+    // The tree host the key was accepted for: without the pin it may be another server.
+    let tag = entries(kind, &read(path)?)
+        .into_iter()
+        .find(|e| e.line == line)
+        .and_then(|e| Uuid::parse_str(&e.name?).ok());
+    // An RDP line names no host of the tree: every RDP host at that server.
+    let ids = match kind {
+        "rdp" => store.with_open(|o| Ok(rdp_hosts_at(&o.doc, &host)))?,
+        _ => tag.into_iter().collect(),
+    };
+    remove(kind, path, line, &host, fingerprint.as_deref())?;
+    for id in ids {
+        sessions.approved().revoke(id).map_err(|e| {
+            tr!(
+                "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+                "Cannot save or read the host approvals: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// The RDP hosts whose certificate is kept under `server` (`host:port`, as `KnownCerts`).
+fn rdp_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
+    doc.host_names()
+        .into_iter()
+        .filter_map(|(id, _)| crate::store::connection_in(doc, id, "").ok())
+        .filter_map(|c| {
+            let h = c.hops.last()?;
+            (h.protocol == model::Protocol::Rdp
+                && format!("{}:{}", h.address, h.port).eq_ignore_ascii_case(server))
+            .then(|| c.ids.last().copied())?
+        })
+        .collect()
 }
 
 fn remove(

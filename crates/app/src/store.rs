@@ -4,6 +4,7 @@
 //! (it sees only `hasPassword`).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use model::{
@@ -55,6 +56,8 @@ pub struct Store {
     /// One edit writes at a time; held while writing the file, which happens without `open`
     /// locked, so a hung network share cannot hold up locking. Lock order: `writing`, `open`.
     writing: Mutex<()>,
+    /// See [`Store::version`].
+    external: AtomicU64,
     /// Hosts typed into the quick connect field: never written to the file.
     quick: Mutex<std::collections::HashMap<Uuid, model::Node>>,
 }
@@ -84,6 +87,7 @@ impl Store {
             open: Arc::default(),
             file: crate::file::FileState::new(&config),
             writing: Mutex::new(()),
+            external: AtomicU64::new(0),
             quick: Default::default(),
             data,
         }
@@ -251,6 +255,34 @@ pub(crate) fn tree_error(e: TreeError) -> String {
     .into()
 }
 
+impl Store {
+    /// [`Store::change_with`] for an edit the user made here: the approvals follow it (see
+    /// [`crate::approvals::Approved::record`]). Never for what came from another file.
+    fn change_here<T>(
+        &self,
+        approved: &crate::approvals::Approved,
+        // The [`Store::version`] the edited form was loaded from; `None`: no form of saved values.
+        from: Option<u64>,
+        edit: impl FnOnce(&mut Document) -> Res<T>,
+    ) -> Res<T> {
+        let mut seen = None;
+        let out = self.change_with(|doc| {
+            // In here: a newer version from another device has just been taken.
+            let before = doc.clone();
+            let out = edit(doc)?;
+            let current = from.is_none_or(|v| v == self.version());
+            seen = Some((before, doc.clone(), current));
+            Ok(out)
+        })?;
+        if let Some((before, after, current)) = seen {
+            // shortcut: a failure is not reported. A new approval is then asked for at the next
+            // connect; one that should have gone stays until that connect prunes it.
+            let _ = approved.record(&before, &after, &self.file_tag(), cfg!(windows), current);
+        }
+        Ok(out)
+    }
+}
+
 /// Parses decrypted file contents; serde errors can quote file content, so none is passed on.
 pub(crate) fn parse(plain: &[u8]) -> Res<Document> {
     // It decrypted with the key, so it is not damage: another program version wrote it.
@@ -413,6 +445,12 @@ pub struct Connection {
     pub encoding: crate::codec::Charset,
     /// The host's key map, template and own bindings merged.
     pub keys: model::Resolved,
+    /// The own map behind `keys`, if one: what it types needs approval.
+    pub keymap: Option<model::KeyMapDef>,
+    /// What of the default settings needs approval (see [`crate::approvals::default_needs`]).
+    pub defaults: Vec<crate::approvals::Need>,
+    /// Which hosts file this is from (see [`crate::approvals::file_tag`]).
+    pub file: String,
     pub look: LookValues,
     pub udk: bool,
     pub nrcs: Option<model::Nrcs>,
@@ -449,7 +487,7 @@ const MAX_QUICK: usize = 256;
 
 /// The `known_hosts` tag of every typed host: the lookup is by address and port first, so a
 /// key trusted there holds whatever user is typed. Not a UUID: no node in the file can have it.
-const QUICK_TAG: &str = "quick";
+pub(crate) const QUICK_TAG: &str = "quick";
 
 /// The same for the same target, stable across builds (FNV-1a). Anyone can compute it, so
 /// [`Store::quick_node`] refuses a node of the file with the same id.
@@ -509,7 +547,9 @@ pub fn quick_host(
 
 /// What a terminal that is no host in the file takes from the defaults.
 pub struct TerminalDefaults {
+    pub file: String,
     pub keys: model::Resolved,
+    pub keymap: Option<model::KeyMapDef>,
     pub look: LookValues,
     pub bell: model::Bell,
     pub copy_on_select: bool,
@@ -540,14 +580,33 @@ impl Store {
         Ok(quick)
     }
 
+    pub(crate) fn file_tag(&self) -> String {
+        crate::approvals::file_tag(&self.path())
+    }
+
+    /// Number of the document's version as far as this computer's forms care: it changes when
+    /// another version is taken in (another device, a conflict pick, an unlock). Never 0.
+    pub(crate) fn version(&self) -> u64 {
+        self.external.load(Ordering::Acquire) + 1
+    }
+
+    /// A version that was not edited here is now the document.
+    pub(crate) fn replaced(&self) {
+        self.external.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn terminal_defaults(&self) -> Res<TerminalDefaults> {
+        // Before the store lock: the order is `open`, then `path`.
+        let file = self.file_tag();
         self.with_open(|o| {
             let e = o
                 .doc
                 .effective(None, false)
                 .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
             Ok(TerminalDefaults {
+                file,
                 keys: o.doc.resolve_keymap(e.keymap.value),
+                keymap: own_keymap(&o.doc, e.keymap.value),
                 look: LookValues::from(&e.look),
                 bell: e.bell.value,
                 copy_on_select: e.copy_on_select.value,
@@ -558,6 +617,7 @@ impl Store {
 
     pub fn connection(&self, id: Uuid) -> Res<Connection> {
         let quick = self.quick().get(&id).cloned();
+        let file = self.file_tag();
         self.with_open(|o| {
             // A typed host connects as if it stood in the tree, with the defaults.
             let with_quick;
@@ -572,54 +632,70 @@ impl Store {
                 }
                 None => &o.doc,
             };
-            let mut ids = doc.jump_chain(id).map_err(tree_error)?;
-            ids.push(id);
-            let mut hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
-            if let Some(target) = hops.last_mut().filter(|_| typed) {
+            let mut conn = connection_in(doc, id, &file)?;
+            if let Some(target) = conn.hops.last_mut().filter(|_| typed) {
                 target.key_tag = QUICK_TAG.into();
             }
-            let e = doc
-                .effective(Some(id), false)
-                .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
-            Ok(Connection {
-                ids,
-                hops,
-                encoding: crate::codec::Charset::for_label(e.encoding.value)
-                    .unwrap_or(crate::codec::Charset::UTF8),
-                keys: doc.resolve_keymap(e.keymap.value),
-                look: LookValues::from(&e.look),
-                udk: e.udk.value,
-                nrcs: e.nrcs.map(|n| n.value),
-                answerback: e.answerback.map(|a| a.value.to_string()),
-                rdp_backend: e.rdp_backend.value,
-                rdp_clipboard: e.rdp_clipboard.value,
-                keepalive: e.keepalive.value,
-                auto_reconnect: e.auto_reconnect.value,
-                connect_timeout: e.connect_timeout.value,
-                ssh_compression: e.ssh_compression.value,
-                login_commands: e.login_commands.map(|c| c.value.to_string()),
-                ssh_forwards: e.ssh_forwards.map(|c| c.value.to_string()),
-                bell: e.bell.value,
-                copy_on_select: e.copy_on_select.value,
-                right_click_paste: e.right_click_paste.value,
-                auto_log: e.auto_log.value,
-                rdp_sound: e.rdp_sound.value,
-                rdp_drives: e.rdp_drives.value,
-                rdp_printers: e.rdp_printers.value,
-                rdp_smart_cards: e.rdp_smart_cards.value,
-                rdp_security_keys: e.rdp_security_keys.value,
-                rdp_colors: e.rdp_colors.value,
-                rdp_speed: e.rdp_speed.value,
-                terminal_type: e
-                    .terminal_type
-                    .map(|t| t.value)
-                    .filter(|t| model::check_terminal_type(t))
-                    .map(str::to_string),
-                screen: e.screen.value.clamped(),
-                column_switch: e.column_switch.value,
-            })
+            Ok(conn)
         })
     }
+}
+
+fn own_keymap(doc: &Document, map: KeyMap) -> Option<model::KeyMapDef> {
+    match map {
+        KeyMap::Custom(id) => doc.keymaps.iter().find(|m| m.id == id).cloned(),
+        _ => None,
+    }
+}
+
+/// How `doc` says to connect to its host `id`.
+pub fn connection_in(doc: &Document, id: Uuid, file: &str) -> Res<Connection> {
+    let mut ids = doc.jump_chain(id).map_err(tree_error)?;
+    ids.push(id);
+    let hops = ids.iter().map(|&h| hop(doc, h)).collect::<Res<Vec<_>>>()?;
+    let e = doc
+        .effective(Some(id), false)
+        .ok_or(trs!("Host nie istnieje.", "The host does not exist."))?;
+    Ok(Connection {
+        ids,
+        hops,
+        encoding: crate::codec::Charset::for_label(e.encoding.value)
+            .unwrap_or(crate::codec::Charset::UTF8),
+        keys: doc.resolve_keymap(e.keymap.value),
+        keymap: own_keymap(doc, e.keymap.value),
+        defaults: crate::approvals::default_needs(doc, file),
+        file: file.into(),
+        look: LookValues::from(&e.look),
+        udk: e.udk.value,
+        nrcs: e.nrcs.map(|n| n.value),
+        answerback: e.answerback.map(|a| a.value.to_string()),
+        rdp_backend: e.rdp_backend.value,
+        rdp_clipboard: e.rdp_clipboard.value,
+        keepalive: e.keepalive.value,
+        auto_reconnect: e.auto_reconnect.value,
+        connect_timeout: e.connect_timeout.value,
+        ssh_compression: e.ssh_compression.value,
+        login_commands: e.login_commands.map(|c| c.value.to_string()),
+        ssh_forwards: e.ssh_forwards.map(|c| c.value.to_string()),
+        bell: e.bell.value,
+        copy_on_select: e.copy_on_select.value,
+        right_click_paste: e.right_click_paste.value,
+        auto_log: e.auto_log.value,
+        rdp_sound: e.rdp_sound.value,
+        rdp_drives: e.rdp_drives.value,
+        rdp_printers: e.rdp_printers.value,
+        rdp_smart_cards: e.rdp_smart_cards.value,
+        rdp_security_keys: e.rdp_security_keys.value,
+        rdp_colors: e.rdp_colors.value,
+        rdp_speed: e.rdp_speed.value,
+        terminal_type: e
+            .terminal_type
+            .map(|t| t.value)
+            .filter(|t| model::check_terminal_type(t))
+            .map(str::to_string),
+        screen: e.screen.value.clamped(),
+        column_switch: e.column_switch.value,
+    })
 }
 
 fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
@@ -721,8 +797,17 @@ fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) ->
 }
 
 #[tauri::command]
-pub fn tree(store: State<'_, Store>) -> Res<Vec<TreeNode>> {
-    store.with_open(|o| Ok(tree_nodes(&o.doc.nodes, &o.doc, None)))
+pub fn tree(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+) -> Res<Vec<TreeNode>> {
+    let file = store.file_tag();
+    store.with_open(|o| {
+        // The UI reads the tree after every change and reload: approvals of what another
+        // device (or a conflict pick) removed go here. A failure is caught by the connect.
+        let _ = sessions.approved().sweep(&o.doc, &file, cfg!(windows));
+        Ok(tree_nodes(&o.doc.nodes, &o.doc, None))
+    })
 }
 
 /// An inherited value. Only one origin matters to the editor, a separate field of
@@ -956,6 +1041,8 @@ pub struct OwnSettings {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Details {
+    /// [`Store::version`], sent back by a save.
+    version: u64,
     name: String,
     folder: bool,
     address: Option<String>,
@@ -1006,7 +1093,9 @@ pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
             Kind::Folder { .. } => None,
         };
         let folder = address.is_none();
+        let version = store.version();
         Ok(Details {
+            version,
             name: n.name.clone(),
             folder,
             address,
@@ -1029,6 +1118,7 @@ pub fn node_details(store: State<'_, Store>, id: Uuid) -> Res<Details> {
 pub fn defaults_get(store: State<'_, Store>, group: Group) -> Res<Details> {
     store.with_open(|o| {
         Ok(Details {
+            version: store.version(),
             name: String::new(),
             folder: true,
             address: None,
@@ -1641,7 +1731,11 @@ fn keymap_error(e: model::KeyMapError) -> String {
 }
 
 #[tauri::command(async)]
-pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
+pub fn keymap_save(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+    map: KeymapInput,
+) -> Res<Uuid> {
     let def = model::KeyMapDef {
         id: map.id.unwrap_or_else(Uuid::new_v4),
         name: map.name.trim().to_string(),
@@ -1652,7 +1746,7 @@ pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
     };
     def.check().map_err(keymap_error)?;
     let id = def.id;
-    store.change_with(|doc| {
+    store.change_here(sessions.approved(), None, |doc| {
         if map.id.is_some() && !doc.keymaps.iter().any(|m| m.id == id) {
             return Err(trs!(
                 "Ta mapa klawiszy już nie istnieje.",
@@ -1667,8 +1761,12 @@ pub fn keymap_save(store: State<'_, Store>, map: KeymapInput) -> Res<Uuid> {
 
 /// Removes an own key map; hosts that used it inherit again.
 #[tauri::command(async)]
-pub fn keymap_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
-    store.change_with(|doc| {
+pub fn keymap_delete(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+    id: Uuid,
+) -> Res<()> {
+    store.change_here(sessions.approved(), None, |doc| {
         doc.remove_keymap(id).then_some(()).ok_or_else(|| {
             trs!(
                 "Ta mapa klawiszy już nie istnieje.",
@@ -1784,6 +1882,9 @@ pub fn session_look(store: State<'_, Store>, host: Uuid) -> Res<LookValues> {
 
 #[derive(Deserialize)]
 pub struct NodeInput {
+    /// `Details::version` the form was loaded with.
+    #[serde(default)]
+    version: Option<u64>,
     /// `None` creates a new node.
     id: Option<Uuid>,
     /// Folder for a new node (`None` = top level). Ignored when editing.
@@ -1799,7 +1900,11 @@ pub struct NodeInput {
 
 // Saving commands are async so encryption and fsync run off the UI thread.
 #[tauri::command(async)]
-pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, SaveError> {
+pub fn node_save(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+    input: NodeInput,
+) -> Result<Uuid, SaveError> {
     let name = model::check_name(&input.name)
         .map_err(|e| SaveError::at("f-name", tree_error(e)))?
         .to_string();
@@ -1824,7 +1929,9 @@ pub fn node_save(store: State<'_, Store>, input: NodeInput) -> Result<Uuid, Save
     }
     check(&input.settings)?;
     check_refs(&store, input.id, &input.settings)?;
-    Ok(store.change_with(|doc| {
+    // A new node's form holds only what was just typed.
+    let from = input.id.map(|_| input.version.unwrap_or(0));
+    Ok(store.change_here(sessions.approved(), from, |doc| {
         // Again under the lock: the tree may have changed since (a newer version was taken).
         check_keymap(doc, &input.settings)?;
         check_jump(doc, input.id, &input.settings).map_err(tree_error)?;
@@ -1933,22 +2040,26 @@ fn check_defaults(input: &SettingsInput) -> Result<(), SaveError> {
 #[tauri::command(async)]
 pub fn defaults_save(
     store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
     group: Group,
     settings: SettingsInput,
+    version: Option<u64>,
 ) -> Result<(), SaveError> {
     check(&settings)?;
     check_defaults(&settings)?;
     check_refs(&store, None, &settings)?;
-    Ok(store.change_with(|doc| {
-        check_keymap(doc, &settings)?;
-        check_jump(doc, None, &settings).map_err(tree_error)?;
-        let broken = broken_chains(doc);
-        let d = doc.defaults_of_mut(group);
-        apply(d, settings);
-        // A host's or a folder's (schema 8); the defaults have no field for it.
-        d.appearance.tab_color = None;
-        check_chains(doc, &broken).map_err(tree_error)
-    })?)
+    Ok(
+        store.change_here(sessions.approved(), Some(version.unwrap_or(0)), |doc| {
+            check_keymap(doc, &settings)?;
+            check_jump(doc, None, &settings).map_err(tree_error)?;
+            let broken = broken_chains(doc);
+            let d = doc.defaults_of_mut(group);
+            apply(d, settings);
+            // A host's or a folder's (schema 8); the defaults have no field for it.
+            d.appearance.tab_color = None;
+            check_chains(doc, &broken).map_err(tree_error)
+        })?,
+    )
 }
 
 /// The RDP client the RDP defaults use, and nothing else: the answer to the question Windows
@@ -1956,9 +2067,10 @@ pub fn defaults_save(
 #[tauri::command(async)]
 pub fn defaults_set_rdp_backend(
     store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
     backend: RdpBackend,
 ) -> Result<(), SaveError> {
-    Ok(store.change(|doc| {
+    Ok(store.change_here(sessions.approved(), None, |doc| {
         doc.defaults_of_mut(Group::Rdp).rdp_backend = Some(backend);
         Ok(())
     })?)
@@ -1970,6 +2082,7 @@ pub fn defaults_set_rdp_backend(
 #[tauri::command(async)]
 pub fn node_save_login(
     store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
     id: Uuid,
     username: Option<String>,
     password: Option<PasswordChange>,
@@ -1989,7 +2102,7 @@ pub fn node_save_login(
     }
     // The same limits as a host's form.
     check_login(username.as_deref(), &password)?;
-    Ok(store.change_with(|doc| {
+    Ok(store.change_here(sessions.approved(), None, |doc| {
         let node = doc.node_mut(id).map_err(tree_error)?;
         if !matches!(node.kind, Kind::Host { .. }) {
             return Err(trs!(
@@ -2009,8 +2122,14 @@ pub fn node_save_login(
 }
 
 #[tauri::command(async)]
-pub fn node_delete(store: State<'_, Store>, id: Uuid) -> Res<()> {
-    store.change(|doc| doc.remove(id).map(drop))
+pub fn node_delete(
+    store: State<'_, Store>,
+    sessions: State<'_, crate::sessions::Sessions>,
+    id: Uuid,
+) -> Res<()> {
+    store.change_here(sessions.approved(), None, |doc| {
+        doc.remove(id).map(drop).map_err(tree_error)
+    })
 }
 
 #[tauri::command(async)]

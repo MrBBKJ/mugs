@@ -133,6 +133,8 @@ export interface TreeNode {
  *  For the defaults themselves: the built-in values. */
 export interface Inherits { inheritedTerminal: EffectiveView; inheritedRdp: EffectiveView }
 export interface Details extends Inherits {
+  /** The document's version the form was loaded from: sent back by a save. */
+  version?: number;
   name: string;
   folder: boolean;
   address: string | null;
@@ -223,6 +225,7 @@ export interface SettingsInput {
   answerback: string | null;
 }
 export interface NodeInput {
+  version?: number;
   id: string | null;
   parent: string | null;
   folder: boolean;
@@ -270,8 +273,8 @@ export interface SftpProgress { file: string; index: number; count: number; done
 export const MAX_NOTES = 16 * 1024;
 export const MAX_SNIPPET_TEXT = 4096;
 
-/** What of this computer an RDP server gets, approved like port forwarding. */
-export type RdpResource = 'smart-cards' | 'drives' | 'printers';
+/** Windows' own client and what of this computer an RDP server gets, approved like port forwarding. */
+export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers';
 
 /** `host` is the machine on the way (bastion or target) the problem is about. */
 export type OpenError =
@@ -282,11 +285,16 @@ export type OpenError =
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
-  /** What the host does by itself when it connects (port forwarding, commands after login; RDP:
-   *  this computer's smart cards, drives, printers on the server) is not approved on this
-   *  computer: show it, then open again with `approve` = `digest`, or `'skip'` (this connect
-   *  without it). */
-  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; resources: RdpResource[]; digest: string }
+  /** Something the hosts file makes this computer do is not approved here: show it, then open
+   *  again with `approve` = `digest`, or `'skip'` (this connect without it). `address` is empty
+   *  for a terminal on this computer. */
+  | { kind: 'confirmRun'; host: string; hostId: string; address: string; user?: string | null; via?: string[]; rules: string[]; commands: string | null;
+      /** What keys and buttons of the key map type (already safe to show). */
+      keys?: { on: string; text: string }[];
+      /** Servers reached with old SSH algorithms. */
+      legacy?: string[];
+      keyFiles?: { server: string; path: string }[];
+      resources: RdpResource[]; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
   | { kind: 'cancelled' };
@@ -465,7 +473,7 @@ export const api = {
   inheritedForNew: (parent: string | null) => call<Inherits>('inherited_for_new', { parent }),
   save: (input: NodeInput) => call<string>('node_save', { input }),
   /** Refuses protocol, port, user name and password (`SaveError` at their field). */
-  saveDefaults: (group: Group, settings: SettingsInput) => call<void>('defaults_save', { group, settings }),
+  saveDefaults: (group: Group, settings: SettingsInput, version?: number) => call<void>('defaults_save', { group, settings, version: version ?? null }),
   /** Only the RDP defaults' client (the first-start question on Windows). */
   setDefaultRdpBackend: (backend: RdpBackend) => call<void>('defaults_set_rdp_backend', { backend }),
   /** "Zapisz w hoście": only after the login worked, for the host that was asked (`hostId`).
@@ -494,7 +502,7 @@ export const api = {
     const output = channel<ArrayBuffer | number[]>((m) => onData(bytes(m)));
     const closed = channel<string>(onClosed);
     const local = localTarget(host);
-    if (local) return call<Opened>('session_open_local', { target: local, cols: o.cols, rows: o.rows, output, closed });
+    if (local) return call<Opened>('session_open_local', { target: local, approve: o.approve ?? null, cols: o.cols, rows: o.rows, output, closed });
     return call<Opened>('session_open', {
       host, ...o, passphrases: o.passphrases ?? {}, users: o.users ?? {}, approve: o.approve ?? null, scale: o.scale ?? null, attempt: o.attempt ?? null,
       output, closed,

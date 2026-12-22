@@ -25,7 +25,7 @@
   import StartScreen from './StartScreen.svelte';
   import TabEntry from './TabEntry.svelte';
   import PaneHead from './PaneHead.svelte';
-  import { settingsRevision } from './revision.svelte';
+  import { forgetAnswers, settingsRevision } from './revision.svelte';
   import { TAB_COLORS } from './vt';
   import { fileState } from './fileState.svelte';
   import { update } from './update.svelte';
@@ -55,6 +55,7 @@
       menu = null;
       askRdpClient = false;
       wasLocked = true;
+      forgetAnswers();
     } else if (wasLocked) {
       wasLocked = false;
       untrack(reload);
@@ -826,6 +827,7 @@
   }
 
   async function reload() {
+    forgetAnswers();
     try {
       [nodes, snippets] = await Promise.all([api.tree(), api.snippets()]);
       if (tree.selected && !index.has(tree.selected)) tree.selected = null;

@@ -528,6 +528,11 @@ pub fn check_ssh_key_path(p: &str) -> bool {
 /// come from another computer. A local drive in long form (`\\?\C:\…`, `\??\C:\…`) is fine.
 pub fn is_network_path(p: &str) -> bool {
     let sep = |c: char| c == '\\' || c == '/';
+    // `~/` is joined to the home folder when connecting: what follows must stay inside it,
+    // and a rooted or network rest would replace it.
+    if let Some(rest) = p.strip_prefix('~').and_then(|r| r.strip_prefix(sep)) {
+        return rest.starts_with(sep);
+    }
     let c: Vec<char> = p.chars().take(6).collect();
     let drive_after =
         |i: usize| c.get(i).is_some_and(char::is_ascii_alphabetic) && c.get(i + 1) == Some(&':');
@@ -1877,6 +1882,14 @@ mod tests {
 
     #[test]
     fn network_key_paths_are_refused() {
+        for p in [
+            r"~/\\srv\s\k",
+            "~///srv/s/k",
+            r"~\\\srv\s\k",
+            r"~/\??\UNC\srv\s",
+        ] {
+            assert!(is_network_path(p) && !check_ssh_key_path(p), "{p}");
+        }
         for p in [
             r"\\attacker\share\key",
             "//attacker/share/key",

@@ -696,6 +696,8 @@ Host *
     #[test]
     fn network_key_paths_are_not_imported() {
         for k in [
+            r"~/\\srv\s\k",
+            "~///srv/s/k",
             r"\\attacker\share\key",
             r"\\?\UNC\a\b\k",
             r"\??\UNC\a\b\k",

@@ -427,6 +427,14 @@ function siblings(parent: string | null): N[] {
 const trusted = new Set<string>();
 /** What hosts may do by themselves on "this computer", by host (the backend keeps a digest). */
 const approvals = new Map<string, string>();
+/** As the backend: what an own map types (not its template) is asked about before connecting. */
+function sendsOf(k: KeyMap): { on: string; text: string }[] {
+  const m = typeof k === 'object' ? maps.find((m) => m.id === k.custom) : undefined;
+  if (!m) return [];
+  const all = [...m.bindings.map((b) => ({ on: b.key, a: b.action })), ...(m.buttons ?? []).map((b) => ({ on: `[${b.label}]`, a: b.action }))];
+  return all.flatMap(({ on, a }) => (a.kind === 'send' ? [{ on, text: JSON.stringify(a.text).slice(1, -1) }] : a.kind === 'paste' ? [{ on, text: 'wklej schowek' }] : []));
+}
+const withoutSends = (r: Resolved): Resolved => ({ ...r, bindings: r.bindings.filter((b) => !['send', 'paste'].includes(b.action.kind)), buttons: r.buttons.filter((b) => !['send', 'paste'].includes(b.action.kind)) });
 const shells = new Map<number, (s: string) => void>();
 let nextSession = 1;
 const enc = new TextEncoder();
@@ -481,11 +489,12 @@ function openSession(a: Record<string, any>): unknown {
   // As the backend: forwarding rules and login commands run once approved, asked before connecting.
   const rules = e.protocol.value === 'ssh' ? (host.settings.sshForwards ?? '').split('\n').map((l: string) => l.trim()).filter(Boolean) : [];
   const typed: string | null = e.protocol.value === 'ssh' ? (e.loginCommands?.value ?? null) : null;
-  if ((rules.length || typed) && a.approve !== 'skip') {
-    const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed]);
+  const sends = sendsOf(e.keymap.value);
+  if ((rules.length || typed || sends.length) && a.approve !== 'skip') {
+    const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed, sends]);
     if (a.approve === digest) approvals.set(a.host, digest);
     else if (approvals.get(a.host) !== digest) {
-      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, resources: [], digest };
+      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, keys: sends, resources: [], digest };
     }
   }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
@@ -559,7 +568,7 @@ function openSession(a: Record<string, any>): unknown {
   if (demo) setTimeout(() => out(demo.banner + demo.prompt), 50);
   else setTimeout(() => out(`Połączono z ${host.address} (${e.protocol.value}${via.length ? ' przez ' + via.join(' → ') : ''}, ${e.encoding.value}, TERM=${terminalType}, ${cols}x${rows})\r\nPolecenia: 132, 80, da, ruler, udk, enq, colors\r\nmock$ `), 50);
   return {
-    id, protocol: e.protocol.value, keys: resolve(e.keymap.value), look: lookValues(e.look), udk: e.udk.value,
+    id, protocol: e.protocol.value, keys: a.approve === 'skip' ? withoutSends(resolve(e.keymap.value)) : resolve(e.keymap.value), look: lookValues(e.look), udk: e.udk.value,
     nrcs: e.nrcs?.value ?? null, answerback: e.answerback?.value ?? null,
     legacySsh: e.legacySsh.value && e.protocol.value === 'ssh', via,
     oldOpenssh: e.protocol.value === 'ssh' && host.address?.includes('stary') ? '7.4p1' : null,

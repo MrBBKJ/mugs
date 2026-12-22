@@ -224,7 +224,8 @@ export const pl = {
   // Ciągi do wysłania (edytor mapy klawiszy)
   'settings.send.trailing': 'Ciąg nie może kończyć się na \\.',
   'settings.send.hex': '\\x wymaga dwóch cyfr szesnastkowych 00–7F (jest „{hex}”).',
-  'settings.send.unknown': 'Nieznane \\{c}. Dozwolone: \\e \\r \\n \\t \\\\ \\^ \\xHH.',
+  'settings.send.uni': '\\u wymaga kodu znaku w klamrach, do 10FFFF (np. \\u{202E}).',
+  'settings.send.unknown': 'Nieznane \\{c}. Dozwolone: \\e \\r \\n \\t \\\\ \\^ \\xHH \\u{…}.',
   'settings.send.ctrl': '^{c} nie jest znakiem sterującym (dozwolone ^@…^_ i ^?).',
   // Mapy klawiszy
   'settings.km.saveFirst': 'Najpierw zapisz albo odrzuć zmiany w tej mapie.',
@@ -518,7 +519,8 @@ export const en: Dict<typeof pl> = {
   'settings.file.oldRemoved': 'Previous version’s folder deleted.',
   'settings.send.trailing': 'A sequence cannot end with \\.',
   'settings.send.hex': '\\x needs two hex digits 00–7F (got “{hex}”).',
-  'settings.send.unknown': 'Unknown \\{c}. Allowed: \\e \\r \\n \\t \\\\ \\^ \\xHH.',
+  'settings.send.uni': '\\u needs a character code in braces, up to 10FFFF (e.g. \\u{202E}).',
+  'settings.send.unknown': 'Unknown \\{c}. Allowed: \\e \\r \\n \\t \\\\ \\^ \\xHH \\u{…}.',
   'settings.send.ctrl': '^{c} is not a control character (allowed: ^@…^_ and ^?).',
   'settings.km.saveFirst': 'Save or discard the changes to this map first.',
   'settings.km.copyName': '{name} (copy)',

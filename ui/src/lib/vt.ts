@@ -117,7 +117,7 @@ export function vtKeyGroup(name: string): VtKeyGroup {
 
 /**
  * Text with escapes as typed in the editor: `\e` ESC, `\r`, `\n`, `\t`, `\\`, `\^` (a caret),
- * `\xHH` (00–7F) and `^X` (Ctrl+X, `^?` = DEL). Throws a message for a bad escape.
+ * `\xHH` (00–7F), `\u{H…}` (any character) and `^X` (Ctrl+X, `^?` = DEL). Throws a message for a bad escape.
  */
 export function parseSend(src: string): string {
   let out = '';
@@ -131,6 +131,14 @@ export function parseSend(src: string): string {
         if (!/^[0-7][0-9a-fA-F]$/.test(hex)) throw t('settings.send.hex', { hex });
         out += String.fromCharCode(parseInt(hex, 16));
         i += 2;
+        continue;
+      }
+      if (n === 'u') {
+        const m = /^\{([0-9a-fA-F]{1,6})\}/.exec(src.slice(i + 1));
+        const code = m ? parseInt(m[1], 16) : NaN;
+        if (!(code <= 0x10ffff) || (code >= 0xd800 && code <= 0xdfff)) throw t('settings.send.uni');
+        out += String.fromCodePoint(code);
+        i += m![0].length;
         continue;
       }
       const map: Record<string, string> = { e: '\x1b', r: '\r', n: '\n', t: '\t', '\\': '\\', '^': '^' };
@@ -148,11 +156,14 @@ export function parseSend(src: string): string {
   return out;
 }
 
+/** C1 controls, text-direction and other characters that show as nothing (`model::hidden_char` and more). */
+const UNSEEN = /[\x80-\x9f\u2800\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+
 /** The editor form of `text` (inverse of `parseSend`). */
 export function formatSend(text: string): string {
   let out = '';
   for (const c of text) {
-    const code = c.charCodeAt(0);
+    const code = c.codePointAt(0)!;
     if (c === '\x1b') out += '\\e';
     else if (c === '\r') out += '\\r';
     else if (c === '\n') out += '\\n';
@@ -161,6 +172,7 @@ export function formatSend(text: string): string {
     else if (c === '^') out += '\\^';
     else if (code === 0x7f) out += '^?';
     else if (code < 0x20) out += '^' + String.fromCharCode(code + 64);
+    else if (UNSEEN.test(c)) out += `\\u{${code.toString(16).toUpperCase()}}`;
     else out += c;
   }
   return out;

@@ -48,9 +48,9 @@
 {#snippet version(title: string, icon: 'monitor' | 'folder', v: VersionView, rows: ReturnType<typeof conflictRows>, which: 'ours' | 'theirs', older: boolean)}
   <section class="ver" aria-label={title}>
     <h2><Icon name={icon} size={16} />{title}{#if older}<span class="old" role="note"><Icon name="alert" size={12} />{t('vault.conflict.older')}</span>{/if}</h2>
-    <p class="m">{v.savedBy || t('vault.conflict.unknownPc')} · {when(v.savedAt)} · {t('vault.conflict.hosts', { n: v.hosts })}</p>
+    <p class="m"><bdi>{v.savedBy || t('vault.conflict.unknownPc')}</bdi> · {when(v.savedAt)} · {t('vault.conflict.hosts', { n: v.hosts })}</p>
     <ul>
-      {#each rows as r, i (i)}<li><span class="tag {r.mark === 'nowy' ? 'new' : r.mark === 'usunięty' ? 'gone' : ''}">{MARKS[r.mark]}</span><span class="nm">{r.name}</span></li>{/each}
+      {#each rows as r, i (i)}<li><span class="tag {r.mark === 'nowy' ? 'new' : r.mark === 'usunięty' ? 'gone' : ''}">{MARKS[r.mark]}</span><bdi class="nm">{r.name}</bdi></li>{/each}
     </ul>
     <button type="button" class:primary={which === 'ours'} disabled={busy} onclick={() => keep(which)}
       aria-label={t('vault.conflict.keepOf', { title })} title={t('vault.conflict.keepHint')}>{t('vault.conflict.keep')}</button>

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dropPassword, forget, remember, takeAll, type PendingSave } from './loginSave.ts';
+import { dropPassword, forget, remember, spend, takeAll, type Answers, type PendingSave } from './loginSave.ts';
 
 test('user name and password of one host are merged, empty fields change nothing', () => {
   const p: PendingSave = {};
@@ -40,4 +40,13 @@ test('a password the server never checked (a key logged in) is not saved, the us
   assert.deepEqual(takeAll(p, ['other']), [{ hostId: 'h1', username: 'admin', password: null }]);
   remember(p, 'h2', { password: 'checked' });
   assert.deepEqual(takeAll(p, ['h2']), [{ hostId: 'h2', username: null, password: 'checked' }]);
+});
+
+test('answers last through further questions only; a skip always stays', () => {
+  const a: Answers = { trust: { h: 'fp' }, passwords: { h: 'x' }, passphrases: { h: 'y' }, approve: 'digest' };
+  spend(a, true);
+  assert.deepEqual(a, { trust: { h: 'fp' }, passwords: { h: 'x' }, passphrases: { h: 'y' }, approve: undefined });
+  a.approve = 'skip';
+  spend(a, false);
+  assert.deepEqual(a, { trust: {}, passwords: {}, passphrases: {}, approve: 'skip' });
 });

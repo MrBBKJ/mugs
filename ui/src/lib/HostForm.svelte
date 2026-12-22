@@ -354,6 +354,9 @@
     if (!ok && dev) el.value = String(dev[key]);
   }
 
+  /** The document version the fields were loaded from (`Details.version`). */
+  let version: number | undefined;
+
   onMount(async () => {
     if (mode.kind === 'defaults') api.fileSettings().then((c) => (dev = c)).catch((e) => (devError = String(e)));
     api.keymaps().then((k) => (maps = k.maps)).catch(() => {});
@@ -366,6 +369,7 @@
         const d = mode.kind === 'edit' ? await api.details(mode.id) : await api.defaults(group);
         protocol = d.own.protocol ?? 'ssh';
         seen = protocol;
+        version = d.version;
         const inh = (defaults ? group === 'rdp' : protocol === 'rdp') ? d.inheritedRdp : d.inheritedTerminal;
         folder = mode.kind === 'edit' && d.folder;
         name = d.name;
@@ -460,7 +464,7 @@
     busy = true;
     try {
       let id = mode.kind === 'edit' ? mode.id : '';
-      if (defaults) await api.saveDefaults(group, await withFreshLook(settings));
+      if (defaults) await api.saveDefaults(group, await withFreshLook(settings), version);
       else
         id = await api.save({
           id: mode.kind === 'edit' ? mode.id : null,
@@ -470,6 +474,7 @@
           address: folder ? null : address,
           notes,
           settings,
+          version,
         });
       // An existing item goes to another folder only after its settings are saved.
       if (mode.kind === 'edit' && parent !== at) await api.move(mode.id, parent, null);

@@ -365,6 +365,41 @@ impl KeyMapDef {
     }
 }
 
+impl KeyMapDef {
+    /// Whether an own binding changes what typing does, so needs a yes: it types or pastes, or
+    /// takes another key than a function key over. The template's own are built in.
+    pub fn guarded(&self, b: &Binding) -> bool {
+        let function_key = b
+            .key
+            .strip_prefix('F')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        let types = matches!(b.action, Action::Send { .. } | Action::Paste);
+        (types || !function_key) && !template_bindings(self.template).contains(b)
+    }
+
+    /// The same for a button: it does nothing until pressed, so only typing and pasting.
+    pub fn guarded_button(b: &Button) -> bool {
+        matches!(b.action, Action::Send { .. } | Action::Paste)
+    }
+
+    /// The map without what needs a yes; the template's own stays.
+    pub fn without_guarded(&self) -> Self {
+        let mut m = self.clone();
+        m.bindings.retain(|b| !self.guarded(b));
+        m.buttons.retain(|b| !Self::guarded_button(b));
+        m
+    }
+
+    /// Template and own bindings merged.
+    pub fn resolve(&self) -> Resolved {
+        Resolved {
+            bindings: merge(template_bindings(self.template), &self.bindings),
+            buttons: self.buttons.clone(),
+            rdp: self.rdp.clone(),
+        }
+    }
+}
+
 /// A map ready for a session: template and own bindings merged.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
@@ -528,11 +563,7 @@ impl crate::Document {
             KeyMap::Sco => builtin(Template::Sco),
             KeyMap::Custom(id) => match self.keymaps.iter().find(|m| m.id == id) {
                 None => Resolved::default(),
-                Some(m) => Resolved {
-                    bindings: merge(template_bindings(m.template), &m.bindings),
-                    buttons: m.buttons.clone(),
-                    rdp: m.rdp.clone(),
-                },
+                Some(m) => m.resolve(),
             },
         }
     }

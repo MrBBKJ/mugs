@@ -2,12 +2,13 @@
   import { tick, type Snippet } from 'svelte';
   import { fade } from './motion';
   import type { Connection } from './connection.svelte';
+  import { answersRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
   import { api, type RdpResource } from './api';
   import { commandRows } from './commandRows';
   import { exposed, parseForwards } from './forwards';
-  import { t } from './i18n';
+  import { t, type Key } from './i18n';
   import { quickHosts } from './quick';
 
   let { conn, cert = false, ongiveup }: {
@@ -36,10 +37,10 @@
   });
   let trustEl: HTMLDivElement | undefined = $state();
   /** What of this computer an RDP server gets, by the host form's own names for it. */
-  const SHARED = { 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers' } as const satisfies Record<RdpResource, string>;
+  const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers' } as const satisfies Record<RdpResource, string>;
   /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
-  type Part = 'commands' | 'ports';
-  const read: Record<Part, boolean> = $state({ commands: false, ports: false });
+  type Part = 'commands' | 'ports' | 'keys';
+  const read: Record<Part, boolean> = $state({ commands: false, ports: false, keys: false });
   function readToEnd(el: HTMLElement, part: Part) {
     read[part] = false;
     // Height 0: the tab is in the background, nothing was shown.
@@ -50,6 +51,12 @@
     size.observe(el);
     return { destroy: () => { el.removeEventListener('scroll', look); size.disconnect(); } };
   }
+
+  // Locked or a host changed: what is typed but not sent goes too.
+  $effect(() => {
+    void answersRevision.n;
+    user = password = '';
+  });
 
   // Each question starts clean; "Zapisz w hoście" starts unticked (kept only when the same host was ticked before).
   $effect(() => {
@@ -97,6 +104,9 @@
   <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" type="submit">{label}</button></div>
 {/snippet}
 
+<!-- A title with the host's name set apart: its text direction must not reorder the sentence. -->
+{#snippet named(key: Key, host: string)}{t(key).split('{host}')[0]}<bdi>{host}</bdi>{t(key).split('{host}')[1]}{/snippet}
+
 {#snippet section(part: Part, title: string, list: Snippet)}
   <section>
     <h4 id="ov-{part}">{title}</h4>
@@ -138,12 +148,18 @@
     {:else if conn.stage === 'confirm' && problem?.kind === 'confirmRun'}
       {@const rules = parseForwards(problem.rules.join('\n'))}
       {@const commands = problem.commands ? commandRows(problem.commands) : []}
-      {@const allRead = (!commands.length || read.commands) && (!rules.length || read.ports)}
-      {@const shared = problem.resources ?? []}
+      {@const keys = problem.keys ?? []}
+      {@const allRead = (!commands.length || read.commands) && (!rules.length || read.ports) && (!keys.length || read.keys)}
+      {@const resources = problem.resources ?? []}
+      {@const shared = resources.filter((r) => r !== 'rdp-client')}
+      {@const legacy = problem.legacy ?? []}
+      {@const keyFiles = problem.keyFiles ?? []}
+      {@const title = !commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && shared.length ? 'session.confirm.shareTitle'
+        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length ? 'session.confirm.title' : 'session.confirm.allowTitle'}
       <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby="ov-d" bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
-          <div><h3 id="ov-t">{t(shared.length ? 'session.confirm.shareTitle' : 'session.confirm.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
+          <div><h3 id="ov-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address} · <bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)} {i ? '→' : '·'} <bdi>{v}</bdi>{/each}</p></div>
         </div>
         <p id="ov-d">{t('session.confirm.text')}</p>
         {#if shared.length}
@@ -155,6 +171,35 @@
               {/each}
             </ul>
           </section>
+        {/if}
+        {#if resources.includes('rdp-client')}
+          <ul class="shared"><li><Icon name="alert" size={14} />{t(SHARED['rdp-client'])}</li></ul>
+        {/if}
+        {#if legacy.length}
+          <section>
+            <h4>{t('session.confirm.legacy')}</h4>
+            <ul class="shared">
+              {#each legacy as s, i (i)}<li><Icon name="alert" size={14} /><bdi>{s}</bdi></li>{/each}
+            </ul>
+          </section>
+        {/if}
+        {#if keyFiles.length}
+          <section>
+            <h4>{t('session.confirm.keyFiles')}</h4>
+            <ul class="shared">
+              {#each keyFiles as k, i (i)}<li><Icon name="alert" size={14} /><span><bdi>{k.server}</bdi> · <code><bdi>{k.path}</bdi></code></span></li>{/each}
+            </ul>
+          </section>
+        {/if}
+        {#if keys.length}
+          {#snippet list()}
+            <ul>
+              {#each keys as k, i (i)}
+                <li><span class="chip"><bdi>{k.on}</bdi></span><code><bdi>{k.text}</bdi></code></li>
+              {/each}
+            </ul>
+          {/snippet}
+          {@render section('keys', t('session.confirm.keys'), list)}
         {/if}
         {#if commands.length}
           {#snippet list()}
@@ -190,14 +235,14 @@
         <div class="row">
           <button type="button" onclick={giveUp}>{t('session.cancel')}</button>
           <button type="button" onclick={() => conn.approveAndRetry(false)}>{t('session.confirm.skip')}</button>
-          <button class="primary" type="button" disabled={!allRead} aria-describedby="ov-h-commands ov-h-ports" onclick={() => conn.approveAndRetry(true)}>{t('session.confirm.ok')}</button>
+          <button class="primary" type="button" disabled={!allRead} aria-describedby="ov-h-keys ov-h-commands ov-h-ports" onclick={() => conn.approveAndRetry(true)}>{t('session.confirm.ok')}</button>
         </div>
       </div>
     {:else if conn.stage === 'changed' && problem?.kind === 'hostKeyChanged'}
       <div class="card danger-card" role="alert">
         <div class="head">
           <span class="badge danger"><Icon name="alert" size={16} /></span>
-          <h3>{t(cert ? 'session.changed.cert' : 'session.changed.key', { host: problem.host })}</h3>
+          <h3>{@render named(cert ? 'session.changed.cert' : 'session.changed.key', problem.host)}</h3>
         </div>
         <p>{t('session.changed.text')}</p>
         <code>{problem.fingerprint}</code>
@@ -207,7 +252,7 @@
     {:else if (conn.stage === 'user' && problem?.kind === 'needUser') || (conn.stage === 'password' && problem?.kind === 'authFailed')}
       {@const both = problem.kind === 'needUser'}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">{t('session.login.title', { host: problem.host })}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+        <div><h3 id="ov-t">{@render named('session.login.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
         {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
         {#if both}
           <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
@@ -218,7 +263,7 @@
       </form>
     {:else if conn.stage === 'passphrase' && problem?.kind === 'keyPassphrase'}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">{t('session.passphrase.title', { host: problem.host })}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+        <div><h3 id="ov-t">{@render named('session.passphrase.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
         {#if problem.wrong}<p class="error" role="alert">{t('session.passphrase.wrong')}</p>{/if}
         <PasswordField id="ov-pk" label={t('session.passphrase')} autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
         {@render actions(t('session.connect'))}
@@ -305,7 +350,7 @@
   .what li { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--fg-muted); }
   .what li.line { align-items: baseline; }
   .what code { min-width: 0; padding: 0; border: 0; background: none; color: var(--fg); font-variant-ligatures: none; }
-  .what .line code { white-space: pre-wrap; }
+  .what .line code, .what ul code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .what .n { flex: none; min-width: 2ch; text-align: right; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
   .what .blank { font-size: var(--text-sm); }
   /* Not plain ASCII (a look-alike letter, an odd space) and folded gaps are seen. */
