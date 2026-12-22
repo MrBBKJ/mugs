@@ -166,6 +166,7 @@ CI uruchamia też `cargo deny check`, `cargo audit` i `npm audit` (zob. `.github
 | `crates/mstsc`, `crates/keygrab` | systemowy klient RDP Windows i przechwytywanie klawiszy |
 | `crates/yubikey` | odblokowanie YubiKeyem, klucze bezpieczeństwa FIDO2 |
 | `crates/scard` | karty inteligentne (PC/SC) w sesjach RDP |
+| `crates/gss` | logowanie Kerberos biletem z systemu (GSS-API, SSPI) |
 | `crates/lang` | polskie i angielskie teksty backendu |
 | `ui/` | frontend w Svelte |
 | `packaging/` | paczki dla Linuksa (deb, AppImage, Arch Linux) i obraz dysku macOS |

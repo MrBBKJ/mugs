@@ -1,0 +1,27 @@
+[package]
+name = "gss"
+description = "Kerberos sign-in with this computer's ticket: GSS-API, on Windows SSPI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Not `workspace = true`: the one place that calls GSS-API and SSPI.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[dependencies]
+lang = { version = "0.7.0", path = "../lang" }
+
+# Loaded at run time: linked, every package would depend on the Kerberos library.
+[target.'cfg(unix)'.dependencies]
+libloading = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials"] }
+
+# The test against a local KDC and sshd.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "kex-ecdh"] }
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "time"] }

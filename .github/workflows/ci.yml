@@ -26,6 +26,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
 
+      # The Kerberos tests run a KDC and sshd of their own; here they must not be skipped.
+      - name: Kerberos test servers
+        if: runner.os == 'Linux'
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y krb5-kdc krb5-admin-server krb5-user openssh-server
+          echo MUGS_REQUIRE_KDC=1 >> "$GITHUB_ENV"
+
+      - name: GSS-API structures as crates/gss declares them (Intel Mac)
+        if: runner.os == 'macOS'
+        run: |
+          printf '#include <GSS/GSS.h>\n_Static_assert(sizeof(gss_OID_desc) == 12 && sizeof(gss_buffer_desc) == 16, "crates/gss");\n' |
+            xcrun clang -arch x86_64 -fsyntax-only -x c -
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: lts/*

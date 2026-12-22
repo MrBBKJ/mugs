@@ -13,6 +13,7 @@ mod devices;
 mod dib;
 mod drives;
 mod graphics;
+mod kerberos;
 mod printers;
 mod sound;
 mod tls;
@@ -221,6 +222,8 @@ async fn run(
     let mut hidden = false;
     // The app was told the link is weak (kept over a reconnect too).
     let mut weak = false;
+    // Set by a sign-in that goes on with NTLM: its second attempt ends with the first's time.
+    let mut deadline = None;
     loop {
         // The channel only for a host where security keys are on: else the server is refused.
         let security_keys = c.security_keys.then(|| keys.listener());
@@ -256,7 +259,10 @@ async fn run(
         // must not hang the tab (the app waits `connect_timeout` + 60 s).
         let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
         let connecting = connect(&c, size, backend, &sound_tx, (devices, security_keys));
-        let connected = match tokio::time::timeout(limit, connecting)
+        let end = deadline
+            .take()
+            .unwrap_or_else(|| tokio::time::Instant::now() + limit);
+        let connected = match tokio::time::timeout_at(end, connecting)
             .await
             .unwrap_or_else(|_| {
                 Err(trs!("przekroczono czas łączenia", "the connection timed out").into())
@@ -293,6 +299,18 @@ async fn run(
                 // Reconnects must present the same certificate.
                 c.known_cert = Some(fingerprint);
                 (result, framed)
+            }
+            Ok(Connected::NtlmInstead) => {
+                // The same sign-in as without Kerberos, on a new connection. The domain the
+                // host was given, else the Kerberos one.
+                if let Some(k) = c.kerberos.take()
+                    && c.domain.as_deref().is_none_or(str::is_empty)
+                    && !c.username.contains(['@', '\\'])
+                {
+                    c.domain = k.realm;
+                }
+                deadline = Some(end);
+                continue;
             }
             Ok(Connected::Rejected(event)) => {
                 // In a session the app only shows errors: a changed certificate on reconnect
@@ -415,6 +433,8 @@ enum Connected {
     Ok(Box<ConnectionResult>, Framed, String),
     /// Certificate unknown or changed: reported, nothing sent to the server.
     Rejected(Event),
+    /// Kerberos cannot be used here and the host allows NTLM: connect again without it.
+    NtlmInstead,
 }
 
 /// Whether the newer graphics channel is offered: it works in 32-bit colour only. A server that
@@ -456,7 +476,7 @@ fn dynamic_channels(
     })
 }
 
-/// Kerberos (KDC over HTTP) is not supported; NTLM works without network calls.
+/// NTLM works without network calls; a Kerberos sign-in is over before (kerberos.rs).
 struct NoNetwork;
 
 impl NetworkClient for NoNetwork {
@@ -668,6 +688,14 @@ async fn connect(
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let erased: Box<dyn Stream> = Box::new(tls);
     let mut framed = ironrdp_tokio::TokioFramed::new(erased);
+    // Done here, before `connect_finalize`, which then leaves CredSSP out.
+    if let Some(k) = &c.kerberos {
+        match kerberos::sign_in(&mut framed, &mut connector, k, c, public_key.clone()).await {
+            Ok(()) => {}
+            Err(kerberos::Refusal::NtlmInstead) => return Ok(Connected::NtlmInstead),
+            Err(kerberos::Refusal::Failed(message)) => return Err(message),
+        }
+    }
     let result = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,

@@ -37,15 +37,35 @@ pub fn lookup(
     port: u16,
     id: Option<&str>,
 ) -> Result<Vec<Recorded>, String> {
+    scan(path, &[name_of(host, port)], id, false)
+}
+
+/// The `@cert-authority` keys for `host`:`port`. As OpenSSH does, a pattern without the port
+/// covers a server on another port too.
+pub fn authorities(path: &Path, host: &str, port: u16) -> Result<Vec<Recorded>, String> {
+    scan(path, &[name_of(host, port), host.to_string()], None, true)
+}
+
+/// How a server is named in a known_hosts line.
+fn name_of(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    }
+}
+
+/// The lines about any of `names`: the CA lines (`ca`), or all the other ones.
+fn scan(
+    path: &Path,
+    names: &[String],
+    id: Option<&str>,
+    ca: bool,
+) -> Result<Vec<Recorded>, String> {
     let text = match read(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let name = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
     };
     let mut found = Vec::new();
     for (i, raw) in text.lines().enumerate() {
@@ -56,18 +76,23 @@ pub fn lookup(
         let mut fields = line.split_whitespace();
         let mut first = fields.next().unwrap_or_default();
         let mut revoked = false;
+        let mut authority = false;
         if first.starts_with('@') {
             match first {
                 "@revoked" => revoked = true,
-                // Host certificates are not accepted here at all; the CA line trusts nothing.
+                // A CA line vouches for certificates only, never for a plain key.
+                "@cert-authority" => authority = true,
                 _ => continue,
             }
             first = fields.next().unwrap_or_default();
         }
+        if authority != ca {
+            continue;
+        }
         let (Some(_kind), Some(base64)) = (fields.next(), fields.next()) else {
             continue;
         };
-        if !matches(first, &name) {
+        if !names.iter().any(|n| matches(first, n)) {
             continue;
         }
         // A line learned for another tree host with the same address (e.g. the same private
@@ -106,6 +131,8 @@ pub struct Described {
     /// The tree host it was learned for (`mrm-host=`), if tagged.
     pub id: Option<String>,
     pub revoked: bool,
+    /// `@cert-authority`: the key of a CA, not of a host.
+    pub ca: bool,
 }
 
 pub fn describe(line: &str) -> Option<Described> {
@@ -116,6 +143,7 @@ pub fn describe(line: &str) -> Option<Described> {
     let mut fields = line.split_whitespace();
     let mut first = fields.next()?;
     let revoked = first == "@revoked";
+    let ca = first == "@cert-authority";
     if first.starts_with('@') {
         first = fields.next().unwrap_or_default();
     }
@@ -132,6 +160,7 @@ pub fn describe(line: &str) -> Option<Described> {
         fingerprint,
         id,
         revoked,
+        ca,
     })
 }
 
@@ -148,7 +177,6 @@ pub fn learn(
     key: &PublicKey,
     id: Option<&str>,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     // The host from a synced file is untrusted: a space, `#` or newline would add a line
     // about other hosts. Same characters as `model::check_address`.
@@ -159,6 +187,48 @@ pub fn learn(
             "invalid host address"
         )));
     }
+    let tag = id.map(|id| format!(" {ID_TAG}{id}")).unwrap_or_default();
+    let key = bare(key).map_err(|e| fail(&e))?;
+    append(path, &format!("{} {key}{tag}", name_of(host, port)))
+}
+
+/// Trusts the CA key (`type base64 [comment]`) for the servers matching `pattern`.
+pub fn add_authority(path: &Path, pattern: &str, key: &str) -> Result<(), String> {
+    // Anything else (a space, a newline) would add a line, or another field to this one.
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | '-' | '_' | ':' | '%' | '*' | '?' | '[' | ']' | ',')
+    };
+    if pattern.is_empty() || pattern.len() > 1024 || !pattern.chars().all(allowed) {
+        return Err(trs!("nieprawidłowy wzorzec hostów", "invalid host pattern").into());
+    }
+    let bad = || trs!("to nie jest klucz publiczny CA", "not a CA public key").to_string();
+    let mut fields = key.split_whitespace();
+    let (Some(kind), Some(base64)) = (fields.next(), fields.next()) else {
+        return Err(bad());
+    };
+    let parsed = parse_public_key_base64(base64).map_err(|_| bad())?;
+    if parsed.algorithm().as_str() != kind {
+        return Err(bad());
+    }
+    let key = bare(&parsed).map_err(|e| format!("{}: {e}", path.display()))?;
+    append(path, &format!("@cert-authority {pattern} {key}"))
+}
+
+/// `type base64`: the key's own comment (if any) is dropped.
+fn bare(key: &PublicKey) -> Result<String, russh::keys::ssh_key::Error> {
+    let text = key.to_openssh()?;
+    Ok(text
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Adds one line to the app's file, created (and kept) readable by this user only.
+fn append(path: &Path, line: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let _pin = PIN_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -187,19 +257,7 @@ pub fn learn(
             last[0] == b'\n'
         }
     };
-    let name = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
-    let key = key.to_openssh().map_err(|e| fail(&e))?;
-    // The key's own comment (if any) is dropped: only ours follows it.
-    let key = key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    let tag = id.map(|id| format!(" {ID_TAG}{id}")).unwrap_or_default();
-    let line = format!(
-        "{}{name} {key}{tag}\n",
-        if ends_in_newline { "" } else { "\n" }
-    );
+    let line = format!("{}{line}\n", if ends_in_newline { "" } else { "\n" });
     file.write_all(line.as_bytes()).map_err(|e| fail(&e))?;
     file.sync_all().map_err(|e| fail(&e))
 }
@@ -437,6 +495,38 @@ mod tests {
                 std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn authorities_are_added_and_found_only_as_authorities() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        add_authority(
+            &path,
+            "*.corp,10.0.0.?",
+            &format!("ssh-ed25519 {ED} ca@corp"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("@cert-authority *.corp,10.0.0.? ssh-ed25519 {ED}\n")
+        );
+        assert_eq!(authorities(&path, "db.corp", 22).unwrap().len(), 1);
+        assert_eq!(authorities(&path, "db.corp", 2222).unwrap().len(), 1);
+        assert!(authorities(&path, "db.example", 22).unwrap().is_empty());
+        assert!(lookup(&path, "db.corp", 22, None).unwrap().is_empty());
+        assert!(
+            describe(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .ca
+        );
+        let key = format!("ssh-ed25519 {ED}");
+        for bad in ["", "a b", "a\n*", "!a", "a#"] {
+            assert!(add_authority(&path, bad, &key).is_err(), "{bad:?}");
+        }
+        for bad in ["", "ssh-ed25519", "ssh-rsa AAAA", &format!("ssh-rsa {ED}")] {
+            assert!(add_authority(&path, "h", bad).is_err(), "{bad:?}");
         }
     }
 

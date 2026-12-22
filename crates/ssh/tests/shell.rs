@@ -5,12 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use russh::keys::known_hosts::learn_known_hosts_path;
-use russh::keys::{PrivateKey, decode_secret_key};
+use russh::keys::ssh_key::certificate::{Builder, CertType};
+use russh::keys::{Certificate, PrivateKey, decode_secret_key};
 use russh::server::{
     self, Auth, ChannelOpenHandle, Msg, Session as ServerSession, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId, Preferred, cipher, kex, mac};
-use ssh::{Error, ExecError, Forward, Hop, HopError, KeyFile, Options, Output, Session, Target};
+use ssh::{
+    Cert, CertState, Error, ExecError, Forward, Hop, HopError, KeyFile, Options, Output, Session,
+    Target, cert_info, known_hosts,
+};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -101,6 +105,23 @@ impl server::Handler for EchoShell {
                     .iter()
                     .any(|k| k.key_data() == key.public_key.key_data())
             {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
+    }
+
+    /// Certificates signed by the test CA (host_c) log in as "admin". russh itself has
+    /// checked the signature and the dates.
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        cert: &Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let ca = host_key("host_c");
+        Ok(
+            if user == "admin" && cert.signature_key() == ca.public_key().key_data() {
                 Auth::Accept
             } else {
                 Auth::reject()
@@ -344,12 +365,22 @@ async fn server_with_keys(
     preferred: Preferred,
     open_interactive: bool,
 ) -> u16 {
+    serve(
+        server::Config {
+            keys,
+            preferred,
+            ..Default::default()
+        },
+        open_interactive,
+    )
+    .await
+}
+
+async fn serve(config: server::Config, open_interactive: bool) -> u16 {
     let config = Arc::new(server::Config {
-        keys,
-        preferred,
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
+        ..config
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -389,7 +420,7 @@ fn hop(port: u16, password: Option<&str>) -> Hop {
         id: None,
         user_known_hosts: None,
         default_key: None,
-        cert: ssh::Cert::Off,
+        cert: Cert::Off,
     }
 }
 
@@ -549,7 +580,8 @@ async fn wrong_or_missing_password_is_an_auth_failure() {
         err(
             0,
             Error::AuthFailed {
-                tried_password: true
+                tried_password: true,
+                note: None,
             }
         )
     );
@@ -559,7 +591,8 @@ async fn wrong_or_missing_password_is_an_auth_failure() {
         err(
             0,
             Error::AuthFailed {
-                tried_password: false
+                tried_password: false,
+                note: None,
             }
         )
     );
@@ -609,7 +642,8 @@ async fn bastion_chain_checks_every_hop_and_reaches_the_target() {
         err(
             1,
             Error::AuthFailed {
-                tried_password: true
+                tried_password: true,
+                note: None,
             }
         )
     );
@@ -1235,4 +1269,273 @@ async fn exec_answers_within_its_limits_and_the_shell_stays() {
     assert_eq!(ran.status, Some(3));
     session.input.send(b"still here").await.unwrap();
     read_until(&mut session.output, "still here").await;
+}
+
+/// 2001-09-09 and 2033-05-18: comfortably before and after any test run.
+const PAST: u64 = 1_000_000_000;
+const FUTURE: u64 = 2_000_000_000;
+
+/// A certificate for `subject` signed by the CA `ca`; `change` adjusts it before signing.
+fn certificate(
+    subject: &str,
+    ca: &str,
+    kind: CertType,
+    principals: &[&str],
+    valid: (u64, u64),
+    change: impl FnOnce(&mut Builder),
+) -> Certificate {
+    let subject = decode_secret_key(
+        &std::fs::read_to_string(fixture(subject)).unwrap(),
+        Some("haslo-klucza"),
+    )
+    .unwrap();
+    let mut b = Builder::new([7; 32], subject.public_key(), valid.0, valid.1).unwrap();
+    b.cert_type(kind).unwrap();
+    for p in principals {
+        b.valid_principal(*p).unwrap();
+    }
+    if principals.is_empty() {
+        b.all_principals_valid().unwrap();
+    }
+    change(&mut b);
+    b.sign(&host_key(ca)).unwrap()
+}
+
+fn user_certificate(subject: &str, valid: (u64, u64)) -> Certificate {
+    certificate(subject, "host_c", CertType::User, &["admin"], valid, |_| {})
+}
+
+fn write_cert(path: &std::path::Path, cert: &Certificate) {
+    std::fs::write(path, format!("{}\n", cert.to_openssh().unwrap())).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_certificate_is_offered_before_the_key_and_a_bad_one_is_not() {
+    let port = server(host_key("host_a")).await;
+    let fp = host_key("host_a")
+        .public_key()
+        .fingerprint(Default::default())
+        .to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let key = dir.path().join("id");
+    let beside = dir.path().join("id-cert.pub");
+    std::fs::copy(fixture("client_ed25519"), &key).unwrap();
+    let with = |cert: Cert| {
+        let mut h = trusting(hop(port, None), &fp);
+        h.key = Some(KeyFile {
+            path: key.clone(),
+            passphrase: None,
+        });
+        h.cert = cert;
+        h
+    };
+    let until = |cert: Cert| {
+        let h = with(cert);
+        let o = opts(&kh);
+        async move { connect(vec![h], o).await.map(|s| s.cert_valid_until) }
+    };
+
+    assert_eq!(until(Cert::Detect).await, Ok(None), "no certificate there");
+    write_cert(&beside, &user_certificate("client_ed25519", (PAST, FUTURE)));
+    assert_eq!(until(Cert::Detect).await, Ok(Some(FUTURE)));
+    assert_eq!(until(Cert::File(beside.clone())).await, Ok(Some(FUTURE)));
+    assert_eq!(until(Cert::Off).await, Ok(None), "not approved: plain key");
+    let info = cert_info(Some(&key), &Cert::Detect).unwrap();
+    assert_eq!(
+        (info.state, info.valid_until),
+        (CertState::Ok, Some(FUTURE))
+    );
+
+    // The same beside the default key.
+    let mut h = trusting(hop(port, None), &fp);
+    h.default_key = Some(key.clone());
+    h.cert = Cert::Detect;
+    let s = connect(vec![h], opts(&kh)).await.unwrap();
+    assert_eq!(s.cert_valid_until, Some(FUTURE));
+
+    // Expired: not sent, the key alone still logs in.
+    write_cert(
+        &beside,
+        &user_certificate("client_ed25519", (PAST, PAST + 1)),
+    );
+    assert_eq!(until(Cert::Detect).await, Ok(None));
+    assert_eq!(until(Cert::File(beside.clone())).await, Ok(None));
+    let info = cert_info(Some(&key), &Cert::Detect).unwrap();
+    assert_eq!(info.state, CertState::Expired);
+
+    // Somebody else's key: a named file is an error, a found one is skipped.
+    write_cert(&beside, &user_certificate("client_rsa", (PAST, FUTURE)));
+    assert_eq!(until(Cert::Detect).await, Ok(None));
+    assert!(matches!(
+        until(Cert::File(beside.clone())).await,
+        Err(HopError {
+            hop: 0,
+            error: Error::KeyFile(_)
+        })
+    ));
+    let info = cert_info(Some(&key), &Cert::Detect).unwrap();
+    assert_eq!(info.state, CertState::Mismatch);
+    let missing = Cert::File(dir.path().join("missing"));
+    assert!(until(missing.clone()).await.is_err());
+    let info = cert_info(Some(&key), &missing).unwrap();
+    assert_eq!(info.state, CertState::Unreadable);
+    assert_eq!(cert_info(Some(&key), &Cert::Off), None);
+
+    // An encrypted key still shows whose certificate it is.
+    let enc = fixture("client_ed25519_enc");
+    let info = cert_info(Some(&enc), &Cert::File(beside.clone())).unwrap();
+    assert_eq!(info.state, CertState::Mismatch);
+
+    // The reason an expired certificate was not sent reaches the failed login.
+    std::fs::copy(fixture("client_rsa"), &key).unwrap();
+    write_cert(&beside, &user_certificate("client_rsa", (PAST, PAST + 1)));
+    match until(Cert::Detect).await {
+        Err(HopError {
+            error: Error::AuthFailed { note: Some(n), .. },
+            ..
+        }) => assert!(n.contains("2001-09-09"), "{n}"),
+        other => panic!("expected a failed login with a note, got {other:?}"),
+    }
+
+    // RSA: signed as rsa-sha2; the plain key is not accepted here, so the certificate did it.
+    write_cert(&beside, &user_certificate("client_rsa", (PAST, FUTURE)));
+    assert_eq!(until(Cert::Detect).await, Ok(Some(FUTURE)));
+}
+
+fn host_certificate(
+    principals: &[&str],
+    valid: (u64, u64),
+    change: impl FnOnce(&mut Builder),
+) -> Certificate {
+    certificate(
+        "host_b",
+        "host_c",
+        CertType::Host,
+        principals,
+        valid,
+        change,
+    )
+}
+
+async fn cert_server(cert: Certificate) -> u16 {
+    serve(
+        server::Config {
+            keys: vec![host_key("host_b")],
+            certificates: vec![cert],
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+}
+
+fn public(name: &str) -> String {
+    host_key(name).public_key().to_openssh().unwrap()
+}
+
+/// Why the server's certificate was refused, even with its key's fingerprint trusted; the
+/// app's known_hosts must stay as it was.
+async fn refused(cert: Certificate, lines: &str) -> String {
+    let port = cert_server(cert).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    std::fs::write(&kh, lines).unwrap();
+    let fp = host_key("host_b")
+        .public_key()
+        .fingerprint(Default::default())
+        .to_string();
+    let result = connect(vec![trusting(hop(port, Some("secret")), &fp)], opts(&kh)).await;
+    assert_eq!(std::fs::read_to_string(&kh).unwrap(), lines);
+    match result {
+        Err(HopError {
+            error: Error::Protocol(why),
+            ..
+        }) => why,
+        other => panic!("expected a refusal, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_certificate_of_a_trusted_ca_needs_no_first_use_question() {
+    let port = cert_server(host_certificate(&["127.0.0.1"], (PAST, FUTURE), |_| {})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let user = dir.path().join("user_known_hosts");
+    let fp = host_key("host_b")
+        .public_key()
+        .fingerprint(Default::default())
+        .to_string();
+    let go = |user_file: bool| {
+        let mut h = hop(port, Some("secret"));
+        h.user_known_hosts = user_file.then(|| user.clone());
+        connect(vec![h], opts(&kh))
+    };
+
+    // No CA trusted: the plain key, as for any server.
+    assert_eq!(go(false).await.err(), err(0, unknown(fp.clone())));
+    // The CA only in the user's file: counts only when the host allows that file.
+    std::fs::write(
+        &user,
+        format!("@cert-authority 127.0.0.1 {}\n", public("host_c")),
+    )
+    .unwrap();
+    assert_eq!(go(false).await.err(), err(0, unknown(fp.clone())));
+    go(true).await.expect("trusted through the user's file");
+    assert!(!kh.exists(), "a certificate is not pinned");
+
+    known_hosts::add_authority(&kh, "127.0.0.?", &public("host_c")).unwrap();
+    go(false).await.expect("trusted through the app's file");
+
+    // A CA is trusted, but the server has no certificate: the plain key path.
+    let plain = server(host_key("host_b")).await;
+    let r = connect(vec![hop(plain, Some("secret"))], opts(&kh)).await;
+    assert_eq!(r.err(), err(0, unknown(fp)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_host_certificate_is_refused_and_never_asked_about() {
+    let ca = format!("@cert-authority 127.0.0.1 {}\n", public("host_c"));
+    let good = || host_certificate(&["127.0.0.1"], (PAST, FUTURE), |_| {});
+    let other = format!("@cert-authority 127.0.0.1 {}\n", public("host_a"));
+    assert!(refused(good(), &other).await.contains("CA"));
+    // The tests run with the default (Polish or English) texts; match either.
+    let says = |why: String, pl: &str, en: &str| {
+        assert!(why.contains(pl) || why.contains(en), "{why}");
+    };
+    let why = refused(
+        host_certificate(&["other.example"], (PAST, FUTURE), |_| {}),
+        &ca,
+    );
+    says(why.await, "innej nazwy", "another name");
+    let why = refused(host_certificate(&[], (PAST, FUTURE), |_| {}), &ca);
+    says(why.await, "innej nazwy", "another name");
+    let why = refused(
+        host_certificate(&["127.0.0.1"], (PAST, PAST + 1), |_| {}),
+        &ca,
+    );
+    says(why.await, "wygasł", "expired");
+    let critical = host_certificate(&["127.0.0.1"], (PAST, FUTURE), |b| {
+        b.critical_option("force-command", "x").unwrap();
+    });
+    says(
+        refused(critical, &ca).await,
+        "krytyczne",
+        "critical options",
+    );
+    for revoked in ["host_b", "host_c"] {
+        let lines = format!("{ca}@revoked 127.0.0.1 {}\n", public(revoked));
+        let why = refused(good(), &lines).await;
+        // The line names the server without its (random) port.
+        assert!(why.contains("@revoked"), "{why}");
+    }
+    let sha1 = Certificate::from_openssh(include_str!("fixtures/host_b_sha1-cert.pub").trim());
+    let lines = format!(
+        "@cert-authority 127.0.0.1 {}",
+        include_str!("fixtures/ca_rsa.pub")
+    );
+    assert!(refused(sha1.unwrap(), &lines).await.contains("SHA-1"));
+    // A damaged CA line refuses the connect instead of falling back to a first-use prompt.
+    let why = refused(good(), "@cert-authority 127.0.0.1 ssh-ed25519 damaged\n").await;
+    assert!(why.starts_with("known_hosts:"), "{why}");
 }

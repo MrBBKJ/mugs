@@ -11,13 +11,15 @@ pub mod known_hosts;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::Algorithm;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{
+    Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+};
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Disconnect,
     Preferred, cipher, compression, kex, mac,
@@ -141,6 +143,8 @@ pub enum Error {
     /// Every offered method was rejected.
     AuthFailed {
         tried_password: bool,
+        /// Why something was not even offered (an expired certificate).
+        note: Option<String>,
     },
     /// The key file cannot be used (missing, too big, not a private key...).
     KeyFile(String),
@@ -239,11 +243,30 @@ impl client::Handler for Client {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            self.reject(Error::Protocol(
-                "host certificates are not supported".into(),
-            ));
-            return Ok(false);
+        // Here, for either kind of key: a damaged CA line must not turn into a first-use
+        // prompt for the plain key.
+        let authorities = self.authorities();
+        let authorities = match authorities {
+            Ok(a) => a,
+            Err(e) => {
+                self.reject(Error::Protocol(format!("known_hosts: {e}")));
+                return Ok(false);
+            }
+        };
+        let key = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            PublicKeyOrCertificate::Certificate(cert) => {
+                return Ok(match self.check_certificate(cert, &authorities) {
+                    Ok(()) => true,
+                    Err(why) => {
+                        self.reject(Error::Protocol(tr!(
+                            "odrzucony certyfikat hosta: {why}",
+                            "host certificate refused: {why}"
+                        )));
+                        false
+                    }
+                });
+            }
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let own = known_hosts::lookup(&self.known_hosts, &self.host, self.port, self.id.as_deref());
@@ -416,7 +439,95 @@ impl client::Handler for Client {
     }
 }
 
+/// The CA keys trusted for this server: the app's file, and the user's when the host allows.
+fn trusted_authorities(
+    own: &Path,
+    user: Option<&Path>,
+    host: &str,
+    port: u16,
+) -> Result<Vec<known_hosts::Recorded>, String> {
+    let mut found = known_hosts::authorities(own, host, port)?;
+    if let Some(user) = user {
+        found.extend(known_hosts::authorities(user, host, port)?);
+    }
+    Ok(found)
+}
+
 impl Client {
+    fn authorities(&self) -> Result<Vec<known_hosts::Recorded>, String> {
+        trusted_authorities(
+            &self.known_hosts,
+            self.user_known_hosts.as_deref(),
+            &self.host,
+            self.port,
+        )
+    }
+
+    /// A certificate stands on its CA alone: `trust` and recorded plain keys play no part.
+    fn check_certificate(
+        &self,
+        cert: &Certificate,
+        authorities: &[known_hosts::Recorded],
+    ) -> Result<(), String> {
+        // A `@revoked` line, with the port or without, for the key or for the CA.
+        let files = [Some(&self.known_hosts), self.user_known_hosts.as_ref()];
+        for path in files.into_iter().flatten() {
+            for port in [self.port, 22] {
+                if known_hosts::lookup(path, &self.host, port, self.id.as_deref())?
+                    .iter()
+                    .any(|r| {
+                        r.revoked
+                            && (r.key.key_data() == cert.public_key()
+                                || r.key.key_data() == cert.signature_key())
+                    })
+                {
+                    return Err(trs!(
+                        "klucz jest odwołany (@revoked)",
+                        "the key is revoked (@revoked)"
+                    )
+                    .into());
+                }
+            }
+        }
+        if !authorities
+            .iter()
+            .any(|r| r.key.key_data() == cert.signature_key())
+        {
+            return Err(trs!("nieznane CA", "unknown CA").into());
+        }
+        if !cert.cert_type().is_host() {
+            return Err(trs!("to nie jest certyfikat hosta", "not a host certificate").into());
+        }
+        if !cert
+            .valid_principals()
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&self.host))
+        {
+            return Err(trs!("wystawiony dla innej nazwy", "issued for another name").into());
+        }
+        if !cert.critical_options().is_empty() {
+            return Err(trs!(
+                "ma nieznane opcje krytyczne",
+                "has unknown critical options"
+            )
+            .into());
+        }
+        // `ssh-rsa` and `ssh-dss` sign with SHA-1.
+        if matches!(
+            cert.signature().algorithm(),
+            Algorithm::Rsa { hash: None } | Algorithm::Dsa
+        ) {
+            return Err(trs!("CA podpisało go SHA-1", "the CA signed it with SHA-1").into());
+        }
+        let now = unix_now();
+        if !valid_at(cert, now) {
+            return Err(trs!("wygasł lub jeszcze nie działa", "expired or not yet valid").into());
+        }
+        let ca = cert.signature_key().fingerprint(HashAlg::Sha256);
+        cert.validate_at(now, [&ca])
+            .map_err(|_| trs!("zły podpis CA", "bad CA signature").to_string())
+    }
+
     fn reject(&self, e: Error) {
         *self
             .verdict
@@ -511,7 +622,8 @@ pub fn old_openssh(sshid: &[u8]) -> Option<String> {
 pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> {
     let remote = Remote::default();
     let server = Server::default();
-    let (mut handles, password_used) = connect_chain(hops, opts, &remote, &server).await?;
+    let (mut handles, password_used, cert_valid_until) =
+        connect_chain(hops, opts, &remote, &server).await?;
     let last = hops.len().saturating_sub(1);
     let at = |e| HopError {
         hop: last,
@@ -547,6 +659,7 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
     );
     Ok(Session {
         password_used,
+        cert_valid_until,
         old_openssh,
         output: Output {
             read,
@@ -802,7 +915,7 @@ pub async fn tunnel(
     port: u16,
     opts: &Options,
 ) -> Result<(russh::ChannelStream<client::Msg>, Bastions), HopError> {
-    let (handles, password_used) =
+    let (handles, password_used, _) =
         connect_chain(bastions, opts, &Remote::default(), &Server::default()).await?;
     let target = bastions.len();
     let last = handles.last().ok_or(HopError {
@@ -830,7 +943,7 @@ async fn connect_chain(
     opts: &Options,
     remote: &Remote,
     server: &Server,
-) -> Result<(Vec<client::Handle<Client>>, Vec<bool>), HopError> {
+) -> Result<(Vec<client::Handle<Client>>, Vec<bool>, Option<u64>), HopError> {
     // Every key first: a missing passphrase is asked before anything goes over the network.
     let keys = hops
         .iter()
@@ -843,6 +956,13 @@ async fn connect_chain(
                 .map_err(|error| HopError { hop: i, error })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let certs = hops
+        .iter()
+        .zip(&keys)
+        .enumerate()
+        .map(|(i, (h, key))| user_cert(h, key.as_ref()).map_err(|error| HopError { hop: i, error }))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut cert_until = None;
     let mut handles: Vec<client::Handle<Client>> = Vec::new();
     let mut password_used = Vec::new();
     for (i, (hop, key)) in hops.iter().zip(&keys).enumerate() {
@@ -851,9 +971,10 @@ async fn connect_chain(
         } else {
             Remote::default()
         };
-        let (handle, used) = connect_hop(
+        let (handle, used, until) = connect_hop(
             hop,
             key.as_ref(),
+            &certs[i],
             handles.last(),
             opts,
             table,
@@ -863,18 +984,21 @@ async fn connect_chain(
         .map_err(|error| HopError { hop: i, error })?;
         handles.push(handle);
         password_used.push(used);
+        // The last hop's, the target's (unless this is only a chain of bastions).
+        cert_until = until;
     }
-    Ok((handles, password_used))
+    Ok((handles, password_used, cert_until))
 }
 
 async fn connect_hop(
     hop: &Hop,
     key: Option<&PrivateKey>,
+    cert: &UserCert,
     via: Option<&client::Handle<Client>>,
     opts: &Options,
     remote: Remote,
     server: Server,
-) -> Result<(client::Handle<Client>, bool), Error> {
+) -> Result<(client::Handle<Client>, bool, Option<u64>), Error> {
     let t = &hop.target;
     let verdict = KeyVerdict::default();
     let handler = Client {
@@ -905,6 +1029,18 @@ async fn connect_hop(
                     .extend(known_hosts::lookup(user, &t.host, t.port, None).unwrap_or_default());
             }
             recorded_first(&mut p, &recorded);
+            // Certificates are asked for only where a CA is trusted: other servers keep the
+            // plain key path. Never SHA-1 kinds, not even in legacy mode.
+            if trusted_authorities(
+                &opts.known_hosts,
+                hop.user_known_hosts.as_deref(),
+                &t.host,
+                t.port,
+            )
+            .is_ok_and(|a| !a.is_empty())
+            {
+                p.host_key_certificates = safe_preferred().key;
+            }
             if opts.compression {
                 // Only the delayed kind (after login): nothing about logging in is compressed.
                 p.compression = (&[compression::ZLIB_LEGACY, compression::NONE][..]).into();
@@ -946,20 +1082,14 @@ async fn connect_hop(
     };
     let logged_in = tokio::time::timeout(
         opts.timeout,
-        login(
-            &mut handle,
-            &t.user,
-            key,
-            hop.password.as_ref(),
-            opts.use_agent,
-            hop.default_key.as_deref(),
-        ),
+        login(&mut handle, hop, key, cert, opts.use_agent),
     )
     .await
     .map_err(|_| Error::Network("login timed out".into()))?;
     match logged_in {
         Login::Failed { password_sent } => Err(Error::AuthFailed {
             tried_password: password_sent,
+            note: cert.note.clone(),
         }),
         // Typically sshd's MaxAuthTries used up by agent keys: the password never went, so it
         // must not be reported (and dropped) as a wrong one.
@@ -967,8 +1097,9 @@ async fn connect_hop(
             "serwer zamknął połączenie, zanim sprawdził hasło (np. po zbyt wielu próbach kluczy)",
             "the server closed the connection before checking the password (e.g. after too many key attempts)"
         ).into())),
-        Login::WithoutPassword => Ok((handle, false)),
-        Login::WithPassword => Ok((handle, true)),
+        Login::WithoutPassword => Ok((handle, false, None)),
+        Login::WithCertificate { valid_until } => Ok((handle, false, valid_until)),
+        Login::WithPassword => Ok((handle, true, None)),
     }
 }
 
@@ -984,6 +1115,9 @@ enum Login {
     Closed,
     WithoutPassword,
     WithPassword,
+    WithCertificate {
+        valid_until: Option<u64>,
+    },
 }
 
 fn protocol(e: russh::Error) -> Error {
@@ -1030,6 +1164,192 @@ fn looks_encrypted(text: &str) -> bool {
             .any(|l| l.starts_with("Encryption:") && !l.trim_end().ends_with("none"))
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn valid_at(cert: &Certificate, now: u64) -> bool {
+    cert.valid_after() <= now && now < cert.valid_before()
+}
+
+/// `<key>-cert.pub`, as `ssh-keygen -s` names it.
+fn beside(key: &Path) -> PathBuf {
+    let mut name = key.as_os_str().to_os_string();
+    name.push("-cert.pub");
+    name.into()
+}
+
+/// A user certificate file: like a key, only a regular file up to [`MAX_KEY_FILE`].
+fn load_cert(path: &Path) -> Result<Certificate, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() || meta.len() > MAX_KEY_FILE {
+        return Err(tr!(
+            "{shown}: to nie jest plik certyfikatu",
+            "{shown}: not a certificate file"
+        ));
+    }
+    let text = read_secret(path).map_err(|e| format!("{shown}: {e}"))?;
+    Certificate::from_openssh(text.trim())
+        .ok()
+        .filter(|c| c.cert_type().is_user())
+        .ok_or_else(|| {
+            tr!(
+                "{shown}: to nie jest certyfikat użytkownika",
+                "{shown}: not a user certificate"
+            )
+        })
+}
+
+/// The certificate file of one hop, read before anything goes over the network.
+#[derive(Default)]
+struct UserCert {
+    /// Valid now; offered only with the key it was issued for.
+    cert: Option<Certificate>,
+    /// Why it is not offered.
+    note: Option<String>,
+}
+
+/// A certificate the user named must be usable; one found beside a key is skipped if not.
+fn user_cert(hop: &Hop, key: Option<&PrivateKey>) -> Result<UserCert, Error> {
+    let (path, named) = match &hop.cert {
+        Cert::Off => return Ok(UserCert::default()),
+        Cert::File(path) => (path.clone(), true),
+        Cert::Detect => {
+            let default = hop.default_key.as_ref().filter(|_| hop.password.is_none());
+            match hop.key.as_ref().map(|k| &k.path).or(default) {
+                Some(key) => (beside(key), false),
+                None => return Ok(UserCert::default()),
+            }
+        }
+    };
+    let loaded = load_cert(&path).and_then(|cert| {
+        if key.is_some_and(|k| k.public_key().key_data() != cert.public_key()) {
+            let shown = path.display();
+            return Err(tr!(
+                "{shown}: certyfikat jest dla innego klucza",
+                "{shown}: the certificate is for another key"
+            ));
+        }
+        Ok(cert)
+    });
+    let cert = match loaded {
+        Ok(cert) => cert,
+        Err(e) if named => return Err(Error::KeyFile(e)),
+        Err(_) => return Ok(UserCert::default()),
+    };
+    let now = unix_now();
+    if valid_at(&cert, now) {
+        return Ok(UserCert {
+            cert: Some(cert),
+            note: None,
+        });
+    }
+    let note = if now < cert.valid_after() {
+        let day = date(cert.valid_after());
+        tr!(
+            "certyfikat działa dopiero od {day}",
+            "the certificate is not valid before {day}"
+        )
+    } else {
+        let day = date(cert.valid_before());
+        tr!(
+            "certyfikat wygasł {day}",
+            "the certificate expired on {day}"
+        )
+    };
+    Ok(UserCert {
+        cert: None,
+        note: Some(note),
+    })
+}
+
+/// `YYYY-MM-DD` (UTC) of a Unix time: days to civil date, proleptic Gregorian.
+fn date(time: u64) -> String {
+    let z = time / 86_400 + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertState {
+    Ok,
+    Expired,
+    NotYet,
+    /// Issued for another key.
+    Mismatch,
+    Unreadable,
+}
+
+/// What a host's certificate file says now, for showing it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CertInfo {
+    pub path: PathBuf,
+    /// Unix seconds; `None`: unreadable, or valid forever.
+    pub valid_until: Option<u64>,
+    pub state: CertState,
+}
+
+/// `None`: there is no certificate (off, or none beside the key).
+pub fn cert_info(key: Option<&Path>, cert: &Cert) -> Option<CertInfo> {
+    let path = match cert {
+        Cert::Off => return None,
+        Cert::File(path) => path.clone(),
+        Cert::Detect => beside(key?),
+    };
+    if *cert == Cert::Detect && !path.exists() {
+        return None;
+    }
+    let Ok(cert) = load_cert(&path) else {
+        return Some(CertInfo {
+            path,
+            valid_until: None,
+            state: CertState::Unreadable,
+        });
+    };
+    // An OpenSSH key shows its public half even when encrypted; other encrypted kinds do
+    // not, and then nothing is claimed about a mismatch.
+    let public = key.and_then(|k| {
+        // As `load_key`: opening a FIFO would hang.
+        std::fs::metadata(k)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= MAX_KEY_FILE)?;
+        let text = read_secret(k).ok()?;
+        PrivateKey::from_openssh(text.as_str())
+            .ok()
+            .or_else(|| russh::keys::decode_secret_key(&text, None).ok())
+            .map(|k| k.public_key().clone())
+    });
+    let now = unix_now();
+    let state = if public.is_some_and(|p| p.key_data() != cert.public_key()) {
+        CertState::Mismatch
+    } else if now < cert.valid_after() {
+        CertState::NotYet
+    } else if now >= cert.valid_before() {
+        CertState::Expired
+    } else {
+        CertState::Ok
+    };
+    Some(CertInfo {
+        path,
+        valid_until: until(&cert),
+        state,
+    })
+}
+
+fn until(cert: &Certificate) -> Option<u64> {
+    Some(cert.valid_before()).filter(|t| *t != u64::MAX)
+}
+
 /// The file's text in a buffer that is wiped when dropped (capacity reserved up front).
 fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
     use std::io::Read as _;
@@ -1040,40 +1360,43 @@ fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
     Ok(text)
 }
 
-/// The key file first, then agent keys, then the stored password (plain, then
+/// The key file (its certificate before the plain key) first, then agent keys, then the stored password (plain, then
 /// keyboard-interactive, which many older servers such as AIX use for passwords). With no key
 /// file and no password, the default key comes before the agent's.
 async fn login(
     h: &mut client::Handle<Client>,
-    user: &str,
+    hop: &Hop,
     key: Option<&PrivateKey>,
-    password: Option<&Zeroizing<String>>,
+    cert: &UserCert,
     use_agent: bool,
-    default_key: Option<&Path>,
 ) -> Login {
+    let user = hop.target.user.as_str();
+    let password = hop.password.as_ref();
+    let cert = cert.cert.as_ref();
     if let Some(key) = key
-        && key_login(h, user, key).await
+        && let Some(login) = key_login(h, user, key, cert).await
     {
-        return Login::WithoutPassword;
+        return login;
     }
     // With no key file and no password the default key goes before the agent: an agent
     // holding many keys would use up the server's MaxAuthTries before it was tried.
     if key.is_none()
         && password.is_none()
-        && let Some(path) = default_key
+        && let Some(path) = &hop.default_key
     {
         let file = KeyFile {
-            path: path.to_path_buf(),
+            path: path.clone(),
             passphrase: None,
         };
         if let Ok(key) = load_key(&file)
-            && key_login(h, user, &key).await
+            && let Some(login) = key_login(h, user, &key, cert).await
         {
-            return Login::WithoutPassword;
+            return login;
         }
     }
-    if use_agent && agent_login(h, user).await {
-        return Login::WithoutPassword;
+    // With a key file its certificate has been tried already: once is enough for `MaxAuthTries`.
+    if use_agent && let Some(login) = agent_login(h, user, cert.filter(|_| key.is_none())).await {
+        return login;
     }
     let Some(password) = password else {
         return Login::Failed {
@@ -1205,39 +1528,81 @@ fn interactive_answers(
     }
 }
 
-async fn key_login(h: &mut client::Handle<Client>, user: &str, key: &PrivateKey) -> bool {
+/// The certificate issued for this key first (if any), then the key alone. Each try counts
+/// towards the server's `MaxAuthTries`.
+async fn key_login(
+    h: &mut client::Handle<Client>,
+    user: &str,
+    key: &PrivateKey,
+    cert: Option<&Certificate>,
+) -> Option<Login> {
     let hash = rsa_hash(h, key.public_key()).await;
     let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
+    if let Some(cert) = cert.filter(|c| c.public_key() == key.public_key().key_data())
+        && h.authenticate_openssh_cert(user, with_hash.clone(), cert.clone())
+            .await
+            .is_ok_and(|r| r.success())
+    {
+        return Some(Login::WithCertificate {
+            valid_until: until(cert),
+        });
+    }
     h.authenticate_publickey(user, with_hash)
         .await
         .is_ok_and(|r| r.success())
+        .then_some(Login::WithoutPassword)
 }
 
-async fn agent_login(h: &mut client::Handle<Client>, user: &str) -> bool {
+async fn agent_login(
+    h: &mut client::Handle<Client>,
+    user: &str,
+    cert: Option<&Certificate>,
+) -> Option<Login> {
     #[cfg(unix)]
     if let Ok(agent) = AgentClient::connect_env().await {
-        return try_agent_keys(h, user, agent).await;
+        return try_agent_keys(h, user, cert, agent).await;
     }
     #[cfg(windows)]
     if let Ok(agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
-        return try_agent_keys(h, user, agent).await;
+        return try_agent_keys(h, user, cert, agent).await;
     }
-    false
+    None
 }
 
+/// `file`: the hop's certificate file, offered too when the agent holds its key.
 async fn try_agent_keys<R>(
     h: &mut client::Handle<Client>,
     user: &str,
+    file: Option<&Certificate>,
     mut agent: AgentClient<R>,
-) -> bool
+) -> Option<Login>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok(identities) = agent.request_identities().await else {
-        return false;
-    };
-    for identity in identities {
-        let AgentIdentity::PublicKey { key, .. } = identity else {
+    for identity in agent.request_identities().await.ok()? {
+        let (cert, key) = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                let cert = file.filter(|c| c.public_key() == key.key_data()).cloned();
+                (cert, Some(key))
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                let usable =
+                    certificate.cert_type().is_user() && valid_at(&certificate, unix_now());
+                (usable.then_some(certificate), None)
+            }
+        };
+        if let Some(cert) = cert {
+            let public = PublicKey::new(cert.public_key().clone(), "");
+            let hash = rsa_hash(h, &public).await;
+            let valid_until = until(&cert);
+            if h.authenticate_certificate_with(user, cert, hash, &mut agent)
+                .await
+                .is_ok_and(|r| r.success())
+            {
+                return Some(Login::WithCertificate { valid_until });
+            }
+        }
+        let Some(key) = key else {
             continue;
         };
         let hash = rsa_hash(h, &key).await;
@@ -1245,10 +1610,10 @@ where
             .await
             .is_ok_and(|r| r.success())
         {
-            return true;
+            return Some(Login::WithoutPassword);
         }
     }
-    false
+    None
 }
 
 async fn rsa_hash(h: &client::Handle<Client>, key: &PublicKey) -> Option<HashAlg> {
@@ -1263,6 +1628,9 @@ pub struct Session {
     /// Per hop (bastions first): the server accepted the stored password. `false` when a key
     /// or the agent logged in, even if a password was given (it was never checked).
     pub password_used: Vec<bool>,
+    /// The certificate that logged in to the target runs out then (Unix seconds; `None`: no
+    /// certificate, or one valid forever).
+    pub cert_valid_until: Option<u64>,
     /// The target runs this old OpenSSH (see [`old_openssh`]).
     pub old_openssh: Option<String>,
     pub output: Output,

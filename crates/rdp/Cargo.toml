@@ -61,6 +61,8 @@ unsafe_code = "forbid"
 # The test server is crates/rdp-testserver (own workspace), run as a process by tests/session.rs.
 [dev-dependencies]
 tempfile = "3"
+# The key of the service in the Kerberos test (in the lock already, through sspi).
+picky-krb = "0.13"
 tokio = { version = "1", features = ["process", "io-util", "rt-multi-thread", "macros", "net", "time"] }
 
 # Same as the main workspace: smaller debug builds in the shared target/.

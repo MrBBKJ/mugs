@@ -1923,11 +1923,14 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
             line,
             user_file,
         },
-        ssh::Error::AuthFailed { tried_password } => OpenError::AuthFailed {
+        ssh::Error::AuthFailed {
+            tried_password,
+            note,
+        } => OpenError::AuthFailed {
             host: name,
             host_id: id,
             tried_password,
-            note: None,
+            note,
         },
         ssh::Error::KeyPassphrase { wrong } => OpenError::KeyPassphrase {
             host: name,

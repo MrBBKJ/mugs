@@ -164,6 +164,7 @@ CI also runs `cargo deny check`, `cargo audit` and `npm audit` (see `.github/wor
 | `crates/mstsc`, `crates/keygrab` | Windows system RDP client and key capture |
 | `crates/yubikey` | YubiKey unlock, FIDO2 security keys |
 | `crates/scard` | smart cards (PC/SC) for RDP sessions |
+| `crates/gss` | Kerberos sign-in with the system's ticket (GSS-API, SSPI) |
 | `crates/lang` | Polish and English texts of the backend |
 | `ui/` | Svelte frontend |
 | `packaging/` | Linux (deb, AppImage, Arch Linux) and macOS disk image packaging |

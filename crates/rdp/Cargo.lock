@@ -2371,6 +2371,7 @@ dependencies = [
  "ironrdp-svc",
  "ironrdp-tokio",
  "lang",
+ "picky-krb",
  "rdp-proto",
  "rlimit",
  "rustls",

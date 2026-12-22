@@ -368,6 +368,42 @@ async fn wrong_password_and_changed_certificate_are_refused() {
     assert_ne!(fingerprint, "SHA256:someone-else");
 }
 
+/// The test server knows NTLM only: with a fallback the Kerberos sign-in ends with it, without
+/// one there is no connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_with_kerberos_signs_in_with_ntlm_only_if_it_may() {
+    let (srv, _seen) = server().await;
+    let mut p = spawn();
+    p.send(connect(srv.port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    // A port nothing listens on: there is no KDC.
+    let kdc = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for fallback in [true, false] {
+        let mut request = connect(srv.port, "secret", None, Some(fingerprint.clone()));
+        if let Request::Connect(c) = &mut request {
+            c.kerberos = Some(Box::new(rdp_proto::Kerberos {
+                // The test account has no domain, and a realm would be its domain for NTLM too.
+                realm: None,
+                kdc: Some(kdc.to_string()),
+                name: Some("server.test.local".into()),
+                fallback,
+            }));
+        }
+        let mut p = spawn();
+        p.send(request).await;
+        match p.next().await {
+            Event::Connected { .. } if fallback => {}
+            Event::Error { message } if !fallback => eprintln!("Kerberos only: {message}"),
+            event => panic!("fallback {fallback}: {event:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn messages_come_in_the_language_the_app_passes() {
     // A port nothing listens on.
