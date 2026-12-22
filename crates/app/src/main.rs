@@ -229,7 +229,60 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         ])
 }
 
+/// The AppImage starter points GStreamer at plugins inside the image, and there are none: no
+/// sound and no decoder of the graphics card. Started again, with this computer's plugins.
+#[cfg(target_os = "linux")]
+fn host_gstreamer() {
+    use std::os::unix::process::CommandExt;
+    let (Some(app), Some(set)) = (
+        std::env::var_os("APPDIR").filter(|a| !a.is_empty()),
+        std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0"),
+    ) else {
+        return;
+    };
+    // Only when all it names is missing inside the image (nothing of ours left after a restart).
+    let ours = std::env::split_paths(&set)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    if ours.is_empty() || !ours.iter().all(|p| p.starts_with(&app) && !p.exists()) {
+        return;
+    }
+    let dirs = [
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+        "/usr/lib64/gstreamer-1.0",
+        "/usr/lib/gstreamer-1.0",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .chain(std::env::home_dir().map(|h| h.join(".local/share/gstreamer-1.0/plugins")))
+    .filter(|p| p.is_dir());
+    let (Ok(joined), Ok(program)) = (std::env::join_paths(dirs), std::env::current_exe()) else {
+        return;
+    };
+    let mut again = std::process::Command::new(program);
+    again
+        .args(std::env::args_os().skip(1))
+        .env("GST_PLUGIN_SYSTEM_PATH_1_0", joined)
+        .env_remove("GST_PLUGIN_SYSTEM_PATH");
+    // The bundled library was made to look for its helper inside the image.
+    if let Some(scanner) = [
+        "/usr/lib/gstreamer-1.0",
+        "/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0",
+        "/usr/libexec/gstreamer-1.0",
+    ]
+    .into_iter()
+    .map(|d| std::path::Path::new(d).join("gst-plugin-scanner"))
+    .find(|p| p.is_file())
+    {
+        again.env("GST_PLUGIN_SCANNER_1_0", scanner);
+    }
+    // Returns only if it could not start: then this process goes on as it is.
+    let _ = again.exec();
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    host_gstreamer();
     with_commands(tauri::Builder::default())
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())

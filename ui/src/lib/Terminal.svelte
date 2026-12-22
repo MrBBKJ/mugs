@@ -709,7 +709,8 @@
   <div class="main">
     <div class={['term', { flash: flashing }]} bind:this={box}></div>
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
-    {#if filesOpen && opened}<FilesPanel id={opened.id} cwd={reported} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
+    <!-- Not of a lost session; a new one reads its folder afresh. -->
+    {#if filesOpen && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} onclose={() => { filesOpen = false; term.focus(); }} />{/key}{/if}
   </div>
   {#if review}
     <div class="review" role="status">
