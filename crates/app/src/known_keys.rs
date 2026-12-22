@@ -18,7 +18,7 @@ type Res<T> = Result<T, String>;
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownKey {
-    /// `ssh` or `rdp`.
+    /// `ssh`, `rdp` or `ca` (a certificate authority; `host` is its pattern).
     kind: &'static str,
     /// 1-based line in its file (with `host` and `fingerprint`, what a removal must match).
     line: usize,
@@ -70,8 +70,10 @@ fn entries(kind: &'static str, text: &str) -> Vec<KnownKey> {
     text.lines()
         .enumerate()
         .filter_map(|(i, l)| {
-            let (host, fingerprint, id, revoked) = if kind == "ssh" {
+            let mut kind = kind;
+            let (host, fingerprint, id, revoked) = if kind != "rdp" {
                 let d = ssh::known_hosts::describe(l)?;
+                kind = if d.ca { "ca" } else { "ssh" };
                 (d.hosts, d.fingerprint, d.id, d.revoked)
             } else {
                 let l = l.trim();
@@ -112,7 +114,7 @@ fn without(
     let shown = all
         .iter()
         .find(|e| e.line == line)
-        .filter(|e| e.host == host && e.fingerprint.as_deref() == fingerprint);
+        .filter(|e| e.kind == kind && e.host == host && e.fingerprint.as_deref() == fingerprint);
     if shown.is_none() {
         return Err(changed().into());
     }
@@ -174,6 +176,7 @@ pub fn known_keys_remove(
     let (ssh_file, rdp_file) = sessions.key_files();
     let (kind, path) = match kind.as_str() {
         "ssh" => ("ssh", ssh_file),
+        "ca" => ("ca", ssh_file),
         "rdp" => ("rdp", rdp_file),
         _ => return Err(trs!("Nieznany rodzaj klucza.", "Unknown key type.").into()),
     };
@@ -265,15 +268,15 @@ fn changed() -> &'static str {
 }
 
 /// Trusts a certificate authority for the servers matching `pattern`.
-#[tauri::command]
-pub fn host_ca_add(pattern: String, key: String) -> Result<(), String> {
-    // Comes with server certificates (the next step); never a silent success.
-    let _ = (pattern, key);
-    Err(trs!(
-        "Zaufane CA nie są jeszcze obsługiwane.",
-        "Trusted CAs are not supported yet."
-    )
-    .into())
+#[tauri::command(async)]
+pub fn host_ca_add(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    pattern: String,
+    key: String,
+) -> Res<()> {
+    store.with_open(|_| Ok(()))?;
+    ssh::known_hosts::add_authority(sessions.key_files().0, pattern.trim(), &key)
 }
 
 #[cfg(test)]
@@ -369,6 +372,22 @@ mod tests {
         );
         // A damaged line can be removed too.
         assert!(without("ssh", &text, 4, "c", None).is_ok());
+    }
+
+    #[test]
+    fn a_ca_is_listed_and_removed_apart_from_the_same_host_key() {
+        let text = format!("*.lan ssh-ed25519 {ED}\n@cert-authority *.lan ssh-ed25519 {ED}\n");
+        let list = entries("ssh", &text);
+        assert_eq!(
+            list.iter().map(|k| k.kind).collect::<Vec<_>>(),
+            ["ssh", "ca"]
+        );
+        let fp = list[1].fingerprint.as_deref();
+        assert!(without("ssh", &text, 2, "*.lan", fp).is_err());
+        assert_eq!(
+            without("ca", &text, 2, "*.lan", fp).unwrap(),
+            format!("*.lan ssh-ed25519 {ED}\n")
+        );
     }
 
     #[test]

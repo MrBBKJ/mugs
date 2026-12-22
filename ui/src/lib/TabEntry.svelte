@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { certWarning } from './cert';
+  import { nowSec } from './clock';
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
   import SoundButton from './SoundButton.svelte';
@@ -44,7 +46,8 @@
       {:else if tab.activity === 'quiet'}<span class="act" aria-hidden="true"><Icon name="check" size={13} /></span>
       {:else if tab.watchQuiet}<span class="act watching" aria-hidden="true" title={t('main.watchQuiet')}><Icon name="coffee" size={13} /></span>
       {:else if tab.activity === 'output'}<span class="act-dot" aria-hidden="true"></span>{/if}
-      {#if tab.warning}<span class="tab-warn" title={tab.warning} aria-label={tab.warning}><Icon name="alert" size={14} /></span>{/if}
+      {const warning = $derived([tab.warning, certWarning(tab.certUntil, nowSec())].filter(Boolean).join('. '))}
+      {#if warning}<span class="tab-warn" title={warning} aria-label={warning}><Icon name="alert" size={14} /></span>{/if}
     </button>
     <SoundButton tabs={[tab]} name={tab.title} />
     <button class="tab-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.close')} onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>

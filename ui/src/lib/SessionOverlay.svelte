@@ -211,10 +211,13 @@
       {const shared = $derived(resources.filter((r) => r !== 'rdp-client'))}
       {const legacy = $derived(problem.legacy ?? [])}
       {const keyFiles = $derived(problem.keyFiles ?? [])}
+      {const certFiles = $derived(problem.certFiles ?? [])}
+      {const kerberos = $derived(problem.kerberos ?? [])}
+      {const login = $derived(keyFiles.length + certFiles.length + kerberos.length)}
       {const folders = $derived(problem.folders ?? [])}
-      {const onlyFolders = $derived(folders.length > 0 && !commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && !resources.length)}
-      {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && (shared.length || folders.length) ? 'session.confirm.shareTitle'
-        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length && !folders.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
+      {const onlyFolders = $derived(folders.length > 0 && !commands.length && !rules.length && !keys.length && !legacy.length && !login && !resources.length)}
+      {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !login && (shared.length || folders.length) ? 'session.confirm.shareTitle'
+        : (commands.length || rules.length) && !keys.length && !legacy.length && !login && !resources.length && !folders.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
       <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby={onlyFolders ? 'ov-folders' : 'ov-d'} bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
@@ -259,6 +262,33 @@
             <h4>{t('session.confirm.keyFiles')}</h4>
             <ul class="shared">
               {#each keyFiles as k, i (i)}<li><Icon name="alert" size={14} /><span><bdi>{k.server}</bdi> · <code><bdi>{k.path}</bdi></code></span></li>{/each}
+            </ul>
+          </section>
+        {/if}
+        {#if certFiles.length}
+          <section>
+            <h4>{t('session.confirm.certFiles')}</h4>
+            <ul class="shared">
+              {#each certFiles as k, i (i)}<li><Icon name="alert" size={14} /><span><bdi>{k.server}</bdi> · <code><bdi>{k.path}</bdi></code></span></li>{/each}
+            </ul>
+          </section>
+        {/if}
+        {#if kerberos.length}
+          <section>
+            <h4>Kerberos</h4>
+            <ul class="shared">
+              {#each kerberos as k, i (i)}
+                <li class="krb">
+                  <span><Icon name="alert" size={14} /><bdi>{k.server}</bdi></span>
+                  <dl>
+                    <dt>{t('host.krbRealm')}</dt><dd><bdi>{k.realm ?? t('host.krb.system')}</bdi></dd>
+                    <dt>{t('host.krbKdc')}</dt><dd><bdi>{k.kdc ?? t('host.krb.system')}</bdi></dd>
+                    <dt>{t('host.krbName')}</dt><dd><bdi>{k.name ?? t('host.krb.address')}</bdi></dd>
+                    <dt>{t('host.krbDelegate')}</dt><dd class={{ on: k.delegate }}>{t(k.delegate ? 'host.yes' : 'host.no')}</dd>
+                    <dt>{t('host.krbFallback')}</dt><dd>{t(k.fallback ? 'host.yes' : 'host.no')}</dd>
+                  </dl>
+                </li>
+              {/each}
             </ul>
           </section>
         {/if}
@@ -325,6 +355,7 @@
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
         <div><h3 id="ov-t">{@render named('session.login.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
         {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
+        {#if problem.kind === 'authFailed' && problem.note}<p class="error" role="alert">{problem.note}</p>{/if}
         {#if both}
           <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
         {/if}
@@ -432,7 +463,14 @@
   .shared { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
   .shared li { display: flex; align-items: center; gap: var(--space-2); }
   .shared.folders li { flex-wrap: wrap; }
+  .shared code { padding: 0; border: 0; background: none; }
   .folders code { flex: 1 1 16ch; min-width: 0; padding: 0; border: 0; background: none; }
+  .shared li.krb { display: grid; gap: var(--space-1); }
+  .krb span { display: flex; align-items: center; gap: var(--space-2); }
+  .krb dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 var(--space-3); margin: 0 0 0 calc(14px + var(--space-2)); font-size: var(--text-sm); }
+  .krb dt { color: var(--fg-muted); }
+  .krb dd { margin: 0; overflow-wrap: anywhere; }
+  .krb dd.on { color: var(--warn); font-weight: 500; }
   .chip.write { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
   .pick { display: inline-flex; align-items: center; gap: var(--space-2); height: var(--control-h); padding: 0 14px; margin-top: var(--space-2); }
   .what ol, .what ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }

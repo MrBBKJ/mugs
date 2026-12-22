@@ -39,9 +39,25 @@
     error = done = '';
     try {
       await api.removeKnownKey(k);
-      done = t('settings.keys.deleted', { host: k.host });
+      done = t(k.kind === 'ca' ? 'settings.keys.caDeleted' : 'settings.keys.deleted', { host: k.host });
     } catch (e) {
       error = String(e);
+    }
+    await load();
+  }
+
+  let caPattern = $state('');
+  let caKey = $state('');
+  let caError = $state('');
+  async function addCa(e: SubmitEvent) {
+    e.preventDefault();
+    error = done = caError = '';
+    try {
+      await api.hostCaAdd(caPattern.trim(), caKey.trim());
+      done = t('settings.keys.caAdded', { host: caPattern.trim() });
+      caPattern = caKey = '';
+    } catch (err) {
+      caError = String(err);
     }
     await load();
   }
@@ -74,13 +90,23 @@
       </tbody>
     </table>
   {/if}
+  <form class="ca" onsubmit={addCa} aria-labelledby="ca-title">
+    <h3 id="ca-title">{t('settings.keys.ca')}</h3>
+    <label for="f-ca-pattern">{t('settings.keys.caPattern')}</label>
+    <input id="f-ca-pattern" bind:value={caPattern} required maxlength="255" spellcheck="false" autocomplete="off" />
+    <label for="f-ca-key">{t('settings.keys.caKey')}</label>
+    <input id="f-ca-key" class="key" bind:value={caKey} required maxlength="16384" spellcheck="false" autocomplete="off" placeholder="ssh-ed25519 AAAA…" />
+    <button type="submit" disabled={!caPattern.trim() || !caKey.trim()}>{t('settings.keys.caAdd')}</button>
+    {#if caError}<p class="error" role="alert">{caError}</p>{/if}
+  </form>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if done}<p class="done" role="status">{done}</p>{/if}
 </div>
 
 {#if ask}
-  <ConfirmDialog title={t('settings.keys.ask')} ok={t('settings.keys.askOk')} onanswer={remove}
-    text={t('settings.keys.askText', { host: ask.host, kind: ask.kind.toUpperCase() })} />
+  {const ca = $derived(ask?.kind === 'ca')}
+  <ConfirmDialog title={t(ca ? 'settings.keys.caAsk' : 'settings.keys.ask')} ok={t(ca ? 'settings.keys.caAskOk' : 'settings.keys.askOk')} onanswer={remove}
+    text={t(ca ? 'settings.keys.caAskText' : 'settings.keys.askText', { host: ask.host, kind: ask.kind.toUpperCase() })} />
 {/if}
 
 <style>
@@ -96,6 +122,12 @@
   .act { text-align: right; }
   .act button { height: var(--control-h); }
   .name { margin-left: 0.4em; color: var(--fg-muted); }
+  .ca { display: grid; grid-template-columns: minmax(140px, max-content) minmax(0, 1fr); gap: var(--space-2) var(--space-4); align-items: center; margin-top: var(--space-4); }
+  .ca h3 { grid-column: 1 / -1; margin: 0; font-size: var(--text-md); font-weight: 500; }
+  .ca input { height: var(--control-h); min-width: 0; }
+  .ca .key { font-family: var(--font-mono); }
+  .ca button { grid-column: 2; justify-self: start; height: var(--control-h); }
+  .ca .error { grid-column: 1 / -1; margin: 0; }
   .done { margin: 0; color: var(--accent); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>

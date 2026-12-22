@@ -358,6 +358,11 @@ function apply(s: S, i: SettingsInput) {
   s.legacySsh = i.legacySsh ?? undefined;
   s.userKnownHosts = i.userKnownHosts ?? undefined;
   s.sshKey = i.sshKey?.trim() || undefined;
+  const bad = (v: string | null | undefined, re: RegExp) => !!v?.trim() && !re.test(v.trim());
+  if (bad(i.sshCert, /^[^\x00-\x1f]{1,1024}$/)) throw { message: 'Ścieżka do certyfikatu SSH: najwyżej 1024 znaków, bez znaków sterujących.', field: 'f-ssh-cert' };
+  if (bad(i.kerberosRealm, /^[A-Za-z0-9._-]{1,255}$/)) throw { message: 'Domena Kerberos: litery, cyfry i . - _, najwyżej 255 znaków.', field: 'f-krb-realm' };
+  if (bad(i.kerberosKdc, /^(\[[0-9a-fA-F:]+\]|[^\s:/]+)(:[1-9]\d{0,4})?$/)) throw { message: 'Adres KDC: host albo host:port.', field: 'f-krb-kdc' };
+  if (bad(i.kerberosName, /^[^\s/@]{1,255}$/)) throw { message: 'Nazwa serwera Kerberos: nazwa hosta albo adres.', field: 'f-krb-name' };
   s.sshCert = i.sshCert?.trim() || undefined;
   s.kerberos = i.kerberos ?? undefined;
   s.kerberosRealm = i.kerberosRealm?.trim() || undefined;
@@ -542,6 +547,25 @@ function openLocal(a: Record<string, any>): unknown {
   };
 }
 
+/** What of Kerberos and certificates the hops of a connection use, for the consent question. */
+function signIns(ids: string[]) {
+  const certFiles: { server: string; path: string }[] = [];
+  const kerberos: Record<string, unknown>[] = [];
+  for (const id of ids) {
+    const e = effective(id, false);
+    const n = path(id)!.at(-1)!;
+    const server = `${n.name} · ${e.username ? e.username.value + '@' : ''}${addressPort(n.address!, e.port.value)}`;
+    if (e.protocol.value === 'ssh' && e.sshCert) certFiles.push({ server, path: e.sshCert.value });
+    if (e.kerberos.value && (e.protocol.value === 'ssh' || e.rdpBackend.value === 'builtin')) {
+      kerberos.push({ server, realm: e.kerberosRealm?.value ?? null, kdc: e.kerberosKdc?.value ?? null, name: e.kerberosName?.value ?? null,
+        delegate: e.kerberosDelegate.value, fallback: e.kerberosFallback.value });
+    }
+  }
+  return { certFiles, kerberos };
+}
+/** `window.__certUntil`: when the certificate ends; otherwise a month from now, or half an hour for a path with "short". */
+const certUntil = (p: string): number => (window as any).__certUntil ?? now() + (p.includes('short') ? 1800 : 30 * 86400);
+
 let defaultKey: string | null = null;
 const sshKeys = (): string[] => (window as any).__sshKeys ?? [];
 
@@ -554,11 +578,12 @@ function openSession(a: Record<string, any>): unknown {
   const rules = e.protocol.value === 'ssh' ? (host.settings.sshForwards ?? '').split('\n').map((l: string) => l.trim()).filter(Boolean) : [];
   const typed: string | null = e.protocol.value === 'ssh' ? (e.loginCommands?.value ?? null) : null;
   const sends = sendsOf(e.keymap.value);
-  if ((rules.length || typed || sends.length) && a.approve !== 'skip') {
-    const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed, sends]);
+  const sign = signIns([...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host]);
+  if ((rules.length || typed || sends.length || sign.certFiles.length || sign.kerberos.length) && a.approve !== 'skip') {
+    const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed, sends, sign]);
     if (a.approve === digest) approvals.set(a.host, digest);
     else if (approvals.get(a.host) !== digest) {
-      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, keys: sends, resources: [], digest };
+      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, keys: sends, resources: [], ...sign, digest };
     }
   }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
@@ -662,7 +687,7 @@ function openSession(a: Record<string, any>): unknown {
     terminalType, screen: sc.mode !== 'fit' ? { cols: sc.cols, rows: sc.rows, mode: sc.mode } : null, columnSwitch: e.columnSwitch.value,
     autoReconnect: e.autoReconnect.value, loginCommands: a.approve === 'skip' ? null : typed,
     bell: e.bell.value, copyOnSelect: e.copyOnSelect.value, rightClickPaste: e.rightClickPaste.value, autoLog: e.autoLog.value,
-    passwordUsed, connectedAt: now(), certValidUntil: null,
+    passwordUsed, connectedAt: now(), certValidUntil: e.protocol.value === 'ssh' && e.sshCert && a.approve !== 'skip' ? certUntil(e.sshCert.value) : null,
   };
 }
 
@@ -760,14 +785,15 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   // As the backend: this computer's smart cards (with Windows' own client also its drives and
   // printers) go to the server only as approved, asked before connecting.
   const windows = e.rdpBackend.value !== 'builtin';
+  const sign = signIns([a.host]);
   const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [(windows || !WINDOWS) && e.rdpPrinters.value, 'printers']] as const)
     .filter(([on]) => on).map(([, r]) => r);
   const folders = !windows && e.rdpDrives.value ? shareViews(a.host) : [];
-  if ((resources.length || folders.length) && a.approve !== 'skip') {
+  if ((resources.length || folders.length || sign.kerberos.length) && a.approve !== 'skip') {
     const address = addressPort(host.address!, e.port.value);
-    const digest = JSON.stringify([address, resources, folders]);
+    const digest = JSON.stringify([address, resources, folders, sign]);
     if (a.approve === digest) approvals.set(a.host, digest);
-    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, folders, digest };
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, folders, ...sign, digest };
   }
   if (e.rdpBackend.value === 'embedded') {
     // Pretend we are on Windows: the control draws itself; the tab only places it.
@@ -792,7 +818,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     trusted.add(fp);
   }
   if (!host.settings.password && a.passwords[a.host] !== 'test') {
-    throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null, note: null };
+    throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null, note: (window as any).__authNote ?? null };
   }
   const id = nextSession++;
   const d: Desk = { out: (b) => a.output.onmessage(b.buffer), w: Math.max(200, a.cols), h: Math.max(200, a.rows), mouse: { x: 0, y: 0 } };
@@ -1393,9 +1419,22 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       n!.connectionNotes!.splice(i, 1);
       return;
     }
-    case 'ssh_cert_status': need(); return null;
+    // `window.__certState`: another state than "ok" for a host with a certificate path.
+    case 'ssh_cert_status': {
+      need();
+      // `window.__certFound = path`: found beside the key, none set.
+      const p = effective(a.host, false).sshCert?.value ?? (window as any).__certFound;
+      const state = (window as any).__certState ?? 'ok';
+      return p ? { path: p, validUntil: state === 'expired' ? now() - 3600 : certUntil(p), state } : null;
+    }
     case 'pick_ssh_cert': return '/home/ja/.ssh/id_ed25519-cert.pub';
-    case 'host_ca_add': throw 'Zaufane CA nie są jeszcze obsługiwane.';
+    case 'host_ca_add': {
+      need();
+      if (!/^[^\s]+$/.test(a.pattern)) throw 'Wzorzec serwerów: bez spacji.';
+      if (!/^(ssh|ecdsa|sk)-\S+ [A-Za-z0-9+/=]+( .*)?$/.test(a.key)) throw 'To nie jest klucz publiczny SSH.';
+      knownKeys.push({ kind: 'ca', host: a.pattern, fingerprint: 'SHA256:mockca' + a.pattern, name: null, revoked: false });
+      return;
+    }
     case 'snippet_delete':
       need();
       if (!snippets.some((y) => y.id === a.id)) throw 'To polecenie już nie istnieje.';

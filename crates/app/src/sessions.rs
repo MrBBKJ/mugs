@@ -889,13 +889,74 @@ pub struct CertStatus {
     state: &'static str,
 }
 
-/// The certificate a host would log in with; `None`: none to show.
-#[tauri::command]
-pub fn ssh_cert_status(store: State<'_, Store>, host: Uuid) -> Result<Option<CertStatus>, String> {
-    // Not read yet (certificates come in the next step).
-    let _ = host;
-    store.require_unlocked()?;
-    Ok(None)
+/// The certificate a host would log in with; `None`: none to show, or its files are not
+/// approved here yet.
+#[tauri::command(async)]
+pub fn ssh_cert_status(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    host: Uuid,
+) -> Result<Option<CertStatus>, String> {
+    let conn = store.connection(host)?;
+    let chosen = crate::file::Config::load(&store.data).ssh_default_key;
+    cert_status(sessions.inner(), conn, chosen.as_deref())
+}
+
+fn cert_status(
+    sessions: &Sessions,
+    mut conn: crate::store::Connection,
+    chosen: Option<&str>,
+) -> Result<Option<CertStatus>, String> {
+    use crate::approvals as ap;
+    let needs = ap::host_needs(&conn, cfg!(windows));
+    let (Some(target), Some(id)) = (conn.hops.pop(), conn.ids.pop()) else {
+        return Ok(None);
+    };
+    if target.protocol != Protocol::Ssh {
+        return Ok(None);
+    }
+    // A file the user did not approve is not even read.
+    let mut key_approved = true;
+    for n in needs.iter().filter(|n| n.hop == conn.hops.len()) {
+        if ![ap::SSH_KEY, ap::SSH_CERT].contains(&n.kind) {
+            continue;
+        }
+        if !sessions.approved.has(n).map_err(|e| e.to_string())? {
+            if n.kind == ap::SSH_CERT || target.ssh_cert.is_none() {
+                return Ok(None);
+            }
+            key_approved = false;
+        }
+    }
+    let key = match &target.ssh_key {
+        Some(p) => key_approved.then(|| key_path(p)),
+        None => default_keys(
+            sessions.home(),
+            chosen,
+            std::slice::from_ref(&target),
+            &[id],
+            &HashMap::new(),
+        )
+        .ok()
+        .and_then(|mut k| k.remove(&id)),
+    };
+    let cert = match &target.ssh_cert {
+        Some(p) => ssh::Cert::File(key_path(p)),
+        None => ssh::Cert::Detect,
+    };
+    Ok(
+        ssh::cert_info(key.as_deref(), &cert).map(|info| CertStatus {
+            path: info.path.display().to_string(),
+            valid_until: info.valid_until,
+            state: match info.state {
+                ssh::CertState::Ok => "ok",
+                ssh::CertState::Expired => "expired",
+                ssh::CertState::NotYet => "notYet",
+                ssh::CertState::Mismatch => "mismatch",
+                ssh::CertState::Unreadable => "unreadable",
+            },
+        }),
+    )
 }
 
 async fn pick_in_ssh_dir<R: tauri::Runtime>(
@@ -931,7 +992,8 @@ fn default_keys(
     let mut keys = HashMap::new();
     let Some(home) = home else { return Ok(keys) };
     for (hop, id) in hops.iter().zip(ids) {
-        let has_own = hop.ssh_key.is_some() || hop.no_default_keys;
+        // Kerberos: no question about a key that may not be needed.
+        let has_own = hop.ssh_key.is_some() || hop.no_default_keys || hop.kerberos.is_some();
         if hop.protocol != Protocol::Ssh
             || has_own
             || hop.password.is_some()
@@ -1002,6 +1064,12 @@ fn ssh_hop(
             None if hop.no_cert => ssh::Cert::Off,
             None => ssh::Cert::Detect,
         },
+        kerberos: hop.kerberos.map(|k| ssh::Kerberos {
+            realm: k.realm,
+            name: k.name,
+            delegate: k.delegate,
+            fallback: k.fallback,
+        }),
     })
 }
 
@@ -1670,6 +1738,7 @@ async fn open(
     // Per hop in `ids` order: the server accepted our password (see `Opened::password_used`).
     let mut used = Vec::new();
     let mut old_openssh = None;
+    let mut cert_valid_until = None;
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
@@ -1769,6 +1838,7 @@ async fn open(
             let s = ssh::connect(&chain, &opts).await.map_err(hop_error)?;
             used = s.password_used;
             old_openssh = s.old_openssh;
+            cert_valid_until = s.cert_valid_until;
             (Conn::Ssh(s.input), Out::Ssh(s.output))
         }
         _ => {
@@ -1842,7 +1912,7 @@ async fn open(
             .flatten(),
         password_used,
         connected_at,
-        cert_valid_until: None,
+        cert_valid_until,
     })
 }
 
@@ -1938,6 +2008,7 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
             wrong,
         },
         ssh::Error::KeyFile(m) => failed(tr!("„{name}”: klucz SSH: {m}", "“{name}”: SSH key: {m}")),
+        ssh::Error::Kerberos(m) => failed(format!("„{name}”: {m}")),
         ssh::Error::Network(m) => failed(tr!(
             "„{name}”: nie można połączyć: {m}",
             "“{name}”: cannot connect: {m}"
@@ -2589,6 +2660,30 @@ mod approval_tests {
         connect(&a, &doc, id, false, None).ok().unwrap();
         doc.node_mut(bastion).unwrap().settings = kept;
         assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    #[test]
+    fn a_certificate_is_read_only_once_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let mut doc = Document::new();
+        let id = add(&mut doc, "h", "10.0.0.2", Protocol::Ssh);
+        let file = dir.path().join("c-cert.pub");
+        doc.node_mut(id).unwrap().settings.ssh_cert = Some(file.display().to_string());
+        let status = || {
+            let conn = crate::store::connection_in(&doc, id, "f").unwrap();
+            super::cert_status(&sessions, conn, None).unwrap()
+        };
+        assert!(status().is_none());
+        let digest = connect(&sessions.approved, &doc, id, false, None)
+            .err()
+            .unwrap()
+            .digest;
+        connect(&sessions.approved, &doc, id, false, Some(&digest))
+            .ok()
+            .unwrap();
+        // No such file yet: approved, so it says so.
+        assert_eq!(status().unwrap().state, "unreadable");
     }
 
     /// Windows' own client never takes the options; skipping it must not turn them on for the

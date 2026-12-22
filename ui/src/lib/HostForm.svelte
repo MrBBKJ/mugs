@@ -13,7 +13,7 @@
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
     RDP_BACKENDS, RESIZE_MODES, SCREEN_LIMITS, screenText, type ResizeMode, TERMINAL_GROUPS, TERMINAL_TYPE_PATTERN, TERMINAL_TYPES, TERMINAL_UNSUPPORTED,
     type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs, type Protocol,
-    type Bell, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
+    type Bell, type CertStatus, type RdpBackend, when, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
   } from './api';
   import { BASE_FONT, fontInstalled, fontStack, palette, SCHEME_NAMES, TAB_COLORS } from './vt';
   import { loadFont } from './fonts';
@@ -27,6 +27,8 @@
   import ForwardsEditor from './ForwardsEditor.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
   import { rows, t } from './i18n';
+  import { CERT_SOON, left } from './cert';
+  import { nowSec } from './clock';
 
   let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal') }: {
     mode: EditorMode;
@@ -168,8 +170,33 @@
   let legacy = $state<Tri>('');
   /** SSH key file path; empty: inherit. */
   let sshKey = $state('');
-  // Schema 9 settings with no fields yet: sent back as loaded, so that a save keeps them.
-  let unshown: Partial<SettingsInput> = {};
+  let sshCert = $state('');
+  let kerberos = $state<Tri>('');
+  let krbRealm = $state('');
+  let krbKdc = $state('');
+  let krbName = $state('');
+  let krbDelegate = $state<Tri>('');
+  let krbFallback = $state<Tri>('');
+  /** The saved certificate's state, and the paths it was read with (edited since: not shown). */
+  let cert = $state<(CertStatus & { key: string; own: string }) | null>(null);
+  const certLine = $derived.by(() => {
+    if (!cert || protocol !== 'ssh' || cert.key !== sshKey || cert.own !== sshCert) return null;
+    const { state, validUntil: end } = cert;
+    const now = nowSec();
+    // Seen as valid when read, it may have run out since.
+    if (state === 'expired' || (state === 'ok' && end !== null && end <= now)) return { warn: true, text: end === null ? t('main.cert.expired') : t('host.cert.expired', { date: when(end) }) };
+    if (state !== 'ok') return { warn: true, text: t(`host.cert.${state}`) };
+    return end === null ? { warn: false, text: t('host.cert.forever') }
+      : { warn: end - now < CERT_SOON, text: t('host.cert.until', { date: when(end), when: left(end, now) }) };
+  });
+  async function pickCert() {
+    try {
+      const p = await api.pickSshCert();
+      if (p) sshCert = p;
+    } catch {
+      // as `pickKey`
+    }
+  }
   async function pickKey() {
     try {
       const p = await api.pickSshKey();
@@ -259,6 +286,9 @@
     if (same(boldBright, i.look.boldBright.value)) boldBright = '';
     if (same(tabColor, i.look.tabColor?.value ?? 'none')) tabColor = '';
     if (same(udk, i.udk.value)) udk = '';
+    if (same(kerberos, i.kerberos.value)) kerberos = '';
+    if (same(krbDelegate, i.kerberosDelegate.value)) krbDelegate = '';
+    if (same(krbFallback, i.kerberosFallback.value)) krbFallback = '';
   }
 
   function screenFrom(s: Screen | null): typeof resizeMode {
@@ -390,8 +420,18 @@
         vtOpen = !!(udk || nrcs || answerback);
         legacy = tri(d.own.legacySsh);
         sshKey = d.own.sshKey ?? '';
-        const { sshCert, kerberos, kerberosRealm, kerberosKdc, kerberosName, kerberosDelegate, kerberosFallback } = d.own;
-        unshown = { sshCert, kerberos, kerberosRealm, kerberosKdc, kerberosName, kerberosDelegate, kerberosFallback };
+        sshCert = d.own.sshCert ?? '';
+        kerberos = tri(d.own.kerberos);
+        krbRealm = d.own.kerberosRealm ?? '';
+        krbKdc = d.own.kerberosKdc ?? '';
+        krbName = d.own.kerberosName ?? '';
+        krbDelegate = tri(d.own.kerberosDelegate);
+        krbFallback = tri(d.own.kerberosFallback);
+        if (mode.kind === 'edit' && !folder && protocol === 'ssh') {
+          const [key, own] = [sshKey, sshCert];
+          // Beside the form: a failure to read the certificate does not stop the editor.
+          api.sshCertStatus(mode.id).then((s) => (cert = s && { ...s, key, own })).catch(() => {});
+        }
         jump = d.own.jump ?? '';
         rdpBackend = d.own.rdpBackend ?? '';
         rdpClipboard = tri(d.own.rdpClipboard);
@@ -506,7 +546,13 @@
       keymap: keymapFrom(keymap),
       legacySsh: fromTri(legacy),
       sshKey: sshKey.trim() || null,
-      ...unshown,
+      sshCert: sshCert.trim() || null,
+      kerberos: fromTri(kerberos),
+      kerberosRealm: krbRealm.trim() || null,
+      kerberosKdc: krbKdc.trim() || null,
+      kerberosName: krbName.trim() || null,
+      kerberosDelegate: fromTri(krbDelegate),
+      kerberosFallback: fromTri(krbFallback),
       // RDP never goes through a bastion: saving clears one left from an older version.
       jump: grp === 'rdp' ? null : jump || null,
       rdpBackend: rdpBackend || null,
@@ -648,6 +694,45 @@
     <button type="button" onclick={pickKey}>{t('host.choose')}</button>
     {#if sshKey}<button type="button" onclick={() => (sshKey = '')}>{t('host.clear')}</button>{/if}
   </div>
+{/snippet}
+
+{#snippet sshCertField()}
+  <label for="f-ssh-cert">{t('host.sshCert')}</label>
+  <div class="row">
+    <input id="f-ssh-cert" class="grow" bind:value={sshCert} spellcheck="false" autocomplete="off" maxlength="1024"
+      placeholder={inherited?.sshCert?.value ?? (cert && !cert.own && cert.key === sshKey ? cert.path : null) ?? t('host.sshCert.default')} />
+    <button type="button" onclick={pickCert}>{t('host.choose')}</button>
+    {#if sshCert}<button type="button" onclick={() => (sshCert = '')}>{t('host.clear')}</button>{/if}
+  </div>
+  {#if certLine}<p class={['hint', 'cert', { bad: certLine.warn }]} title={cert?.path}>{#if certLine.warn}<Icon name="alert" size={14} />{/if}{certLine.text}</p>{/if}
+{/snippet}
+
+<!-- Kerberos, where the client can use it (SSH and the built-in RDP client). A host shows the
+     options while it is on; the defaults always, for hosts that turn it on themselves. -->
+{#snippet kerberosCard(rdp: boolean)}
+  <section class="card">
+    <h3>Kerberos <span class="tag">{t('host.experimental')}</span></h3>
+    <div class="grid">
+      {@render yn(uid('f-krb'), t('host.krbUse'), () => kerberos, (v) => (kerberos = v), inherited!.kerberos.value, t('host.yes'), t('host.no'))}
+      {#if defaults || (fromTri(kerberos) ?? inherited!.kerberos.value)}
+        <label for={uid('f-krb-realm')}>{t('host.krbRealm')}</label>
+        <input id={uid('f-krb-realm')} bind:value={krbRealm} maxlength="255" spellcheck="false" autocomplete="off"
+          placeholder={inherited!.kerberosRealm?.value ?? t('host.krb.system')} />
+        {#if rdp}
+          <label for={uid('f-krb-kdc')}>{t('host.krbKdc')}</label>
+          <input id={uid('f-krb-kdc')} bind:value={krbKdc} maxlength="261" spellcheck="false" autocomplete="off"
+            placeholder={inherited!.kerberosKdc?.value ?? t('host.krb.system')} />
+        {/if}
+        <label for={uid('f-krb-name')}>{t('host.krbName')}</label>
+        <input id={uid('f-krb-name')} bind:value={krbName} maxlength="255" spellcheck="false" autocomplete="off"
+          placeholder={inherited!.kerberosName?.value ?? t('host.krb.address')} />
+        {#if !rdp}
+          {@render yn('f-krb-delegate', t('host.krbDelegate'), () => krbDelegate, (v) => (krbDelegate = v), inherited!.kerberosDelegate.value, t('host.yes'), t('host.no'))}
+        {/if}
+        {@render yn(uid('f-krb-fallback'), t('host.krbFallback'), () => krbFallback, (v) => (krbFallback = v), inherited!.kerberosFallback.value, t('host.yes'), t('host.no'))}
+      {/if}
+    </div>
+  </section>
 {/snippet}
 
 {#snippet sshOptions()}
@@ -990,8 +1075,9 @@
         <section class="card"><h3>Terminal</h3><div class="grid">{@render lookFields()}</div></section>
       </div>
       <div {...viewPanel('ssh')}>
-        <section class="card"><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render myKeyField()}{@render jumpField()}</div></section>
+        <section class="card"><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render myKeyField()}{@render sshCertField()}{@render jumpField()}</div></section>
         <section class="card"><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
+        {@render kerberosCard(false)}
         <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
       </div>
     {:else}
@@ -999,6 +1085,7 @@
         <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
         <section class="card"><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}</div></section>
         <section class="card"><h3>{t('common.section.zasoby')}</h3><div class="grid">{@render resourceFields()}</div></section>
+        {#if builtinClient}{@render kerberosCard(true)}{/if}
       </div>
     {/if}
   {:else if loaded}
@@ -1042,7 +1129,7 @@
                 {t(clearPassword ? 'host.undo' : 'host.clear')}</button>
             {/if}
           </div>
-          {#if protocol === 'ssh'}{@render sshKeyField()}{/if}
+          {#if protocol === 'ssh'}{@render sshKeyField()}{@render sshCertField()}{/if}
           {#if protocol === 'rdp'}{@render rdpClient()}{:else}{@render jumpField()}{/if}
           <label for="f-parent">{t('host.folder')}</label>
           <select id="f-parent" bind:value={parent}>
@@ -1081,8 +1168,10 @@
           <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
           {#if protocol === 'ssh'}
             <section class="card"><h3>SSH</h3><div class="grid">{@render sshOptions()}</div></section>
+            {@render kerberosCard(false)}
             {@render forwardsCard()}
           {/if}
+          {#if protocol === 'rdp' && builtinClient}{@render kerberosCard(true)}{/if}
           {#if protocol === 'rdp'}
             <section class="card"><h3>{t('host.card.keys')}</h3><div class="grid">{@render keymapField(true)}</div></section>
           {:else}
@@ -1283,6 +1372,9 @@
   /* Here the form itself scrolls, and sticking counts from inside its padding: without the matching
      `bottom` the buttons sat 20 px too high, over the fields, with an empty strip below them. */
   form:not(.side, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  .tag { margin-left: var(--space-2); padding: 1px 6px; border: 1px solid var(--warn); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--warn-fg); background: var(--warn-bg); vertical-align: 1px; }
+  .cert { display: flex; align-items: center; gap: var(--space-1); }
+  .cert.bad { color: var(--warn); }
   .state { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--fg-muted); }
   .state .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
   .done { margin: 0; color: var(--accent); }

@@ -421,6 +421,7 @@ fn hop(port: u16, password: Option<&str>) -> Hop {
         user_known_hosts: None,
         default_key: None,
         cert: Cert::Off,
+        kerberos: None,
     }
 }
 
@@ -1538,4 +1539,60 @@ async fn a_bad_host_certificate_is_refused_and_never_asked_about() {
     // A damaged CA line refuses the connect instead of falling back to a first-use prompt.
     let why = refused(good(), "@cert-authority 127.0.0.1 ssh-ed25519 damaged\n").await;
     assert!(why.starts_with("known_hosts:"), "{why}");
+}
+
+/// Without a ticket or a server that knows Kerberos: the next method, and the password only
+/// where the hop allows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_kerberos_sign_in_falls_back_only_when_allowed() {
+    let port = server(host_key("host_a")).await;
+    let fp = host_key("host_a")
+        .public_key()
+        .fingerprint(Default::default())
+        .to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let with = |password: &str, fallback| {
+        let mut h = trusting(hop(port, Some(password)), &fp);
+        h.kerberos = Some(ssh::Kerberos {
+            realm: None,
+            name: Some("server.nowhere.invalid".into()),
+            delegate: false,
+            fallback,
+        });
+        h
+    };
+
+    let s = connect(vec![with("secret", true)], opts(&kh))
+        .await
+        .expect("the password logs in");
+    assert_eq!(s.password_used, [true]);
+    let Some(HopError {
+        error: Error::AuthFailed { note: Some(n), .. },
+        ..
+    }) = connect(vec![with("wrong", true)], opts(&kh)).await.err()
+    else {
+        panic!("a failed login with the reason");
+    };
+    assert!(n.contains("Kerberos"), "{n}");
+    // The right password, never sent.
+    let refused = connect(vec![with("secret", false)], opts(&kh)).await.err();
+    assert!(
+        matches!(&refused, Some(HopError { error: Error::Kerberos(n), .. }) if n.contains("Kerberos")),
+        "{refused:?}"
+    );
+
+    // A named certificate with no key to go with is told about, not silently left out.
+    let file = dir.path().join("other-cert.pub");
+    write_cert(&file, &user_certificate("client_rsa", (PAST, FUTURE)));
+    let mut h = trusting(hop(port, Some("wrong")), &fp);
+    h.cert = Cert::File(file);
+    let Some(HopError {
+        error: Error::AuthFailed { note: Some(n), .. },
+        ..
+    }) = connect(vec![h], opts(&kh)).await.err()
+    else {
+        panic!("a failed login with the reason");
+    };
+    assert!(n.contains("certif") || n.contains("certyf"), "{n}");
 }

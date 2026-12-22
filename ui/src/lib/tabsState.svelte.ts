@@ -34,6 +34,8 @@ export interface Tab {
   notes?: boolean;
   /** When the session started (Unix seconds), for notes about it. */
   connectedAt?: number;
+  /** SSH: when the certificate it logged in with ends (Unix seconds). */
+  certUntil?: number | null;
   /** SSH: the addons panel. */
   addons?: { session: number; open: boolean; toggle: () => void };
   /** Terminals: the type the server was told and columns × rows, for the pane header. */
@@ -334,7 +336,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, addons: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, certUntil: undefined, files: undefined, addons: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

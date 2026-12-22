@@ -157,6 +157,12 @@ pub async fn sign_in<S: FramedRead + FramedWrite>(
 ) -> Result<(), Refusal> {
     let failed = |e: ConnectorError| Refusal::Failed(e.to_string());
     let (user, domain) = identity(&c.username, c.domain.as_deref(), options.realm.as_deref());
+    // One sign-in has one domain: with another one set for the host, NTLM must not get the
+    // Kerberos one.
+    let other_domain = options.fallback
+        && c.domain
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && domain.is_none_or(|k| !k.eq_ignore_ascii_case(d)));
     connector.config.domain = domain.map(str::to_string);
     if let Credentials::UsernamePassword { username, .. } = &mut connector.config.credentials {
         *username = user.to_string();
@@ -179,20 +185,25 @@ pub async fn sign_in<S: FramedRead + FramedWrite>(
     .map_err(failed)?;
     let wait = Duration::from_secs(c.connect_timeout.clamp(5, 300).into()).min(KDC_WAIT);
     let mut kdc = Kdc::new(wait);
-    exchange(framed, &mut sequence, first, &mut kdc)
+    let done = exchange(framed, &mut sequence, first, &mut kdc, other_domain)
         .await
         .map_err(|e| refusal(&e, &kdc, options.fallback))?;
+    if !done {
+        return Err(Refusal::NtlmInstead);
+    }
     connector.complete_credssp(sequence).map_err(failed)
 }
 
 /// As `ironrdp_tokio::perform_credssp_with_context`, but a KDC that fails is told to sspi,
-/// which then tries the next one.
+/// which then tries the next one. `no_ntlm`: stops with `false` before an NTLM message goes
+/// (sspi takes NTLM by itself, or the server picks it).
 async fn exchange<S: FramedRead + FramedWrite>(
     framed: &mut ironrdp_tokio::Framed<S>,
     sequence: &mut CredsspSequence,
     mut request: TsRequest,
     kdc: &mut Kdc,
-) -> ConnectorResult<()> {
+    no_ntlm: bool,
+) -> ConnectorResult<bool> {
     let mut buf = WriteBuf::new();
     loop {
         let state: ClientState = {
@@ -212,13 +223,16 @@ async fn exchange<S: FramedRead + FramedWrite>(
         buf.clear();
         let written = sequence.handle_process_result(state, &mut buf)?;
         if let Some(length) = written.size() {
+            if no_ntlm && buf[..length].windows(8).any(|w| w == b"NTLMSSP\0") {
+                return Ok(false);
+            }
             framed
                 .write_all(&buf[..length])
                 .await
                 .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
         }
         let Some(hint) = sequence.next_pdu_hint() else {
-            return Ok(());
+            return Ok(true);
         };
         let pdu = framed
             .read_by_hint(hint)
@@ -226,7 +240,7 @@ async fn exchange<S: FramedRead + FramedWrite>(
             .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
         match sequence.decode_server_message(&pdu)? {
             Some(next) => request = next,
-            None => return Ok(()),
+            None => return Ok(true),
         }
     }
 }
@@ -301,6 +315,50 @@ mod tests {
         assert_eq!(kdc_url("dc1:88"), "tcp://dc1:88");
         assert_eq!(kdc_url("fd00::1"), "tcp://[fd00::1]");
         assert_eq!(kdc_url("[fd00::1]:88"), "tcp://[fd00::1]:88");
+    }
+
+    /// sspi takes NTLM for an address by itself; no KDC needed.
+    #[tokio::test]
+    async fn no_ntlm_message_goes_with_another_domain() {
+        for no_ntlm in [true, false] {
+            let config =
+                KerberosConfig::new_with_kdc_url(Some(kdc_url("127.0.0.1:1")), "mugs".into())
+                    .unwrap();
+            let (mut sequence, first) = CredsspSequence::init(
+                Credentials::UsernamePassword {
+                    username: "jan".into(),
+                    password: "secret".into(),
+                },
+                Some("CORP.PL"),
+                ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+                ServerName::new("127.0.0.1".to_string()),
+                vec![7; 270],
+                CredsspAuth::Negotiate(Some(config)),
+            )
+            .unwrap();
+            let (here, mut there) = tokio::io::duplex(64 * 1024);
+            let mut framed = ironrdp_tokio::TokioFramed::new(here);
+            let mut kdc = Kdc::new(KDC_WAIT);
+            let client = tokio::time::timeout(
+                Duration::from_secs(2),
+                exchange(&mut framed, &mut sequence, first, &mut kdc, no_ntlm),
+            );
+            let mut sent = Vec::new();
+            let server = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut chunk = [0; 4096];
+                let n = there.read(&mut chunk).await.unwrap();
+                sent.extend_from_slice(&chunk[..n]);
+                drop(there);
+            });
+            let (result, _) = tokio::join!(client, server);
+            let found = sent.windows(8).any(|w| w == b"NTLMSSP\0");
+            if no_ntlm {
+                assert!(matches!(result, Ok(Ok(false))), "{result:?}");
+                assert!(!found);
+            } else {
+                assert!(found, "the check looks for what is really sent");
+            }
+        }
     }
 
     #[test]
@@ -510,8 +568,9 @@ mod tests {
             let client = async {
                 let mut framed = ironrdp_tokio::TokioFramed::new(here);
                 let mut kdc = Kdc::new(KDC_WAIT);
-                exchange(&mut framed, &mut sequence, first, &mut kdc)
+                exchange(&mut framed, &mut sequence, first, &mut kdc, false)
                     .await
+                    .map(|done| assert!(done))
                     .map_err(|e| refusal(&e, &kdc, fallback))
             };
             let (result, finished) = tokio::join!(

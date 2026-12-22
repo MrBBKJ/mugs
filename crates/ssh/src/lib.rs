@@ -79,6 +79,20 @@ pub struct Hop {
     /// Also trust the keys in this file (the user's `~/.ssh/known_hosts`); only read.
     pub user_known_hosts: Option<PathBuf>,
     pub cert: Cert,
+    /// Sign in with this computer's Kerberos ticket, before anything else.
+    pub kerberos: Option<Kerberos>,
+}
+
+/// See [`Hop::kerberos`].
+pub struct Kerberos {
+    /// The server's domain; `None`: the system finds it from the name.
+    pub realm: Option<String>,
+    /// The server's name in Kerberos; `None`: the address.
+    pub name: Option<String>,
+    /// Hand the ticket on to the server.
+    pub delegate: bool,
+    /// Whether the password may be used when Kerberos fails.
+    pub fallback: bool,
 }
 
 /// One port forwarding rule (`model::parse_forwards` reads them from a host's settings).
@@ -152,6 +166,8 @@ pub enum Error {
     KeyPassphrase {
         wrong: bool,
     },
+    /// Kerberos failed and the hop allows no password: why. Nothing to ask the user for.
+    Kerberos(String),
     Protocol(String),
 }
 
@@ -175,6 +191,7 @@ impl fmt::Display for Error {
             Error::KeyFile(e) => write!(f, "key file: {e}"),
             Error::KeyPassphrase { wrong: false } => write!(f, "the key needs its passphrase"),
             Error::KeyPassphrase { wrong: true } => write!(f, "wrong key passphrase"),
+            Error::Kerberos(e) => write!(f, "{e}"),
             Error::Protocol(e) => write!(f, "SSH error: {e}"),
         }
     }
@@ -1080,17 +1097,35 @@ async fn connect_hop(
             }));
         }
     };
+    // A KDC out of reach (no VPN) must leave time for the other methods.
+    let kerberos_wait = (opts.timeout / 3).min(MAX_KERBEROS_WAIT);
+    let mut notes = Vec::new();
     let logged_in = tokio::time::timeout(
         opts.timeout,
-        login(&mut handle, hop, key, cert, opts.use_agent),
+        login(
+            &mut handle,
+            hop,
+            key,
+            cert,
+            opts.use_agent,
+            kerberos_wait,
+            &mut notes,
+        ),
     )
     .await
     .map_err(|_| Error::Network("login timed out".into()))?;
     match logged_in {
-        Login::Failed { password_sent } => Err(Error::AuthFailed {
-            tried_password: password_sent,
-            note: cert.note.clone(),
-        }),
+        Login::Failed { password_sent } => {
+            notes.extend(cert.note.clone());
+            let note = (!notes.is_empty()).then(|| notes.join("; "));
+            if hop.kerberos.as_ref().is_some_and(|k| !k.fallback) {
+                return Err(Error::Kerberos(note.unwrap_or_default()));
+            }
+            Err(Error::AuthFailed {
+                tried_password: password_sent,
+                note,
+            })
+        }
         // Typically sshd's MaxAuthTries used up by agent keys: the password never went, so it
         // must not be reported (and dropped) as a wrong one.
         Login::Closed => Err(Error::Protocol(trs!(
@@ -1360,19 +1395,147 @@ fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
     Ok(text)
 }
 
-/// The key file (its certificate before the plain key) first, then agent keys, then the stored password (plain, then
-/// keyboard-interactive, which many older servers such as AIX use for passwords). With no key
-/// file and no password, the default key comes before the agent's.
+/// Longest wait for the system's Kerberos library, which may be asking a KDC.
+const MAX_KERBEROS_WAIT: Duration = Duration::from_secs(7);
+
+/// `gssapi-with-mic` with the system's ticket.
+struct Gss {
+    /// Away while a call runs; gone for good once one is given up on.
+    context: Option<gss::Context>,
+    /// What is left of the time for the library's calls.
+    left: Duration,
+    failed: Option<String>,
+}
+
+#[derive(Debug)]
+struct GssFailed;
+
+impl From<russh::SendError> for GssFailed {
+    fn from(_: russh::SendError) -> Self {
+        GssFailed
+    }
+}
+
+impl Gss {
+    /// Runs a blocking call of the library off the async threads, within the time left.
+    async fn call<T: Send + 'static>(
+        &mut self,
+        run: impl FnOnce() -> Result<T, gss::Error> + Send + 'static,
+    ) -> Result<T, GssFailed> {
+        let started = std::time::Instant::now();
+        let done = tokio::time::timeout(self.left, tokio::task::spawn_blocking(run)).await;
+        self.left = self.left.saturating_sub(started.elapsed());
+        match done {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(e))) => Err(self.fail(e.0)),
+            _ => Err(self.fail(trs!("brak odpowiedzi na czas", "no answer in time").into())),
+        }
+    }
+
+    fn fail(&mut self, why: String) -> GssFailed {
+        self.failed = Some(why);
+        GssFailed
+    }
+}
+
+impl russh::GssapiAuthenticator for Gss {
+    type Error = GssFailed;
+
+    async fn gssapi_step(
+        &mut self,
+        mechanism: Option<Vec<u8>>,
+        token: Option<Vec<u8>>,
+        mic_data: Vec<u8>,
+    ) -> Result<russh::GssapiStep, GssFailed> {
+        let mut context = match self.context.take() {
+            Some(c) if mechanism.is_none_or(|m| m == gss::KRB5_OID_DER) => c,
+            _ => {
+                let why = trs!("zła odpowiedź serwera", "bad answer from the server");
+                return Err(self.fail(why.into()));
+            }
+        };
+        let (context, token, mic) = self
+            .call(move || {
+                let (token, done) = context.step(token.as_deref().unwrap_or_default())?;
+                let mic = done.then(|| context.mic(&mic_data)).transpose()?;
+                Ok((context, token, mic))
+            })
+            .await?;
+        self.context = Some(context);
+        Ok(match mic {
+            None => russh::GssapiStep::Continue { token },
+            Some(mic) => russh::GssapiStep::Complete {
+                token: (!token.is_empty()).then_some(token),
+                mic: Some(mic),
+            },
+        })
+    }
+
+    async fn gssapi_error(&mut self, _: russh::GssapiError) {}
+}
+
+/// `Err`: why not; the connection is still good for the next method.
+async fn kerberos_login(
+    h: &mut client::Handle<Client>,
+    user: &str,
+    host: &str,
+    k: &Kerberos,
+    wait: Duration,
+) -> Result<(), String> {
+    let service = format!("host@{}", k.name.as_deref().unwrap_or(host));
+    let (realm, delegate) = (k.realm.clone(), k.delegate);
+    let mut gss = Gss {
+        context: None,
+        left: wait,
+        failed: None,
+    };
+    let context = gss
+        .call(move || gss::Context::new(&service, realm.as_deref(), delegate))
+        .await;
+    if let Ok(context) = context {
+        gss.context = Some(context);
+        let mechanisms = vec![gss::KRB5_OID_DER.to_vec()];
+        let result = h
+            .authenticate_gssapi_with_mic(user, mechanisms, &mut gss)
+            .await;
+        if result.is_ok_and(|r| r.success()) {
+            return Ok(());
+        }
+    }
+    Err(match gss.failed {
+        Some(why) => format!("Kerberos: {why}"),
+        None => trs!(
+            "serwer odrzucił logowanie Kerberos",
+            "the server refused the Kerberos sign-in"
+        )
+        .into(),
+    })
+}
+
+/// Kerberos first, when on. Then the key file (its certificate before the plain key), agent
+/// keys, and the stored password (plain, then keyboard-interactive, which many older servers
+/// such as AIX use for passwords). With no key file and no password, the default key comes
+/// before the agent's. `notes`: why something was not used.
 async fn login(
     h: &mut client::Handle<Client>,
     hop: &Hop,
     key: Option<&PrivateKey>,
     cert: &UserCert,
     use_agent: bool,
+    kerberos_wait: Duration,
+    notes: &mut Vec<String>,
 ) -> Login {
     let user = hop.target.user.as_str();
     let password = hop.password.as_ref();
     let cert = cert.cert.as_ref();
+    if let Some(k) = &hop.kerberos {
+        match kerberos_login(h, user, &hop.target.host, k, kerberos_wait).await {
+            Ok(()) => return Login::WithoutPassword,
+            Err(why) => notes.push(why),
+        }
+    }
+    // Whether the certificate had a key to go with.
+    let mut offered = false;
     if let Some(key) = key
         && let Some(login) = key_login(h, user, key, cert).await
     {
@@ -1388,17 +1551,32 @@ async fn login(
             path: path.clone(),
             passphrase: None,
         };
-        if let Ok(key) = load_key(&file)
-            && let Some(login) = key_login(h, user, &key, cert).await
-        {
-            return login;
+        if let Ok(key) = load_key(&file) {
+            offered |= cert.is_some_and(|c| c.public_key() == key.public_key().key_data());
+            if let Some(login) = key_login(h, user, &key, cert).await {
+                return login;
+            }
         }
     }
     // With a key file its certificate has been tried already: once is enough for `MaxAuthTries`.
-    if use_agent && let Some(login) = agent_login(h, user, cert.filter(|_| key.is_none())).await {
+    if use_agent
+        && let Some(login) =
+            agent_login(h, user, cert.filter(|_| key.is_none()), &mut offered).await
+    {
         return login;
     }
-    let Some(password) = password else {
+    // A named certificate (with a key file, `user_cert` has checked the two).
+    if key.is_none() && cert.is_some() && !offered && matches!(hop.cert, Cert::File(_)) {
+        notes.push(
+            trs!(
+                "certyfikat nie pasuje do żadnego klucza",
+                "the certificate matches no key"
+            )
+            .into(),
+        );
+    }
+    let fallback = hop.kerberos.as_ref().is_none_or(|k| k.fallback);
+    let Some(password) = password.filter(|_| fallback) else {
         return Login::Failed {
             password_sent: false,
         };
@@ -1557,14 +1735,15 @@ async fn agent_login(
     h: &mut client::Handle<Client>,
     user: &str,
     cert: Option<&Certificate>,
+    offered: &mut bool,
 ) -> Option<Login> {
     #[cfg(unix)]
     if let Ok(agent) = AgentClient::connect_env().await {
-        return try_agent_keys(h, user, cert, agent).await;
+        return try_agent_keys(h, user, cert, offered, agent).await;
     }
     #[cfg(windows)]
     if let Ok(agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
-        return try_agent_keys(h, user, cert, agent).await;
+        return try_agent_keys(h, user, cert, offered, agent).await;
     }
     None
 }
@@ -1574,12 +1753,20 @@ async fn try_agent_keys<R>(
     h: &mut client::Handle<Client>,
     user: &str,
     file: Option<&Certificate>,
+    offered: &mut bool,
     mut agent: AgentClient<R>,
 ) -> Option<Login>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     for identity in agent.request_identities().await.ok()? {
+        *offered |= file.is_some_and(|c| {
+            let held = match &identity {
+                AgentIdentity::PublicKey { key, .. } => key.key_data(),
+                AgentIdentity::Certificate { certificate, .. } => certificate.public_key(),
+            };
+            c.public_key() == held
+        });
         let (cert, key) = match identity {
             AgentIdentity::PublicKey { key, .. } => {
                 let cert = file.filter(|c| c.public_key() == key.key_data()).cloned();

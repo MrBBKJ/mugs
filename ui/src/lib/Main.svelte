@@ -44,6 +44,8 @@
   import { lastTabs, recentHosts, rememberTabs, when } from './recent';
   import { MAC, TREE_KEYS, shortcuts, type ActionId } from './shortcuts.svelte';
   import { t, type Key } from './i18n';
+  import { certWarning } from './cert';
+  import { nowSec } from './clock';
 
   let { onlock, onswitched = onlock, locked = false }: {
     onlock: () => void;
@@ -750,7 +752,7 @@
     const color = Object.values(TAB_COLORS).find((c) => c.css && c.css === tab.color);
     const act = tab.activity === 'bell' ? t('main.about.bell') : tab.activity === 'quiet' ? t('main.about.quiet') : tab.activity === 'output' ? t('main.about.output')
       : tab.watchQuiet ? t('main.about.watching') : '';
-    return [`${tab.title}: ${tab.protocol} ${tab.address}`, state, act, color && t('main.colorOf', { color: color.label.toLowerCase() }), tab.warning]
+    return [`${tab.title}: ${tab.protocol} ${tab.address}`, state, act, color && t('main.colorOf', { color: color.label.toLowerCase() }), tab.warning, certWarning(tab.certUntil, nowSec())]
       .filter(Boolean).join(', ');
   }
 
@@ -1310,7 +1312,7 @@
             <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0 && !isFull} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
-              onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
+              onopened={(o) => { tab.connectedAt = o.connectedAt; tab.certUntil = o.certValidUntil; tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}

@@ -2,15 +2,19 @@
   import Icon from './Icon.svelte';
   import type { Opened } from './api';
   import { t } from './i18n';
+  import { certWarning } from './cert';
+  import { nowSec } from './clock';
 
   let { opened }: { opened: Opened | null } = $props();
 
+  const cert = $derived(certWarning(opened?.certValidUntil, nowSec()));
   // Both can apply at once (Telnet behind a bastion that uses old SSH algorithms).
   const warning = $derived(
     [
       opened?.protocol === 'telnet' && t('main.warn.telnet'),
       opened?.legacySsh && t('main.warn.legacy'),
       opened?.oldOpenssh && t('main.warn.openssh', { version: opened.oldOpenssh }),
+      cert && `${cert}.`,
     ].filter(Boolean).join(' '),
   );
   // A narrow pane shows these instead of a cut-off sentence (container query below).
@@ -19,13 +23,14 @@
       opened?.protocol === 'telnet' && t('main.warn.telnetShort'),
       opened?.legacySsh && t('main.warn.legacyShort'),
       opened?.oldOpenssh && t('main.warn.opensshShort', { version: opened.oldOpenssh }),
+      cert,
     ].filter(Boolean).join('. '),
   );
 </script>
 
 {#if warning || opened?.via.length}
   <div class={['bar', { warn: !!warning }]} role="status">
-    {#if warning}<span class="chip"><Icon name={opened?.protocol === 'telnet' || opened?.legacySsh ? 'lockOpen' : 'alert'} size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : opened?.legacySsh ? 'main.weaker' : 'main.outdated')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
+    {#if warning}<span class="chip"><Icon name={opened?.protocol === 'telnet' || opened?.legacySsh ? 'lockOpen' : 'alert'} size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : opened?.legacySsh ? 'main.weaker' : opened?.oldOpenssh ? 'main.outdated' : 'main.cert')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
     {#if opened?.via.length}<span class="via" title={opened.via.join(' → ')}>{t('main.warn.via', { hosts: opened.via.join(' → ') })}</span>{/if}
   </div>
 {/if}

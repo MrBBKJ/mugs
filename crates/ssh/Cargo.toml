@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 # Same versions as russh uses (hashed known_hosts names).
 data-encoding = "2.11.1"
+gss = { version = "0.7.0", path = "../gss" }
 hmac = "0.13.0"
 lang = { version = "0.7.0", path = "../lang" }
 sha1 = "0.11.0"
