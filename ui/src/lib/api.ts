@@ -286,6 +286,8 @@ export const MAX_NOTES = 16 * 1024;
 export const MAX_SNIPPET_TEXT = 4096;
 
 /** Windows' own client and what of this computer an RDP server gets, approved like port forwarding. */
+/** A graphics card and the GStreamer plugin it needs for video in RDP (Linux only). */
+export interface GraphicsCard { name: string; plugin: string; present: boolean; package: string; command: string | null }
 export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers';
 
 /** `host` is the machine on the way (bastion or target) the problem is about. */
@@ -606,6 +608,8 @@ export const api = {
   rdpSaveFiles: (id: number) => call<{ count: number; folder: string } | null>('rdp_save_files', { id }),
   /** The RDP session with keyboard focus gets Win, Alt+Tab etc. (Windows); `null` = none. */
   rdpKeygrab: (id: number | null) => call<void>('rdp_keygrab', { id }),
+  rdpVisible: (id: number, visible: boolean) => call<void>('rdp_visible', { id, visible }),
+  rdpGraphicsCards: () => call<GraphicsCard[]>('rdp_graphics_cards'),
   /** Windows' own client in the tab: show it at `rect` (physical px [x, y, w, h]) or hide it
    *  (`null`); `desktop` = [width, height, scale %] asks the server for that size. */
   rdpEmbedPlace: (handle: number, rect: number[] | null, desktop: number[] | null, focus = false) =>

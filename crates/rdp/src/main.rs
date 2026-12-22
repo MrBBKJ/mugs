@@ -74,6 +74,14 @@ fn limit_memory() {
 fn main() {
     // Before the runtime and its threads exist.
     limit_memory();
+    // For Settings: the graphics cards here and whether GStreamer has their plugin. Asked in a
+    // process of its own, as loading GStreamer runs whatever plugins the system has.
+    if std::env::args().nth(1).as_deref() == Some("--cards") {
+        for (vendor, plugin) in h264::cards() {
+            println!("{vendor} {}", u8::from(plugin));
+        }
+        return;
+    }
     // The app passes its interface language (`pl` or `en`).
     lang::set(&std::env::var("MUGS_LANG").unwrap_or_default());
     run_main();
@@ -187,6 +195,8 @@ async fn run(
     let cards_ready = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut keys = webauthn::Keys::new();
     let mut reconnecting = false;
+    // Not shown in the app (kept over a reconnect).
+    let mut hidden = false;
     loop {
         // The channel only for a host where security keys are on: else the server is refused.
         let security_keys = c.security_keys.then(|| keys.listener());
@@ -275,7 +285,7 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
-            (&mut sound, &cards_ready, &mut keys),
+            (&mut sound, &cards_ready, &mut keys, &mut hidden),
             events,
         )
         .await
@@ -288,7 +298,7 @@ async fn run(
                 };
                 c.scale = scale;
                 let _ = events.send(Event::MayReconnect).await;
-                if !may_reconnect(&mut requests, &mut size, &mut c.scale).await {
+                if !may_reconnect(&mut requests, &mut size, &mut c.scale, &mut hidden).await {
                     c.password.zeroize();
                     return trs!(
                         "Nie połączono ponownie: plik z hostami jest zablokowany albo zmieniły się ustawienia hosta lub klucz serwera.",
@@ -319,6 +329,7 @@ async fn may_reconnect(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     size: &mut DesktopSize,
     scale: &mut u32,
+    hidden: &mut bool,
 ) -> bool {
     loop {
         match requests.recv().await {
@@ -334,6 +345,7 @@ async fn may_reconnect(
                 };
                 *scale = s.clamp(100, 500);
             }
+            Some(Request::Visible(shown)) => *hidden = !shown,
             Some(Request::Close) | None => return false,
             Some(_) => {}
         }
@@ -914,6 +926,26 @@ fn rows_per_band(width: u16) -> u16 {
     (MAX_FRAME_BYTES / row_bytes).clamp(1, usize::from(u16::MAX)) as u16
 }
 
+/// Two changed rectangles as one, if that sends little that neither of them has.
+fn joined(a: &InclusiveRectangle, b: &InclusiveRectangle) -> Option<InclusiveRectangle> {
+    /// Pixels more than the two have: cheaper than one more message to the app.
+    const SLACK: u64 = 4096;
+    let area = |r: &InclusiveRectangle| {
+        u64::from(r.right.saturating_sub(r.left) + 1)
+            * u64::from(r.bottom.saturating_sub(r.top) + 1)
+    };
+    let both = InclusiveRectangle {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    };
+    (area(&both) <= area(a) + area(b) + SLACK).then_some(both)
+}
+
+/// The longest a changed rectangle waits for more to join it.
+const MAX_HOLD: Duration = Duration::from_millis(8);
+
 /// Sends the changed rectangle as RGBA bands no larger than `MAX_FRAME_BYTES`.
 async fn send_rect(
     image: &DecodedImage,
@@ -977,10 +1009,11 @@ async fn session(
     local: &clipboard::Local,
     // What comes off this loop besides notes: sound to play, smart card answers to send, and
     // requests for a security key.
-    (sound, cards_ready, keys): (
+    (sound, cards_ready, keys, hidden): (
         &mut mpsc::Receiver<sound::Block>,
         &tokio::sync::Notify,
         &mut webauthn::Keys,
+        &mut bool,
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
@@ -1042,8 +1075,50 @@ async fn session(
     let mut heard: Option<std::time::Instant> = None;
     // When the app asked to close: the server's answer is waited for this long.
     let mut closing_since: Option<tokio::time::Instant> = None;
+    // The picture changed here and not sent yet (with others that came at once), and since when.
+    let mut changed: Option<InclusiveRectangle> = None;
+    let mut since = std::time::Instant::now();
+    // Some of the desktop came: there is something to show again after being hidden.
+    let mut drawn = false;
+    let mut suppressible = result.suppress_output_support;
+    if *hidden && suppressible {
+        writer
+            .write_all(&stage.encode_suppress_output(None)?)
+            .await
+            .map_err(|e| ironrdp_session::custom_err!("write", e))?;
+    }
+    let closed_by_app =
+        || trs!("Aplikacja zamknęła sesję.", "The app closed the session.").to_string();
     let reason = 'outer: loop {
-        let outputs = if let Some(payload) = held.pop_front() {
+        // More of the picture here already joins what waits; else that goes now.
+        let mut early = None;
+        if changed.is_some() && held.is_empty() {
+            if since.elapsed() < MAX_HOLD {
+                early = tokio::select! {
+                    biased;
+                    frame = reader.read_pdu() => Some(frame),
+                    () = std::future::ready(()) => None,
+                };
+            }
+            if early.is_none()
+                && let Some(r) = changed.take()
+                && !send_rect(&image, &r, events).await
+            {
+                break closed_by_app();
+            }
+        }
+        // The hold is counted from the last turn that listened to everything: rectangles that do
+        // not join must not keep the app's requests and the sound waiting.
+        let listens = early.is_none();
+        let outputs = if let Some(frame) = early {
+            let (action, payload) =
+                frame.map_err(|e| ironrdp_session::custom_err!("read frame", e))?;
+            if guard.check(action, &payload)? {
+                stage.process(&mut image, action, &payload, reader.last_read_at())?
+            } else {
+                Vec::new()
+            }
+        } else if let Some(payload) = held.pop_front() {
             // Held during a reactivation; its arrival time is not kept (IronRDP uses it only for
             // the server's network autodetection, which runs on X.224 frames, not fast-path).
             stage.process(&mut image, ironrdp_pdu::Action::FastPath, &payload, None)?
@@ -1211,7 +1286,26 @@ async fn session(
                         }
                         Vec::new()
                     }
-                    Request::Connect(_) | Request::Reconnect(_) => Vec::new(),
+                    Request::Visible(shown) if shown == *hidden => {
+                        *hidden = !shown;
+                        // The whole desktop as it is here, also from a server that cannot be
+                        // asked to stop or to draw again.
+                        changed = (shown && drawn).then(|| InclusiveRectangle {
+                            left: 0,
+                            top: 0,
+                            right: image.width() - 1,
+                            bottom: image.height() - 1,
+                        });
+                        if suppressible {
+                            let desktop = shown.then(|| (image.width(), image.height()));
+                            vec![ActiveStageOutput::ResponseFrame(
+                                stage.encode_suppress_output(desktop)?,
+                            )]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Request::Visible(_) | Request::Connect(_) | Request::Reconnect(_) => Vec::new(),
                 },
                 // Never `None`: `keys` holds a sender.
                 Some((id, response)) = keys.done.recv() => {
@@ -1300,9 +1394,15 @@ async fn session(
             }
         };
 
+        if listens {
+            since = std::time::Instant::now();
+        }
+
         // Resized on the newer graphics channel: the image has its new size already.
         if (image.width(), image.height()) != shown {
             shown = (image.width(), image.height());
+            // Places of the old size.
+            changed = None;
             let (width, height) = shown;
             if !desktop_ok(width, height) {
                 return Err(ironrdp_session::general_err!(
@@ -1326,15 +1426,29 @@ async fn session(
                     .await
                     .map_err(|e| ironrdp_session::custom_err!("write", e))?,
                 ActiveStageOutput::GraphicsUpdate(region) => {
-                    if !send_rect(&image, &region, events).await {
-                        break 'outer trs!(
-                            "Aplikacja zamknęła sesję.",
-                            "The app closed the session."
-                        )
-                        .to_string();
+                    drawn = true;
+                    if *hidden {
+                        continue;
+                    }
+                    match changed.as_ref().map(|c| joined(c, &region)) {
+                        Some(Some(both)) => changed = Some(both),
+                        apart => {
+                            if apart.is_some()
+                                && let Some(before) = changed.take()
+                                && !send_rect(&image, &before, events).await
+                            {
+                                break 'outer closed_by_app();
+                            }
+                            changed = Some(region);
+                        }
                     }
                 }
                 ActiveStageOutput::DeactivateAll => {
+                    if let Some(r) = changed.take()
+                        && !send_rect(&image, &r, events).await
+                    {
+                        break 'outer closed_by_app();
+                    }
                     let mut seq = activation.create();
                     let mut buf = WriteBuf::new();
                     // PDUs around the sequence (updates held, channel data handled): a server
@@ -1406,9 +1520,11 @@ async fn session(
                             static_channel_chunk_size,
                             enable_server_pointer,
                             pointer_software_rendering,
+                            suppress_output_support,
                             ..
                         } = seq.connection_activation_state()
                         {
+                            suppressible = suppress_output_support;
                             if !desktop_ok(desktop_size.width, desktop_size.height) {
                                 return Err(ironrdp_session::general_err!(
                                     "desktop size from the server is too large"
@@ -1464,7 +1580,14 @@ async fn session(
                                     height: desktop_size.height,
                                 })
                                 .await;
-                            if kept {
+                            // The server starts anew: ask again.
+                            if *hidden && suppressible {
+                                writer
+                                    .write_all(&stage.encode_suppress_output(None)?)
+                                    .await
+                                    .map_err(|e| ironrdp_session::custom_err!("write", e))?;
+                            }
+                            if kept && !*hidden {
                                 let all = InclusiveRectangle {
                                     left: 0,
                                     top: 0,
@@ -1508,6 +1631,27 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use ironrdp_svc::SvcProcessor as _;
+
+    #[test]
+    fn touching_rectangles_are_joined_far_ones_are_not() {
+        use super::{InclusiveRectangle, joined};
+        let r = |left, top, right, bottom| InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let row = joined(&r(0, 0, 63, 63), &r(64, 0, 127, 63)).unwrap();
+        assert_eq!(row, r(0, 0, 127, 63));
+        // Two small ones a little apart, and one inside the other.
+        assert!(joined(&r(0, 0, 9, 9), &r(20, 0, 29, 9)).is_some());
+        assert!(joined(&row, &r(10, 10, 20, 20)).is_some());
+        // Opposite corners would send the whole desktop.
+        assert!(joined(&r(0, 0, 63, 63), &r(1856, 1016, 1919, 1079)).is_none());
+        // The largest desktop does not overflow.
+        let all = r(0, 0, 8191, 8191);
+        assert_eq!(joined(&all, &all), Some(all.clone()));
+    }
 
     /// Windows may open the sound channel anew (the desktop changed its size) before it closes
     /// the old one: refused, the session stayed silent until the next connection.

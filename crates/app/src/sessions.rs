@@ -2952,6 +2952,13 @@ fn keep_releases(input: &mut Vec<rdp_proto::Input>) {
     input.retain(|i| matches!(i, rdp_proto::Input::ReleaseAll));
 }
 
+/// Whether the session is shown. An RDP desktop nobody sees is not sent (sound and clipboard
+/// go on); nothing for other sessions.
+#[tauri::command]
+pub fn rdp_visible(sessions: State<'_, Sessions>, id: u64, visible: bool) -> Result<(), String> {
+    sessions.send(id, Command::Request(rdp_proto::Request::Visible(visible)))
+}
+
 /// Keyboard and mouse input for an RDP session (desktop pixels, PC scancodes).
 #[tauri::command]
 pub fn rdp_input(

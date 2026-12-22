@@ -3,18 +3,23 @@
 //! sound (one PCM block, `image::SERVER_SOUND`, as soon as a client takes sound), and optionally
 //! a clipboard that offers files or an image.
 //!
-//! `mugs-rdp-testserver <fixtures dir> [files|image]`. It listens on a free port of 127.0.0.1
+//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles]` (`tiles`: the picture comes as
+//! [`TILES`] x [`TILES`] touching squares, each its own update). It listens on a free port of 127.0.0.1
 //! and reports on stdout, one line each:
 //! - `port <n>` first, once it listens;
 //! - `accepted` for each connection;
 //! - `input <event>`: keyboard and mouse as the server's types print them (`Debug`);
 //! - `clip <text>`: what the clipboard saw (`copy <n>`, `list <names>`, `got <text>`,
-//!   `dib ok` / `dib other (<n> B)`).
+//!   `dib ok` / `dib other (<n> B)`);
+//! - `display suppressed` / `display resumed`: the client's Suppress Output. Suppressed, the
+//!   bitmap is sent once more all the same (the client must not pass it on).
 //!
 //! It ends when its standard input closes (the test drops it).
 
 use std::io::Write as _;
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu as clip;
@@ -54,10 +59,11 @@ struct Display {
     size: DesktopSize,
     layouts: mpsc::UnboundedSender<DesktopSize>,
     resized: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
+    tiles: bool,
 }
 
 impl Display {
-    fn new() -> Self {
+    fn new(tiles: bool) -> Self {
         let (layouts, resized) = mpsc::unbounded_channel();
         Self {
             size: DesktopSize {
@@ -66,22 +72,47 @@ impl Display {
             },
             layouts,
             resized: std::sync::Arc::new(tokio::sync::Mutex::new(resized)),
+            tiles,
         }
     }
 }
 
 /// Sends one bitmap, then one pointer shape, then a resize when the client asks for one
 /// (after which the server reactivates and starts a new `OneUpdate`).
-struct OneUpdate(
-    u8,
-    std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
-);
+struct OneUpdate {
+    step: u32,
+    resized: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
+    suppressed: Arc<AtomicBool>,
+    was_suppressed: bool,
+    tiles: bool,
+}
+
+const TILES: u16 = 10;
+const TILE: u16 = 32;
+
+fn bitmap(x: u16, y: u16, w: u16, h: u16) -> DisplayUpdate {
+    let data: Vec<u8> = BGRA
+        .iter()
+        .copied()
+        .cycle()
+        .take(usize::from(w) * usize::from(h) * 4)
+        .collect();
+    DisplayUpdate::Bitmap(BitmapUpdate {
+        x,
+        y,
+        width: NonZeroU16::new(w).unwrap(),
+        height: NonZeroU16::new(h).unwrap(),
+        format: PixelFormat::BgrA32,
+        data: data.into(),
+        stride: NonZeroUsize::new(usize::from(w) * 4).unwrap(),
+    })
+}
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for OneUpdate {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        self.0 += 1;
-        if self.0 == 2 {
+        self.step += 1;
+        if self.step == 2 {
             // 16x16 opaque red pointer, click point (3, 4).
             return Ok(Some(DisplayUpdate::RGBAPointer(
                 ironrdp_server::RGBAPointer {
@@ -96,25 +127,34 @@ impl RdpServerDisplayUpdates for OneUpdate {
                 },
             )));
         }
-        if self.0 > 2 {
-            return Ok(self.1.lock().await.recv().await.map(DisplayUpdate::Resize));
+        if self.tiles && self.step > 2 && self.step <= 2 + u32::from(TILES * TILES) {
+            let n = (self.step - 3) as u16;
+            let (x, y) = (n % TILES * TILE, n / TILES * TILE);
+            return Ok(Some(bitmap(x, y, TILE, TILE)));
         }
-        let (w, h) = (64u16, 48u16);
-        let data: Vec<u8> = BGRA
-            .iter()
-            .copied()
-            .cycle()
-            .take(usize::from(w) * usize::from(h) * 4)
-            .collect();
-        Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
-            x: 10,
-            y: 20,
-            width: NonZeroU16::new(w).unwrap(),
-            height: NonZeroU16::new(h).unwrap(),
-            format: PixelFormat::BgrA32,
-            data: data.into(),
-            stride: NonZeroUsize::new(usize::from(w) * 4).unwrap(),
-        })))
+        if self.step == 1 && !self.tiles {
+            return Ok(Some(bitmap(10, 20, 64, 48)));
+        }
+        if self.step == 1 {
+            // Out of the tiles' way.
+            return Ok(Some(bitmap(400, 400, 8, 8)));
+        }
+        let mut resized = self.resized.lock().await;
+        loop {
+            let now = self.suppressed.load(Ordering::Relaxed);
+            if now != self.was_suppressed {
+                self.was_suppressed = now;
+                if now {
+                    report("display suppressed");
+                    return Ok(Some(bitmap(10, 20, 64, 48)));
+                }
+                report("display resumed");
+            }
+            tokio::select! {
+                size = resized.recv() => return Ok(size.map(DisplayUpdate::Resize)),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
     }
 }
 
@@ -130,9 +170,15 @@ impl RdpServerDisplay for Display {
     }
     async fn updates(
         &mut self,
-        _: DisplayContext,
+        context: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(OneUpdate(0, self.resized.clone())))
+        Ok(Box::new(OneUpdate {
+            step: 0,
+            resized: self.resized.clone(),
+            suppressed: context.display_suppressed,
+            was_suppressed: false,
+            tiles: self.tiles,
+        }))
     }
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
         if let Some(m) = layout.monitors().first() {
@@ -375,8 +421,10 @@ impl ironrdp_server::SoundServerFactory for SoundFactory {
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let fixtures = std::path::PathBuf::from(args.next().expect("fixtures dir"));
-    let offer = match args.next().as_deref() {
-        None => None,
+    let mode = args.next();
+    let tiles = mode.as_deref() == Some("tiles");
+    let offer = match mode.as_deref() {
+        None | Some("tiles") => None,
         Some("files") => Some(Offer::Files),
         Some("image") => Some(Offer::Image),
         Some(other) => anyhow::bail!("unknown offer {other}"),
@@ -392,7 +440,7 @@ async fn main() -> anyhow::Result<()> {
         .with_addr(([127, 0, 0, 1], port))
         .with_hybrid(acceptor, identity.pub_key)
         .with_input_handler(Input)
-        .with_display_handler(Display::new())
+        .with_display_handler(Display::new(tiles))
         // The protocol's largest desktop: the test chooses the size.
         .with_honor_client_desktop_size(Some(DesktopSize {
             width: 8192,

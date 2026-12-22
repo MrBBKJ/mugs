@@ -45,26 +45,63 @@ pub fn works() -> bool {
     working().is_some()
 }
 
+/// Each graphics card here and whether GStreamer has its plugin: "va" for Intel and AMD,
+/// "nvcodec" for NVIDIA.
+pub fn cards() -> Vec<(&'static str, bool)> {
+    let has = |plugin| Gst::get().is_ok_and(|gst| gst.has_plugin(plugin));
+    makers(
+        Path::new("/sys/class/drm"),
+        // Made by NVIDIA's own driver, which the plugin needs.
+        Path::new("/dev/nvidiactl").exists(),
+    )
+    .into_iter()
+    .map(|maker| {
+        let plugin = if maker == "nvidia" { c"nvcodec" } else { c"va" };
+        (maker, has(plugin))
+    })
+    .collect()
+}
+
 /// The plugin of a graphics card that is here, if GStreamer does not have it. A plugin that is
 /// there and still gives no decoder means the card or its driver has none: nothing to say then.
 pub fn missing() -> Option<Missing> {
-    let has = |plugin| Gst::get().is_ok_and(|gst| gst.has_plugin(plugin));
-    if va_card(Path::new("/sys/class/drm")) && !has(c"va") {
+    let cards = cards();
+    let lacks = |nvidia: bool| {
+        cards
+            .iter()
+            .any(|&(maker, plugin)| (maker == "nvidia") == nvidia && !plugin)
+    };
+    if lacks(false) {
         return Some(Missing::Va);
     }
-    // Made by NVIDIA's own driver, which the plugin needs.
-    (Path::new("/dev/nvidiactl").exists() && !has(c"nvcodec")).then_some(Missing::Nvidia)
+    lacks(true).then_some(Missing::Nvidia)
 }
 
-/// Whether one of the cards listed in this folder is made by Intel or AMD.
-fn va_card(drm: &Path) -> bool {
-    std::fs::read_dir(drm)
+/// Who made each card listed in this folder. NVIDIA's only with its own driver (nouveau cannot
+/// use the plugin).
+fn makers(drm: &Path, nvidia_driver: bool) -> Vec<&'static str> {
+    let mut nodes: Vec<_> = std::fs::read_dir(drm)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|card| card.file_name().as_encoded_bytes().starts_with(b"renderD"))
+        .collect();
+    nodes.sort_by_key(|card| card.file_name());
+    let mut makers: Vec<_> = nodes
+        .iter()
         .filter_map(|card| std::fs::read_to_string(card.path().join("device/vendor")).ok())
-        .any(|vendor| matches!(vendor.trim(), "0x8086" | "0x1002"))
+        .filter_map(|vendor| match vendor.trim() {
+            "0x8086" => Some("intel"),
+            "0x1002" => Some("amd"),
+            "0x10de" if nvidia_driver => Some("nvidia"),
+            _ => None,
+        })
+        .collect();
+    // Its driver without a render node (no kernel mode setting) still decodes.
+    if nvidia_driver && !makers.contains(&"nvidia") {
+        makers.push("nvidia");
+    }
+    makers
 }
 
 /// The functions used, from the libraries they keep loaded.
@@ -365,11 +402,18 @@ mod tests {
             std::fs::create_dir_all(&device).unwrap();
             std::fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
         }
-        assert!(!va_card(&drm), "a virtual card");
+        assert!(makers(&drm, false).is_empty(), "a virtual card");
         std::fs::write(drm.join("renderD128/device/vendor"), "0x1002\n").unwrap();
-        assert!(va_card(&drm));
+        assert_eq!(makers(&drm, false), ["amd"]);
+        // Two cards, two entries; NVIDIA's counts only with its own driver.
+        let second = drm.join("renderD129/device");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("vendor"), "0x10de\n").unwrap();
+        assert_eq!(makers(&drm, false), ["amd"]);
+        assert_eq!(makers(&drm, true), ["amd", "nvidia"]);
         std::fs::remove_dir_all(&drm).unwrap();
-        assert!(!va_card(&drm), "no cards");
+        assert!(makers(&drm, false).is_empty(), "no cards");
+        assert_eq!(makers(&drm, true), ["nvidia"]);
     }
 
     /// The way through GStreamer, with a decoder on the processor: a test machine has no card.

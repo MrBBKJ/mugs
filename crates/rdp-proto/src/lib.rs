@@ -151,6 +151,10 @@ pub enum Request {
     Locked(bool),
     /// The answer to [`Event::MayReconnect`].
     Reconnect(bool),
+    /// The session is shown (`true`, so at the start) or not: not shown, no [`Event::Frame`] is
+    /// sent and the server is asked to stop sending the picture; shown again, the whole desktop.
+    /// Last, so earlier messages keep their numbers.
+    Visible(bool),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -381,7 +385,8 @@ impl Wipe for Request {
             | Request::SecurityKey { .. }
             | Request::SecurityKeyBySystem(_)
             | Request::Locked(_)
-            | Request::Reconnect(_) => true,
+            | Request::Reconnect(_)
+            | Request::Visible(_) => true,
         }
     }
 }

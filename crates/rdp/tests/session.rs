@@ -87,14 +87,25 @@ async fn server_with(
     mpsc::UnboundedReceiver<Seen>,
     std::sync::mpsc::Receiver<String>,
 ) {
+    start(clip.map(|c| match c {
+        Offer::Files => "files",
+        Offer::Image => "image",
+    }))
+    .await
+}
+
+/// The same, started in one of its modes. Its `display` lines come with the clipboard's.
+async fn start(
+    mode: Option<&str>,
+) -> (
+    Server,
+    mpsc::UnboundedReceiver<Seen>,
+    std::sync::mpsc::Receiver<String>,
+) {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let mut command = Command::new(server_binary());
     command.arg(fixtures);
-    match clip {
-        Some(Offer::Files) => command.arg("files"),
-        Some(Offer::Image) => command.arg("image"),
-        None => &mut command,
-    };
+    command.args(mode);
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -124,6 +135,8 @@ async fn server_with(
                 let _ = input_tx.send(i.to_string());
             } else if let Some(c) = line.strip_prefix("clip ") {
                 let _ = clip_tx.send(c.to_string());
+            } else if line.starts_with("display ") {
+                let _ = clip_tx.send(line.clone());
             }
         }
     });
@@ -613,8 +626,8 @@ async fn images_move_through_the_clipboard_both_ways() {
     assert_eq!(after, vec!["copy 0".to_string()]);
 }
 
-/// Connects to the test server (already trusted) and waits for the first frame.
-async fn connected(port: u16) -> Proc {
+/// Connects to the test server, accepting its certificate.
+async fn signed_in(port: u16) -> Proc {
     let mut p = spawn();
     p.send(connect(port, "secret", None, None)).await;
     let Event::UnknownCertificate { fingerprint } = p.next().await else {
@@ -624,6 +637,12 @@ async fn connected(port: u16) -> Proc {
     p.send(connect(port, "secret", None, Some(fingerprint)))
         .await;
     assert!(matches!(p.next().await, Event::Connected { .. }));
+    p
+}
+
+/// The same, then waits for the first frame.
+async fn connected(port: u16) -> Proc {
+    let mut p = signed_in(port).await;
     while !matches!(p.next().await, Event::Pointer(_)) {}
     // Display control opens a moment after logon.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -897,4 +916,132 @@ async fn live_server_follows_the_window_size() {
         assert!(frames > 0, "nothing drawn at {w}x{h}");
     }
     p.send(Request::Close).await;
+}
+
+/// Many small touching updates reach the app as far fewer pictures, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_updates_are_joined() {
+    let (srv, _seen, _lines) = start(Some("tiles")).await;
+    // Read at once: a test that waits would let the updates pile up.
+    let mut p = signed_in(srv.port).await;
+    let mut covered = vec![false; 320 * 320];
+    let (mut frames, mut bytes, mut first) = (0, 0, None);
+    while covered.iter().any(|c| !c) {
+        if let Event::Frame {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        } = p.next().await
+        {
+            if x >= 320 || y >= 320 {
+                continue;
+            }
+            first.get_or_insert_with(std::time::Instant::now);
+            frames += 1;
+            bytes += rgba.len();
+            for row in y..(y + height).min(320) {
+                for col in x..(x + width).min(320) {
+                    covered[usize::from(row) * 320 + usize::from(col)] = true;
+                }
+            }
+        }
+    }
+    // Each tile alone would be 100.
+    assert!(frames < 60, "{frames} frames");
+    println!(
+        "tiles: {frames} frames, {bytes} bytes, {:?} from the first",
+        first.unwrap().elapsed()
+    );
+}
+
+/// A tab nobody sees: the server is asked to stop, no picture reaches the app even from one that
+/// sends it anyway, and the whole desktop comes when it is shown again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_session_gets_no_picture_and_all_of_it_when_shown() {
+    let (srv, _seen, lines) = start(None).await;
+    let mut p = signed_in(srv.port).await;
+    // The first picture and the pointer, in either order.
+    let (mut frame, mut pointer) = (false, false);
+    while !(frame && pointer) {
+        match p.next().await {
+            Event::Frame { .. } => frame = true,
+            Event::Pointer(_) => pointer = true,
+            _ => {}
+        }
+    }
+    let said = |line: &str| {
+        assert_eq!(lines.recv_timeout(Duration::from_secs(10)).unwrap(), line);
+    };
+
+    p.send(Request::Visible(false)).await;
+    said("display suppressed");
+    // The test server sends a bitmap all the same.
+    while let Ok(event) = tokio::time::timeout(
+        Duration::from_secs(1),
+        rdp_proto::read::<_, Event>(&mut p.stdout),
+    )
+    .await
+    {
+        assert!(
+            !matches!(event.unwrap(), Some(Event::Frame { .. }) | None),
+            "a picture for a hidden session"
+        );
+    }
+    // Saying the same again changes nothing.
+    p.send(Request::Visible(false)).await;
+
+    p.send(Request::Visible(true)).await;
+    said("display resumed");
+    loop {
+        if let Event::Frame {
+            x: 0,
+            y: 0,
+            width: 800,
+            height,
+            rgba,
+        } = p.next().await
+        {
+            assert_eq!(rgba.len(), 800 * 4 * usize::from(height));
+            // The bitmap sent while hidden is in it.
+            let at = (21 * 800 + 11) * 4;
+            assert!(rgba[at].abs_diff(0xC0) <= 24, "{:?}", &rgba[at..at + 4]);
+            break;
+        }
+    }
+}
+
+/// Hidden, only the picture stops: the clipboard and the sound go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_session_still_has_clipboard_and_sound() {
+    let (srv, _seen, clip) = server_with(Some(Offer::Image)).await;
+    let mut p = connected(srv.port).await;
+    p.send(Request::Visible(false)).await;
+    p.send(Request::ClipboardText("z ukrytej karty".into()))
+        .await;
+    // Lines of the server's own copy and of the display come on the same channel.
+    let mut lines = Vec::new();
+    while !lines.iter().any(|l| l == "copy 1") {
+        lines.push(
+            clip.recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("no copy from the client: {lines:?}")),
+        );
+    }
+
+    let (srv, _seen) = server().await;
+    let mut p = spawn();
+    p.send(connect(srv.port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    let mut p = spawn();
+    let Request::Connect(mut c) = connect(srv.port, "secret", None, Some(fingerprint)) else {
+        unreachable!()
+    };
+    c.sound = true;
+    p.send(Request::Connect(c)).await;
+    // Taken up as the session starts, before the sound channel opens.
+    p.send(Request::Visible(false)).await;
+    while !matches!(p.next().await, Event::Audio { .. }) {}
 }

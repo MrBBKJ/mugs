@@ -90,6 +90,7 @@
       return;
     }
     id = o.id;
+    seen = true;
     drives = !!o.drives;
     remap = new Map(o.keys.rdp.map((r) => [r.from, r.to]));
     if (o.external) {
@@ -106,10 +107,25 @@
       return;
     }
     acks.start(id);
+    // Connected again in a tab nobody looks at.
+    sight();
     resizeCanvas(o.width ?? 800, o.height ?? 600);
     onopened(o);
     await tick();
     if (active && keyboard && takes()) canvas.focus();
+  });
+
+  /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
+  let seen = true;
+  function sight() {
+    if (id === null || external || embed !== null || active === seen) return;
+    seen = active;
+    // The session may have just ended.
+    api.rdpVisible(id, active).catch(() => {});
+  }
+  $effect(() => {
+    void active;
+    untrack(sight);
   });
 
   function resizeCanvas(width: number, height: number) {
@@ -329,7 +345,8 @@
     if (active && !locked) untrack(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(follow, 400); });
   });
   onMount(() => {
-    ctx = canvas.getContext('2d')!;
+    // The desktop is opaque; `desynchronized` skips a step to the screen where the engine can.
+    ctx = canvas.getContext('2d', { alpha: false, desynchronized: true })!;
     const observer = new ResizeObserver(() => {
       placeEmbed();
       clearTimeout(resizeTimer);

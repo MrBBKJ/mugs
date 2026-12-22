@@ -852,6 +852,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       else (window as any).__key({ step: 'touch' });
       return;
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
+    case 'rdp_visible': ((window as any).__visible ??= []).push([a.id, a.visible]); return;
+    case 'rdp_graphics_cards': return [
+      { name: 'Intel', plugin: 'va', present: true, package: 'gst-plugin-va', command: 'sudo pacman -S gst-plugin-va' },
+      { name: 'NVIDIA', plugin: 'nvcodec', present: false, package: 'gst-plugins-bad-libs', command: 'sudo pacman -S gst-plugins-bad-libs' },
+    ];
     // Nothing is shown while the file is locked (as the backend).
     case 'rdp_embed_place': ((window as any).__embed ??= []).push([a.handle, unlocked ? a.rect : null, a.desktop, a.focus]); return;
     case 'vault_events': fileEvents = a.events; return;

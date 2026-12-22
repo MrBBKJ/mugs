@@ -472,10 +472,107 @@ pub async fn next(
     }
 }
 
+/// A graphics card of this computer, as Settings shows it.
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+pub struct Card {
+    name: &'static str,
+    plugin: &'static str,
+    present: bool,
+    /// What has the plugin, and the command that installs it (none for a distribution not known).
+    package: &'static str,
+    command: Option<String>,
+}
+
+/// Linux: the graphics cards, asked of the RDP process (nothing elsewhere). Nothing is installed.
+#[tauri::command]
+pub async fn rdp_graphics_cards() -> Result<Vec<Card>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(Vec::new());
+    }
+    let mut command = Command::new(exe()?);
+    command
+        .arg("--cards")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // A first run of GStreamer reads all its plugins.
+    let out = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .map_err(|_| {
+            trs!(
+                "Sprawdzanie karty graficznej trwa zbyt długo.",
+                "Checking the graphics card takes too long."
+            )
+            .to_string()
+        })?
+        .map_err(|e| {
+            tr!(
+                "Nie udało się uruchomić procesu RDP: {e}",
+                "Could not start the RDP process: {e}"
+            )
+        })?;
+    let system = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    Ok(cards_from(&String::from_utf8_lossy(&out.stdout), &system))
+}
+
+/// The RDP process says only who made each card and whether its plugin is there: what is to be
+/// installed is chosen here.
+fn cards_from(said: &str, os_release: &str) -> Vec<Card> {
+    said.lines()
+        .take(8)
+        .filter_map(|line| {
+            let (maker, present) = line.split_once(' ')?;
+            let name = match maker {
+                "intel" => "Intel",
+                "amd" => "AMD",
+                "nvidia" => "NVIDIA",
+                _ => return None,
+            };
+            let nvidia = maker == "nvidia";
+            let package = plugin_package(os_release, nvidia);
+            Some(Card {
+                name,
+                plugin: if nvidia { "nvcodec" } else { "va" },
+                present: present == "1",
+                package,
+                command: installer(os_release).map(|with| format!("{with} {package}")),
+            })
+        })
+        .collect()
+}
+
 /// The package with GStreamer's plugin for an NVIDIA card, or for an Intel or AMD one, in the
 /// distribution this `os-release` describes. Chosen here: the RDP process parses untrusted data,
 /// so it must not name what the user is told to install.
 fn plugin_package(os_release: &str, nvidia: bool) -> &'static str {
+    match family(os_release) {
+        Some(Family::Arch) if nvidia => "gst-plugins-bad-libs",
+        Some(Family::Arch) => "gst-plugin-va",
+        Some(Family::Debian) => "gstreamer1.0-plugins-bad",
+        Some(Family::Fedora) => "gstreamer1-plugins-bad-free",
+        Some(Family::Suse) => "gstreamer-plugins-bad",
+        None => "gst-plugins-bad",
+    }
+}
+
+fn installer(os_release: &str) -> Option<&'static str> {
+    Some(match family(os_release)? {
+        Family::Arch => "sudo pacman -S",
+        Family::Debian => "sudo apt install",
+        Family::Fedora => "sudo dnf install",
+        Family::Suse => "sudo zypper install",
+    })
+}
+
+enum Family {
+    Arch,
+    Debian,
+    Fedora,
+    Suse,
+}
+
+/// The kind of distribution this `os-release` describes, if one that is known.
+fn family(os_release: &str) -> Option<Family> {
     let like = |names: &[&str]| {
         os_release
             .lines()
@@ -484,19 +581,15 @@ fn plugin_package(os_release: &str, nvidia: bool) -> &'static str {
             .any(|id| names.contains(&id))
     };
     if like(&["arch"]) {
-        if nvidia {
-            "gst-plugins-bad-libs"
-        } else {
-            "gst-plugin-va"
-        }
+        Some(Family::Arch)
     } else if like(&["debian", "ubuntu"]) {
-        "gstreamer1.0-plugins-bad"
+        Some(Family::Debian)
     } else if like(&["fedora", "rhel"]) {
-        "gstreamer1-plugins-bad-free"
+        Some(Family::Fedora)
     } else if like(&["suse", "opensuse"]) {
-        "gstreamer-plugins-bad"
+        Some(Family::Suse)
     } else {
-        "gst-plugins-bad"
+        None
     }
 }
 
@@ -522,6 +615,39 @@ pub async fn close(stdin: &mut ChildStdin, child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_card_gets_the_command_of_the_distribution() {
+        let cards = cards_from("intel 0\nnvidia 1\nevil; rm 0\nfoo 0\n", "ID=fedora\n");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            cards[0].command.as_deref(),
+            Some("sudo dnf install gstreamer1-plugins-bad-free")
+        );
+        assert!(!cards[0].present && cards[1].present);
+        assert_eq!((cards[1].name, cards[1].plugin), ("NVIDIA", "nvcodec"));
+        for (system, command) in [
+            ("ID=arch", "sudo pacman -S gst-plugin-va"),
+            (
+                "ID=ubuntu\nID_LIKE=debian",
+                "sudo apt install gstreamer1.0-plugins-bad",
+            ),
+            (
+                "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"",
+                "sudo zypper install gstreamer-plugins-bad",
+            ),
+        ] {
+            assert_eq!(
+                cards_from("amd 0", system)[0].command.as_deref(),
+                Some(command)
+            );
+        }
+        let unknown = &cards_from("amd 0", "ID=nixos")[0];
+        assert_eq!(
+            (unknown.package, &unknown.command),
+            ("gst-plugins-bad", &None)
+        );
+    }
 
     #[test]
     fn the_plugin_package_follows_the_distribution() {

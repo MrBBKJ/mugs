@@ -200,6 +200,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sessions::rdp_clip_files,
             sessions::rdp_security_key,
             sessions::rdp_keygrab,
+            sessions::rdp_visible,
+            rdp::rdp_graphics_cards,
             embed::rdp_embed_place,
             file::vault_events,
             file::vault_activity,

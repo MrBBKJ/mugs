@@ -134,6 +134,15 @@ pub fn missing() -> Option<Missing> {
     None
 }
 
+/// The graphics cards here that a GStreamer plugin serves (Linux only), each as its maker
+/// (`intel`, `amd`, `nvidia`) and whether the plugin is there.
+pub fn cards() -> Vec<(&'static str, bool)> {
+    #[cfg(target_os = "linux")]
+    return system::cards();
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
 /// Four frames of 128x96 (ffmpeg testsrc2, VideoToolbox), each behind an access unit delimiter.
 /// The stream does not say that its pictures come in order, as a server's may not: a decoder that
 /// would wait for later pictures fails here and not in a session.

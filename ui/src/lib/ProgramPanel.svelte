@@ -7,14 +7,27 @@
   import { gpu } from './gpu.svelte';
   import { pasting } from './pasting.svelte';
   import { update } from './update.svelte';
-  import { api, type FileSettings } from './api';
+  import { api, type FileSettings, type GraphicsCard } from './api';
 
   /** Settings of this computer only (config.json, never in the hosts file). */
   let settings = $state<FileSettings | null>(null);
   let error = $state('');
   let busy = $state(false);
 
+  let cards = $state<GraphicsCard[]>([]);
+  let copied = $state<number | null>(null);
+  async function copy(i: number, command: string) {
+    try {
+      await api.clipboardSet(command);
+      copied = i;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   onMount(async () => {
+    // Beside the settings: the first look at GStreamer's plugins takes a while.
+    api.rdpGraphicsCards().then((c) => (cards = c), (e) => (error = String(e)));
     try {
       settings = await api.fileSettings();
     } catch (e) {
@@ -158,19 +171,34 @@
       </select>
     </div>
     <div class="set-row">
-      <label class="name" for="pp-gpu">{t('settings.gpu')}<span class="sub">{t('settings.gpu.about')}</span></label>
-      <select id="pp-gpu" value={gpu.on ? 'on' : 'off'} onchange={(e) => gpu.set(e.currentTarget.value === 'on')}>
-        <option value="on">{t('settings.gpu.on')}</option>
-        <option value="off">{t('settings.gpu.off')}</option>
-      </select>
-    </div>
-    <div class="set-row">
       <label class="name" for="pp-paste">{t('settings.paste')}</label>
       <select id="pp-paste" value={pasting.ask ? 'ask' : 'now'} onchange={(e) => pasting.set(e.currentTarget.value === 'ask')}>
         <option value="ask">{t('settings.paste.ask')}</option>
         <option value="now">{t('settings.paste.now')}</option>
       </select>
     </div>
+  </section>
+
+  <section class="set">
+    <h3>{t('settings.gpu.card')}</h3>
+    <div class="set-row">
+      <label class="name" for="pp-gpu">{t('settings.gpu')}</label>
+      <select id="pp-gpu" value={gpu.on ? 'on' : 'off'} onchange={(e) => gpu.set(e.currentTarget.value === 'on')}>
+        <option value="on">{t('settings.gpu.on')}</option>
+        <option value="off">{t('settings.gpu.off')}</option>
+      </select>
+    </div>
+    {#each cards as c, i (i)}
+      <div class="set-row">
+        <span class="name">{c.name}<span class="sub">{t('settings.gpu.plugin', { name: c.plugin })}: {t(c.present ? 'settings.gpu.present' : 'settings.gpu.missing')}</span></span>
+      </div>
+      {#if !c.present}
+        <div class="set-row">
+          <code>{c.command ?? c.package}</code>
+          <button type="button" onclick={() => copy(i, c.command ?? c.package)} aria-label="{t('settings.gpu.copy')}: {c.name}">{t(copied === i ? 'settings.gpu.copied' : 'settings.gpu.copy')}</button>
+        </div>
+      {/if}
+    {/each}
   </section>
 
   <section class="set">
@@ -269,6 +297,7 @@
   /* Same three slots in every row, so the buttons stay in their columns; an unused one is just not shown. */
   .ghost { visibility: hidden; }
   .actions button { padding: 0 var(--space-2); }
+  code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }
   .status { margin: 0; padding: 0 var(--space-4); min-height: 1.4em; font-size: var(--text-help); }
   .foot { padding: var(--space-2) var(--space-4) var(--space-4); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
