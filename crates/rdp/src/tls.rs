@@ -58,6 +58,10 @@ impl ServerCertVerifier for PinnedKeyVerifier {
 
 /// TLS handshake; returns the stream and the server's public key (the contents of the
 /// certificate's subjectPublicKey BIT STRING, without the algorithm identifier, as CredSSP uses it).
+#[expect(
+    deprecated,
+    reason = "ring has no post-quantum key exchange; the other provider needs a C compiler"
+)]
 pub async fn upgrade<S>(stream: S, host: &str) -> io::Result<(TlsStream<S>, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -115,6 +119,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        deprecated,
+        reason = "ring has no post-quantum key exchange; the other provider needs a C compiler"
+    )]
     async fn server(key_file: &str) -> u16 {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
         let cert = CertificateDer::from_pem_file(format!("{dir}/cert.pem")).unwrap();

@@ -2,7 +2,7 @@
 # Builds the macOS disk image from an already built Mugs.app:
 #   packaging/macos/build-dmg.sh [target-triple]
 # Without a triple it uses target/release (the host build); with one, target/<triple>/release.
-# Needs dmgbuild (pip install dmgbuild==1.6.7). Run from the project root after
+# Needs dmgbuild (pip install --require-hashes --only-binary :all: -r packaging/macos/dmg-requirements.txt). Run from the project root after
 #   npm run package -- --bundles app [--target <triple>]
 # Output: target/[<triple>/]release/bundle/dmg/Mugs_<version>_<arch>.dmg
 set -euo pipefail

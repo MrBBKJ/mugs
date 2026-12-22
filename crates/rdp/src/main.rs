@@ -77,6 +77,10 @@ fn main() {
     run_main();
 }
 
+#[expect(
+    deprecated,
+    reason = "ring has no post-quantum key exchange; the other provider needs a C compiler"
+)]
 #[tokio::main]
 async fn run_main() {
     // Only `ring` is used; must be explicit when tests also link aws-lc.

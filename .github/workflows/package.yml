@@ -113,7 +113,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           python3 -m venv "$RUNNER_TEMP/dmgbuild"
-          "$RUNNER_TEMP/dmgbuild/bin/pip" install --quiet dmgbuild==1.6.7
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --quiet --require-hashes --only-binary :all: -r packaging/macos/dmg-requirements.txt
           PATH="$RUNNER_TEMP/dmgbuild/bin:$PATH" packaging/macos/build-dmg.sh $TARGET
 
       - name: Collect the packages

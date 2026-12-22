@@ -321,6 +321,7 @@ fn without_path(payload: &[u8]) -> Option<Vec<u8>> {
 
 /// The request as the system gets it, and the message that cancels it. `None`: it can be read
 /// in two ways, or says two sites. The order stays as it came.
+#[expect(deprecated, reason = "only the random source of ring is used")]
 fn for_system(
     whole: &[u8],
     request: &RdpewaRequest,

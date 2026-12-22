@@ -366,6 +366,7 @@ impl ironrdp_server::SoundServerFactory for SoundFactory {
 }
 
 // The server future is not `Send`: one thread is enough.
+#[expect(deprecated, reason = "test server only")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);

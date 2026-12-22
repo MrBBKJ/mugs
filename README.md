@@ -121,7 +121,7 @@ npm run package -- --bundles deb,appimage
 ```
 
 On macOS build the app, then the disk image with
-[dmgbuild](https://pypi.org/project/dmgbuild/) (`pip install dmgbuild==1.6.7`):
+[dmgbuild](https://pypi.org/project/dmgbuild/) (`pip install --require-hashes --only-binary :all: -r packaging/macos/dmg-requirements.txt`):
 
 ```bash
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
