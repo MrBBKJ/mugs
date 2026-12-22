@@ -167,6 +167,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             import::import_apply,
             export::export_save,
             sftp::sftp_list,
+            sftp::sftp_cwd,
             sftp::sftp_pick_download,
             sftp::sftp_download,
             sftp::sftp_pick_upload,
@@ -660,6 +661,7 @@ mod ipc_tests {
                 "sftp_list",
                 json!({ "id": id, "path": null, "child": null }),
             ),
+            ("sftp_cwd", json!({ "id": id })),
             ("sftp_take_drop", json!({ "id": id, "token": 1 })),
         ] {
             let e = call(&w, command, body).unwrap_err();

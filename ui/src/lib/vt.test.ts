@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyUdk, bytesPreview, deviceAttributes, fits, fontFor, formatSend, keyLabel, matches, MAX_FONT, MIN_FONT,
-  parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme,
+  osc7Path, parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme,
 } from './vt.ts';
 
 // A typical monospace cell at 14 px.
@@ -149,4 +149,12 @@ test('C1 and invisible characters are written out and read back', () => {
   assert.equal(formatSend(text), 'a\\u{9B}\\u{202E}\\u{200B}\\u{2028}\\u{E0041}ż');
   assert.equal(parseSend(formatSend(text)), text);
   for (const bad of ['\\u', '\\u{}', '\\u{110000}', '\\u{D800}', '\\u{41', '\\u41']) assert.throws(() => parseSend(bad), bad);
+});
+
+test('OSC 7 gives only a plain absolute folder', () => {
+  const read = (d: string) => { const p = osc7Path(d); return p === null ? null : Buffer.from(p, 'base64').toString(); };
+  assert.equal(read('file://web-1/srv/a%20b'), '/srv/a b');
+  assert.equal(read('file:///za%C5%BC%C3%B3%C5%82%C4%87/100%'), '/zażółć/100%');
+  for (const bad of ['', 'file://host', 'http://host/a', 'kitty-shell-cwd://h/a', '/srv', 'file:///a%0ab', 'file:///a%00', 'file:///a%1b[0m', 'file:///a%C2%9B', 'file:///' + 'a'.repeat(4096)])
+    assert.equal(osc7Path(bad), null, JSON.stringify(bad.slice(0, 40)));
 });

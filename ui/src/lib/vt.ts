@@ -46,6 +46,23 @@ export function deviceAttributes(type: string | null): string | null {
   return null;
 }
 
+/**
+ * The shell's folder from OSC 7 (`file://host/percent/encoded`), as base64 bytes for SFTP.
+ * The server writes it, so: only an absolute path, at most 4096 bytes, no control characters.
+ * shortcut: unencoded non-ASCII is taken as UTF-8 (shells encode it); encode with the host's
+ * character set in Rust if one does not.
+ */
+export function osc7Path(data: string): string | null {
+  if (data.length > 16384) return null;
+  const path = /^file:\/\/[^/]*(\/[^]*)$/.exec(data)?.[1];
+  if (!path) return null;
+  const bytes = (path.match(/%[0-9a-fA-F]{2}|[^]/gu) ?? []).flatMap((p) =>
+    p.length === 3 && p[0] === '%' ? [parseInt(p.slice(1), 16)] : [...new TextEncoder().encode(p)]);
+  if (bytes.length > 4096 || bytes.some((b) => b < 0x20 || b === 0x7f)) return null;
+  if (/\p{Cc}/u.test(new TextDecoder().decode(new Uint8Array(bytes)))) return null;
+  return btoa(String.fromCharCode(...bytes));
+}
+
 // ---- key maps (M8 stage 3) ----
 
 /** Modes the server sets that change what keys send (from `term.modes`). */

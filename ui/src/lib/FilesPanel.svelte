@@ -1,14 +1,20 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { slideIn } from './motion';
   import { api, type SftpListing, type SftpPick, type SftpProgress } from './api';
   import Icon from './Icon.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
+  import { follower } from './follow';
   import { bytes, jobLabel } from './fmt';
   import { locale, t } from './i18n';
   import { transfers } from './transfers.svelte';
 
   /** The server's files beside an SSH terminal (SFTP over the same connection). */
-  let { id, onclose }: { id: number; onclose: () => void } = $props();
+  let { id, cwd, onclose }: {
+    id: number;
+    /** The shell's folder as it reports it (OSC 7, base64); a new object for each report. */
+    cwd: { path: string } | null; onclose: () => void;
+  } = $props();
 
   let listing = $state<SftpListing | null>(null);
   let error = $state('');
@@ -20,18 +26,99 @@
   const queue = untrack(() => transfers(id));
   const progress = $derived(queue.progress);
 
+  /** Counts folder reads: only the latest one is shown. */
+  let reads = 0;
+
+  const following = follower<SftpListing>({
+    read: (path) => api.sftpList(id, path),
+    // Behind the lock screen nothing is read; a folder being opened here goes first.
+    blocked: () => busy || !panel.isConnected || !!panel.closest('[inert]'),
+    show: (got) => {
+      listing = got;
+      picked = new Set();
+      error = '';
+    },
+  });
+
   async function load(path: string | null, child: string | null = null) {
+    const n = ++reads;
+    following.byHand(child === null && path === listing?.path);
     error = '';
     busy = true;
     try {
-      listing = await api.sftpList(id, path, child);
+      const got = await api.sftpList(id, path, child);
+      if (n !== reads) return;
+      listing = got;
       picked = new Set();
     } catch (e) {
       error = String(e);
     } finally {
       busy = false;
+      following.drain();
     }
   }
+
+  // Following the terminal.
+  function saved() {
+    try {
+      return localStorage.getItem('sftpFollow') !== 'off';
+    } catch {
+      return true; // no storage: the choice lasts while the panel is open
+    }
+  }
+  let follow = $state(saved());
+  let asking = false;
+  /** A line was entered while asking: ask once more. */
+  let askAgain = false;
+  /** Lines entered in this session's terminal. */
+  let entered = $state(0);
+  onMount(() => {
+    const line = (e: Event) => { if ((e as CustomEvent<number>).detail === id) entered++; };
+    window.addEventListener('mugs-entered', line);
+    return () => window.removeEventListener('mugs-entered', line);
+  });
+  function toggleFollow() {
+    follow = !follow;
+    following.reset();
+    try {
+      localStorage.setItem('sftpFollow', follow ? 'on' : 'off');
+    } catch {
+      // See `saved`.
+    }
+  }
+
+  async function ask() {
+    if (panel.closest('[inert]')) return;
+    askAgain = asking;
+    if (asking) return;
+    asking = true;
+    const before = cwd;
+    try {
+      const path = await api.sftpCwd(id);
+      // A report that came meanwhile is newer.
+      if (path !== null && follow && cwd === before) await following.asked(path);
+    } catch {
+      // Not following is all that happens.
+    } finally {
+      asking = false;
+      if (askAgain) ask();
+    }
+  }
+
+  // Only once a listing worked: a server without SFTP gets no extra channel.
+  const ready = $derived(listing !== null);
+  $effect(() => {
+    const report = cwd;
+    if (follow && ready && report) untrack(() => following.reported(report.path));
+  });
+  // A line with no report after it (once it has settled): asked by `exec`.
+  $effect(() => {
+    if (!follow || !ready) return;
+    const before = untrack(() => cwd);
+    if (!entered && before) return;
+    const timer = setTimeout(() => { if (cwd === before) ask(); }, entered ? 500 : 0);
+    return () => clearTimeout(timer);
+  });
   onMount(() => load(null));
 
   // An upload into the folder on screen ended: show what is there now.
@@ -72,14 +159,36 @@
 
   const percent = (p: SftpProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : null);
 
+  /** An upload waiting for a yes: its folder is only the terminal output's word. */
+  let toConfirm = $state<{ dir: string; shown: string; batch: number; label: string } | null>(null);
+  const forget = (batch: number) => api.sftpForget(id, batch).catch(() => {});
+  onDestroy(() => { if (toConfirm) forget(toConfirm.batch); });
+
+  const send = (dir: string, batch: number, label: string) => queue.add({ kind: 'upload', dir, batch, replace: false, label });
+
+  function confirmed(yes: boolean) {
+    if (!toConfirm) return;
+    const { dir, batch, label } = toConfirm;
+    toConfirm = null;
+    if (!yes) return forget(batch);
+    following.trust(dir);
+    send(dir, batch, label);
+  }
+
   /** Queues what `pick` gives, into the folder on screen now. */
   async function upload(pick: () => Promise<SftpPick>) {
     if (!listing) return;
     error = '';
-    const dir = listing.path;
+    const { path: dir, shown } = listing;
+    const mustAsk = following.mustAsk(dir);
     try {
       const { batch, name, count } = await pick();
-      if (count) queue.add({ kind: 'upload', dir, batch, replace: false, label: jobLabel(name, count) });
+      if (!count) return;
+      const label = jobLabel(name, count);
+      if (!mustAsk) send(dir, batch, label);
+      // One question at a time; a closed panel cannot ask.
+      else if (toConfirm || !panel.isConnected) forget(batch);
+      else toConfirm = { dir, shown, batch, label };
     } catch (e) {
       error = String(e);
     }
@@ -101,6 +210,8 @@
     <code class="path" title={listing?.shown ?? ''}>{listing?.shown ?? ''}</code>
     <button type="button" class="icon" title={t('session.sftp.refresh')} aria-label={t('session.sftp.refresh')} disabled={busy || !listing}
       onclick={() => load(listing!.path)}><Icon name="refresh" size={16} /></button>
+    <button type="button" class="icon" title={t('session.sftp.follow')} aria-label={t('session.sftp.follow')} aria-pressed={follow}
+      onclick={toggleFollow}><Icon name="terminal" size={16} /></button>
     <button type="button" class="icon" title={t('session.sftp.upload')} aria-label={t('session.sftp.upload')} disabled={!listing}
       onclick={() => upload(() => api.sftpPickUpload(id))}><Icon name="upload" size={16} /></button>
     <button type="button" class="icon" title={t('session.sftp.close')} aria-label={t('session.sftp.close')} onclick={onclose}>
@@ -149,6 +260,10 @@
     </ul>
   {/if}
 
+  {#if toConfirm}
+    <ConfirmDialog title={t('session.sftp.there.title')} code={toConfirm.shown} ok={t('session.sftp.there.ok')} onanswer={confirmed} />
+  {/if}
+
   {#if picked.size}
     <div class="pick">
       <button type="button" class="primary" onclick={download}><Icon name="download" size={16} />{t('session.sftp.download', { n: picked.size })}</button>
@@ -163,6 +278,7 @@
   }
   .bar { display: flex; align-items: center; gap: 2px; padding: var(--space-2); border-bottom: 1px solid var(--line); }
   .bar .icon, .progress .icon { width: var(--control-h); height: var(--control-h); flex: none; }
+  .bar .icon[aria-pressed='true'] { color: var(--accent); background: var(--muted); }
   .path { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--text-help); color: var(--fg);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .list { flex: 1; min-height: 0; overflow: auto; padding: 6px; }

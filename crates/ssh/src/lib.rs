@@ -1329,6 +1329,41 @@ impl Input {
             .map_err(|_| Error::Network("the server refused SFTP".into()))
     }
 
+    /// Runs `command` on a channel of its own and gives its stdout. `None`: the server
+    /// refused, took longer than `timeout` or said more than `limit` bytes. The command is
+    /// fixed in the program (`&'static`): nothing from the page or the server goes into it.
+    /// The future holds no borrow, so that it can run beside the terminal.
+    pub fn exec(
+        &self,
+        command: &'static str,
+        limit: usize,
+        timeout: Duration,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send + use<> {
+        let handle = self.handle.clone();
+        async move {
+            let until = tokio::time::Instant::now() + timeout;
+            let open = handle.channel_open_session();
+            let mut channel = tokio::time::timeout_at(until, open).await.ok()?.ok()?;
+            let run = async {
+                channel.exec(true, command).await.ok()?;
+                let mut out = Vec::new();
+                loop {
+                    match channel.wait().await? {
+                        ChannelMsg::Failure => return None,
+                        ChannelMsg::Data { data } if out.len() + data.len() > limit => return None,
+                        ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                        ChannelMsg::Close => return Some(out),
+                        _ => {}
+                    }
+                }
+            };
+            let out = tokio::time::timeout_at(until, run).await.ok().flatten();
+            // A connection that takes nothing must not hold the answer back.
+            let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
+            out
+        }
+    }
+
     pub async fn close(&self) {
         let _ = self.write.close().await;
         let _ = self

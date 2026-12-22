@@ -529,7 +529,12 @@ export const api = {
     call<string>('quick_host', { protocol, user, address, port }),
   /** Abandons a connect in progress: its sockets close, `openSession` rejects with `cancelled`. */
   cancelOpen: (attempt: number) => call<void>('session_cancel', { attempt }),
-  write: (id: number, data: string) => call<void>('session_write', { id, data }),
+  write: (id: number, data: string) => {
+    // A line entered, however it was (typed, saved command, broadcast): the file panel
+    // may have a new folder to follow.
+    if (data.includes('\r')) window.dispatchEvent(new CustomEvent('mugs-entered', { detail: id }));
+    return call<void>('session_write', { id, data });
+  },
   /** The OS clipboard text (WKWebView does not let the page read it); rejects when there is none. */
   clipboardText: () => call<string>('clipboard_text'),
   /** Puts text on the OS clipboard (the page's own write is refused in WKWebView without a fresh gesture). */
@@ -570,6 +575,8 @@ export const api = {
   sftpList: (id: number, path: string | null, child: string | null = null) =>
     call<SftpListing>('sftp_list', { id, path, child }),
   /** Where a download goes, asked (if not set) when it is queued; `null`: cancelled. */
+  /** The folder of the terminal's shell, read on the server (Linux); `null`: it cannot say. */
+  sftpCwd: (id: number) => call<string | null>('sftp_cwd', { id }),
   sftpPickDownload: (id: number) => call<number | null>('sftp_pick_download', { id }),
   sftpDownload: (id: number, batch: number, dir: string, names: string[], onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };

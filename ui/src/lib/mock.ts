@@ -568,6 +568,12 @@ function openSession(a: Record<string, any>): unknown {
           out('\r\n' + (c ?? '') + demo.prompt);
           continue;
         }
+        // `cd`: reported with OSC 7, unless `__noOsc7` (then `sftp_cwd` has to say).
+        const to = /^cd (\/\S*)$/.exec(line.trim())?.[1];
+        if (to) {
+          w.__sftpCwd = btoa(to);
+          if (!w.__noOsc7) out(`\x1b]7;file://mock${to}\x07`);
+        }
         const c = commands[line.trim()];
         line = '';
         out('\r\n' + (c ?? '') + (c && c.startsWith('\x1b') ? '' : '\r\n') + 'mock$ ');
@@ -1067,6 +1073,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       return { sent, exists: [], total: 0 };
     }
     case 'sftp_cancel': return null;
+    case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
     case 'snippets_get': need(); return JSON.parse(JSON.stringify(snippets));
     case 'snippet_save': {
       need();

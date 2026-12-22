@@ -249,6 +249,8 @@ enum Command {
     Request(rdp_proto::Request),
     /// SSH: open a channel with the SFTP subsystem on this connection.
     Sftp(oneshot::Sender<Result<ssh::Stream, String>>),
+    /// SSH: run a command of ours on this connection; `None`: no usable answer.
+    Exec(&'static str, oneshot::Sender<Option<Vec<u8>>>),
     /// Telnet: something harmless now and then, so firewalls and NAT keep an idle session
     /// (SSH has its own keepalive; RDP's TCP keepalive is in the RDP process).
     Keepalive,
@@ -342,6 +344,17 @@ impl Sessions {
     ) -> Result<oneshot::Receiver<Result<ssh::Stream, String>>, String> {
         let (tx, rx) = oneshot::channel();
         self.send(id, Command::Sftp(tx))?;
+        Ok(rx)
+    }
+
+    /// Asks the session's writer to run `command` (see [`ssh::Input::exec`]).
+    pub(crate) fn exec(
+        &self,
+        id: u64,
+        command: &'static str,
+    ) -> Result<oneshot::Receiver<Option<Vec<u8>>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(id, Command::Exec(command, tx))?;
         Ok(rx)
     }
 
@@ -506,6 +519,14 @@ impl Conn {
                     .to_string(),
                 });
                 let _ = reply.send(stream);
+                true
+            }
+            (Conn::Ssh(i), Command::Exec(command, reply)) => {
+                // Beside this loop, not in it: keys typed meanwhile must not wait.
+                let run = i.exec(command, 8 << 10, Duration::from_secs(10));
+                tauri::async_runtime::spawn(async move {
+                    let _ = reply.send(run.await);
+                });
                 true
             }
             (Conn::Local(i), Command::Text(t)) => i.send(&codec::encode(encoding, &t)).await,

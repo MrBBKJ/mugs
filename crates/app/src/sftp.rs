@@ -79,6 +79,8 @@ pub struct Slot {
     /// The file a download is writing now: removed at exit, so that a download cut short by
     /// quitting leaves no partial file under the final name.
     partial: Mutex<Option<PathBuf>>,
+    /// The server did not tell the shell's folder by `exec`: not asked again.
+    no_exec: AtomicBool,
 }
 
 /// A local file or folder waiting to be sent.
@@ -542,6 +544,57 @@ pub async fn sftp_list(
             Err(error(e))
         }
     }
+}
+
+/// Linux: the folder of the program in front on this connection's terminal. The `exec` shell
+/// and the terminal's are children of the same sshd; the terminal's has a pty as stdin (the
+/// sftp server does not). `exec sh`: the login shell may be fish or csh, and `$PPID` must
+/// stay sshd.
+/// shortcut: a shell inside tmux, or another user's (`su`), is not seen; shells that report
+/// OSC 7 do not need this.
+const SHELL_CWD: &str = concat!(
+    r#"exec sh -c 'for s in $(grep -lx "PPid:[[:space:]]*$PPID" /proc/[0-9]*/status 2>/dev/null); "#,
+    r#"do p=${s%/status}; case $(readlink $p/fd/0 2>/dev/null) in /dev/pts/*) "#,
+    r#"read -r l < $p/stat; set -- ${l##*") "}; "#,
+    r#"readlink /proc/$6/cwd 2>/dev/null || readlink $p/cwd; exit;; esac; done'"#,
+);
+
+/// The server's answer as a folder for SFTP (and nothing else: it never reaches a shell).
+fn server_folder(charset: Charset, out: &[u8]) -> Option<&[u8]> {
+    let p = out.strip_suffix(b"\n").unwrap_or(out);
+    (p.starts_with(b"/")
+        && p.len() <= MAX_NAME
+        && !codec::decode_whole(charset, p)
+            .chars()
+            .any(char::is_control))
+    .then_some(p)
+}
+
+/// The folder the terminal's shell is in (base64 bytes), for shells that do not report it.
+/// `None`: the server cannot say; asked once, then left alone.
+#[tauri::command]
+pub async fn sftp_cwd(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+) -> Res<Option<String>> {
+    store.require_unlocked()?;
+    let slot = sessions.sftp_slot(id)?;
+    let Some(charset) = slot.charset else {
+        return Ok(None);
+    };
+    if slot.no_exec.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let out = sessions.exec(id, SHELL_CWD)?.await.ok().flatten();
+    let path = out
+        .as_deref()
+        .and_then(|o| server_folder(charset, o))
+        .map(b64);
+    if path.is_none() {
+        slot.no_exec.store(true, Ordering::Relaxed);
+    }
+    Ok(path)
 }
 
 #[derive(Serialize, Clone)]
@@ -1403,6 +1456,25 @@ pub fn sftp_cancel(sessions: State<'_, Sessions>, id: u64) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_absolute_folder_is_followed() {
+        let read = |o: &'static [u8]| server_folder(Charset::UTF8, o);
+        assert_eq!(read(b"/srv/a b\n"), Some(&b"/srv/a b"[..]));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"srv\n",
+            b"/a\n/b\n",
+            b"/a\x1b[0m",
+            b"/\0",
+            "/a\u{9b}".as_bytes(),
+        ] {
+            assert_eq!(server_folder(Charset::UTF8, bad), None, "{bad:?}");
+        }
+        let long = [b"/".as_slice(), &[b'a'; MAX_NAME]].concat();
+        assert_eq!(server_folder(Charset::UTF8, &long), None);
+    }
     use russh_sftp::protocol::{
         Attrs, Data, File, FileMode, Handle, Name, SftpHandle, Status, Version,
     };

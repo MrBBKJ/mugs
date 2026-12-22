@@ -7,8 +7,7 @@
   import { api, type Action, type Binding, type LookValues, type Opened } from './api';
   import { BASE_FONT,
     actionText, applyUdk, deviceAttributes, fits, fontFor, fontInstalled, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
-    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState,
-  } from './vt';
+    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path } from './vt';
   import { Connection, type TabStatus } from './connection.svelte';
   import { loadFont } from './fonts';
   import { drawWithGpu, gpu } from './gpu.svelte';
@@ -93,6 +92,8 @@
   let zoom = 0;
   /** Where the output is being saved, if it is. */
   let logging = $state<string | null>(null);
+  /** The shell's folder from OSC 7 (base64). */
+  let reported = $state.raw<{ path: string } | null>(null);
   let toolbarError = $state('');
 
   const conn = new Connection((s) => onstatus(s), async () => {
@@ -131,6 +132,7 @@
     term.options.windowOptions = { ...term.options.windowOptions, setWinLines: columnSwitch };
     if (o.nrcs) term.write('\x1b(' + NRCS_FINAL[o.nrcs]);
     opened = o;
+    reported = null;
     conn.autoReconnect = !!o.autoReconnect;
     pendingLogin = o.loginCommands ?? null;
     if (pendingLogin) sendLoginSoon(1500);
@@ -178,6 +180,12 @@
       term.input(reply, false);
       return true;
     });
+    // OSC 7: the shell reports its folder (the file panel follows it).
+    term.parser.registerOscHandler(7, (data) => {
+      const path = osc7Path(data);
+      if (path !== null) reported = { path };
+      return true;
+    });
     // DECUDK: keys programmed by the server, only where the host allows it.
     term.parser.registerDcsHandler({ final: '|' }, (data, params) => {
       if (udkAllowed) udk = applyUdk(udk, params.map((p) => (typeof p === 'number' ? p : 0)), data);
@@ -197,10 +205,12 @@
     for (const type of ['wheel', 'mousedown', 'mouseup'])
       box.addEventListener(type, () => { pointer = true; setTimeout(() => (pointer = false)); }, { capture: true, passive: true });
     term.onData((d) => {
-      if (id === null) return;
-      api.write(id, d);
+      // Taken before the check: a key pressed while disconnected must not mark a later reply
+      // of the terminal's as typed (it would go to the other panes).
       const typed = user;
       user = false;
+      if (id === null) return;
+      api.write(id, d);
       // Mouse reports count as user input in xterm.js, but a click belongs to this pane only.
       if (typed && !pasting && !pointer && !/^\x1b\[(M|<|\d+;\d+;\d+M)/.test(d)) onbroadcast?.(d);
     });
@@ -606,7 +616,7 @@
   <div class="main">
     <div class={['term', { flash: flashing }]} bind:this={box}></div>
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
-    {#if filesOpen && opened}<FilesPanel id={opened.id} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
+    {#if filesOpen && opened}<FilesPanel id={opened.id} cwd={reported} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
   </div>
   <SessionOverlay {conn} {ongiveup} />
   {#if pasteAsk}

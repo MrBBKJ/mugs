@@ -216,6 +216,26 @@ impl server::Handler for EchoShell {
         )
     }
 
+    /// `exec`: "say" answers, "no" is refused, "much" answers too much, the rest never end.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        self.shells.remove(&channel);
+        self.channels.remove(&channel);
+        match data {
+            b"no" => return session.channel_failure(channel),
+            b"say" => session.data(channel, b"/srv\n".to_vec())?,
+            b"much" => session.data(channel, vec![b'a'; 100])?,
+            _ => return session.channel_success(channel),
+        }
+        session.channel_success(channel)?;
+        session.eof(channel)?;
+        session.close(channel)
+    }
+
     /// A real SFTP server (just enough: version and the home folder) on its own channel.
     async fn subsystem_request(
         &mut self,
@@ -1148,4 +1168,24 @@ async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_answers_within_its_limits_and_the_shell_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let key = host_key("host_a");
+    let port = server(key.clone()).await;
+    learn_known_hosts_path("127.0.0.1", port, key.public_key(), &kh).unwrap();
+    let mut session = connect(vec![hop(port, Some("secret"))], opts(&kh))
+        .await
+        .unwrap();
+    let limit = Duration::from_millis(500);
+    let run = |c| session.input.exec(c, 64, limit);
+    assert_eq!(run("say").await.as_deref(), Some(&b"/srv\n"[..]));
+    assert_eq!(run("no").await, None, "refused");
+    assert_eq!(run("much").await, None, "over the limit");
+    assert_eq!(run("hang").await, None, "out of time");
+    session.input.send(b"still here").await.unwrap();
+    read_until(&mut session.output, "still here").await;
 }
