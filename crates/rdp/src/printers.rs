@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     DeviceCloseResponse, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse,
-    DeviceWriteResponse, Information, MajorFunction, MinorFunction, NtStatus, PrinterIoRequest,
+    DeviceWriteResponse, Information, NtStatus, PrinterIoRequest,
 };
 use ironrdp_svc::SvcMessage;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::drives::refused;
+use crate::drives::{io_request, refused};
 
 /// The server's printer driver for all of them.
 pub const DRIVER: &str = "Microsoft Print to PDF";
@@ -157,32 +157,8 @@ impl Printers {
     /// A request that cannot be processed (`message`: an RDPDR PDU, or its beginning): its
     /// job is dropped whole, and the server gets an answer.
     pub fn refuse(&self, message: &[u8]) {
-        let word = |i: usize| {
-            message
-                .get(i..i + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_IOREQUEST.
-        if word(0) != Some(0x4952_4472) {
+        let Some(io) = io_request(message).filter(|io| self.name(io.device_id).is_some()) else {
             return;
-        }
-        let (Some(device_id), Some(file_id), Some(completion_id), Some(major)) =
-            (word(4), word(8), word(12), word(16))
-        else {
-            return;
-        };
-        if self.name(device_id).is_none() {
-            return;
-        }
-        let Ok(major_function) = MajorFunction::try_from(major) else {
-            return; // the library answers these itself
-        };
-        let io = DeviceIoRequest {
-            device_id,
-            file_id,
-            completion_id,
-            major_function,
-            minor_function: MinorFunction::from(word(20).unwrap_or(0)),
         };
         held(&self.refusals).push(self.reject(io));
         self.ready.notify_one();
@@ -326,7 +302,7 @@ mod tests {
     use super::*;
     use ironrdp_rdpdr::pdu::efs::{
         CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest, DeviceCreateRequest,
-        DeviceWriteRequest, FileAttributes, SharedAccess,
+        DeviceWriteRequest, FileAttributes, MajorFunction, MinorFunction, SharedAccess,
     };
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 

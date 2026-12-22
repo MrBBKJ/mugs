@@ -101,8 +101,9 @@ impl RdpdrBackend for Devices {
     ) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
         Ok(self
             .printers
-            .iter()
-            .map(|p| p.handle(req.clone()))
+            .as_ref()
+            .map(|p| p.handle(req))
+            .into_iter()
             .collect())
     }
 
@@ -112,8 +113,9 @@ impl RdpdrBackend for Devices {
     ) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
         Ok(self
             .printers
-            .iter()
-            .map(|p| p.reject(req.clone()))
+            .as_ref()
+            .map(|p| p.reject(req))
+            .into_iter()
             .collect())
     }
 

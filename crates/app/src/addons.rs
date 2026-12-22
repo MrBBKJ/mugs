@@ -12,11 +12,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tauri::State;
 use uuid::Uuid;
 
-use crate::approvals::{Approved, Need, addon_need, shown};
+use crate::approvals::{Approved, Need, addon_need, hex, shown};
 use crate::sessions::{Run, Sessions};
 use crate::store::Store;
 
@@ -144,10 +143,7 @@ fn builtin(source: &str) -> Option<&'static str> {
 }
 
 fn sha256(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(text.as_bytes())
 }
 
 fn is_hex(s: &str, len: usize) -> bool {

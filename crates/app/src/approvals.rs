@@ -97,7 +97,8 @@ impl Need {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// SHA-256 in lowercase hex.
+pub(crate) fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))

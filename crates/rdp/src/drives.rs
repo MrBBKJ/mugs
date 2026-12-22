@@ -79,36 +79,33 @@ pub struct Refuser {
 impl Refuser {
     /// `message`: an RDPDR PDU, or its beginning.
     pub fn refuse(&self, message: &[u8]) {
-        let word = |i: usize| {
-            message
-                .get(i..i + 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        };
-        // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_IOREQUEST.
-        if word(0) != Some(0x4952_4472) {
-            return;
+        let folders = FIRST_DEVICE..FIRST_DEVICE.saturating_add(self.folders);
+        if let Some(io) = io_request(message).filter(|io| folders.contains(&io.device_id)) {
+            self.replies
+                .send(refused(io, NtStatus::INSUFFICIENT_RESOURCES), None);
         }
-        let (Some(device_id), Some(file_id), Some(completion_id), Some(major)) =
-            (word(4), word(8), word(12), word(16))
-        else {
-            return;
-        };
-        if !(FIRST_DEVICE..FIRST_DEVICE.saturating_add(self.folders)).contains(&device_id) {
-            return;
-        }
-        let Ok(major_function) = MajorFunction::try_from(major) else {
-            return; // the library answers these itself
-        };
-        let io = DeviceIoRequest {
-            device_id,
-            file_id,
-            completion_id,
-            major_function,
-            minor_function: MinorFunction::from(word(20).unwrap_or(0)),
-        };
-        self.replies
-            .send(refused(io, NtStatus::INSUFFICIENT_RESOURCES), None);
     }
+}
+
+/// The header of a device I/O request (an RDPDR PDU, or its beginning). `None` for anything
+/// else, and for a function the library answers itself.
+pub fn io_request(message: &[u8]) -> Option<DeviceIoRequest> {
+    let word = |i: usize| {
+        message
+            .get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_IOREQUEST.
+    if word(0) != Some(0x4952_4472) {
+        return None;
+    }
+    Some(DeviceIoRequest {
+        device_id: word(4)?,
+        file_id: word(8)?,
+        completion_id: word(12)?,
+        major_function: MajorFunction::try_from(word(16)?).ok()?,
+        minor_function: MinorFunction::from(word(20).unwrap_or(0)),
+    })
 }
 
 /// The answer that fits the request, with nothing but `status`.
