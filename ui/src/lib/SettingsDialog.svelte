@@ -128,7 +128,8 @@
     <SnippetsPanel {targets} onchanged={() => (changed = true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-plik" aria-labelledby="settings-tab-plik" hidden={tab !== 'plik'}>
-    <FilePanel {onswitched} />
+    <FilePanel {onswitched} folders={targets.filter((x) => x.folder).map((x) => ({ id: x.id, label: x.name }))}
+      dirty={keymapDirty || defaultsDirty} onimported={() => onclose(true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
     {#if tab === 'serwery' || query}<KeysPanel />{/if}

@@ -2,7 +2,8 @@
 //! `confCons.xml`. The file is picked and read here and parsed as untrusted input (size, count
 //! and value limits; anything odd is skipped and listed with the reason). The preview gets
 //! names, addresses, protocol, port, user, the jump host and "has a password / notes", never
-//! a password or the notes themselves. Nothing is kept between the preview and the
+//! a password or the notes themselves. Mugs' own export file ([`crate::export`]) comes in the
+//! same way. Nothing is kept between the preview and the
 //! import: the import reads the file again and refuses when it changed in between, so the
 //! preview's row numbers (which hosts the user picked) mean the same hosts at the import.
 
@@ -35,6 +36,7 @@ const MAX_ROWS: usize = 2000;
 pub enum Source {
     SshConfig,
     Mremoteng,
+    Mugs,
 }
 
 pub(crate) struct Item {
@@ -147,7 +149,21 @@ pub(crate) fn clean_user(user: &str) -> Result<Option<String>, &'static str> {
 
 /// The file picked in [`import_pick`]: the page only says whether to use it, it never names
 /// a path (a page could otherwise make the program read any file).
-static PICKED: std::sync::Mutex<Option<(Source, PathBuf)>> = std::sync::Mutex::new(None);
+/// It serves only the session it was picked in ([`Store::session`]).
+static PICKED: std::sync::Mutex<Option<(Source, PathBuf, u64)>> = std::sync::Mutex::new(None);
+
+fn picked_file() -> std::sync::MutexGuard<'static, Option<(Source, PathBuf, u64)>> {
+    PICKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// At a lock, and once an import used it.
+pub(crate) fn forget_picked() {
+    // Tests run many stores at once and share the static: only its users may empty it.
+    #[cfg(not(test))]
+    picked_file().take();
+}
 
 /// Tests that pick a file share [`PICKED`]; one at a time.
 #[cfg(test)]
@@ -155,17 +171,15 @@ pub(crate) static PICK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn pick_for_test(source: Source, path: PathBuf) {
-    *PICKED.lock().unwrap() = Some((source, path));
+    *picked_file() = Some((source, path, 0));
 }
 
 /// `picked`: the file from [`import_pick`]; otherwise OpenSSH's own `~/.ssh/config`.
-fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
-    let chosen = PICKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn read(source: Source, picked: bool, session: u64) -> Res<(Vec<u8>, String)> {
+    let chosen = picked_file()
         .clone()
-        .filter(|(s, _)| *s == source)
-        .map(|(_, p)| p);
+        .filter(|(s, _, at)| *s == source && *at == session)
+        .map(|(_, p, _)| p);
     let path = match (picked, chosen, source) {
         (true, Some(p), _) => p,
         (true, None, _) => {
@@ -180,6 +194,9 @@ fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
             .join("config"),
         (false, _, Source::Mremoteng) => {
             return Err(trs!("Wybierz plik mRemoteNG.", "Choose an mRemoteNG file.").into());
+        }
+        (false, _, Source::Mugs) => {
+            return Err(trs!("Wybierz plik eksportu.", "Choose an export file.").into());
         }
     };
     // The user's own file (picked, or their ~/.ssh/config): a link to it is fine; the type is
@@ -207,10 +224,12 @@ fn read(source: Source, picked: bool) -> Res<(Vec<u8>, String)> {
         )
         .into());
     }
-    let hash = Sha256::digest(&bytes)
+    // Of this session too: a preview made in another one does not pass.
+    let digest: String = Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let hash = format!("{session}-{digest}");
     Ok((bytes, hash))
 }
 
@@ -223,6 +242,7 @@ fn parse(source: Source, bytes: &[u8], password: Option<&str>) -> Res<Parsed> {
             Ok(ssh_config::parse(text))
         }
         Source::Mremoteng => mremoteng::parse(bytes, password),
+        Source::Mugs => unreachable!("an export file does not go through `Item`"),
     }
 }
 
@@ -239,6 +259,34 @@ pub struct Row {
     has_password: bool,
     has_notes: bool,
     via: Option<String>,
+    /// A host or folder of this name is here already.
+    exists: bool,
+}
+
+/// A key map or saved command of an export file.
+#[derive(Serialize)]
+pub struct Named {
+    name: String,
+    exists: bool,
+}
+
+/// A saved command of an export file, its text made safe to show.
+#[derive(Serialize)]
+pub struct Command {
+    name: String,
+    exists: bool,
+    text: String,
+    enter: bool,
+}
+
+/// What an export file holds beside the tree.
+#[derive(Serialize)]
+pub struct Extras {
+    keymaps: Vec<Named>,
+    snippets: Vec<Command>,
+    defaults: bool,
+    /// The page's own settings, for it to apply.
+    ui: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -253,6 +301,8 @@ pub struct Preview {
     folders: usize,
     skipped: Vec<Skipped>,
     passwords: Passwords,
+    /// Only for an export file read with the right password.
+    mugs: Option<Extras>,
 }
 
 fn rows(items: &[Item], depth: usize, out: &mut Vec<Row>, more: &mut bool) {
@@ -274,6 +324,7 @@ fn rows(items: &[Item], depth: usize, out: &mut Vec<Row>, more: &mut bool) {
                     has_password: false,
                     has_notes: !i.notes.is_empty(),
                     via: None,
+                    exists: false,
                 });
                 rows(children, depth + 1, out, more);
             }
@@ -292,6 +343,7 @@ fn rows(items: &[Item], depth: usize, out: &mut Vec<Row>, more: &mut bool) {
                     Some(Jump::Direct) => Some(trs!("bezpośrednio", "direct").into()),
                     None => None,
                 },
+                exists: false,
             }),
         }
     }
@@ -307,6 +359,135 @@ fn count(items: &[Item]) -> (usize, usize) {
     })
 }
 
+/// Rows of an export file's tree, numbered as [`select`] numbers them.
+fn node_rows(
+    nodes: &[Node],
+    depth: usize,
+    names: &HashMap<Uuid, String>,
+    out: &mut Vec<Row>,
+    more: &mut bool,
+) {
+    for n in nodes {
+        if out.len() >= MAX_ROWS {
+            *more = true;
+            return;
+        }
+        let s = &n.settings;
+        let address = match &n.kind {
+            Kind::Host { address } => Some(address.clone()),
+            Kind::Folder { .. } => None,
+        };
+        out.push(Row {
+            depth,
+            name: shown(&n.name),
+            folder: address.is_none(),
+            address: address.as_deref().map(shown),
+            protocol: s.protocol,
+            port: s.port,
+            user: s.username.as_deref().map(shown),
+            has_password: s.password.is_some(),
+            has_notes: !n.notes.is_empty(),
+            via: s.jump.and_then(|j| {
+                if j == model::NO_JUMP {
+                    Some(trs!("bezpośrednio", "direct").into())
+                } else {
+                    names.get(&j).map(|n| shown(n))
+                }
+            }),
+            exists: false,
+        });
+        node_rows(n.children(), depth + 1, names, out, more);
+    }
+}
+
+fn each_node<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
+    for n in nodes {
+        f(n);
+        each_node(n.children(), f);
+    }
+}
+
+fn mugs_preview(
+    store: &Store,
+    session: u64,
+    bytes: &[u8],
+    hash: String,
+    password: Option<&str>,
+) -> Res<Preview> {
+    let mut preview = Preview {
+        hash,
+        rows: Vec::new(),
+        more: false,
+        hosts: 0,
+        folders: 0,
+        skipped: Vec::new(),
+        passwords: Passwords::NeedPassword,
+        mugs: None,
+    };
+    let Some(password) = password else {
+        return Ok(preview);
+    };
+    let Some(bundle) = crate::export::open(bytes, password)? else {
+        preview.passwords = Passwords::WrongPassword;
+        return Ok(preview);
+    };
+    let doc = &bundle.document;
+    let mut names = HashMap::new();
+    each_node(&doc.nodes, &mut |n| {
+        names.insert(n.id, n.name.clone());
+        match n.kind {
+            Kind::Folder { .. } => preview.folders += 1,
+            Kind::Host { .. } => preview.hosts += 1,
+        }
+    });
+    node_rows(&doc.nodes, 0, &names, &mut preview.rows, &mut preview.more);
+    store.with_open(|o| {
+        if store.session_now() != session {
+            return Err(trs!("Wybierz plik jeszcze raz.", "Choose the file again.").into());
+        }
+        let mut here = HashSet::new();
+        each_node(&o.doc.nodes, &mut |n| {
+            here.insert(shown(&n.name));
+        });
+        for r in &mut preview.rows {
+            r.exists = here.contains(&r.name);
+        }
+        let named = |name: &str, exists: bool| Named {
+            name: shown(name),
+            exists,
+        };
+        let d = &doc.defaults;
+        preview.mugs = Some(Extras {
+            keymaps: doc
+                .keymaps
+                .iter()
+                .map(|m| named(&m.name, o.doc.keymaps.iter().any(|h| h.name == m.name)))
+                .collect(),
+            snippets: doc
+                .snippets
+                .iter()
+                .map(|s| Command {
+                    name: shown(&s.name),
+                    exists: o.doc.snippets.iter().any(|h| h.name == s.name),
+                    // Line by line: new lines stay, anything else unseen is written out.
+                    text: s
+                        .text
+                        .split('\n')
+                        .map(crate::approvals::shown)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    enter: s.enter,
+                })
+                .collect(),
+            defaults: !(d.is_empty() && doc.rdp_defaults.is_empty()),
+            ui: bundle.ui.clone(),
+        });
+        Ok(())
+    })?;
+    preview.passwords = Passwords::Read;
+    Ok(preview)
+}
+
 /// What the file holds (no passwords; only whether a host has one).
 #[tauri::command(async)]
 pub fn import_preview(
@@ -316,8 +497,12 @@ pub fn import_preview(
     password: Option<String>,
 ) -> Res<Preview> {
     let password = password.map(Zeroizing::new);
-    store.with_open(|_| Ok(()))?;
-    let (bytes, hash) = read(source, picked)?;
+    let session = store.session()?;
+    let (bytes, hash) = read(source, picked, session)?;
+    if source == Source::Mugs {
+        let password = password.as_deref().map(String::as_str);
+        return mugs_preview(&store, session, &bytes, hash, password);
+    }
     let parsed = parse(source, &bytes, password.as_deref().map(String::as_str))?;
     let (mut out, mut more) = (Vec::new(), false);
     rows(&parsed.items, 0, &mut out, &mut more);
@@ -330,6 +515,7 @@ pub fn import_preview(
         folders,
         skipped: parsed.skipped,
         passwords: parsed.passwords,
+        mugs: None,
     })
 }
 
@@ -461,7 +647,8 @@ fn select(nodes: Vec<Node>, keep: &[usize]) -> Res<Vec<Node>> {
 }
 
 /// Imports the file into a new top-level folder `folder`, or into the existing folder
-/// `parent` (exactly one of the two); returns the folder's id. `hash` is the preview's: a
+/// `parent` (exactly one of the two; an export file may have neither: the top level);
+/// returns the folder's id. `hash` is the preview's: a
 /// file changed since is refused (the user saw something else). `selected`: the preview's
 /// row numbers of the hosts to import; `None` imports everything (also rows past the preview).
 #[tauri::command(async)]
@@ -476,22 +663,65 @@ pub fn import_apply(
     folder: Option<String>,
     parent: Option<Uuid>,
     selected: Option<Vec<usize>>,
-) -> Res<Uuid> {
+    take: Option<crate::export::Take>,
+) -> Res<Option<Uuid>> {
     let password = password.map(Zeroizing::new);
-    if folder.is_some() == parent.is_some() {
+    let session = store.session()?;
+    let mugs = source == Source::Mugs;
+    if (folder.is_some() == parent.is_some()) && !(mugs && folder.is_none()) {
         return Err(trs!(
             "Wybierz istniejący folder albo podaj nazwę nowego.",
             "Choose an existing folder or give a name for a new one."
         )
         .into());
     }
-    let (bytes, now) = read(source, picked)?;
+    let (bytes, now) = read(source, picked, session)?;
     if now != hash {
         return Err(trs!(
             "Plik zmienił się od podglądu. Wczytaj go jeszcze raz.",
             "The file changed since the preview. Load it again."
         )
         .into());
+    }
+    // The open file must still be the one the preview was made with, checked with the lock held.
+    let same = || {
+        if store.session_now() == session {
+            Ok(())
+        } else {
+            Err(trs!("Wybierz plik jeszcze raz.", "Choose the file again.").to_string())
+        }
+    };
+    if mugs {
+        let password = password.as_deref().map(String::as_str).unwrap_or_default();
+        let bundle = crate::export::open(&bytes, password)?.ok_or(trs!(
+            "Nieprawidłowe hasło pliku.",
+            "Wrong password of the file."
+        ))?;
+        let take = take.unwrap_or_default();
+        let program = bundle.take_program(take);
+        let id = store.change_with(|doc| {
+            same()?;
+            let pick = |nodes: Vec<Node>| match &selected {
+                None => Ok(nodes),
+                // Everything unticked: only the maps, commands and settings.
+                Some(keep) if keep.is_empty() => Ok(Vec::new()),
+                Some(keep) => select(nodes, keep),
+            };
+            crate::export::add(doc, bundle, take, pick, folder.as_deref(), parent)
+        })?;
+        // Forms loaded before the import hold old defaults.
+        store.replaced();
+        forget_picked();
+        // Only once the hosts file is written: a refused or failed import changes no setting.
+        if let Some(program) = program {
+            program(&store).map_err(|e| {
+                tr!(
+                    "Zaimportowano, ale ustawień programu nie zapisano: {e}",
+                    "Imported, but the program settings were not saved: {e}"
+                )
+            })?;
+        }
+        return Ok(id);
     }
     let parsed = parse(source, &bytes, password.as_deref().map(String::as_str))?;
     if parsed.items.is_empty() {
@@ -517,24 +747,38 @@ pub fn import_apply(
                 *children = nodes;
             }
             let id = top.id;
-            store.change_with(|doc| doc.add(None, top).map_err(tree))?;
-            Ok(id)
+            store.change_with(|doc| {
+                same()?;
+                doc.add(None, top).map_err(tree)
+            })?;
+            forget_picked();
+            Ok(Some(id))
         }
         // One change: a folder too deep for the last item saves none of them.
-        Some(p) => store.change_with(|doc| {
-            nodes
-                .into_iter()
-                .try_for_each(|n| doc.add(Some(p), n))
-                .map_err(tree)?;
-            Ok(p)
-        }),
+        Some(p) => {
+            store.change_with(|doc| {
+                same()?;
+                nodes
+                    .into_iter()
+                    .try_for_each(|n| doc.add(Some(p), n))
+                    .map_err(tree)
+            })?;
+            forget_picked();
+            Ok(Some(p))
+        }
     }
 }
 
 /// The file to import from, picked in the system's window (never typed into the page).
 #[tauri::command]
-pub async fn import_pick<R: Runtime>(app: AppHandle<R>, source: Source) -> Option<String> {
+pub async fn import_pick<R: Runtime>(
+    app: AppHandle<R>,
+    store: State<'_, Store>,
+    source: Source,
+) -> Res<Option<String>> {
     use tauri_plugin_dialog::DialogExt as _;
+    // No file window behind the lock screen.
+    let session = store.session()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().file();
     dialog = match source {
@@ -555,14 +799,21 @@ pub async fn import_pick<R: Runtime>(app: AppHandle<R>, source: Source) -> Optio
                 "mRemoteNG connections file (confCons.xml)"
             ))
             .add_filter("mRemoteNG", &["xml"]),
+        Source::Mugs => dialog
+            .set_title(trs!("Plik eksportu Mugs", "Mugs export file"))
+            .add_filter("Mugs", &["mugs"]),
     };
     dialog.pick_file(move |p| {
         let _ = tx.send(p);
     });
-    let path = rx.await.ok().flatten().and_then(|p| p.into_path().ok())?;
+    let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    // Locked while the window was open: the choice is dropped.
+    if store.session()? != session {
+        return Ok(None);
+    }
     let shown = path.display().to_string();
-    *PICKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((source, path));
-    Some(shown)
+    *picked_file() = Some((source, path, session));
+    Ok(Some(shown))
 }

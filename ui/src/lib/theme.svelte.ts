@@ -100,8 +100,8 @@ export function saveTheme() {
   applyTheme();
 }
 
-/** At start: the saved theme (only known names and `#rrggbb` colours), and the system's choice. */
-export function loadTheme() {
+/** The saved theme (only known names and `#rrggbb` colours). */
+function readTheme() {
   try {
     const t = JSON.parse(localStorage.getItem('theme') ?? '{}');
     if (THEMES.some((x) => x.id === t.name)) theme.name = t.name;
@@ -109,6 +109,17 @@ export function loadTheme() {
   } catch {
     // nothing saved, or storage not available
   }
+}
+
+/** The saved theme again, after an import wrote it. */
+export function reloadTheme() {
+  readTheme();
+  saveTheme();
+}
+
+/** At start: the saved theme, and the system's choice. */
+export function loadTheme() {
+  readTheme();
   const media = matchMedia('(prefers-color-scheme: dark)');
   theme.systemDark = media.matches;
   media.addEventListener('change', (e) => (theme.systemDark = e.matches));

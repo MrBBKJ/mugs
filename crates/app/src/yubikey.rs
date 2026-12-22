@@ -67,10 +67,31 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn registry_path(store: &Store) -> PathBuf {
-    store.data.join(format!(
-        "yubikey-{:016x}.json",
-        crate::file::path_id(&store.path())
-    ))
+    registry_for(store, &store.path())
+}
+
+fn registry_for(store: &Store, vault: &Path) -> PathBuf {
+    store
+        .data
+        .join(format!("yubikey-{:016x}.json", crate::file::path_id(vault)))
+}
+
+/// One read-change-write of a registry at a time.
+static REGISTRY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn registry_lock() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The file moved (same key): its registry goes with it. Whatever lay at the new path's name
+/// (left from before) is dropped, so it cannot come back to life.
+pub(crate) fn moved(store: &Store, old: &Path, new: &Path) {
+    let _registry = registry_lock();
+    let (from, to) = (registry_for(store, old), registry_for(store, new));
+    let _ = std::fs::remove_file(&to);
+    let _ = std::fs::rename(from, to);
 }
 
 fn load(path: &Path) -> Res<Registry> {
@@ -205,9 +226,9 @@ pub(crate) fn set_test_key(make: Option<fn() -> Dev>) {
 /// Adds the connected key for the open file, after the master password (an unlocked window
 /// alone must not get a way to set a new password). The touch happens without the store lock.
 pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
-    crate::file::check_current(store, password)?;
+    let checked = crate::file::check_current(store, password)?;
     let path = registry_path(store);
-    let mut reg = load(&path)?;
+    let reg = load(&path)?;
     // Which key is meant must be clear: the one connected alone.
     let mut keys = Vec::new();
     for mut dev in devices()? {
@@ -226,27 +247,44 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
     let (mut dev, serial) = keys
         .pop()
         .ok_or_else(|| yk_error(yubikey::Error::NotFound))?;
+    // Whether it can be added at all, before asking for a touch; checked again after it.
     let current = file_salt(store).map(|s| hex(&s));
-    reg.entries
-        .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
-    if reg.entries.iter().any(|e| e.serial == serial) {
-        return Err(tr!(
-            "YubiKey {serial} jest już dodany.",
-            "YubiKey {serial} is already added."
-        ));
-    }
-    if reg.entries.len() >= MAX_KEYS {
-        return Err(tr!(
-            "Można dodać najwyżej {MAX_KEYS} klucze. Usuń któryś.",
-            "You can add at most {MAX_KEYS} keys. Remove one."
-        ));
-    }
+    let room = |mut reg: Registry| -> Res<Registry> {
+        reg.entries
+            .retain(|e| !(e.serial == serial && Some(&e.salt) != current.as_ref()));
+        if reg.entries.iter().any(|e| e.serial == serial) {
+            return Err(tr!(
+                "YubiKey {serial} jest już dodany.",
+                "YubiKey {serial} is already added."
+            ));
+        }
+        if reg.entries.len() >= MAX_KEYS {
+            return Err(tr!(
+                "Można dodać najwyżej {MAX_KEYS} klucze. Usuń któryś.",
+                "You can add at most {MAX_KEYS} keys. Remove one."
+            ));
+        }
+        Ok(reg)
+    };
+    room(reg)?;
     let mut challenge = [0u8; 64];
     getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
     let answer = yubikey::challenge_response(&mut dev, &challenge, &mut || {}).map_err(yk_error)?;
     let kek = kek(&answer, &challenge);
+    // A password change, another file or a removed key during the touch: nothing stale is
+    // wrapped or written back.
+    let _writing = store.writer();
+    let _registry = registry_lock();
     let (wrapped, salt) =
         store.with_open(|o| Ok((o.key.wrap(&kek).map_err(vault_error)?, o.key.salt())))?;
+    if salt != checked || registry_path(store) != path {
+        return Err(trs!(
+            "Plik z hostami zmienił się w międzyczasie. Spróbuj ponownie.",
+            "The hosts file changed in the meantime. Try again."
+        )
+        .into());
+    }
+    let mut reg = room(load(&path)?)?;
     reg.entries.push(Entry {
         serial,
         challenge: hex(&challenge),
@@ -261,6 +299,7 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
 }
 
 pub(crate) fn remove(store: &Store, serial: u32) -> Res<()> {
+    let _registry = registry_lock();
     let path = registry_path(store);
     let mut reg = load(&path)?;
     reg.entries.retain(|e| e.serial != serial);
@@ -270,6 +309,7 @@ pub(crate) fn remove(store: &Store, serial: u32) -> Res<()> {
 /// After a password change: the entries hold the old key, which opens nothing any more. Those
 /// for the same file under earlier paths (before a move) hold it too; other files' stay.
 pub(crate) fn forget_all(store: &Store, old_salt: [u8; 16]) {
+    let _registry = registry_lock();
     let _ = std::fs::remove_file(registry_path(store));
     let Ok(entries) = std::fs::read_dir(&store.data) else {
         return;
@@ -447,6 +487,20 @@ pub(crate) mod tests {
 
     /// Tests here share the simulated key; one at a time.
     pub(crate) static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_registry_follows_a_moved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let (a, b) = (dir.path().join("a.mrmv"), dir.path().join("b.mrmv"));
+        std::fs::write(registry_for(&store, &a), "a").unwrap();
+        std::fs::write(registry_for(&store, &b), "left over").unwrap();
+        moved(&store, &a, &b);
+        assert!(!registry_for(&store, &a).exists());
+        assert_eq!(std::fs::read(registry_for(&store, &b)).unwrap(), b"a");
+        moved(&store, &a, &b);
+        assert!(!registry_for(&store, &b).exists(), "nothing comes back");
+    }
 
     #[test]
     fn add_lock_unlock_and_what_is_refused() {

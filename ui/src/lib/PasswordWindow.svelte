@@ -4,7 +4,9 @@
   import { t } from './i18n';
 
   /** A small window asking for one or more passwords (never stored, cleared as soon as the call ends). */
-  let { title, fields, ok, waiting = '', newPassword = false, run, onclose }: {
+  let { title, fields, ok, waiting = '', newPassword = false, newLabel = '', run, onclose }: {
+    /** The new password's label, when it is not a new master password. */
+    newLabel?: string;
     title: string;
     fields: { label: string; autocomplete: 'current-password' | 'new-password'; }[];
     /** The button that does it. */
@@ -55,7 +57,7 @@
       <label for="pw-{i}">{f.label}</label>
       <input id="pw-{i}" type="password" bind:value={values[i]} required autocomplete={f.autocomplete} disabled={busy} />
     {/each}
-    {#if newPassword}<NewPassword idPrefix="pw-new" bind:password={next} bind:confirm={repeat} bind:ok={nextOk} />{/if}
+    {#if newPassword}<NewPassword idPrefix="pw-new" label={newLabel} bind:password={next} bind:confirm={repeat} bind:ok={nextOk} />{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="row">
       {#if busy && waiting}<span class="wait" role="status">{waiting}</span>{/if}

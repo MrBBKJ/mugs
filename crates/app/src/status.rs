@@ -16,7 +16,7 @@ use crate::file::Config;
 use crate::store::Store;
 
 /// Minutes between rounds; 0 = off. The shortest is one minute: servers ban frequent callers.
-const CHOICES: [u32; 4] = [0, 1, 5, 15];
+pub(crate) const CHOICES: [u32; 4] = [0, 1, 5, 15];
 const FLOOR: Duration = Duration::from_secs(60);
 const AT_ONCE: usize = 8;
 const PER_ROUND: usize = 1024;
@@ -47,6 +47,13 @@ impl Reach {
             minutes: AtomicU32::new(minutes),
             found: Default::default(),
             finished: Default::default(),
+        }
+    }
+
+    pub(crate) fn set_minutes(&self, minutes: u32) {
+        self.minutes.store(minutes, Ordering::Relaxed);
+        if minutes == 0 {
+            self.found().clear();
         }
     }
 
@@ -258,10 +265,7 @@ pub fn settings_host_check(store: State<'_, Store>, minutes: u32) -> Result<(), 
     let mut config = Config::load(&store.data);
     config.host_check_minutes = minutes;
     config.save(&store.data)?;
-    store.reach.minutes.store(minutes, Ordering::Relaxed);
-    if minutes == 0 {
-        store.reach.found().clear();
-    }
+    store.reach.set_minutes(minutes);
     Ok(())
 }
 

@@ -2,10 +2,18 @@
   import { onMount } from 'svelte';
   import { api, AUTO_LOCK_CHOICES, type FileSettings, type YubiKeyView } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import ImportDialog from './ImportDialog.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
   import { t } from './i18n';
+  import { collectPrefs } from './prefs';
 
-  let { onswitched }: {
+  let { onswitched, folders, dirty, onimported }: {
+    /** Folders an import can go into. */
+    folders: { id: string; label: string }[];
+    /** The dialog holds unsaved changes. */
+    dirty: boolean;
+    /** An export file was imported: everything shown here is out of date. */
+    onimported: () => void;
     /** Another vault file was opened: the app is locked now. */
     onswitched: () => void;
   } = $props();
@@ -18,7 +26,9 @@
   /** Asking before the previous version's folder is removed. */
   let removingOld = $state(false);
   /** Which password window is open. */
-  let asking = $state<'change' | 'yubikey' | null>(null);
+  let asking = $state<'change' | 'yubikey' | 'export' | null>(null);
+  /** `'ask'`: about unsaved changes first. */
+  let importing = $state<'ask' | 'open' | null>(null);
 
   async function load() {
     settings = await api.fileSettings();
@@ -64,6 +74,11 @@
     await load();
   }
 
+  async function exportFile([current, password]: string[]) {
+    error = done = '';
+    if (await api.exportSave(current, password, collectPrefs())) done = t('settings.file.exported');
+  }
+
   // The main password proves the owner is at the keyboard; the key itself is touched afterwards.
   async function addYubikey([password]: string[]) {
     await api.yubikeyAdd(password);
@@ -85,6 +100,14 @@
         <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(true), t('settings.file.movedLocal'))}>{t('settings.file.moveLocal')}</button>
       {/if}
       <button type="button" disabled={busy} onclick={openOther}>{t('settings.file.openOther')}</button>
+    </div>
+  </section>
+
+  <section class="set">
+    <h3>{t('settings.file.transfer')}</h3>
+    <div class="set-row buttons">
+      <button type="button" disabled={busy} onclick={() => (asking = 'export')}>{t('settings.file.export')}</button>
+      <button type="button" disabled={busy} onclick={() => (importing = dirty ? 'ask' : 'open')}>{t('settings.file.import')}</button>
     </div>
   </section>
 
@@ -136,9 +159,19 @@
     fields={[
       { label: t('settings.file.current'), autocomplete: 'current-password' },
     ]} />
+{:else if asking === 'export'}
+  <PasswordWindow title={t('settings.file.exportTitle')} ok={t('settings.file.export')} run={exportFile} newPassword newLabel={t('host.import.filePassword')} onclose={() => (asking = null)}
+    fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />
 {:else if asking === 'yubikey'}
   <PasswordWindow title={t('settings.file.addYubikey')} ok={t('settings.file.next')} waiting={t('settings.file.touch')} run={addYubikey} onclose={() => (asking = null)}
     fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />
+{/if}
+
+{#if importing === 'ask'}
+  <ConfirmDialog title={t('settings.file.unsavedAsk')} ok={t('settings.file.unsavedOk')} text={t('settings.file.unsavedText')}
+    onanswer={(yes) => (importing = yes ? 'open' : null)} />
+{:else if importing === 'open'}
+  <ImportDialog mugs {folders} onclose={(_, message) => { importing = null; if (message) onimported(); }} />
 {/if}
 
 {#if removingOld}

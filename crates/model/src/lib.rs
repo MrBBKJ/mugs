@@ -730,7 +730,7 @@ pub struct Effective<'a> {
 }
 
 /// Sets every field of `own` that is unset to the one from `from` (when that is set).
-fn fill(own: &mut Settings, from: &Settings) {
+pub fn fill(own: &mut Settings, from: &Settings) {
     fn take<T: Clone>(o: &mut Option<T>, f: &Option<T>) {
         if o.is_none() {
             o.clone_from(f);
@@ -825,7 +825,7 @@ impl std::error::Error for TreeError {}
 /// Returns the trimmed name, or an error if it is empty or too long.
 pub fn check_name(name: &str) -> Result<&str, TreeError> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
+    if name.is_empty() || name.chars().count() > MAX_NAME_LEN || name.chars().any(hidden_char) {
         return Err(TreeError::BadName);
     }
     Ok(name)
@@ -847,18 +847,42 @@ pub fn check_address(address: &str) -> Result<&str, TreeError> {
 /// "no bastion", see [`NO_JUMP`]): the tree finds nodes by id, so each of those gets a new one.
 /// Derived from the old id and the tree's order, not random: until the file is saved, every
 /// load gives the same ids (approvals, the selection and sync compare by id).
-fn unique_ids(nodes: &mut [Node], seen: &mut std::collections::HashSet<Uuid>) {
+fn unique_ids(
+    nodes: &mut [Node],
+    seen: &mut std::collections::HashSet<Uuid>,
+    // Where the search for each shared id got to: thousands of nodes with one id stay linear.
+    tried: &mut std::collections::HashMap<Uuid, u128>,
+) {
     for n in nodes {
         let old = n.id;
-        let mut k: u128 = 0;
-        while n.id == NO_JUMP || seen.contains(&n.id) {
-            k += 1;
-            let mixed = old.as_u128() ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
-            n.id = uuid::Builder::from_random_bytes(mixed.to_be_bytes()).into_uuid();
+        if n.id == NO_JUMP || seen.contains(&n.id) {
+            let k = tried.entry(old).or_insert(0);
+            while n.id == NO_JUMP || seen.contains(&n.id) {
+                *k += 1;
+                let mixed =
+                    old.as_u128() ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+                n.id = uuid::Builder::from_random_bytes(mixed.to_be_bytes()).into_uuid();
+            }
         }
         seen.insert(n.id);
         if let Kind::Folder { children } = &mut n.kind {
-            unique_ids(children, seen);
+            unique_ids(children, seen, tried);
+        }
+    }
+}
+
+/// Names from another device: hidden characters (they could turn a prompt's text around)
+/// out, and cut to [`MAX_NAME_LEN`].
+fn clean_names(nodes: &mut [Node]) {
+    for n in nodes {
+        let clean: String = n.name.chars().filter(|&c| !hidden_char(c)).collect();
+        let clean: String = clean.trim().chars().take(MAX_NAME_LEN).collect();
+        n.name = match clean.trim_end() {
+            "" => "?".into(),
+            c => c.into(),
+        };
+        if let Kind::Folder { children } = &mut n.kind {
+            clean_names(children);
         }
     }
 }
@@ -988,7 +1012,12 @@ impl Document {
     /// Parses a document. Schemas 1 to `SCHEMA - 1` are upgraded; a newer one keeps its
     /// number, for the caller to refuse.
     pub fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        let mut doc: Document = serde_json::from_slice(bytes)?;
+        Ok(serde_json::from_slice::<Document>(bytes)?.upgraded())
+    }
+
+    /// What [`Document::from_json`] does to a parsed document (also one nested in an export).
+    pub fn upgraded(mut self) -> Self {
+        let doc = &mut self;
         let read = doc.schema;
         if (1..Self::SCHEMA).contains(&doc.schema) {
             doc.schema = Self::SCHEMA;
@@ -998,7 +1027,12 @@ impl Document {
         doc.history.drain(..extra);
         let extra = doc.retired_salts.len().saturating_sub(MAX_RETIRED_SALTS);
         doc.retired_salts.drain(..extra);
-        doc.saved_by = doc.saved_by.chars().take(MAX_DEVICE_NAME).collect();
+        doc.saved_by = doc
+            .saved_by
+            .chars()
+            .filter(|&c| !hidden_char(c))
+            .take(MAX_DEVICE_NAME)
+            .collect();
         // Another device may have written anything: keep only what passes the limits.
         doc.keymaps.truncate(MAX_KEYMAPS);
         doc.keymaps = std::mem::take(&mut doc.keymaps)
@@ -1010,8 +1044,13 @@ impl Document {
             .into_iter()
             .filter_map(Snippet::sanitized)
             .collect();
+        clean_names(&mut doc.nodes);
         clean_notes(&mut doc.nodes);
-        unique_ids(&mut doc.nodes, &mut std::collections::HashSet::new());
+        unique_ids(
+            &mut doc.nodes,
+            &mut Default::default(),
+            &mut Default::default(),
+        );
         doc.flatten_folder_settings();
         // Before 8 the defaults could hold a tab colour (now a host's or a folder's): the hosts
         // that took it keep it. After the folders, as below.
@@ -1029,7 +1068,7 @@ impl Document {
             let _ = doc.sort(None, SortBy::Name, true);
             doc.manual_order = true;
         }
-        Ok(doc)
+        self
     }
 
     /// Files from before folders lost their settings: each host takes, for every field it

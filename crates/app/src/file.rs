@@ -54,7 +54,7 @@ const POLL: Duration = Duration::from_secs(2);
 const BAD_READS: u8 = 3;
 /// Other files examined per scan for sync-client conflict copies.
 pub(crate) const MAX_COPIES: usize = 10;
-const AUTO_LOCK_CHOICES: [u32; 5] = [0, 5, 15, 30, 60];
+pub(crate) const AUTO_LOCK_CHOICES: [u32; 5] = [0, 5, 15, 30, 60];
 
 // ---- device-local configuration ----
 
@@ -160,13 +160,16 @@ pub fn default_path(data: &Path) -> PathBuf {
 
 // ---- state ----
 
+/// A file beside the vault that is not ours under the key with this salt.
+type NotCopy = ([u8; 16], PathBuf, Option<Stat>);
+
 pub struct FileState {
     events: Mutex<Option<Channel<FileEvent>>>,
     /// Both clocks: `Instant` may not advance while the system sleeps, the wall clock does.
     last_activity: Mutex<(Instant, SystemTime)>,
-    auto_lock_minutes: AtomicU32,
+    pub(crate) auto_lock_minutes: AtomicU32,
     /// Files next to the vault already found not to be ours (name, size, time): not re-read.
-    not_copies: Mutex<HashSet<(PathBuf, Option<Stat>)>>,
+    not_copies: Mutex<HashSet<NotCopy>>,
 }
 
 impl FileState {
@@ -294,7 +297,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// This device's own directories: no other local user may read the copies kept there.
 pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    // Narrow from the start (every missing component), not only after the fact.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -488,6 +496,38 @@ impl Store {
             .any(|(_, p)| vault::read(p).is_ok_and(|b| vault::open(&b, password).is_ok()))
     }
 
+    fn active_marker(&self) -> PathBuf {
+        self.data.join(format!(
+            "active-password-{:016x}.mrmv",
+            path_id(&self.path())
+        ))
+    }
+
+    /// A marker (no data in it) sealed with the key in use: should another device change the
+    /// password, it becomes this device's marker of the replaced one.
+    pub(crate) fn mark_active(&self, key: &vault::Key) {
+        if private_dir(&self.data).is_ok()
+            && let Ok(bytes) = key.seal(b"master password in use")
+        {
+            let _ = vault::write_file(&self.active_marker(), &bytes);
+        }
+    }
+
+    /// The password with salt `old` was replaced on another device.
+    fn retire_active_marker(&self, old: [u8; 16]) {
+        let marker = self.active_marker();
+        if !vault::read_head(&marker, vault::HEADER_BYTES)
+            .is_ok_and(|h| vault::file_salt(&h) == Some(old))
+        {
+            return;
+        }
+        let dir = self.data.join("retired-passwords");
+        let name: String = old.iter().map(|b| format!("{b:02x}")).collect();
+        if private_dir(&dir).is_ok() {
+            let _ = std::fs::rename(&marker, dir.join(format!("{name}.mrmv")));
+        }
+    }
+
     fn retire_locally(&self, salt: [u8; 16]) {
         let mut salts = self.retired_salts();
         if salts.insert(salt) {
@@ -604,11 +644,13 @@ impl Store {
                 }
                 if let Some(seen) = seen {
                     self.retire_locally(seen);
+                    self.retire_active_marker(seen);
                 }
             }
         }
         self.file.touch();
         self.replaced();
+        self.mark_active(&key);
         let shadow = shadow_bytes
             .and_then(|b| key.open(&b).ok())
             .and_then(|p| parse(&p).ok());
@@ -643,6 +685,10 @@ impl Store {
             Check::Foreign { .. } => Err(foreign().into()),
             Check::OtherVersion { .. } => Err(other_version().into()),
             Check::Unreadable { damaged: false } => Err(busy().into()),
+            // Latched until the file is locked and opened again: a file put back, deleted or
+            // damaged afterwards must not let edits go out under the replaced password.
+            _ if open.disk.foreign.is_some() => Err(foreign().into()),
+            _ if open.disk.other_version.is_some() => Err(other_version().into()),
             _ => Ok(()),
         }
     }
@@ -699,8 +745,8 @@ impl Store {
             stat: st,
             bad_reads: 0,
             bytes,
-            foreign: None,
-            other_version: None,
+            foreign: open.disk.foreign,
+            other_version: open.disk.other_version,
         };
         match sync::relation(&open.doc, &theirs) {
             Relation::Same => Check::Unchanged,
@@ -734,30 +780,36 @@ impl Store {
     /// bytes to read per scan (`None`: all, for the password change). Returns whether a
     /// conflict is now pending.
     pub(crate) fn scan_copies(&self, limit: Option<usize>) -> bool {
+        self.scan_copies_counting(limit).0
+    }
+
+    /// [`Store::scan_copies`], also counting old copies of ours that could not be moved out.
+    fn scan_copies_counting(&self, limit: Option<usize>) -> (bool, usize) {
+        let mut stuck = 0;
         let Some((salt, pending)) = self
             .lock()
             .as_ref()
             .map(|o| (o.key.salt(), o.conflict.is_some()))
         else {
-            return false;
+            return (false, 0);
         };
         if pending {
-            return false;
+            return (false, 0);
         }
         let path = self.path();
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return false;
+            return (false, 0);
         };
         // In this device's own folder there is no sync client, and the backups live there.
         if same_dir(dir, &self.data) {
-            return false;
+            return (false, 0);
         }
         let name = name.to_string_lossy().into_owned();
         let stem = name.split('.').next().unwrap_or(&name).to_string();
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
+            return (false, 0);
         };
-        let remember = |key: (PathBuf, Option<Stat>)| {
+        let remember = |key: NotCopy| {
             let mut known = self
                 .file
                 .not_copies
@@ -777,32 +829,46 @@ impl Store {
                 continue;
             }
             let candidate = entry.path();
-            let key = (candidate.clone(), stat(&candidate));
-            let known = self
-                .file
-                .not_copies
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&key);
+            let key = (salt, candidate.clone(), stat(&candidate));
+            // Without a limit (a password change) everything is looked at again.
+            let known = limit.is_some()
+                && self
+                    .file
+                    .not_copies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&key);
             if known {
                 continue;
             }
             let head = vault::read_head(&candidate, vault::HEADER_BYTES);
+            // A read that failed (a share that went away) proves nothing: not remembered.
+            if matches!(head, Err(vault::Error::Io(_))) {
+                stuck += usize::from(limit.is_none());
+                continue;
+            }
             if !head.is_ok_and(|h| vault::file_salt(&h) == Some(salt)) {
                 // Not ours (another file, an old password): never read again unless it changes.
                 remember(key);
                 continue;
             }
-            let Ok(bytes) = vault::read(&candidate) else {
-                remember(key);
-                continue;
+            let bytes = match vault::read(&candidate) {
+                Ok(b) => b,
+                Err(vault::Error::Io(_)) => {
+                    stuck += usize::from(limit.is_none());
+                    continue;
+                }
+                Err(_) => {
+                    remember(key);
+                    continue;
+                }
             };
             files += 1;
             bytes_read += bytes.len() as u64;
             let stale = {
                 let mut guard = self.lock();
                 let Some(open) = guard.as_mut() else {
-                    return false;
+                    return (false, 0);
                 };
                 match open.key.open(&bytes).ok().and_then(|p| parse(&p).ok()) {
                     // Our header but not a readable version: junk, remembered.
@@ -828,10 +894,12 @@ impl Store {
             // One that stays (no room aside, or it cannot be removed) is not read again until
             // it changes: it would use up the scan's budget and hide newer copies.
             if stale && !self.move_aside(&candidate, &bytes) {
+                stuck += 1;
                 remember(key);
             }
         }
-        self.lock().as_ref().is_some_and(|o| o.conflict.is_some())
+        let conflict = self.lock().as_ref().is_some_and(|o| o.conflict.is_some());
+        (conflict, stuck)
     }
 
     /// Settles the conflict with the version the user picked. The other one is kept aside in
@@ -910,7 +978,7 @@ impl Store {
         expected: Option<[u8; 16]>,
     ) -> Res<Option<String>> {
         // Copies still lying in the sync folder would keep the old password: move them out.
-        self.scan_copies(None);
+        let stuck = self.scan_copies_counting(None).1;
         let _writing = self.writer();
         let seen = look(&self.path());
         let failed = self.with_open(|open| {
@@ -932,6 +1000,21 @@ impl Store {
             self.keep_password_marker(&open.key);
             let old = std::mem::replace(&mut open.key, new);
             let path = self.path();
+            // Markers of earlier paths hold the old key too; its retired one was just written.
+            if let Ok(entries) = std::fs::read_dir(&self.data) {
+                for e in entries.flatten() {
+                    // Only this key's: other hosts files keep theirs.
+                    if e.file_name()
+                        .to_string_lossy()
+                        .starts_with("active-password-")
+                        && vault::read_head(&e.path(), vault::HEADER_BYTES)
+                            .is_ok_and(|h| old.owns(&h))
+                    {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            self.mark_active(&open.key);
             let backups = self.backups(&path);
             let _ = std::fs::remove_file(PathBuf::from(format!("{}.bak.tmp", backups.display())));
             remove_temp_files(&path);
@@ -975,9 +1058,16 @@ impl Store {
         let (failed, old_salt) = failed;
         // YubiKey entries hold the old file key: they open nothing any more.
         crate::yubikey::forget_all(self, old_salt);
-        Ok((failed > 0).then(|| {
+        let local = (failed > 0).then(|| {
             tr!("Hasło zmienione, ale {failed} kopii na tym komputerze nie udało się przeszyfrować ani usunąć.", "Password changed, but {failed} copies on this computer could not be re-encrypted or removed.")
-        }))
+        });
+        let synced = (stuck > 0).then(|| {
+            tr!("W folderze pliku z hostami zostały kopie ze starym hasłem ({stuck}): usuń je ręcznie.", "Copies with the old password are left in the hosts file's folder ({stuck}): remove them by hand.")
+        });
+        Ok(match (local, synced) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        })
     }
 
     /// Moves a sync client's conflict copy out of the sync folder into this device's data
@@ -1081,8 +1171,9 @@ fn unreadable(open: &mut Open, st: Option<(u64, SystemTime)>) -> Check {
 /// Windows' own client in a tab is hidden; session logs and offers of local files to RDP
 /// servers end. Nothing new can start until the file is unlocked (connecting needs the file).
 pub fn lock_now(store: &Store, sessions: &Sessions) {
-    let open = store.lock().take();
+    let open = store.end_session();
     drop(open);
+    crate::import::forget_picked();
     sessions.cancel_pending();
     sessions.locked();
     crate::embed::hide_all();
@@ -1755,6 +1846,11 @@ pub async fn vault_move<R: Runtime>(
     // Its last seen version under the old path would keep today's key past a later
     // password change; the new path has its own now.
     let _ = std::fs::remove_file(store.shadow_for(&old));
+    crate::yubikey::moved(&store, &old, &target);
+    let _ = store.with_open(|open| {
+        store.mark_active(&open.key);
+        Ok(())
+    });
     Ok(true)
 }
 
@@ -2402,7 +2498,7 @@ mod tests {
         assert_eq!(copy.as_deref(), Some(branched.as_path()));
         let remembered = store.file.not_copies.lock().unwrap();
         assert!(
-            remembered.iter().any(|(p, _)| p == &decoy),
+            remembered.iter().any(|(_, p, _)| p == &decoy),
             "not ours: not read again"
         );
     }
@@ -2533,6 +2629,11 @@ mod tests {
         tick(&store, 3);
         assert!(store.lock().is_some(), "not locked");
         assert_eq!(add(&store, "x").unwrap_err(), foreign());
+
+        // Deleting the file (or putting the old one back) does not lift the pause.
+        std::fs::remove_file(store.path()).unwrap();
+        tick(&store, 4);
+        assert_eq!(add(&store, "x").unwrap_err(), foreign());
     }
 
     #[test]
@@ -2642,6 +2743,32 @@ mod tests {
             .unlocked(key, parse(&plain).unwrap(), &bytes, false, || false)
             .unwrap();
         assert!(open.conflict.is_none());
+    }
+
+    #[test]
+    fn a_password_changed_elsewhere_is_marked_as_replaced_here_too() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        drop(store.lock().take());
+        // Unlocked here once with the first password.
+        let bytes = std::fs::read(&path).unwrap();
+        let (key, plain) = vault::open(&bytes, PW).unwrap();
+        let open = store
+            .unlocked(key, parse(&plain).unwrap(), &bytes, false, || false)
+            .unwrap();
+        drop(open);
+        // Another device changes it.
+        let (old, plain) = vault::open(&bytes, PW).unwrap();
+        let mut doc = parse(&plain).unwrap();
+        doc.retire_salt(old.salt());
+        doc.stamp("other-pc", 3);
+        let new = vault::Key::new(b"a brand new password").unwrap();
+        let changed = new.seal(&doc.to_json()).unwrap();
+        std::fs::write(&path, &changed).unwrap();
+        assert!(!store.is_retired_password(PW));
+        store.unlocked(new, doc, &changed, false, || false).unwrap();
+        assert!(store.is_retired_password(PW));
     }
 
     // ---- regressions from the M7 audit (findings.json) ----

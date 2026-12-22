@@ -12,6 +12,7 @@ mod codec;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod embed;
+mod export;
 mod file;
 mod fonts;
 mod import;
@@ -164,6 +165,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             import::import_pick,
             import::import_preview,
             import::import_apply,
+            export::export_save,
             sftp::sftp_list,
             sftp::sftp_pick_download,
             sftp::sftp_download,
@@ -728,6 +730,57 @@ mod ipc_tests {
         );
         call(&w, "snippet_delete", json!({ "id": id })).unwrap();
         assert_eq!(call(&w, "snippets_get", json!({})).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn an_export_file_is_imported_only_in_the_session_it_was_previewed_in() {
+        let _one = super::import::PICK_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (app, w) = app(dir.path());
+        let master = json!({ "password": "Master password 123!" });
+        call(&w, "vault_create", master.clone()).unwrap();
+        let store = tauri::Manager::state::<super::store::Store>(&app);
+        store
+            .change(|d| d.add(None, model::Node::host("srv", "10.0.0.1")))
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("out.mugs");
+        let ui = [("language".to_string(), "en".to_string())].into();
+        let plain = super::export::build(&store, store.session_now(), ui).unwrap();
+        super::export::write(&store, &file, "Export password 1!", &plain).unwrap();
+
+        super::import::pick_for_test(super::import::Source::Mugs, file);
+        let preview = |password: Value| {
+            call(
+                &w,
+                "import_preview",
+                json!({ "source": "mugs", "picked": true, "password": password }),
+            )
+        };
+        assert_eq!(preview(Value::Null).unwrap()["passwords"], "needPassword");
+        assert_eq!(preview(json!("x")).unwrap()["passwords"], "wrongPassword");
+        let p = preview(json!("Export password 1!")).unwrap();
+        assert_eq!(p["rows"][0]["exists"], true);
+        assert_eq!(p["mugs"]["ui"]["language"], "en");
+        let apply = || {
+            call(
+                &w,
+                "import_apply",
+                json!({ "source": "mugs", "picked": true, "password": "Export password 1!",
+                "hash": p["hash"], "withPasswords": true, "folder": null, "parent": null,
+                "selected": null, "take": { "defaults": false, "program": true, "snippets": false } }),
+            )
+        };
+        let hosts = || store.with_open(|o| Ok(o.doc.nodes.len())).unwrap();
+        apply().unwrap();
+        assert_eq!(hosts(), 2);
+        // Locked and opened again: what was picked and previewed before is not used.
+        call(&w, "vault_lock", json!({})).unwrap();
+        call(&w, "vault_unlock", master).unwrap();
+        assert!(apply().is_err());
+        assert_eq!(hosts(), 2);
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub struct Store {
     writing: Mutex<()>,
     /// See [`Store::version`].
     external: AtomicU64,
+    /// Counts locks: tells one unlocked session of a file from the next.
+    session: AtomicU64,
     /// Hosts typed into the quick connect field: never written to the file.
     quick: Mutex<std::collections::HashMap<Uuid, model::Node>>,
 }
@@ -90,6 +92,7 @@ impl Store {
             reach: crate::status::Reach::new(config.host_check_minutes),
             writing: Mutex::new(()),
             external: AtomicU64::new(0),
+            session: AtomicU64::new(0),
             quick: Default::default(),
             data,
         }
@@ -141,6 +144,23 @@ impl Store {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
         }
+    }
+
+    /// The session open now (refused when locked): what was chosen in one (a picked file, a
+    /// preview) is not used in another.
+    pub(crate) fn session(&self) -> Res<u64> {
+        self.with_open(|_| Ok(self.session_now()))
+    }
+
+    pub(crate) fn session_now(&self) -> u64 {
+        self.session.load(Ordering::SeqCst)
+    }
+
+    /// Takes the open file out (locking); a new session starts with the next unlock.
+    pub(crate) fn end_session(&self) -> Option<Open> {
+        let mut open = self.lock();
+        self.session.fetch_add(1, Ordering::SeqCst);
+        open.take()
     }
 
     pub(crate) fn with_open<T>(&self, f: impl FnOnce(&mut Open) -> Res<T>) -> Res<T> {
@@ -248,7 +268,7 @@ pub(crate) fn tree_error(e: TreeError) -> String {
         TreeError::ParentNotFolder => trs!("Elementy można umieszczać tylko w folderach.", "Items can only be placed in folders."),
         TreeError::IntoItself => trs!("Folderu nie można przenieść do niego samego.", "A folder cannot be moved into itself."),
         TreeError::TooDeep => trs!("Za dużo zagnieżdżonych folderów.", "Too many nested folders."),
-        TreeError::BadName => trs!("Nazwa jest pusta albo za długa.", "The name is empty or too long."),
+        TreeError::BadName => trs!("Nazwa jest pusta, za długa albo ma niewidoczne znaki.", "The name is empty, too long or has invisible characters."),
         TreeError::BadAddress => trs!("Adres jest pusty, za długi albo zawiera spacje.", "The address is empty, too long or contains spaces."),
         TreeError::BadJump => {
             trs!("Bastion nie istnieje, nie jest hostem albo łańcuch bastionów się zapętla (lub jest dłuższy niż 5).", "The jump host does not exist, is not a host, or the jump host chain loops (or is longer than 5).")
@@ -383,6 +403,7 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
         pending: None,
     };
     store.save(&mut open, Document::new(), None)?;
+    store.mark_active(&open.key);
     store.file.touch();
     *store.lock() = Some(open);
     Ok(())
@@ -1255,6 +1276,56 @@ pub struct SettingsInput {
     udk: Option<bool>,
     nrcs: Option<model::Nrcs>,
     answerback: Option<String>,
+}
+
+/// Defaults from an export file, put through the checks and the tidying of a save here. Never
+/// a protocol, port, user or password (`strip_host_only` took them on load).
+pub(crate) fn saved_defaults(s: &Settings) -> Result<Settings, String> {
+    let input = SettingsInput {
+        protocol: s.protocol,
+        port: s.port,
+        username: s.username.clone(),
+        password: PasswordChange::Keep,
+        encoding: s.encoding.clone(),
+        keymap: s.keymap,
+        legacy_ssh: s.legacy_ssh,
+        user_known_hosts: s.user_known_hosts,
+        ssh_key: s.ssh_key.clone(),
+        jump: s.jump,
+        rdp_backend: s.rdp_backend,
+        rdp_clipboard: s.rdp_clipboard,
+        keepalive: s.keepalive,
+        auto_reconnect: s.auto_reconnect,
+        connect_timeout: s.connect_timeout,
+        ssh_compression: s.ssh_compression,
+        login_commands: s.login_commands.clone(),
+        ssh_forwards: s.ssh_forwards.clone(),
+        bell: s.bell,
+        copy_on_select: s.copy_on_select,
+        right_click_paste: s.right_click_paste,
+        auto_log: s.auto_log,
+        rdp_sound: s.rdp_sound,
+        rdp_drives: s.rdp_drives,
+        rdp_printers: s.rdp_printers,
+        rdp_smart_cards: s.rdp_smart_cards,
+        rdp_security_keys: s.rdp_security_keys,
+        rdp_colors: s.rdp_colors,
+        rdp_speed: s.rdp_speed,
+        terminal_type: s.terminal_type.clone(),
+        screen: s.screen,
+        column_switch: s.column_switch,
+        appearance: s.appearance.clone(),
+        udk: s.udk,
+        nrcs: s.nrcs,
+        answerback: s.answerback.clone(),
+    };
+    check(&input)
+        .and_then(|()| check_defaults(&input))
+        .map_err(|e| e.message)?;
+    let mut out = Settings::default();
+    apply(&mut out, input);
+    out.appearance.tab_color = None;
+    Ok(out)
 }
 
 /// Terminal type as stored: trimmed, lower case, `None` when empty.

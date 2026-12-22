@@ -140,10 +140,20 @@ class Shortcuts {
     return JSON.stringify(this.keys[id]) === JSON.stringify(ACTIONS.find((a) => a.id === id)!.keys);
   }
 
+  /** The saved keys again, after an import wrote them. */
+  reload() {
+    this.keys = load();
+    this.save();
+  }
+
+  /** The actions whose keys differ from the program's own: what is saved. */
+  changed(): Partial<Record<ActionId, Combo[]>> {
+    return Object.fromEntries(ACTIONS.filter((a) => !this.isDefault(a.id)).map((a) => [a.id, this.keys[a.id]]));
+  }
+
   private save() {
     try {
-      const changed = Object.fromEntries(ACTIONS.filter((a) => !this.isDefault(a.id)).map((a) => [a.id, this.keys[a.id]]));
-      localStorage.setItem(STORE, JSON.stringify(changed));
+      localStorage.setItem(STORE, JSON.stringify(this.changed()));
     } catch {
       // Not kept for next time; works for now.
     }

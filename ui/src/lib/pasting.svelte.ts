@@ -14,6 +14,11 @@ function saved(): boolean {
 class Pasting {
   ask = $state(saved());
 
+  /** The saved choice again, after an import wrote it. */
+  reload() {
+    this.set(saved());
+  }
+
   set(ask: boolean) {
     this.ask = ask;
     try {

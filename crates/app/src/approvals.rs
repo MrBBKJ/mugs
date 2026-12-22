@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use model::{Action, KeyMapDef};
-use model::{Document, Group, Protocol, RdpBackend, Settings};
+use model::{Document, Group, Kind, Node, Protocol, RdpBackend, Settings};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -265,12 +265,42 @@ pub fn shown(text: &str) -> String {
 
 /// Every approval the file's hosts, maps and defaults ask for, one per id and kind.
 fn all_needs(doc: &Document, file: &str, windows: bool) -> HashMap<(Uuid, &'static str), Need> {
-    let hosts = doc
-        .host_names()
-        .into_iter()
-        .filter_map(|(id, _)| crate::store::connection_in(doc, id, file).ok())
-        .flat_map(|c| host_needs(&c, windows));
-    hosts
+    // One index instead of a walk of the tree per host and hop: this runs under the store lock.
+    fn walk<'a>(nodes: &'a [Node], index: &mut HashMap<Uuid, &'a Node>, hosts: &mut Vec<Uuid>) {
+        for n in nodes {
+            index.insert(n.id, n);
+            match &n.kind {
+                Kind::Folder { children } => walk(children, index, hosts),
+                Kind::Host { .. } => hosts.push(n.id),
+            }
+        }
+    }
+    let (mut index, mut hosts) = (HashMap::new(), Vec::new());
+    walk(&doc.nodes, &mut index, &mut hosts);
+    // A connection reads only the host, its bastions and the defaults: each host is looked at
+    // in a document of just those (key maps are asked for below).
+    let mut alone = Document {
+        defaults: doc.defaults.clone(),
+        rdp_defaults: doc.rdp_defaults.clone(),
+        ..Document::default()
+    };
+    let needs = hosts.into_iter().flat_map(|id| {
+        alone.nodes.clear();
+        let mut next = Some(id);
+        while let Some(&n) = next.and_then(|id| index.get(&id)) {
+            let seen = alone.nodes.iter().any(|m| m.id == n.id);
+            if seen || alone.nodes.len() > model::MAX_JUMPS + 1 || !n.children().is_empty() {
+                break;
+            }
+            alone.nodes.push(n.clone());
+            let group = n.settings.protocol.unwrap_or(Protocol::Ssh).group();
+            next = n.settings.jump.or(doc.defaults_of(group).jump);
+        }
+        crate::store::connection_in(&alone, id, file)
+            .map(|c| host_needs(&c, windows))
+            .unwrap_or_default()
+    });
+    needs
         .chain(default_needs(doc, file))
         .chain(doc.keymaps.iter().filter_map(|m| keymap_need(m, file)))
         .map(|n| ((n.id, n.kind), n))

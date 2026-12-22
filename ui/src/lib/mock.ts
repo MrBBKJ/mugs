@@ -944,9 +944,25 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       return;
     }
     // Imports: a fixed sample (the parsers are tested in Rust); mRemoteNG asks for a password.
-    case 'import_pick': return a.source === 'mremoteng' ? 'C:\\Users\\ja\\AppData\\Roaming\\mRemoteNG\\confCons.xml' : '/home/ja/.ssh/config.d/praca';
+    case 'export_save': {
+      need();
+      if (a.current !== masterPassword) throw 'Obecne hasło jest nieprawidłowe.';
+      if (!strongEnough(a.password)) throw WEAK_PASSWORD;
+      return true;
+    }
+    case 'import_pick': if (a.source === 'mugs') return '/home/ja/mugs-export.mugs'; return a.source === 'mremoteng' ? 'C:\\Users\\ja\\AppData\\Roaming\\mRemoteNG\\confCons.xml' : '/home/ja/.ssh/config.d/praca';
     case 'import_preview': {
       need();
+      if (a.source === 'mugs') {
+        const base = { hash: 'h1', more: false, skipped: [], mugs: null };
+        if (a.password !== 'Eksport1!') return { ...base, rows: [], hosts: 0, folders: 0, passwords: a.password ? 'wrongPassword' : 'needPassword' };
+        const rows = importRows(a.source).map(({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via }, i) =>
+          ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via, exists: i === 1 }));
+        return {
+          ...base, rows, hosts: rows.filter((r) => !r.folder).length, folders: rows.filter((r) => r.folder).length, passwords: 'read',
+          mugs: { keymaps: [{ name: 'AIX', exists: true }], snippets: [{ name: 'df', exists: false, text: 'df -g\nerrpt -a', enter: true }], defaults: true, ui: { language: 'en' } },
+        };
+      }
       if (a.source === 'mremoteng' && a.password !== 'mR3m-wlasne') {
         return { hash: 'h1', rows: [], more: false, hosts: 0, folders: 0, skipped: [], passwords: a.password ? 'wrongPassword' : 'needPassword' };
       }
@@ -954,14 +970,14 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       return {
         hash: 'h1', more: false, hosts: rows.filter((r) => !r.folder).length, folders: rows.filter((r) => r.folder).length,
         rows: rows.map(({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via }) =>
-          ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via })),
+          ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via, exists: false })),
         skipped: a.source === 'mremoteng' ? [{ name: 'vnc01', why: 'protokół VNC nie jest obsługiwany' }] : [{ name: 'Match', why: 'pominięte bloki Match: 1' }],
         passwords: a.source === 'mremoteng' ? 'read' : 'none',
       };
     }
     case 'import_apply': {
       need();
-      if ((a.folder == null) === (a.parent == null)) throw 'Wybierz istniejący folder albo podaj nazwę nowego.';
+      if ((a.folder == null) === (a.parent == null) && !(a.source === 'mugs' && a.folder == null)) throw 'Wybierz istniejący folder albo podaj nazwę nowego.';
       if (a.hash !== 'h1') throw 'Plik zmienił się od podglądu. Wczytaj go jeszcze raz.';
       const rows = importRows(a.source);
       const keep = a.selected == null ? null : new Set<number>(a.selected);
@@ -1000,6 +1016,10 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         if (!target.folder) throw 'Elementy można umieszczać tylko w folderach.';
         target.children.push(...nodes);
         return a.parent;
+      }
+      if (a.folder == null) {
+        roots.push(...nodes);
+        return null;
       }
       const name = String(a.folder).trim();
       if (!name || name.length > 200) throw 'Nazwa folderu jest pusta albo za długa.';

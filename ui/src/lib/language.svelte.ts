@@ -18,6 +18,11 @@ class Language {
   pref = $state<LangPref>(saved());
   lang = $derived<Lang>(this.pref === 'system' ? systemLang() : this.pref);
 
+  /** The saved choice again, after an import wrote it. */
+  reload() {
+    this.set(saved());
+  }
+
   set(p: LangPref) {
     this.pref = p;
     try {

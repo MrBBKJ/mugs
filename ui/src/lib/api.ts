@@ -246,17 +246,27 @@ export interface Snippet {
   /** Only for this host or the hosts in this folder; missing or `null`: every host. */
   target?: string | null;
 }
-export type ImportSource = 'ssh-config' | 'mremoteng';
+export type ImportSource = 'ssh-config' | 'mremoteng' | 'mugs';
 /** What an import file holds (`import::Preview`); passwords never, only whether a host has one. */
 export interface ImportPreview {
   hash: string;
   rows: { depth: number; name: string; folder: boolean; address: string | null; protocol: Protocol | null; port: number | null;
-    user: string | null; hasPassword: boolean; hasNotes: boolean; via: string | null }[];
+    user: string | null; hasPassword: boolean; hasNotes: boolean; via: string | null;
+    /** A host or folder of this name is here already. */
+    exists: boolean }[];
   more: boolean;
   hosts: number;
   folders: number;
   skipped: { name: string; why: string }[];
   passwords: 'none' | 'read' | 'needPassword' | 'wrongPassword' | 'unsupported';
+  /** Only an export file of Mugs, read with its password. */
+  mugs: {
+    keymaps: { name: string; exists: boolean }[];
+    snippets: { name: string; exists: boolean; text: string; enter: boolean }[];
+    defaults: boolean;
+    /** The page's own settings (`prefs.ts`). */
+    ui: Record<string, string>;
+  } | null;
 }
 
 /** A server folder in the file panel (`sftp::Listing`); `raw`/`path`: the server's bytes, base64. */
@@ -548,10 +558,15 @@ export const api = {
   /** Exactly one of `folder` (name of a new top-level folder) and `parent` (id of an existing folder).
    * `selected`: indices into the preview's `rows` of the hosts to import (folders follow their picked hosts;
    * a bastion left out leaves its hosts without one); `null` imports the whole file, rows past the preview too.
-   * Returns the folder's id (`parent` itself when given). */
+   * An export file may have neither (the top level). `take`: what of an export file replaces what is here.
+   * Returns the folder's id (`parent` itself when given), `null` for the top level. */
   importApply: (a: { source: ImportSource; picked: boolean; password: string | null; hash: string; withPasswords: boolean;
-    folder: string | null; parent: string | null; selected: number[] | null }) =>
-    call<string>('import_apply', a),
+    folder: string | null; parent: string | null; selected: number[] | null;
+    take?: { defaults: boolean; program: boolean; snippets: boolean } }) =>
+    call<string | null>('import_apply', a),
+  /** Writes an export file where the user picks; `false`: cancelled. `current`: the master password. */
+  exportSave: (current: string, password: string, ui: Record<string, string>) =>
+    call<boolean>('export_save', { current, password, ui }),
   sftpList: (id: number, path: string | null, child: string | null = null) =>
     call<SftpListing>('sftp_list', { id, path, child }),
   /** Where a download goes, asked (if not set) when it is queued; `null`: cancelled. */
