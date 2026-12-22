@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "h264"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libloading",
  "objc2-core-foundation",
@@ -2560,14 +2560,14 @@ dependencies = [
 
 [[package]]
 name = "keygrab"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lang"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "lazy_static"
@@ -2649,7 +2649,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "local"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "portable-pty",
  "serialport",
@@ -2808,7 +2808,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "lang",
  "serde",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "mstsc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "lang",
  "windows",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "mugs"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -3934,7 +3934,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rdp-proto"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "png",
  "postcard",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "scard"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libloading",
 ]
@@ -4779,7 +4779,7 @@ dependencies = [
 
 [[package]]
 name = "ssh"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "data-encoding",
  "hmac",
@@ -4950,7 +4950,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "lang",
  "model",
@@ -5359,14 +5359,14 @@ dependencies = [
 
 [[package]]
 name = "tcp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "telnet"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "socket2",
  "tcp",
@@ -5846,7 +5846,7 @@ dependencies = [
 
 [[package]]
 name = "vault"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -6691,7 +6691,7 @@ dependencies = [
 
 [[package]]
 name = "yubikey"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes",
  "cbc",
