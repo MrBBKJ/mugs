@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
   import { slideIn } from './motion';
-  import { api, type SftpListing, type SftpPick, type SftpProgress } from './api';
+  import { api, nativeDrop, type SftpListing, type SftpPick, type SftpProgress } from './api';
   import Icon from './Icon.svelte';
+  import { droppedRoots, offerList } from './drop';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { follower } from './follow';
   import { bytes, jobLabel } from './fmt';
@@ -159,47 +160,63 @@
 
   const percent = (p: SftpProgress) => (p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : null);
 
+  type Files = (File | undefined)[];
   /** An upload waiting for a yes: its folder is only the terminal output's word. */
-  let toConfirm = $state<{ dir: string; shown: string; batch: number; label: string } | null>(null);
+  let toConfirm = $state<{ dir: string; shown: string; batch: number; label: string; files?: Files } | null>(null);
   const forget = (batch: number) => api.sftpForget(id, batch).catch(() => {});
   onDestroy(() => { if (toConfirm) forget(toConfirm.batch); });
 
-  const send = (dir: string, batch: number, label: string) => queue.add({ kind: 'upload', dir, batch, replace: false, label });
+  const send = (dir: string, batch: number, label: string, files?: Files) => queue.add({ kind: 'upload', dir, batch, replace: false, label, files });
 
   function confirmed(yes: boolean) {
     if (!toConfirm) return;
-    const { dir, batch, label } = toConfirm;
+    const { dir, batch, label, files } = toConfirm;
     toConfirm = null;
     if (!yes) return forget(batch);
     following.trust(dir);
-    send(dir, batch, label);
+    send(dir, batch, label, files);
   }
 
   /** Queues what `pick` gives, into the folder on screen now. */
-  async function upload(pick: () => Promise<SftpPick>) {
+  async function upload(pick: () => Promise<SftpPick & { files?: Files }>) {
     if (!listing) return;
     error = '';
     const { path: dir, shown } = listing;
     const mustAsk = following.mustAsk(dir);
     try {
-      const { batch, name, count } = await pick();
+      const { batch, name, count, files } = await pick();
       if (!count) return;
       const label = jobLabel(name, count);
-      if (!mustAsk) send(dir, batch, label);
+      if (!mustAsk) send(dir, batch, label, files);
       // One question at a time; a closed panel cannot ask.
       else if (toConfirm || !panel.isConnected) forget(batch);
-      else toConfirm = { dir, shown, batch, label };
+      else toConfirm = { dir, shown, batch, label, files };
     } catch (e) {
       error = String(e);
     }
   }
 
   let panel: HTMLElement;
-  // Sent by App to the panel under files dropped from the file manager.
+  // Files from the file manager: on Linux sent by App to the panel under them, elsewhere the
+  // page's own drop (tabs and the tree carry no `Files`).
   onMount(() => {
     const drop = (e: Event) => upload(() => api.sftpTakeDrop(id, (e as CustomEvent<number>).detail));
+    const own = (e: DragEvent) => {
+      if (nativeDrop || !e.dataTransfer?.types.includes('Files')) return;
+      e.preventDefault();
+      const roots = droppedRoots(e.dataTransfer);
+      if (!roots.length) return;
+      upload(async () => {
+        const { entries, files } = await offerList(roots).catch((name) => { throw t('session.sftp.unreadable', { name }); });
+        return { ...(await api.sftpOffer(id, entries)), files };
+      });
+    };
     panel.addEventListener('filedrop', drop);
-    return () => panel.removeEventListener('filedrop', drop);
+    panel.addEventListener('drop', own);
+    return () => {
+      panel.removeEventListener('filedrop', drop);
+      panel.removeEventListener('drop', own);
+    };
   });
 </script>
 

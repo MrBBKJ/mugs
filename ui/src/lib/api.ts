@@ -1,3 +1,4 @@
+import type { Offered } from './drop';
 import { localTarget } from './localHost';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { labels, locale, rows, t } from './i18n';
@@ -291,7 +292,9 @@ export interface SftpListing {
 }
 /** A batch waiting for upload: the first name and how many (0: cancelled). */
 export interface SftpPick { batch: number; name: string; count: number }
-export interface SftpProgress { file: string; index: number; count: number; done: number; total: number | null }
+export interface SftpProgress { file: string; index: number; count: number; done: number; total: number | null;
+  /** Upload of dragged files: send this entry's bytes now (`sftpChunk`). */
+  want?: number }
 
 /** Limits checked by the backend too (`model::notes`). */
 export const MAX_NOTES = 16 * 1024;
@@ -468,16 +471,18 @@ export type RdpInput =
   | 'ReleaseAll';
 
 const inTauri = '__TAURI_INTERNALS__' in window;
+/** Linux: the backend takes files dragged from outside; elsewhere the page does. */
+export const nativeDrop = inTauri && navigator.platform.startsWith('Linux');
 
 /** Raw channel messages arrive as ArrayBuffer (or a number array, depending on transport). */
 function bytes(message: ArrayBuffer | number[]): Uint8Array {
   return message instanceof ArrayBuffer ? new Uint8Array(message) : Uint8Array.from(message);
 }
 
-async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (inTauri) return invoke<T>(cmd, args);
+async function call<T>(cmd: string, args?: Record<string, unknown> | Uint8Array, options?: { headers: Record<string, string> }): Promise<T> {
+  if (inTauri) return invoke<T>(cmd, args, options);
   // Dev-only stand-in so the UI can be worked on in a plain browser.
-  if (import.meta.env.DEV) return (await import('./mock')).mockInvoke(cmd, args) as T;
+  if (import.meta.env.DEV) return (await import('./mock')).mockInvoke(cmd, args, options) as T;
   throw new Error('Brak backendu Tauri.');
 }
 
@@ -608,6 +613,10 @@ export const api = {
   },
   sftpPickUpload: (id: number) => call<SftpPick>('sftp_pick_upload', { id }),
   sftpTakeDrop: (id: number, token: number) => call<SftpPick>('sftp_take_drop', { id, token }),
+  /** Files and folders dragged into the page, as an upload batch. */
+  sftpOffer: (id: number, entries: Offered[]) => call<SftpPick>('sftp_offer', { id, entries }),
+  sftpChunk: (id: number, batch: number, item: number, offset: number, data: Uint8Array) =>
+    call<void>('sftp_chunk', data, { headers: { 'mugs-id': String(id), 'mugs-batch': String(batch), 'mugs-item': String(item), 'mugs-offset': String(offset) } }),
   sftpForget: (id: number, batch: number) => call<void>('sftp_forget', { id, batch }),
   sftpUpload: (id: number, dir: string, batch: number, replace: boolean, onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };

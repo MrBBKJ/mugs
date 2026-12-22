@@ -1,11 +1,14 @@
 // The SFTP transfers of each session, one at a time (the backend runs one per session). Kept
 // outside the file panel: what waits goes on when the panel is closed.
 import { api, type SftpProgress } from './api';
+import { sendPieces } from './drop';
 import { t } from './i18n';
 
 type Work =
   | { kind: 'download'; dir: string; batch: number; names: string[]; label: string }
-  | { kind: 'upload'; dir: string; batch: number; replace: boolean; label: string };
+  | { kind: 'upload'; dir: string; batch: number; replace: boolean; label: string;
+    /** Dragged into the page: its files, held until the job ends. */
+    files?: (File | undefined)[] };
 export type Job = Work & { n: number };
 
 export class Transfers {
@@ -56,12 +59,26 @@ export class Transfers {
     while (this.jobs.length) {
       const job = this.jobs[0];
       this.done = '';
+      // Dragged files: sent when the upload asks. `live`: a late failure must not stop the next job.
+      let live = true;
+      let unreadable = '';
+      const feed = (p: SftpProgress) => {
+        show(p);
+        const item = p.want;
+        const file = job.kind === 'upload' && item !== undefined ? job.files?.[item] : undefined;
+        if (!file) return;
+        void sendPieces(file, (data, offset) => api.sftpChunk(this.id, job.batch, item!, offset, data), () => {
+          if (!live) return;
+          unreadable = p.file;
+          api.sftpCancel(this.id).catch(() => {});
+        });
+      };
       try {
         if (job.kind === 'download') {
           const r = await api.sftpDownload(this.id, job.batch, job.dir, $state.snapshot(job.names), show);
           this.done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
         } else {
-          const r = await api.sftpUpload(this.id, job.dir, job.batch, job.replace, show);
+          const r = await api.sftpUpload(this.id, job.dir, job.batch, job.replace, feed);
           if (r.total) {
             this.replaceAsk = { names: r.exists, total: r.total };
             asking.push(this);
@@ -72,8 +89,9 @@ export class Transfers {
         }
       } catch (e) {
         // This one failed; the ones behind it still get their turn.
-        this.error += (this.error ? '\n' : '') + `${job.label}: ${String(e)}`;
+        this.error += (this.error ? '\n' : '') + `${job.label}: ${unreadable ? t('session.sftp.unreadable', { name: unreadable }) : String(e)}`;
       } finally {
+        live = false;
         this.progress = null;
       }
       this.jobs.shift();

@@ -5,6 +5,9 @@
 //! follow the rules of RDP clipboard files (plain name, no leading dot, new file only,
 //! readable by this user, never into the program's or a hidden folder) and a file that did
 //! not finish is removed. Uploads never replace a server file unless the user said so.
+//!
+//! Files dragged into the page (Windows, macOS) come with no path: the page offers their names
+//! and sizes ([`sftp_offer`]) and sends a file's bytes when the upload asks ([`sftp_chunk`]).
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -20,8 +23,9 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Data, FileAttributes, OpenFlags, SftpString, StatusCode};
 use serde::Serialize;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeBody, Request};
 use tauri::{AppHandle, Runtime, State};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 use crate::codec::{self, Charset};
 use crate::sessions::Sessions;
@@ -58,6 +62,8 @@ const IN_FLIGHT: usize = 16;
 /// is quick to try).
 const REQUEST_SECS: u64 = if cfg!(test) { 2 } else { 30 };
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
+/// Most bytes of one piece from the page, and most of them held for an upload.
+const PAGE_CHUNK: usize = 1 << 20;
 
 /// The SFTP side of one session.
 #[derive(Default)]
@@ -69,6 +75,8 @@ pub struct Slot {
     /// folders: one entry per pick, so that a later one cannot change what a waiting job does.
     picked: Mutex<Vec<(u64, Arc<Vec<Item>>)>>,
     batch: AtomicU64,
+    /// Where the bytes of the page's file being sent now go.
+    feed: Mutex<Option<Feed>>,
     /// Server files the user was asked about replacing, by batch: only they are cut.
     asked: Mutex<Vec<(u64, HashSet<Vec<u8>>)>>,
     /// Raised to stop the transfer in progress.
@@ -85,12 +93,26 @@ pub struct Slot {
 
 /// A local file or folder waiting to be sent.
 struct Item {
-    local: PathBuf,
+    src: Source,
     /// Where it goes under the server folder.
     rel: PathBuf,
     dir: bool,
-    /// The file as it was when picked (see [`identity`]).
-    id: Option<(u64, u64)>,
+}
+
+enum Source {
+    /// Its path, and the file as it was when picked (see [`identity`]).
+    Disk(PathBuf, Option<(u64, u64)>),
+    /// Held by the page, of this size.
+    Page(u64),
+}
+
+/// The page's file the upload is reading: the next piece must start at `at`.
+struct Feed {
+    batch: u64,
+    item: usize,
+    at: u64,
+    size: u64,
+    to: DuplexStream,
 }
 
 /// Which file this is, so that one swapped in under the same path while the upload waited is
@@ -151,8 +173,7 @@ fn walk(roots: Vec<PathBuf>, room: usize) -> Res<Vec<Item>> {
             }
             items.push(Item {
                 dir: m.is_dir(),
-                id: identity(&m),
-                local,
+                src: Source::Disk(local, identity(&m)),
                 rel,
             });
         }
@@ -165,11 +186,13 @@ fn walk(roots: Vec<PathBuf>, room: usize) -> Res<Vec<Item>> {
     }
     let mut at = 0;
     while at < items.len() {
-        if items[at].dir {
-            let (dir, rel) = (items[at].local.clone(), items[at].rel.clone());
+        if items[at].dir
+            && let Source::Disk(dir, id) = &items[at].src
+        {
+            let (dir, id, rel) = (dir.clone(), *id, items[at].rel.clone());
             let failed = |e| format!("{}: {e}", dir.display());
             // Read, and its entries looked at, through the folder held open (`from`).
-            let (_held, from) = open_folder(&dir, items[at].id).map_err(failed)?;
+            let (_held, from) = open_folder(&dir, id).map_err(failed)?;
             for entry in std::fs::read_dir(&from).map_err(failed)? {
                 let name = entry.map_err(failed)?.file_name();
                 let local = dir.join(&name);
@@ -242,6 +265,53 @@ const FLOW_WINDOW: Duration = Duration::from_secs(10);
 const MAX_AWAKE: Duration = Duration::from_secs(60 * 60);
 
 impl Slot {
+    /// Where the upload reads item `item` of `batch` from, as the page sends it.
+    fn feed(&self, batch: u64, item: usize, size: u64) -> DuplexStream {
+        let (to, from) = tokio::io::duplex(PAGE_CHUNK);
+        *self.feed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Feed {
+            batch,
+            item,
+            at: 0,
+            size,
+            to,
+        });
+        from
+    }
+
+    /// A piece from the page. Returns once it is taken in, so the page sends no faster than
+    /// the server takes. A wrong piece of the file being sent ends its upload; one for another
+    /// file (a late one, after Stop) is refused and touches nothing.
+    async fn fill(&self, batch: u64, item: usize, at: u64, data: &[u8]) -> Res<()> {
+        let stopped = || {
+            trs!(
+                "Przesyłanie tego pliku już nie trwa.",
+                "This file is no longer being sent."
+            )
+            .to_string()
+        };
+        let mut feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_if(|f| (f.batch, f.item) == (batch, item))
+            .ok_or_else(stopped)?;
+        let len = data.len() as u64;
+        if feed.at != at || data.is_empty() || data.len() > PAGE_CHUNK || len > feed.size - feed.at
+        {
+            return Err(trs!("Zła porcja pliku.", "Bad piece of a file.").into());
+        }
+        feed.to.write_all(data).await.map_err(|_| stopped())?;
+        feed.at += len;
+        // All of it in: the writer is dropped, which ends the upload's reading.
+        if feed.at < feed.size {
+            self.feed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(feed);
+        }
+        Ok(())
+    }
+
     /// At exit: removes the file of a download still running.
     pub fn remove_partial(&self) {
         if let Some(p) = self
@@ -605,6 +675,9 @@ pub struct Progress {
     count: usize,
     done: u64,
     total: Option<u64>,
+    /// Send now the bytes of this entry of [`sftp_offer`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    want: Option<usize>,
 }
 
 /// Goes on while the session is open and the user did not stop it.
@@ -865,15 +938,12 @@ pub async fn sftp_download(
     let names = names.iter().map(|n| unb64(n)).collect::<Res<Vec<_>>>()?;
     let (slot, raw) = session(&sessions, id).await?;
     let charset = slot.charset.expect("checked in session");
-    let Some(local) = taken
-        .as_deref()
-        .and_then(|t| t.first())
-        .map(|i| i.local.clone())
+    let Some(Source::Disk(local, _)) = taken.as_deref().and_then(|t| t.first()).map(|i| &i.src)
     else {
         return Err(trs!("Najpierw wybierz folder.", "Choose the folder first.").into());
     };
     // Again: the folder may have changed while the download waited.
-    crate::rdp_files::check_save_folder(&store, &local)?;
+    crate::rdp_files::check_save_folder(&store, local)?;
     let _busy = Busy::take(&slot)?;
     let go = Go {
         sessions: &sessions,
@@ -906,11 +976,12 @@ pub async fn sftp_download(
                     count: names.len(),
                     done,
                     total: size,
+                    want: None,
                 });
             }
         };
         let on = || go.on();
-        download_into(&raw, remote, &local, &name, &on, &mut report, &slot.partial)
+        download_into(&raw, remote, local, &name, &on, &mut report, &slot.partial)
             .await
             // The channel may be what broke: the next transfer opens a new one.
             .inspect_err(|_| forget_channel(&slot))
@@ -1004,10 +1075,9 @@ pub async fn sftp_pick_download<R: Runtime>(
     store.require_unlocked()?;
     crate::rdp_files::check_save_folder(&store, &local)?;
     let item = Item {
-        local,
+        src: Source::Disk(local, None),
         rel: "folder".into(),
         dir: true,
-        id: None,
     };
     Ok(Some(slot.keep_pick(vec![item])?.batch))
 }
@@ -1043,8 +1113,7 @@ pub async fn sftp_pick_upload<R: Runtime>(
             Some(Item {
                 rel: local.file_name()?.into(),
                 dir: false,
-                id: identity(&m),
-                local,
+                src: Source::Disk(local, identity(&m)),
             })
         })
         .collect();
@@ -1078,6 +1147,94 @@ pub async fn sftp_take_drop(
     slot.keep_pick(items)
 }
 
+/// A file or folder dragged into the page: its path inside what was dropped (`/` between the
+/// names) and, for a file, its size.
+#[derive(serde::Deserialize)]
+pub struct Offered {
+    path: String,
+    dir: bool,
+    #[serde(default)]
+    size: u64,
+}
+
+/// The page's entries as an upload batch. Each a plain path, a folder before what is in it.
+fn offered(entries: Vec<Offered>, room: usize) -> Res<Vec<Item>> {
+    if entries.len() > room {
+        return Err(too_many());
+    }
+    let mut folders = HashSet::new();
+    entries
+        .into_iter()
+        .map(|Offered { path, dir, size }| {
+            let plain = |name: &str| {
+                !matches!(name, "" | "." | "..")
+                    // A separator on Windows, here or on the server.
+                    && !name.contains('\\')
+                    // A drive letter would replace the path built so far.
+                    && !(cfg!(windows) && name.contains(':'))
+                    && !name.chars().any(model::hidden_char)
+            };
+            let parent = path.rsplit_once('/').map(|(p, _)| p);
+            if path.len() > MAX_NAME
+                || !path.split('/').all(plain)
+                || parent.is_some_and(|p| !folders.contains(p))
+            {
+                let name = shown(Charset::UTF8, path.as_bytes());
+                return Err(tr!("Zła nazwa: „{name}”.", "Bad name: “{name}”."));
+            }
+            let rel = path.split('/').collect();
+            if dir {
+                folders.insert(path);
+            }
+            Ok(Item {
+                src: Source::Page(size),
+                rel,
+                dir,
+            })
+        })
+        .collect()
+}
+
+/// Files and folders dragged into the page, queued for this session's upload like picked ones.
+#[tauri::command]
+pub fn sftp_offer(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+    entries: Vec<Offered>,
+) -> Res<Pick> {
+    store.require_unlocked()?;
+    let slot = sessions.sftp_slot(id)?;
+    let items = offered(entries, slot.room())?;
+    if items.is_empty() {
+        return Err(trs!("Nie ma czego wysłać.", "Nothing to send.").into());
+    }
+    slot.keep_pick(items)
+}
+
+/// The next piece of the file the upload asked for (raw bytes; where they belong is in the
+/// headers). Taken behind the lock screen too: a running transfer goes on, and nothing but
+/// the upload that asked reads this.
+#[tauri::command]
+pub async fn sftp_chunk(sessions: State<'_, Sessions>, request: Request<'_>) -> Res<()> {
+    let bad = || trs!("Zła porcja pliku.", "Bad piece of a file.").to_string();
+    let number = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(bad)
+    };
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err(bad());
+    };
+    let slot = sessions.sftp_slot(number("mugs-id")?)?;
+    let item = usize::try_from(number("mugs-item")?).map_err(|_| bad())?;
+    slot.fill(number("mugs-batch")?, item, number("mugs-offset")?, data)
+        .await
+}
+
 /// Sends `local` to the server as `remote`. Without `replace` an existing server file is never
 /// touched (exclusive create); a file we created and did not finish is removed.
 async fn upload_one(
@@ -1089,7 +1246,6 @@ async fn upload_one(
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<()> {
-    use tokio::io::AsyncReadExt as _;
     // A regular file only (one replaced by a FIFO since it was picked would hang the upload).
     let file = vault::open_file(local).map_err(|e| format!("{}: {e}", local.display()))?;
     let mut file = tokio::fs::File::from_std(file);
@@ -1105,7 +1261,65 @@ async fn upload_one(
         )
         .into());
     }
-    let size = Some(meta.len());
+    let size = meta.len();
+    upload_from(raw, &mut file, size, false, remote, replace, on, progress).await
+}
+
+/// The next bytes of the file, stopping meanwhile when told to. `idle`: the longest wait.
+async fn read_some(
+    from: &mut (dyn AsyncRead + Unpin + Send),
+    buf: &mut [u8],
+    idle: Duration,
+    on: &(dyn Fn() -> Res<()> + Sync),
+) -> Res<usize> {
+    let since = Instant::now();
+    let mut read = std::pin::pin!(from.read(buf));
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), &mut read).await {
+            Ok(n) => return n.map_err(|e| e.to_string()),
+            Err(_) if since.elapsed() < idle => on()?,
+            Err(_) => {
+                return Err(trs!(
+                    "Dane pliku nie dotarły na czas.",
+                    "The file's data did not come in time."
+                )
+                .into());
+            }
+        }
+    }
+}
+
+/// [`upload_one`] from any reader. `page`: the data is the page's, which may stall or stop
+/// short of `size`.
+#[allow(clippy::too_many_arguments)]
+async fn upload_from(
+    raw: &RawSftpSession,
+    from: &mut (dyn AsyncRead + Unpin + Send),
+    size: u64,
+    page: bool,
+    remote: SftpString,
+    replace: bool,
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Res<()> {
+    let idle = if page {
+        Duration::from_secs(REQUEST_SECS)
+    } else {
+        Duration::MAX
+    };
+    // Measured on OpenSSH over a LAN: 32 KB writes ~8 MB/s, 128 KB ~13 MB/s.
+    let chunk = match raw.limits().await {
+        Ok(l) if l.max_write_len >= u64::from(SAFE_WRITE) => {
+            l.max_write_len.min(CHUNK.into()) as usize
+        }
+        _ => SAFE_WRITE as usize,
+    };
+    let mut buf = vec![0u8; chunk];
+    // The first piece before a server file is cut: one that cannot be read leaves it alone.
+    let mut n = read_some(from, &mut buf, idle, on).await?;
+    if page && n == 0 && size > 0 {
+        return Err(cut_short());
+    }
     let flags = OpenFlags::WRITE
         | OpenFlags::CREATE
         | if replace {
@@ -1120,24 +1334,12 @@ async fn upload_one(
         .handle;
     let result = async {
         let mut offset = 0u64;
-        // Measured on OpenSSH over a LAN: 32 KB writes ~8 MB/s, 128 KB ~13 MB/s.
-        let chunk = match raw.limits().await {
-            Ok(l) if l.max_write_len >= u64::from(SAFE_WRITE) => {
-                l.max_write_len.min(CHUNK.into()) as usize
-            }
-            _ => SAFE_WRITE as usize,
-        };
-        let mut buf = vec![0u8; chunk];
         // Writes sent and not yet confirmed (each holds its copy of the data), and bytes confirmed.
         let mut acks: VecDeque<(u64, russh_sftp::client::rawsession::PendingWrite)> =
             VecDeque::with_capacity(IN_FLIGHT);
         let (mut acked, started) = (0u64, Instant::now());
         loop {
             on()?;
-            let n = file
-                .read(&mut buf)
-                .await
-                .map_err(|e| format!("{}: {e}", local.display()))?;
             if n == 0 {
                 break;
             }
@@ -1153,10 +1355,14 @@ async fn upload_one(
                     .map_err(error)?,
             ));
             offset += n as u64;
-            progress(offset, size);
+            progress(offset, Some(size));
+            n = read_some(from, &mut buf, idle, on).await?;
         }
         for (_, ack) in acks {
             ack.await.map_err(error)?;
+        }
+        if page && offset != size {
+            return Err(cut_short());
         }
         Ok(())
     }
@@ -1172,6 +1378,10 @@ async fn upload_one(
         (Ok(()), Err(e)) => Err(error(e)),
         (Ok(()), Ok(_)) => Ok(()),
     }
+}
+
+fn cut_short() -> String {
+    trs!("Plik dotarł niecały.", "The file did not arrive complete.").into()
 }
 
 #[derive(Serialize, Debug)]
@@ -1275,9 +1485,13 @@ async fn taken_names(
     Ok(taken)
 }
 
+/// Asks the page for a file (entry, size, which of how many files) and gives its reader.
+type PageFile<'a> = dyn Fn(usize, u64, usize, usize) -> DuplexStream + Sync + 'a;
+
 /// The file, which of how many, bytes done, its size.
 type FileProgress<'a> = dyn FnMut(&Path, usize, usize, u64, Option<u64>) + Send + 'a;
 
+#[allow(clippy::too_many_arguments)]
 async fn send_items(
     raw: &RawSftpSession,
     charset: Charset,
@@ -1285,6 +1499,7 @@ async fn send_items(
     items: &[Item],
     // The server files the user agreed to replace (`None`: not asked yet).
     approved: Option<&HashSet<Vec<u8>>>,
+    page: &PageFile<'_>,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut FileProgress<'_>,
 ) -> Res<Uploaded> {
@@ -1310,7 +1525,7 @@ async fn send_items(
     }
     let count = items.iter().filter(|i| !i.dir).count();
     let mut sent = 0;
-    for (item, name) in items.iter().zip(&names) {
+    for (at, (item, name)) in items.iter().zip(&names).enumerate() {
         on()?;
         let remote = dir.join(name);
         let result = if item.dir {
@@ -1326,7 +1541,29 @@ async fn send_items(
             let mut report = |done, size| progress(&item.rel, sent, count, done, size);
             // Cut only what was asked about; anything else must be new.
             let replace = approved.is_some_and(|a| a.contains(remote.as_bytes()));
-            upload_one(raw, &item.local, item.id, remote, replace, on, &mut report).await
+            match &item.src {
+                Source::Disk(local, id) => {
+                    upload_one(raw, local, *id, remote, replace, on, &mut report).await
+                }
+                Source::Page(size) => {
+                    let mut from: Box<dyn AsyncRead + Unpin + Send> = if *size == 0 {
+                        Box::new(tokio::io::empty())
+                    } else {
+                        Box::new(page(at, *size, sent, count))
+                    };
+                    upload_from(
+                        raw,
+                        &mut from,
+                        *size,
+                        true,
+                        remote,
+                        replace,
+                        on,
+                        &mut report,
+                    )
+                    .await
+                }
+            }
         };
         result.map_err(|e| {
             let name = item.rel.display();
@@ -1403,8 +1640,22 @@ pub async fn sftp_upload(
                     count,
                     done,
                     total: size,
+                    want: None,
                 });
             }
+        };
+        // Never held back as other progress is: the upload waits for the answer.
+        let page = |item: usize, size, index, count| {
+            let from = slot.feed(batch, item, size);
+            let _ = progress.send(Progress {
+                file: items[item].rel.display().to_string(),
+                index,
+                count,
+                done: 0,
+                total: Some(size),
+                want: Some(item),
+            });
+            from
         };
         let on = || go.on();
         let approved = replace.then(|| {
@@ -1415,17 +1666,21 @@ pub async fn sftp_upload(
                 .map(|(_, names)| names.clone())
                 .unwrap_or_default()
         });
-        let mut done = send_items(
+        let done = send_items(
             &raw,
             charset,
             &dir,
             &items,
             approved.as_ref(),
+            &page,
             &on,
             &mut report,
         )
         .await
-        .inspect_err(|_| forget_channel(&slot))?;
+        .inspect_err(|_| forget_channel(&slot));
+        // A file left unfinished takes no more of the page's bytes.
+        *slot.feed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut done = done?;
         if done.total > 0 {
             let mut asked = slot.asked.lock().unwrap_or_else(PoisonError::into_inner);
             asked.retain(|(b, _)| *b != batch);
@@ -2042,6 +2297,10 @@ mod tests {
         );
     }
 
+    fn no_page(_: usize, _: u64, _: usize, _: usize) -> DuplexStream {
+        panic!("nothing from the page here")
+    }
+
     async fn send(
         raw: &RawSftpSession,
         items: &[Item],
@@ -2050,7 +2309,17 @@ mod tests {
     ) -> Res<Uploaded> {
         let dir = SftpString::from("/home");
         let mut quiet = |_: &Path, _, _, _, _| {};
-        send_items(raw, Charset::UTF8, &dir, items, approved, on, &mut quiet).await
+        send_items(
+            raw,
+            Charset::UTF8,
+            &dir,
+            items,
+            approved,
+            &no_page,
+            on,
+            &mut quiet,
+        )
+        .await
     }
 
     /// `drop/a.txt`, `drop/deep/b.txt`, `drop/empty/` and (Unix) a link and a socket.
@@ -2111,10 +2380,9 @@ mod tests {
         let items = |n| {
             (0..n)
                 .map(|i| Item {
-                    local: "x".into(),
+                    src: Source::Disk("x".into(), None),
                     rel: format!("{i}").into(),
                     dir: false,
-                    id: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -2130,10 +2398,9 @@ mod tests {
     fn a_backslash_name_never_leads_out_of_the_folder() {
         let named = |n: &str| {
             let item = Item {
-                local: "x".into(),
+                src: Source::Disk("x".into(), None),
                 rel: n.into(),
                 dir: false,
-                id: None,
             };
             remote_names(Charset::UTF8, &[item])
         };
@@ -2141,6 +2408,174 @@ mod tests {
             assert!(named(bad).is_err(), "{bad}");
         }
         assert_eq!(named(r"a\b..c").unwrap(), [br"a\b..c".to_vec()]);
+    }
+
+    fn entry(path: &str, dir: bool, size: u64) -> Offered {
+        Offered {
+            path: path.into(),
+            dir,
+            size,
+        }
+    }
+
+    #[test]
+    fn a_page_offers_plain_paths_folders_first() {
+        let one = |p: &str| offered(vec![entry(p, false, 1)], 10);
+        for bad in [
+            "",
+            "/a",
+            "a/",
+            "..",
+            ".",
+            "../a",
+            r"a\b",
+            "a\nb",
+            "a\u{202e}b",
+            "gone/a",
+        ] {
+            assert!(one(bad).is_err(), "{bad:?}");
+        }
+        assert!(one("a..b").is_ok());
+        assert!(one(&"a".repeat(MAX_NAME + 1)).is_err());
+        let file_as_folder = vec![entry("a", false, 1), entry("a/b", false, 1)];
+        assert!(offered(file_as_folder, 10).is_err());
+        let tree = || vec![entry("d", true, 0), entry("d/b", false, 1)];
+        assert_eq!(offered(tree(), 2).unwrap().len(), 2);
+        assert!(offered(tree(), 1).is_err(), "never cut short");
+    }
+
+    /// Sends `items` with the page answering each request with the pieces of `give` (offset,
+    /// bytes). Returns the result, the entries asked for and whether each piece was taken.
+    async fn send_from_page(
+        raw: &RawSftpSession,
+        items: &[Item],
+        approved: Option<&HashSet<Vec<u8>>>,
+        give: &(dyn Fn(usize) -> Vec<(u64, Vec<u8>)> + Sync),
+        on: &(dyn Fn() -> Res<()> + Sync),
+    ) -> (Res<Uploaded>, Vec<usize>, Vec<bool>) {
+        let slot = Slot::default();
+        let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let page = |item, size, _, _| {
+            let from = slot.feed(7, item, size);
+            ask.send(item).unwrap();
+            from
+        };
+        let dir = SftpString::from("/home");
+        let mut quiet = |_: &Path, _, _, _, _| {};
+        let send = send_items(
+            raw,
+            Charset::UTF8,
+            &dir,
+            items,
+            approved,
+            &page,
+            on,
+            &mut quiet,
+        );
+        tokio::pin!(send);
+        let (mut wants, mut taken) = (Vec::new(), Vec::new());
+        let answer = async {
+            while let Some(item) = asked.recv().await {
+                wants.push(item);
+                for (at, data) in give(item) {
+                    taken.push(slot.fill(7, item, at, &data).await.is_ok());
+                }
+            }
+        };
+        let result = tokio::select! {
+            r = &mut send => r,
+            () = answer => unreachable!(),
+        };
+        (result, wants, taken)
+    }
+
+    #[tokio::test]
+    async fn a_late_piece_of_another_file_leaves_the_running_one_alone() {
+        let slot = Slot::default();
+        let mut from = slot.feed(7, 1, 4);
+        assert!(slot.fill(6, 1, 0, &[1]).await.is_err());
+        assert!(slot.fill(7, 0, 0, &[1]).await.is_err());
+        slot.fill(7, 1, 0, &[1; 4]).await.unwrap();
+        let mut got = Vec::new();
+        from.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, [1; 4]);
+    }
+
+    #[tokio::test]
+    async fn page_files_arrive_whole_and_are_asked_for_only_after_the_replace_question() {
+        let (fs, raw) = connect(&[]).await;
+        let big: Vec<u8> = (0..PAGE_CHUNK * 2 + 5).map(|i| i as u8).collect();
+        let items = offered(
+            vec![
+                entry("d", true, 0),
+                entry("d/big", false, big.len() as u64),
+                entry("d/none", false, 0),
+                entry("d/empty", true, 0),
+            ],
+            10,
+        )
+        .unwrap();
+        let on = || Ok(());
+        let give = |_| {
+            big.chunks(PAGE_CHUNK)
+                .enumerate()
+                .map(|(i, c)| ((i * PAGE_CHUNK) as u64, c.to_vec()))
+                .collect()
+        };
+        let (done, wants, taken) = send_from_page(&raw, &items, None, &give, &on).await;
+        assert_eq!(done.unwrap().sent, 2);
+        assert_eq!(wants, [1], "an empty file needs no data");
+        assert!(taken.iter().all(|&t| t));
+        {
+            let fs = fs.lock().unwrap();
+            assert_eq!(fs.files[b"/home/d/big".as_slice()], big);
+            assert!(fs.files[b"/home/d/none".as_slice()].is_empty());
+            assert!(fs.dirs.contains(b"/home/d/empty".as_slice()));
+        }
+        let (done, wants, _) = send_from_page(&raw, &items, None, &give, &on).await;
+        assert_eq!(done.unwrap().total, 2);
+        assert!(wants.is_empty(), "nothing asked of the page before the yes");
+    }
+
+    #[tokio::test]
+    async fn bad_or_missing_page_data_leaves_no_new_file_and_no_cut_one() {
+        let (fs, raw) = connect(&[(b"a", b"theirs")]).await;
+        let file = |name: &str| offered(vec![entry(name, false, 4)], 10).unwrap();
+        let approved: HashSet<Vec<u8>> = [b"/home/a".to_vec()].into();
+        let on = || Ok(());
+        // Nothing comes (a stalled or reloaded page): the server's file is not even cut.
+        let none = |_| Vec::new();
+        let (done, _, _) = send_from_page(&raw, &file("a"), Some(&approved), &none, &on).await;
+        assert!(done.unwrap_err().contains("na czas"));
+        // Stopped while waiting.
+        let calls = AtomicU64::new(0);
+        let stop = || {
+            if calls.fetch_add(1, Ordering::Relaxed) >= 4 {
+                Err("Przerwano.".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let (done, _, _) = send_from_page(&raw, &file("a"), Some(&approved), &none, &stop).await;
+        assert!(done.unwrap_err().contains("Przerwano"));
+        assert_eq!(fs.lock().unwrap().files[b"/home/a".as_slice()], b"theirs");
+        // Too much, the wrong place, nothing: the file ends there.
+        for (at, data) in [(0, vec![0; 5]), (1, vec![0; 2]), (0, vec![])] {
+            let give = |_| vec![(at, data.clone())];
+            let (done, _, taken) = send_from_page(&raw, &file("new"), None, &give, &on).await;
+            assert!(done.is_err());
+            assert_eq!(taken, [false]);
+        }
+        // Short of its size: the part written is removed.
+        let half = |_| vec![(0, vec![1; 2])];
+        let (done, _, _) = send_from_page(&raw, &file("new"), None, &half, &on).await;
+        assert!(done.is_err());
+        assert!(
+            !fs.lock()
+                .unwrap()
+                .files
+                .contains_key(b"/home/new".as_slice())
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2186,9 +2621,18 @@ mod tests {
         let mut asked = 0;
         let mut count = |_: &Path, _, _, _, _| asked += 1;
         let dir = SftpString::from("/home");
-        let done = send_items(&raw, Charset::UTF8, &dir, &items, None, &on, &mut count)
-            .await
-            .unwrap();
+        let done = send_items(
+            &raw,
+            Charset::UTF8,
+            &dir,
+            &items,
+            None,
+            &no_page,
+            &on,
+            &mut count,
+        )
+        .await
+        .unwrap();
         assert_eq!((done.sent, done.total), (0, 2));
         assert_eq!(asked, items.len(), "the look at the server shows progress");
         assert_eq!(

@@ -40,6 +40,10 @@ const device = { logFolder: null as string | null, downloadFolder: null as strin
 let sftpPicked: { name: string; size: number; dir?: boolean }[] = [];
 let dropped: typeof sftpPicked = [];
 let dropToken = 0;
+/** Batches dragged into the page (`sftp_offer`), and the piece stream the upload waits for. */
+const offers = new Map<number, typeof sftpPicked>();
+let offerBatch = 100;
+let feed: { batch: number; item: number; at: number; size: number; done: () => void; stop: (e: string) => void } | null = null;
 const VT_KEYS = [
   ...Array.from({ length: 20 }, (_, i) => `f${i + 1}`), 'help', 'do',
   ...Array.from({ length: 15 }, (_, i) => `udk-f${i + 6}`),
@@ -756,7 +760,7 @@ function rdpInput(id: number, input: any[]) {
   }
 }
 
-export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
+export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: { headers: Record<string, string> }): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
     case 'app_version': return '0.6.0-dev';
@@ -1142,18 +1146,61 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       dropped = [];
       return { batch: 1, name: sftpPicked[0].name, count: sftpPicked.length };
     }
-    case 'sftp_forget': return null;
+    case 'sftp_offer': {
+      need();
+      const items = (a.entries as { path: string; dir: boolean; size: number }[]).map((e) => ({ name: e.path, size: e.size, dir: e.dir }));
+      if (!items.length) throw 'Nie ma czego wysłać.';
+      offers.set(++offerBatch, items);
+      const top = items.filter((i) => !i.name.includes('/'));
+      return { batch: offerBatch, name: top[0].name, count: top.length };
+    }
+    case 'sftp_chunk': {
+      const [batch, item, offset] = ['mugs-batch', 'mugs-item', 'mugs-offset'].map((h) => Number(options!.headers[h]));
+      if (!feed || feed.batch !== batch || feed.item !== item) throw 'Przesyłanie tego pliku już nie trwa.';
+      const n = (a as unknown as Uint8Array).length;
+      if (offset !== feed.at || !n || n > 1 << 20 || offset + n > feed.size) throw 'Zła porcja pliku.';
+      feed.at += n;
+      if (feed.at === feed.size) feed.done();
+      return null;
+    }
+    case 'sftp_forget': offers.delete(a.batch); return null;
     case 'sftp_upload': {
       const dir = atob(a.dir);
       const list = sftpFs[dir] ?? [];
-      const exists = sftpPicked.filter((p) => list.some((e) => e.name === p.name)).map((p) => p.name);
+      const offered = offers.get(a.batch);
+      const picked = offered?.filter((p) => !p.name.includes('/')) ?? sftpPicked;
+      const exists = picked.filter((p) => list.some((e) => e.name === p.name)).map((p) => p.name);
       if (exists.length && !a.replace) return { sent: 0, exists: exists.slice(0, 5), total: exists.length };
-      for (const p of sftpPicked) if (!list.some((e) => e.name === p.name)) list.push({ name: p.name, size: p.size, dir: p.dir });
-      const sent = sftpPicked.filter((p) => !p.dir).length;
-      sftpPicked = [];
-      return { sent, exists: [], total: 0 };
+      const finish = () => {
+        for (const p of picked) if (!list.some((e) => e.name === p.name)) list.push({ name: p.name, size: p.size, dir: p.dir });
+        const sent = (offered ?? picked).filter((p) => !p.dir).length;
+        if (offered) offers.delete(a.batch);
+        else sftpPicked = [];
+        return { sent, exists: [], total: 0 };
+      };
+      if (!offered) return finish();
+      return (async () => {
+        const count = offered.filter((p) => !p.dir).length;
+        let index = 0;
+        try {
+          for (const [item, p] of offered.entries()) {
+            if (p.dir) continue;
+            if (p.size) {
+              await new Promise<void>((done, stop) => {
+                feed = { batch: a.batch, item, at: 0, size: p.size, done, stop };
+                a.progress.onmessage({ file: p.name, index, count, done: 0, total: p.size, want: item });
+              });
+            }
+            index++;
+          }
+          return finish();
+        } finally {
+          feed = null;
+          offers.delete(a.batch);
+        }
+      })();
     }
-    case 'sftp_cancel': return null;
+    case 'sftp_cancel': feed?.stop('Przerwano.'); return null;
     case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
     case 'snippets_get': need(); return JSON.parse(JSON.stringify(snippets));
     case 'snippet_save': {

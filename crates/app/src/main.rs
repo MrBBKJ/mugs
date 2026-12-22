@@ -192,6 +192,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sftp::sftp_pick_upload,
             sftp::sftp_upload,
             sftp::sftp_take_drop,
+            sftp::sftp_offer,
+            sftp::sftp_chunk,
             sftp::sftp_forget,
             sftp::sftp_cancel,
             store::session_look,
@@ -451,13 +453,23 @@ mod ipc_tests {
     }
 
     fn call_from(w: &Window, origin: &str, cmd: &str, args: Value) -> Result<Value, Value> {
+        invoke(w, origin, cmd, InvokeBody::Json(args), Default::default())
+    }
+
+    fn invoke(
+        w: &Window,
+        origin: &str,
+        cmd: &str,
+        body: InvokeBody,
+        headers: tauri::http::HeaderMap,
+    ) -> Result<Value, Value> {
         let request = InvokeRequest {
             cmd: cmd.into(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
             url: origin.parse().unwrap(),
-            body: InvokeBody::Json(args),
-            headers: Default::default(),
+            body,
+            headers,
             invoke_key: INVOKE_KEY.into(),
         };
         get_ipc_response(w, request).map(|b| b.deserialize::<Value>().unwrap())
@@ -741,12 +753,28 @@ mod ipc_tests {
             ),
             ("sftp_cwd", json!({ "id": id })),
             ("sftp_take_drop", json!({ "id": id, "token": 1 })),
+            ("sftp_offer", json!({ "id": id, "entries": [] })),
         ] {
             let e = call(&w, command, body).unwrap_err();
             assert!(e.to_string().contains("zablokowany"), "{e}");
         }
         let e = call(&w, "sftp_cancel", json!({ "id": 999_999 })).unwrap_err();
         assert!(e.to_string().contains("zamknięta"), "{e}");
+        // Pieces of files are raw bytes with their place in the headers.
+        let piece = |body| {
+            let mut headers = tauri::http::HeaderMap::new();
+            for (name, value) in [("mugs-id", id), ("mugs-batch", 0), ("mugs-item", 0)] {
+                headers.insert(name, value.into());
+            }
+            headers.insert("mugs-offset", 0.into());
+            invoke(&w, "http://localhost:1420", "sftp_chunk", body, headers)
+                .unwrap_err()
+                .to_string()
+        };
+        let e = piece(InvokeBody::Raw(vec![1]));
+        assert!(e.contains("już nie trwa"), "{e}");
+        let e = piece(InvokeBody::Json(json!([1])));
+        assert!(e.contains("Zła porcja"), "{e}");
     }
 
     #[test]
