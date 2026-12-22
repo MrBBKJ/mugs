@@ -246,6 +246,10 @@ export interface Snippet {
   /** Only for this host or the hosts in this folder; missing or `null`: every host. */
   target?: string | null;
 }
+/** What goes into an export file. `nodes`: ids of the picked hosts and folders, `null` all, `[]` none. */
+export interface ExportPick {
+  nodes: string[] | null; passwords: boolean; defaults: boolean; keymaps: boolean; snippets: boolean; program: boolean;
+}
 export type ImportSource = 'ssh-config' | 'mremoteng' | 'mugs';
 /** What an import file holds (`import::Preview`); passwords never, only whether a host has one. */
 export interface ImportPreview {
@@ -266,6 +270,8 @@ export interface ImportPreview {
     defaults: boolean;
     /** The page's own settings (`prefs.ts`). */
     ui: Record<string, string>;
+    /** The file holds program settings. */
+    program: boolean;
   } | null;
 }
 
@@ -573,8 +579,8 @@ export const api = {
     take?: { defaults: boolean; program: boolean; snippets: boolean } }) =>
     call<string | null>('import_apply', a),
   /** Writes an export file where the user picks; `false`: cancelled. `current`: the master password. */
-  exportSave: (current: string, password: string, ui: Record<string, string>) =>
-    call<boolean>('export_save', { current, password, ui }),
+  exportSave: (current: string, password: string, ui: Record<string, string>, pick: ExportPick) =>
+    call<boolean>('export_save', { current, password, ui, pick }),
   sftpList: (id: number, path: string | null, child: string | null = null) =>
     call<SftpListing>('sftp_list', { id, path, child }),
   /** Where a download goes, asked (if not set) when it is queued; `null`: cancelled. */

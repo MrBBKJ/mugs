@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import NewPassword from './NewPassword.svelte';
   import { t } from './i18n';
 
   /** A small window asking for one or more passwords (never stored, cleared as soon as the call ends). */
-  let { title, fields, ok, waiting = '', newPassword = false, newLabel = '', run, onclose }: {
+  let { title, fields, ok, waiting = '', newPassword = false, newLabel = '', children, blocked = false, run, onclose }: {
+    /** Above the password fields. */
+    children?: Snippet;
+    /** The button that does it stays off. */
+    blocked?: boolean;
     /** The new password's label, when it is not a new master password. */
     newLabel?: string;
     title: string;
@@ -53,6 +57,7 @@
 <dialog bind:this={dialog} aria-labelledby="pw-title" oncancel={(e) => { e.preventDefault(); if (!busy) onclose(false); }}>
   <form onsubmit={submit}>
     <h2 id="pw-title">{title}</h2>
+    {@render children?.()}
     {#each fields as f, i (i)}
       <label for="pw-{i}">{f.label}</label>
       <input id="pw-{i}" type="password" bind:value={values[i]} required autocomplete={f.autocomplete} disabled={busy} />
@@ -63,7 +68,7 @@
       {#if busy && waiting}<span class="wait" role="status">{waiting}</span>{/if}
       <span class="spacer"></span>
       <button type="button" disabled={busy} onclick={() => onclose(false)}>{t('session.cancel')}</button>
-      <button type="submit" class="primary" disabled={busy || (newPassword && !nextOk)}>{ok}</button>
+      <button type="submit" class="primary" disabled={busy || blocked || (newPassword && !nextOk)}>{ok}</button>
     </div>
   </form>
 </dialog>

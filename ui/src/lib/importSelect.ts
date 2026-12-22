@@ -25,3 +25,18 @@ export function state(rows: Row[], sel: Set<number>, i?: number): boolean | null
   const n = hs.filter((h) => sel.has(h)).length;
   return n === 0 ? false : n === hs.length ? true : null;
 }
+
+/** The host tree as rows in preorder. An empty folder is a row of its own that can be picked like a host
+ *  (`folder: false`); `dir` says it is a folder. */
+export function treeRows<N extends { folder: boolean; children: N[] }>(nodes: N[], depth = 0): (Row & { node: N; dir: boolean })[] {
+  return nodes.flatMap((node) => [
+    { depth, node, dir: node.folder, folder: node.folder && node.children.length > 0 },
+    ...treeRows(node.children, depth + 1),
+  ]);
+}
+
+/** Ids for an export: `null` all of them, else the picked rows and the wholly picked folders. */
+export function pickedIds(rows: (Row & { node: { id: string } })[], sel: Set<number>): string[] | null {
+  if (rows.length && state(rows, sel) === true) return null;
+  return rows.flatMap((r, i) => (state(rows, sel, i) === true ? [r.node.id] : []));
+}

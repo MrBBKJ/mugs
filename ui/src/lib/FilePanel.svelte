@@ -2,10 +2,10 @@
   import { onMount } from 'svelte';
   import { api, AUTO_LOCK_CHOICES, type FileSettings, type YubiKeyView } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import ExportDialog from './ExportDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
   import { t } from './i18n';
-  import { collectPrefs } from './prefs';
 
   let { onswitched, folders, dirty, onimported }: {
     /** Folders an import can go into. */
@@ -76,11 +76,6 @@
     await load();
   }
 
-  async function exportFile([current, password]: string[]) {
-    error = done = '';
-    if (await api.exportSave(current, password, collectPrefs())) done = t('settings.file.exported');
-  }
-
   // The main password proves the owner is at the keyboard; the key itself is touched afterwards.
   async function addYubikey([password]: string[]) {
     await api.yubikeyAdd(password);
@@ -108,7 +103,7 @@
   <section class="set">
     <h3>{t('settings.file.transfer')}</h3>
     <div class="set-row buttons">
-      <button type="button" disabled={busy} onclick={() => (asking = 'export')}>{t('settings.file.export')}</button>
+      <button type="button" disabled={busy} onclick={() => { error = done = ''; asking = 'export'; }}>{t('settings.file.export')}</button>
       <button type="button" disabled={busy} onclick={() => (importing = dirty ? 'ask' : 'open')}>{t('settings.file.import')}</button>
     </div>
   </section>
@@ -162,8 +157,7 @@
       { label: t('settings.file.current'), autocomplete: 'current-password' },
     ]} />
 {:else if asking === 'export'}
-  <PasswordWindow title={t('settings.file.exportTitle')} ok={t('settings.file.export')} run={exportFile} newPassword newLabel={t('host.import.filePassword')} onclose={() => (asking = null)}
-    fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />
+  <ExportDialog onclose={() => (asking = null)} ondone={() => { error = ''; done = t('settings.file.exported'); }} />
 {:else if asking === 'yubikey'}
   <PasswordWindow title={t('settings.file.addYubikey')} ok={t('settings.file.next')} waiting={t('settings.file.touch')} run={addYubikey} onclose={() => (asking = null)}
     fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />

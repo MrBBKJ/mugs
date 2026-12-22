@@ -6,6 +6,7 @@ import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
 import { MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
 import type {
+  ExportPick,
   Appearance, Bell, Binding, EffectiveView, Group, Inherits, KeyMap, KeyMapDef, LookValues, NodeInput, Nrcs, Protocol, RdpBackend, RdpSound, RdpSpeed, Resolved,
   Screen, SettingsInput, Snippet, TabColor, Template, TreeNode,
 } from './api';
@@ -453,6 +454,7 @@ let nextSession = 1;
 const enc = new TextEncoder();
 
 let ykKeys: { serial: number; added: number }[] = [];
+let exported: { pick: ExportPick; ui: Record<string, string> } | null = null;
 /** The file's master password; a change of it makes the old one stop working (as the app). */
 let masterPassword = 'Haslo-testowe-123!';
 const knownKeys = [
@@ -970,6 +972,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       need();
       if (a.current !== masterPassword) throw 'Obecne hasło jest nieprawidłowe.';
       if (!strongEnough(a.password)) throw WEAK_PASSWORD;
+      for (const id of a.pick.nodes ?? []) if (!path(id)) throw 'Element nie istnieje.';
+      exported = { pick: a.pick, ui: a.ui };
       return true;
     }
     case 'import_pick': if (a.source === 'mugs') return '/home/ja/mugs-export.mugs'; return a.source === 'mremoteng' ? 'C:\\Users\\ja\\AppData\\Roaming\\mRemoteNG\\confCons.xml' : '/home/ja/.ssh/config.d/praca';
@@ -982,7 +986,12 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
           ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via, exists: i === 1 }));
         return {
           ...base, rows, hosts: rows.filter((r) => !r.folder).length, folders: rows.filter((r) => r.folder).length, passwords: 'read',
-          mugs: { keymaps: [{ name: 'AIX', exists: true }], snippets: [{ name: 'df', exists: false, text: 'df -g\nerrpt -a', enter: true }], defaults: true, ui: { language: 'en' } },
+          // The parts follow the last export made here.
+          mugs: {
+            keymaps: exported?.pick.keymaps === false ? [] : [{ name: 'AIX', exists: true }],
+            snippets: exported?.pick.snippets === false ? [] : [{ name: 'df', exists: false, text: 'df -g\nerrpt -a', enter: true }],
+            defaults: exported?.pick.defaults ?? true, program: exported?.pick.program ?? true, ui: exported ? exported.ui : { language: 'en' },
+          },
         };
       }
       if (a.source === 'mremoteng' && a.password !== 'mR3m-wlasne') {

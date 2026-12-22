@@ -53,6 +53,7 @@
     try {
       preview = await api.importPreview(s, p !== null, password || null);
       picked = selectAll(preview.rows);
+      takeDefaults = takeProgram = takeUi = takeSnippets = false;
       folder ||= t('host.import.from', { source: { mremoteng: 'mRemoteNG', 'ssh-config': '~/.ssh/config', mugs: 'Mugs' }[s] });
       if (preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword') {
         await tick();
@@ -203,8 +204,8 @@
           <label class="chk"><input type="checkbox" bind:checked={takeSnippets} />{t('host.import.takeSnippets')}</label>
         {/if}
         {#if x.defaults}<label class="chk"><input type="checkbox" bind:checked={takeDefaults} />{t('host.import.takeDefaults')}</label>{/if}
-        <label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>
-        <label class="chk"><input type="checkbox" bind:checked={takeUi} />{t('host.import.takeUi')}</label>
+        {#if x.program}<label class="chk"><input type="checkbox" bind:checked={takeProgram} />{t('host.import.takeProgram')}</label>{/if}
+        {#if Object.keys(x.ui).length}<label class="chk"><input type="checkbox" bind:checked={takeUi} />{t('host.import.takeUi')}</label>{/if}
       {/if}
 
       {#if preview.skipped.length}

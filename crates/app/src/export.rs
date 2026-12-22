@@ -2,7 +2,8 @@
 //! settings that make sense on another computer, sealed like the hosts file ([`vault`]) under
 //! its own password. Never in it: approvals, YubiKey entries, remembered server keys, this
 //! computer's folders, key files. Importing adds beside what is there, under new ids, so no
-//! approval given here ever applies to what came in (the key map ids too).
+//! approval given here ever applies to what came in (the key map ids too). The user picks what
+//! goes in ([`Pick`]); the file says what it was written without.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -19,8 +20,10 @@ use crate::store::Store;
 
 type Res<T> = Result<T, String>;
 
-/// Of the export file itself; the document inside has its own schema number.
-const FORMAT: u32 = 1;
+/// Of the export file itself; the document inside has its own schema number. 2: written without
+/// the defaults or the program settings; a program that knows only 1 would put empty defaults
+/// over its own, so it must refuse such a file as newer. A full file stays 1.
+const FORMAT: u32 = 2;
 
 /// The page's own settings (`localStorage`) that travel; checked again by the page.
 const UI_KEYS: [&str; 5] = ["theme", "shortcuts", "language", "notify", "terminalPaste"];
@@ -31,9 +34,39 @@ pub(crate) struct Bundle {
     format: u32,
     schema: u32,
     pub document: Document,
-    program: Program,
+    #[serde(default)]
+    program: Option<Program>,
     #[serde(default)]
     pub ui: BTreeMap<String, String>,
+    /// The defaults were left out: the empty ones in `document` must replace nothing.
+    #[serde(default)]
+    no_defaults: bool,
+}
+
+/// What goes into the file.
+#[derive(Deserialize, Default)]
+pub struct Pick {
+    /// The chosen hosts and folders (a folder does not bring its contents); `None`: all.
+    nodes: Option<Vec<Uuid>>,
+    passwords: bool,
+    defaults: bool,
+    keymaps: bool,
+    snippets: bool,
+    program: bool,
+}
+
+#[cfg(test)]
+impl Pick {
+    pub(crate) fn all() -> Self {
+        Pick {
+            nodes: None,
+            passwords: true,
+            defaults: true,
+            keymaps: true,
+            snippets: true,
+            program: true,
+        }
+    }
 }
 
 /// The settings of `config.json` that mean the same on another computer (no folders).
@@ -182,8 +215,9 @@ pub(crate) fn build(
     store: &Store,
     session: u64,
     ui: BTreeMap<String, String>,
+    pick: &Pick,
 ) -> Res<Zeroizing<Vec<u8>>> {
-    let document = store.with_open(|o| {
+    let mut document = store.with_open(|o| {
         same_session(store, session)?;
         // Built anew: no history, device name or retired passwords of this file.
         Ok(Document {
@@ -197,17 +231,165 @@ pub(crate) fn build(
             ..Document::default()
         })
     })?;
+    cut(&mut document, pick);
     check_limits(&document)?;
     let bundle = Bundle {
-        format: FORMAT,
+        format: if pick.defaults && pick.program {
+            1
+        } else {
+            FORMAT
+        },
         schema: Document::SCHEMA,
         document,
-        program: Program::of(&Config::load(&store.data)),
-        ui: clean_ui(ui),
+        program: pick
+            .program
+            .then(|| Program::of(&Config::load(&store.data))),
+        // The page's settings are the program's too.
+        ui: if pick.program {
+            clean_ui(ui)
+        } else {
+            BTreeMap::new()
+        },
+        no_defaults: !pick.defaults,
     };
     Ok(Zeroizing::new(
         serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
     ))
+}
+
+/// Leaves in `doc` only what `pick` asks for, and what that needs to connect as it does here.
+fn cut(doc: &mut Document, pick: &Pick) {
+    if !pick.defaults {
+        // Into every host, before any is left out: the bastions added below need them too.
+        let mut nodes = std::mem::take(&mut doc.nodes);
+        let none = Document::new();
+        keep_defaults(&mut nodes, &none, |g| doc.defaults_of(g));
+        doc.nodes = nodes;
+        doc.defaults = Settings::default();
+        doc.rdp_defaults = Settings::default();
+    }
+    if let Some(chosen) = &pick.nodes {
+        let mut jumps = HashMap::new();
+        jumps_of(&doc.nodes, &mut Vec::new(), &mut jumps);
+        let mut keep: HashSet<Uuid> = chosen.iter().copied().collect();
+        let mut next: Vec<Uuid> = keep.iter().copied().collect();
+        follow(&jumps, &mut keep, &mut next);
+        // The default bastion only for a host that goes through it.
+        if let Some(j) = doc.defaults.jump {
+            if inherits_jump(&doc.nodes, &keep) && keep.insert(j) {
+                follow(&jumps, &mut keep, &mut vec![j]);
+            }
+            if !keep.contains(&j) {
+                doc.defaults.jump = None;
+            }
+        }
+        doc.nodes = prune(std::mem::take(&mut doc.nodes), &keep);
+        scrub(&mut doc.nodes, &chosen.iter().copied().collect());
+    }
+
+    let mut kept = HashSet::new();
+    let mut maps = HashSet::new();
+    let mut used = |s: &Settings| {
+        if let Some(KeyMap::Custom(id)) = s.keymap {
+            maps.insert(id);
+        }
+    };
+    used(&doc.defaults);
+    used(&doc.rdp_defaults);
+    each(&mut doc.nodes, &mut |n| {
+        kept.insert(n.id);
+        used(&n.settings);
+    });
+    if !pick.keymaps {
+        doc.keymaps.retain(|m| maps.contains(&m.id));
+    }
+    // One for a host that was not chosen would still be in the file.
+    if let Some(chosen) = &pick.nodes {
+        kept.retain(|id| chosen.contains(id));
+    }
+    doc.snippets
+        .retain(|s| pick.snippets && s.target.is_none_or(|t| kept.contains(&t)));
+
+    if !pick.passwords {
+        // The only secret in the settings.
+        each(&mut doc.nodes, &mut |n| n.settings.password = None);
+        doc.defaults.password = None;
+        doc.rdp_defaults.password = None;
+    }
+}
+
+/// Adds the bastions of `next`, and theirs; each id once, so a loop ends.
+fn follow(jumps: &HashMap<Uuid, Vec<Uuid>>, keep: &mut HashSet<Uuid>, next: &mut Vec<Uuid>) {
+    while let Some(id) = next.pop() {
+        for &j in jumps.get(&id).into_iter().flatten() {
+            if keep.insert(j) {
+                next.push(j);
+            }
+        }
+    }
+}
+
+/// Whether a kept SSH or Telnet host takes the defaults' bastion.
+fn inherits_jump(nodes: &[Node], keep: &HashSet<Uuid>) -> bool {
+    nodes.iter().any(|n| {
+        n.settings.jump.is_none()
+            && match &n.kind {
+                Kind::Folder { children } => inherits_jump(children, keep),
+                Kind::Host { .. } => {
+                    keep.contains(&n.id) && n.settings.protocol != Some(model::Protocol::Rdp)
+                }
+            }
+    })
+}
+
+/// Takes what the user did not tick off the nodes that came only as a way to a chosen one
+/// (a chosen node's folders stay whole). Returns whether anything chosen is in `nodes`.
+fn scrub(nodes: &mut [Node], chosen: &HashSet<Uuid>) -> bool {
+    let mut any = false;
+    for n in nodes {
+        let below = match &mut n.kind {
+            Kind::Folder { children } => scrub(children, chosen),
+            Kind::Host { .. } => false,
+        };
+        if below || chosen.contains(&n.id) {
+            any = true;
+            continue;
+        }
+        n.notes.clear();
+        n.settings.password = None;
+        n.settings.login_commands = None;
+        n.settings.answerback = None;
+    }
+    any
+}
+
+/// For each node: its own bastion and its folders'.
+fn jumps_of(nodes: &[Node], above: &mut Vec<Uuid>, out: &mut HashMap<Uuid, Vec<Uuid>>) {
+    for n in nodes {
+        let depth = above.len();
+        // An RDP host never goes through one: a value left there must not bring a host along.
+        let rdp = n.settings.protocol == Some(model::Protocol::Rdp);
+        above.extend(n.settings.jump.filter(|&j| j != NO_JUMP && !rdp));
+        out.insert(n.id, above.clone());
+        jumps_of(n.children(), above, out);
+        above.truncate(depth);
+    }
+}
+
+/// The nodes in `keep`, and the folders on their way.
+fn prune(nodes: Vec<Node>, keep: &HashSet<Uuid>) -> Vec<Node> {
+    nodes
+        .into_iter()
+        .filter_map(|mut n| {
+            if let Kind::Folder { children } = &mut n.kind {
+                *children = prune(std::mem::take(children), keep);
+                if !children.is_empty() {
+                    return Some(n);
+                }
+            }
+            keep.contains(&n.id).then_some(n)
+        })
+        .collect()
 }
 
 fn same_session(store: &Store, session: u64) -> Res<()> {
@@ -265,6 +447,7 @@ pub async fn export_save<R: Runtime>(
     current: String,
     password: String,
     ui: BTreeMap<String, String>,
+    pick: Pick,
 ) -> Res<bool> {
     use tauri_plugin_dialog::DialogExt as _;
     let (current, password) = (Zeroizing::new(current), Zeroizing::new(password));
@@ -287,7 +470,7 @@ pub async fn export_save<R: Runtime>(
         return Ok(false);
     };
     crate::file::blocking(app, move |store| {
-        let plain = build(store, session, ui)?;
+        let plain = build(store, session, ui, &pick)?;
         write(store, &path, &password, &plain)
     })
     .await?;
@@ -457,7 +640,7 @@ pub(crate) fn add(
     let from = &mut bundle.document;
     let ids = renew(doc, from)?;
     let mut nodes = std::mem::take(&mut from.nodes);
-    if take.defaults {
+    if take.defaults && !bundle.no_defaults {
         let [terminal, rdp] = take_defaults(doc, from)?;
         keep_defaults(&mut nodes, doc, |g| match g {
             model::Group::Terminal => &terminal,
@@ -527,14 +710,17 @@ pub(crate) fn add(
 }
 
 impl Bundle {
+    pub(crate) fn has_program(&self) -> bool {
+        self.program.is_some()
+    }
+
     /// This computer's program settings become the file's, if `take` asks for it.
     pub(crate) fn take_program(
         &self,
         take: Take,
     ) -> Option<impl FnOnce(&Store) -> Res<()> + use<>> {
-        let program = self.program.clone();
-        take.program
-            .then_some(move |store: &Store| program.apply(store))
+        let program = self.program.clone().filter(|_| take.program);
+        program.map(|program| move |store: &Store| program.apply(store))
     }
 }
 
@@ -604,7 +790,7 @@ mod tests {
         let ui = [("theme", "{}"), ("evil", "1")]
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .into();
-        let plain = build(store, store.session_now(), ui).unwrap();
+        let plain = build(store, store.session_now(), ui, &Pick::all()).unwrap();
         write(store, path, PW, &plain).unwrap();
         std::fs::read(path).unwrap()
     }
@@ -767,8 +953,9 @@ mod tests {
                 format: FORMAT,
                 schema: Document::SCHEMA,
                 document,
-                program: program.clone(),
+                program: Some(program.clone()),
                 ui: Default::default(),
+                no_defaults: false,
             };
             key.seal(&serde_json::to_vec(&bundle).unwrap()).unwrap()
         };
@@ -831,5 +1018,245 @@ mod tests {
         for bad in [here.path(), here.data.join("x.mugs")] {
             assert!(write(&here, &bad, PW, b"{}").is_err(), "{}", bad.display());
         }
+    }
+
+    /// Exported with `pick`: the file's plain text and the opened bundle.
+    fn picked(here: &Store, pick: Pick) -> (String, Bundle) {
+        let ui = [("theme".to_string(), "{}".to_string())].into();
+        let plain = build(here, here.session_now(), ui, &pick).unwrap();
+        let key = vault::Key::new(PW.as_bytes()).unwrap();
+        let bundle = open(&key.seal(&plain).unwrap(), PW).unwrap().unwrap();
+        (String::from_utf8(plain.to_vec()).unwrap(), bundle)
+    }
+
+    /// Imports into a new file with defaults of its own, everything ticked.
+    fn imported(bundle: Bundle) -> (tempfile::TempDir, Store, Document) {
+        let dir = tempfile::tempdir().unwrap();
+        let there = store(dir.path());
+        there
+            .change(|d| {
+                d.defaults.encoding = Some("windows-1250".into());
+                Ok(())
+            })
+            .unwrap();
+        let take = Take {
+            defaults: true,
+            program: true,
+            snippets: true,
+        };
+        assert_eq!(bundle.take_program(take).is_some(), bundle.has_program());
+        there
+            .change_with(|d| add(d, bundle, take, Ok, None, None))
+            .unwrap();
+        let doc = there.with_open(|o| Ok(o.doc.clone())).unwrap();
+        (dir, there, doc)
+    }
+
+    /// target -> middle -> (defaults' bastion) first; `other` is never needed.
+    fn chain(here: &Store) -> [Uuid; 4] {
+        let first = Node::host("first", "10.0.0.1");
+        let mut middle = Node::host("middle", "10.0.0.2");
+        let mut target = Node::host("target", "10.0.0.3");
+        let other = Node::host("other", "10.0.0.4");
+        middle.settings.password = Some(Secret::new("secret-middle".into()));
+        middle.notes = "note-middle".into();
+        middle.settings.login_commands = Some("login-middle".into());
+        middle.settings.answerback = Some("answer-middle".into());
+        middle.settings.username = Some("root".into());
+        target.settings.password = Some(Secret::new("secret-target".into()));
+        target.settings.jump = Some(middle.id);
+        let ids = [first.id, middle.id, target.id, other.id];
+        here.change(|d| {
+            let map = |name: &str| KeyMapDef {
+                id: Uuid::new_v4(),
+                name: name.into(),
+                template: Default::default(),
+                bindings: vec![],
+                buttons: vec![],
+                rdp: vec![],
+            };
+            let (used, unused) = (map("used"), map("unused"));
+            target.settings.keymap = Some(KeyMap::Custom(used.id));
+            d.keymaps = vec![used, unused];
+            d.defaults.jump = Some(first.id);
+            d.defaults.encoding = Some("ISO-8859-2".into());
+            for (name, target) in [("all", None), ("other", Some(other.id))] {
+                d.snippets.push(Snippet {
+                    id: Uuid::new_v4(),
+                    name: name.into(),
+                    text: "w".into(),
+                    enter: true,
+                    target,
+                });
+            }
+            let mut folder = Node::folder("dom");
+            if let Kind::Folder { children } = &mut folder.kind {
+                children.extend([first, middle, target, other]);
+            }
+            d.add(None, folder)
+        })
+        .unwrap();
+        // What a save would strip from the defaults, so that the export has to.
+        here.with_open(|o| {
+            o.doc.defaults.password = Some(Secret::new("secret-defaults".into()));
+            o.doc.rdp_defaults.password = Some(Secret::new("secret-rdp".into()));
+            Ok(())
+        })
+        .unwrap();
+        ids
+    }
+
+    #[test]
+    fn only_the_picked_goes_in_with_what_it_needs_to_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let target = chain(&here)[2];
+        for defaults in [false, true] {
+            let (_, bundle) = picked(
+                &here,
+                Pick {
+                    nodes: Some(vec![target]),
+                    defaults,
+                    keymaps: false,
+                    ..Pick::all()
+                },
+            );
+            let doc = &bundle.document;
+            let folder = find(&doc.nodes, "dom");
+            let names: Vec<&str> = folder.children().iter().map(|n| n.name.as_str()).collect();
+            assert_eq!(names, ["first", "middle", "target"]);
+            assert_eq!(doc.keymaps.len(), 1);
+            assert_eq!(doc.keymaps[0].name, "used");
+            assert_eq!(doc.snippets.len(), 1);
+            assert_eq!(doc.defaults.jump.is_some(), defaults);
+        }
+        let (_, none) = picked(
+            &here,
+            Pick {
+                nodes: Some(vec![]),
+                defaults: false,
+                ..Pick::all()
+            },
+        );
+        assert!(none.document.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_bastion_that_was_not_picked_brings_only_the_way_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let [_, middle, target, _] = chain(&here);
+        let only = |nodes: Vec<Uuid>| Pick {
+            nodes: Some(nodes),
+            ..Pick::all()
+        };
+        let (plain, bundle) = picked(&here, only(vec![target]));
+        for left in [
+            "secret-middle",
+            "note-middle",
+            "login-middle",
+            "answer-middle",
+        ] {
+            assert!(!plain.contains(left), "{left}");
+        }
+        let bastion = find(&bundle.document.nodes, "middle");
+        assert_eq!(bastion.settings.username.as_deref(), Some("root"));
+        assert!(plain.contains("secret-target"));
+        let (plain, _) = picked(&here, only(vec![target, middle]));
+        assert!(plain.contains("secret-middle") && plain.contains("note-middle"));
+    }
+
+    #[test]
+    fn the_default_bastion_goes_only_with_a_host_that_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let target = chain(&here)[2];
+        let mut direct = Node::host("direct", "10.0.0.5");
+        direct.settings.jump = Some(NO_JUMP);
+        let direct_id = direct.id;
+        here.change(|d| d.add(None, direct)).unwrap();
+        for (nodes, count) in [(vec![], 0), (vec![direct_id], 1), (vec![target], 4)] {
+            let (_, bundle) = picked(
+                &here,
+                Pick {
+                    nodes: Some(nodes),
+                    ..Pick::all()
+                },
+            );
+            let mut found = 0;
+            let mut all = bundle.document.nodes.clone();
+            each(&mut all, &mut |_| found += 1);
+            assert_eq!(found, count, "hosts and folders");
+            assert_eq!(bundle.document.defaults.jump.is_some(), count == 4);
+            let (_dir, _there, doc) = imported(bundle);
+            assert_eq!(doc.defaults.jump, None);
+        }
+    }
+
+    #[test]
+    fn left_out_defaults_and_program_settings_replace_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let target = chain(&here)[2];
+        let (_, bundle) = picked(
+            &here,
+            Pick {
+                nodes: Some(vec![target]),
+                defaults: false,
+                program: false,
+                ..Pick::all()
+            },
+        );
+        assert_eq!(bundle.format, FORMAT);
+        assert!(!bundle.has_program() && bundle.ui.is_empty());
+        let (_dir, _there, doc) = imported(bundle);
+        assert_eq!(doc.defaults.encoding.as_deref(), Some("windows-1250"));
+        assert_eq!(doc.defaults.jump, None);
+        let [first, middle, target] = ["first", "middle", "target"].map(|n| find(&doc.nodes, n).id);
+        for id in [first, middle, target] {
+            assert_eq!(
+                doc.effective(Some(id), false).unwrap().encoding.value,
+                "ISO-8859-2"
+            );
+        }
+        assert_eq!(doc.jump_chain(target).unwrap(), vec![first, middle]);
+    }
+
+    #[test]
+    fn without_passwords_no_secret_is_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        chain(&here);
+        let (plain, _) = picked(&here, Pick::all());
+        assert!(plain.contains("secret-rdp"), "the test sees them");
+        let (plain, _) = picked(
+            &here,
+            Pick {
+                passwords: false,
+                ..Pick::all()
+            },
+        );
+        assert!(!plain.contains("secret-") && !plain.contains("\"password\""));
+    }
+
+    #[test]
+    fn a_full_file_of_the_older_form_is_still_taken_whole() {
+        let mut doc = Document::new();
+        doc.defaults.encoding = Some("ISO-8859-2".into());
+        doc.nodes = vec![Node::host("h", "10.0.0.1")];
+        // As written before there was a choice: no marker.
+        let old = serde_json::json!({
+            "format": 1,
+            "schema": Document::SCHEMA,
+            "document": doc,
+            "program": Program::of(&Config::default()),
+            "ui": {},
+        });
+        let key = vault::Key::new(PW.as_bytes()).unwrap();
+        let bytes = key.seal(old.to_string().as_bytes()).unwrap();
+        let bundle = open(&bytes, PW).unwrap().unwrap();
+        assert!(bundle.has_program());
+        let (_dir, _there, doc) = imported(bundle);
+        assert_eq!(doc.defaults.encoding.as_deref(), Some("ISO-8859-2"));
     }
 }

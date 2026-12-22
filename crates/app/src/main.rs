@@ -823,7 +823,8 @@ mod ipc_tests {
         let out = tempfile::tempdir().unwrap();
         let file = out.path().join("out.mugs");
         let ui = [("language".to_string(), "en".to_string())].into();
-        let plain = super::export::build(&store, store.session_now(), ui).unwrap();
+        let pick = super::export::Pick::all();
+        let plain = super::export::build(&store, store.session_now(), ui, &pick).unwrap();
         super::export::write(&store, &file, "Export password 1!", &plain).unwrap();
 
         super::import::pick_for_test(super::import::Source::Mugs, file);
@@ -839,6 +840,7 @@ mod ipc_tests {
         let p = preview(json!("Export password 1!")).unwrap();
         assert_eq!(p["rows"][0]["exists"], true);
         assert_eq!(p["mugs"]["ui"]["language"], "en");
+        assert_eq!(p["mugs"]["program"], true);
         let apply = || {
             call(
                 &w,

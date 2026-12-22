@@ -285,6 +285,8 @@ pub struct Extras {
     keymaps: Vec<Named>,
     snippets: Vec<Command>,
     defaults: bool,
+    /// The file has program settings to take.
+    program: bool,
     /// The page's own settings, for it to apply.
     ui: std::collections::BTreeMap<String, String>,
 }
@@ -480,6 +482,7 @@ fn mugs_preview(
                 })
                 .collect(),
             defaults: !(d.is_empty() && doc.rdp_defaults.is_empty()),
+            program: bundle.has_program(),
             ui: bundle.ui.clone(),
         });
         Ok(())
