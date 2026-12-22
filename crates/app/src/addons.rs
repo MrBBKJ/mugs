@@ -190,7 +190,16 @@ fn describe(text: &str) -> Res<Descriptor> {
         .into_iter()
         .chain(d.actions.iter().map(|a| &a.command))
     {
-        let hidden = |c| c != '\n' && c != '\t' && model::hidden_char(c);
+        // Also what reads as a space or as nothing, but is not one to the shell.
+        let hidden = |c: char| {
+            !matches!(c, ' ' | '\n' | '\t')
+                && (c.is_whitespace()
+                    || model::hidden_char(c)
+                    || matches!(
+                        c,
+                        '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
+                    ))
+        };
         if command.trim().is_empty() || command.len() > MAX_COMMAND || command.chars().any(hidden) {
             return Err(bad("command"));
         }
@@ -565,30 +574,17 @@ fn resolve(data: &Path, approved: &Approved, from: From) -> Res<(String, Option<
                 return built(&e.source);
             }
             // The file may have been changed by hand: it goes into an address.
-            let repo = parse_repo(&e.source).filter(|r| *r == e.source);
-            let pinned = e.commit.as_deref().filter(|c| is_hex(c, 40));
-            let (Some(repo), Some(commit)) = (repo, pinned) else {
+            let Some(repo) = parse_repo(&e.source).filter(|r| *r == e.source) else {
                 return Err(trs!("Nie ma takiego dodatku.", "There is no such add-on.").into());
             };
-            // Ready: an update. Not approved: what is here is to be approved first.
-            if e.approved(approved)?.is_some() {
-                return newest(repo);
+            // Ready: an update. Not approved: what is here is to be approved first. Imported,
+            // without text: the newest version, never the file's commit (GitHub serves a
+            // fork's commits under the parent's address).
+            let ready = e.approved(approved)?.is_some();
+            match e.text {
+                Some(text) if !ready => Ok((repo, e.commit, text)),
+                _ => newest(repo),
             }
-            let text = match &e.text {
-                Some(t) => t.clone(),
-                None => {
-                    let t = file_at(&repo, commit)?;
-                    if sha256(&t) != e.sha256 {
-                        return Err(trs!(
-                            "Plik w repozytorium ma inny skrót niż zapisany.",
-                            "The file in the repository does not have the saved digest."
-                        )
-                        .into());
-                    }
-                    t
-                }
-            };
-            Ok((repo, e.commit, text))
         }
     }
 }
@@ -1006,6 +1002,20 @@ mod tests {
         refused(|v| v["view"]["command"] = json!("ls\r"));
         refused(|v| v["view"]["command"] = json!("ls \u{200b}"));
         refused(|v| v["view"]["command"] = json!("x".repeat(MAX_COMMAND + 1)));
+        for c in "\u{a0}\u{3000}\u{2028}\u{2800}\u{3164}\u{ffa0}\u{115f}\u{1160}".chars() {
+            for at in ["view", "action"] {
+                let mut v = docker();
+                let command = json!(format!("echo a{c}b"));
+                match at {
+                    "view" => v["view"]["command"] = command,
+                    _ => v["actions"][0]["command"] = command,
+                }
+                assert!(describe(&v.to_string()).is_err(), "{at} {c:?}");
+            }
+        }
+        let mut polish = docker();
+        polish["view"]["command"] = json!("echo 'zażółć gęślą jaźń ŁÓDŹ'");
+        assert!(describe(&polish.to_string()).is_ok());
         refused(|v| v["actions"][1]["id"] = json!("start"));
         refused(|v| v["actions"][0]["id"] = json!("Start"));
         refused(|v| {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { AddonPreview } from './api';
+  import { commandRows } from './commandRows';
   import { language } from './language.svelte';
   import { t } from './i18n';
 
@@ -48,7 +49,15 @@
   <div class="what" tabindex="0" role="region" aria-labelledby="addon-commands" {@attach whole}>
     {#each preview.commands as c, i (i)}
       {#if c.label}<h4>{c.label[language.lang]}</h4>{/if}
-      <pre dir="ltr">{c.lines.join('\n')}</pre>
+      <ol dir="ltr">
+        {#each commandRows(c.lines.join('\n')) as r (r.from)}
+          <li>
+            <span class="n">{r.from}</span>
+            {#if r.parts.length}<code>{#each r.parts as p, k (k)}<span class={p.kind}>{p.text}</span>{/each}</code>
+            {:else}<span class="blank">{t('session.confirm.blank', { n: r.to - r.from + 1 })}</span>{/if}
+          </li>
+        {/each}
+      </ol>
     {/each}
   </div>
   <p class={['hint scroll', { done: read }]} id="addon-scroll" aria-hidden={read}>{t('addons.scroll')}</p>
@@ -78,8 +87,15 @@
   dt { color: var(--fg-muted); }
   dd { margin: 0; overflow-wrap: anywhere; }
   .mono { font-family: var(--font-mono); font-size: var(--text-sm); }
-  .what { max-height: min(260px, 36vh); overflow: auto; overscroll-behavior: contain; padding: var(--space-1) var(--space-3); background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--line); border-radius: var(--radius); }
-  pre { margin: var(--space-1) 0; font: var(--text-sm) var(--font-mono); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .what { max-height: min(260px, 36vh); overflow: auto; overscroll-behavior: contain; padding: var(--space-1) var(--space-3); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
+  /* As the question about login commands (SessionOverlay): odd characters and folded gaps are seen. */
+  ol { list-style: none; margin: var(--space-1) 0; padding: 0; display: grid; gap: var(--space-1); }
+  li { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; color: var(--fg-muted); }
+  code { min-width: 0; padding: 0; border: 0; background: none; color: var(--fg); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .n { flex: none; min-width: 2ch; text-align: right; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+  .blank { font-size: var(--text-sm); }
+  .odd { color: var(--warn); background: var(--muted); border-radius: 2px; }
+  .gap { color: var(--fg-muted); background: var(--muted); border-radius: 2px; }
   .scroll { margin: var(--space-1) 0 0; text-align: center; }
   .scroll.done { visibility: hidden; }
   fieldset { border: 0; padding: 0; margin: var(--space-2) 0 var(--space-3); display: flex; flex-wrap: wrap; gap: var(--space-4); }
