@@ -126,12 +126,11 @@
       ondragover={dragOver}
       ondrop={drop}
     >
-      <Icon name={node.folder ? 'folder' : node.protocol === 'rdp' ? 'monitor' : 'terminal'} />
+      <span class={['kind', { up: reach === 'up' }]}><Icon name={node.folder ? 'folder' : node.protocol === 'rdp' ? 'monitor' : 'terminal'} /></span>
       <span class="name">{#each highlight(node.name, tree.filter) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
       {#if node.protocol === 'telnet'}<span class="warn-mark" role="img" title={t('main.telnetPlain')} aria-label={t('main.telnetPlain')}><Icon name="lockOpen" size={13} /></span>{/if}
       {#if node.legacySsh}<span class="warn-mark" role="img" title={t('main.tree.legacy')} aria-label={t('main.tree.legacy')}><Icon name="alert" size={13} /></span>{/if}
       {#if node.hasNotes}<span class="notes-mark" aria-hidden="true"><Icon name="notes" size={13} /></span>{/if}
-      {#if reach}<span class={['reach', reach]} title={reachText} aria-hidden="true">{#if reach === 'up'}<Icon name="check" size={13} />{/if}</span>{/if}
       {#if live}<span class="meta"><SessionState status={live} word /></span>
       {:else if !node.folder}<span class="meta">{PROTOCOLS[node.protocol!].label}</span>{/if}
     </button>
@@ -179,15 +178,9 @@
   .label.colored { box-shadow: inset 3px 0 0 var(--host-color); }
   .warn-mark { display: grid; flex: none; color: var(--warn); }
   .notes-mark { display: grid; flex: none; color: var(--fg-muted); }
-  /* A shape for each state, not a colour alone: a tick, a cross, a hollow ring (a dot is a session). */
-  .reach { flex: none; width: 8px; height: 8px; box-sizing: border-box; border-radius: 50%; }
-  .reach.up { display: grid; place-items: center; }
-  .reach.up :global(svg) { color: var(--accent); }
-  .reach.down {
-    border-radius: 0; background: var(--danger);
-    clip-path: polygon(20% 0, 50% 30%, 80% 0, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0 80%, 30% 50%, 0 20%);
-  }
-  .reach.unknown { border: 1.5px solid var(--fg-muted); }
+  .kind { display: grid; flex: none; }
+  /* A reachable host has a green icon; any other stays grey. The words are in its tooltip. */
+  .label .kind.up :global(svg) { color: var(--ok); }
   .meta { flex: none; font-size: var(--text-sm); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   /* On the selection background the muted grey is too faint (below 4.5:1 in dark themes). */
   .label.selected .meta { color: var(--fg); }

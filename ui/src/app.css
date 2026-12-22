@@ -5,6 +5,9 @@
   src: url('./assets/fonts/jetbrains-mono-nerd.woff2') format('woff2');
 }
 
+/* Reachable host; follows the theme's light or dark scheme, custom themes too. */
+:root, [data-theme] { --ok: light-dark(#15803d, #4ade80); }
+
 /* Colours: one set of variables per theme; components use only these. Checked for contrast:
    text 4.5:1 or more, borders of fields 3:1 or more, in every theme. */
 :root, [data-theme='light'] {
