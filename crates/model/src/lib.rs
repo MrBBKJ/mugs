@@ -525,7 +525,8 @@ pub fn check_ssh_key_path(p: &str) -> bool {
 /// A path Windows would open over the network or as a device, and so contact (and log in
 /// to) another machine just by looking at it: two separators first (UNC `\\host\share`,
 /// `\\?\UNC\`, `\\.\`) or an NT path `\??\…`. Checked on every system: the setting may
-/// come from another computer. A local drive in long form (`\\?\C:\…`, `\??\C:\…`) is fine.
+/// come from another computer. A local drive in long form (`\\?\C:\…`, `\??\C:\…`) is fine,
+/// unless a `..` in it could climb back out of the drive (`\\?\C:\..\UNC\…`).
 pub fn is_network_path(p: &str) -> bool {
     let sep = |c: char| c == '\\' || c == '/';
     // `~/` is joined to the home folder when connecting: what follows must stay inside it,
@@ -536,10 +537,15 @@ pub fn is_network_path(p: &str) -> bool {
     let c: Vec<char> = p.chars().take(6).collect();
     let drive_after =
         |i: usize| c.get(i).is_some_and(char::is_ascii_alphabetic) && c.get(i + 1) == Some(&':');
+    // `..`, also with the dots and spaces Windows cuts off a name.
+    let climbs = || {
+        p.split(sep)
+            .any(|s| s.starts_with("..") && s.chars().all(|c| c == '.' || c == ' '))
+    };
     match c.as_slice() {
         // `\\?\C:` and `\??\C:`: this computer's drive.
-        [a, b, '?', d, ..] if sep(*a) && sep(*b) && sep(*d) => !drive_after(4),
-        [a, '?', '?', d, ..] if sep(*a) && sep(*d) => !drive_after(4),
+        [a, b, '?', d, ..] if sep(*a) && sep(*b) && sep(*d) => !drive_after(4) || climbs(),
+        [a, '?', '?', d, ..] if sep(*a) && sep(*d) => !drive_after(4) || climbs(),
         [a, b, ..] => sep(*a) && sep(*b),
         _ => false,
     }
@@ -1937,12 +1943,16 @@ mod tests {
             r"\??\UNC\a\b\k",
             r"\\.\pipe\x",
             r"\??\Z\x",
+            "//?/C:/../UNC/srv/s/k",
+            r"\\?\C:\..\UNC\srv\s\k",
+            r"\??\C:\a\.. \..\UNC\srv\s",
         ] {
             assert!(!check_ssh_key_path(p), "{p}");
         }
         for p in [
             "~/.ssh/id_ed25519",
             r"C:\Users\a\.ssh\id",
+            r"\\?\C:\Users\a..b\k",
             r"\\?\C:\Users\a\.ssh\id",
             r"\??\D:\keys\id",
             "/home/a/.ssh/id",

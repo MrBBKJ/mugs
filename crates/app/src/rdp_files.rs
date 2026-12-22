@@ -245,7 +245,9 @@ fn read_piece(offered: &Offered, position: u64, size: u32) -> std::io::Result<Ve
     if let Some(folder) = &offered.inside {
         stays_inside(&offered.path, folder, &f)?;
     }
-    if offered.identity.is_some() && offered.identity != identity(&f.metadata()?) {
+    if offered.identity.is_some()
+        && offered.identity != identity(vault::file_id(&f), &f.metadata()?)
+    {
         return Err(std::io::Error::other("not the file offered"));
     }
     f.seek(SeekFrom::Start(position))?;
@@ -254,17 +256,11 @@ fn read_piece(offered: &Offered, position: u64, size: u32) -> std::io::Result<Ve
     Ok(buf)
 }
 
-/// Device and inode (Unix, else zeros), size and time of the last change.
+/// The file (`vault::file_id`, zeros if unknown), size and time of the last change.
 type Identity = (u64, u64, u64, Option<std::time::SystemTime>);
 
-fn identity(meta: &std::fs::Metadata) -> Option<Identity> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
+fn identity(id: Option<(u64, u64)>, meta: &std::fs::Metadata) -> Option<Identity> {
+    let (dev, ino) = id.unwrap_or_default();
     Some((dev, ino, meta.len(), meta.modified().ok()))
 }
 
@@ -272,19 +268,9 @@ fn identity(meta: &std::fs::Metadata) -> Option<Identity> {
 /// shared folder) may have put a link in its place since it was offered.
 fn stays_inside(path: &Path, folder: &Path, file: &std::fs::File) -> std::io::Result<()> {
     let real = path.canonicalize()?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt as _;
-        // Compared with what was opened: the link may be gone again by now.
-        let (there, opened) = (std::fs::symlink_metadata(&real)?, file.metadata()?);
-        (there.dev(), there.ino()) == (opened.dev(), opened.ino())
-    };
-    #[cfg(not(unix))]
-    let same = {
-        let _ = file;
-        true
-    };
-    if same && real.starts_with(folder) {
+    // Compared with what was opened: the link may be gone again by now.
+    let there = std::fs::symlink_metadata(&real)?;
+    if vault::path_id(&real, &there, false) == vault::file_id(file) && real.starts_with(folder) {
         return Ok(());
     }
     Err(std::io::Error::other("not in the copied folder"))
@@ -333,7 +319,8 @@ fn add_to_offer(
         path: path.clone(),
         size: file.size,
         inside: copied.map(Path::to_path_buf),
-        identity: identity(meta).filter(|_| meta.is_file()),
+        identity: identity(vault::path_id(&path, meta, copied.is_none()), meta)
+            .filter(|_| meta.is_file()),
     });
     offer.1.push(file);
     if is_dir {
@@ -554,7 +541,12 @@ pub(crate) fn create_unique_own(
 /// A new folder in `dir` named `name` (or `name (1)`…), never one that was there, readable by
 /// this user only.
 fn create_unique_dir(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    unique(dir, name, "", |path| private_dir().create(path)).map(|(path, ())| path)
+    unique(dir, name, "", |path| {
+        private_dir().create(path)?;
+        vault::narrow_dir(path);
+        Ok(())
+    })
+    .map(|(path, ())| path)
 }
 
 fn private_dir() -> std::fs::DirBuilder {
@@ -800,6 +792,7 @@ pub async fn save_all(
 pub(crate) fn fresh_staging(root: &Path) -> std::io::Result<PathBuf> {
     let dir = root.join(uuid::Uuid::new_v4().to_string());
     private_dir().recursive(true).create(&dir)?;
+    vault::narrow_dir(&dir);
     Ok(dir)
 }
 

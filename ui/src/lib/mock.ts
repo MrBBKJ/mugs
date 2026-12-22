@@ -525,6 +525,9 @@ function openLocal(a: Record<string, any>): unknown {
   };
 }
 
+let defaultKey: string | null = null;
+const sshKeys = (): string[] => (window as any).__sshKeys ?? [];
+
 function openSession(a: Record<string, any>): unknown {
   const host = path(a.host)?.at(-1);
   if (!host || host.folder) throw { kind: 'failed', message: 'Połączyć można się tylko z hostem.' };
@@ -542,6 +545,17 @@ function openSession(a: Record<string, any>): unknown {
     }
   }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
+  // As the backend: several keys in ~/.ssh and none chosen — asked for the first SSH hop without
+  // a key file and password. Keys only with `__sshKeys` (a list of paths) set in the page.
+  if (defaultKey === null && sshKeys().length > 1) {
+    for (const id of hops) {
+      const he = effective(id, false);
+      const n = path(id)!.at(-1)!;
+      if ((id !== a.host || he.protocol.value === 'ssh') && !he.sshKey && !n.settings.password && !a.passwords[id] && (he.username || a.users?.[id]?.trim())) {
+        throw { kind: 'chooseKey', host: n.name, hostId: id, keys: sshKeys() };
+      }
+    }
+  }
   // As the backend: only hosts whose server checked the password (a key file logs in without it).
   const passwordUsed: string[] = [];
   for (const id of hops) {
@@ -1272,6 +1286,13 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       if (n.folder) own.appearance.tabColor = n.color ?? null; // a folder's only setting
       return { name: n.name, folder: n.folder, address: n.address ?? null, notes: n.notes ?? '', own, ...withColor(inherits(false), folderColor(path(a.id)!.slice(0, -1))) };
     }
+    case 'settings_ssh_default_key': need(); return { keys: sshKeys(), chosen: defaultKey };
+    case 'settings_ssh_default_key_set':
+      need();
+      if ((window as any).__keyFails) { (window as any).__keyFails = false; throw 'Nie ma takiego klucza w ~/.ssh.'; }
+      if (a.choice && !sshKeys().includes(a.choice)) throw 'Nie ma takiego klucza w ~/.ssh.';
+      defaultKey = a.choice;
+      return;
     case 'defaults_get':
       need();
       return { name: '', folder: true, address: null, notes: '', own: ownView(defaultsOf(group(a.group))), ...inherits(true) };

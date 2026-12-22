@@ -52,6 +52,9 @@ pub struct Hop {
     pub password: Option<Zeroizing<String>>,
     /// Tried first, before the agent and the password.
     pub key: Option<KeyFile>,
+    /// The key of this computer's `~/.ssh` for a hop with neither a key file nor a password:
+    /// only it is tried, before the agent; if it cannot be read (a passphrase), no other.
+    pub default_key: Option<PathBuf>,
     /// Also offer old algorithms (SHA-1 key exchange, CBC/3DES, hmac-sha1, DSA host keys).
     pub legacy: bool,
     /// Fingerprint the user accepted for THIS host's unknown key (never shared between hops,
@@ -86,9 +89,6 @@ pub struct Options {
     /// The app's own known_hosts file (OpenSSH format).
     pub known_hosts: PathBuf,
     pub use_agent: bool,
-    /// The usual `~/.ssh/id_*` keys: tried before the agent, and only for a hop with neither a
-    /// key file nor a password. Missing or passphrase-protected files are skipped.
-    pub default_keys: Vec<PathBuf>,
     pub cols: u32,
     pub rows: u32,
     /// Terminal type in the pty request (`TERM` on the server), e.g. "vt220".
@@ -941,7 +941,7 @@ async fn connect_hop(
             key,
             hop.password.as_ref(),
             opts.use_agent,
-            &opts.default_keys,
+            hop.default_key.as_deref(),
         ),
     )
     .await
@@ -1031,33 +1031,34 @@ fn read_secret(path: &Path) -> std::io::Result<Zeroizing<String>> {
 
 /// The key file first, then agent keys, then the stored password (plain, then
 /// keyboard-interactive, which many older servers such as AIX use for passwords). With no key
-/// file and no password, the default keys come before the agent's.
+/// file and no password, the default key comes before the agent's.
 async fn login(
     h: &mut client::Handle<Client>,
     user: &str,
     key: Option<&PrivateKey>,
     password: Option<&Zeroizing<String>>,
     use_agent: bool,
-    default_keys: &[PathBuf],
+    default_key: Option<&Path>,
 ) -> Login {
     if let Some(key) = key
         && key_login(h, user, key).await
     {
         return Login::WithoutPassword;
     }
-    // With no key file and no password the default keys go before the agent: an agent holding
-    // many keys would use up the server's MaxAuthTries before they were tried.
-    if key.is_none() && password.is_none() {
-        for path in default_keys {
-            let file = KeyFile {
-                path: path.clone(),
-                passphrase: None,
-            };
-            if let Ok(key) = load_key(&file)
-                && key_login(h, user, &key).await
-            {
-                return Login::WithoutPassword;
-            }
+    // With no key file and no password the default key goes before the agent: an agent
+    // holding many keys would use up the server's MaxAuthTries before it was tried.
+    if key.is_none()
+        && password.is_none()
+        && let Some(path) = default_key
+    {
+        let file = KeyFile {
+            path: path.to_path_buf(),
+            passphrase: None,
+        };
+        if let Ok(key) = load_key(&file)
+            && key_login(h, user, &key).await
+        {
+            return Login::WithoutPassword;
         }
     }
     if use_agent && agent_login(h, user).await {

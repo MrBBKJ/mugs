@@ -43,6 +43,8 @@ pub struct Sessions {
     pending: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     /// Set by a lock, until the file is unlocked again.
     was_locked: AtomicBool,
+    /// The user's home folder, for the default key of `~/.ssh` (tests set their own).
+    home: Option<PathBuf>,
     /// Files dropped on the window, not yet taken by a file panel.
     pub(crate) dropped: crate::sftp::Dropped,
 }
@@ -69,6 +71,10 @@ struct Live {
     /// Windows' own client (mstsc window or the control in the tab): its input never
     /// reaches the page, so while it is open it counts as activity for the auto-lock.
     windows_client: bool,
+    /// See [`Session::smart_cards`].
+    smart_cards: bool,
+    /// See [`Session::window`].
+    window: Option<watch::Sender<bool>>,
     /// SSH: the file panel (SFTP). Shared with transfers, which must not hold `Live` (its
     /// command sender keeps the connection open).
     sftp: Arc<crate::sftp::Slot>,
@@ -276,6 +282,10 @@ impl Sessions {
         &self.approved
     }
 
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
     pub fn new(known_hosts: PathBuf) -> Self {
         Sessions {
             rdp_certs: KnownCerts(known_hosts.with_file_name("rdp_known_hosts")),
@@ -288,6 +298,7 @@ impl Sessions {
             grab: std::sync::OnceLock::new(),
             pending: Mutex::default(),
             was_locked: AtomicBool::new(false),
+            home: std::env::home_dir().filter(|_| !cfg!(test)),
             dropped: Default::default(),
         }
     }
@@ -389,6 +400,16 @@ impl Sessions {
     /// A stand-in for an open session with no connection behind it.
     #[cfg(test)]
     pub(crate) fn fake_session(&self, windows_client: bool) -> u64 {
+        self.fake_live(windows_client, false, None)
+    }
+
+    #[cfg(test)]
+    fn fake_live(
+        &self,
+        windows_client: bool,
+        smart_cards: bool,
+        window: Option<watch::Sender<bool>>,
+    ) -> u64 {
         let (commands, _) = mpsc::channel(1);
         let (stop, _) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -409,6 +430,8 @@ impl Sessions {
                 security_keys: None,
                 log: Arc::default(),
                 windows_client,
+                smart_cards,
+                window,
                 sftp: Arc::default(),
             }),
         );
@@ -448,11 +471,17 @@ impl Sessions {
             if let Some(files) = &l.files {
                 let _ = files.requests.send(rdp_proto::Request::Locked(false));
             }
+            // Its windows stay as they are; new ones are left alone again.
+            if let Some(window) = &l.window {
+                window.send_replace(false);
+            }
         }
     }
 
     /// The hosts file was locked: sessions go on, but session logs stop and offers of local
     /// files to RDP servers end (nothing more leaves or is saved without the password).
+    /// Windows' own client cannot drop the smart cards of a live session, so one that shares
+    /// them is closed; the window of mstsc without them is minimized.
     pub fn locked(&self) {
         self.was_locked.store(true, Ordering::Release);
         self.dropped.clear();
@@ -465,8 +494,17 @@ impl Sessions {
         if let Some(g) = self.grab.get() {
             g.set_active(false);
         }
-        let live: Vec<Arc<Live>> = lock(&self.live).values().cloned().collect();
+        let live: Vec<Arc<Live>> = {
+            let mut map = lock(&self.live);
+            let all = map.values().cloned().collect();
+            // Dropped with its entry: the writer task ends the client.
+            map.retain(|_, l| !l.smart_cards);
+            all
+        };
         for l in live {
+            if let Some(window) = &l.window {
+                window.send_replace(true);
+            }
             if let Some(log) = l.log.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 log.locked();
             }
@@ -672,6 +710,13 @@ pub enum OpenError {
     /// the server changed): show it, then call again with `approve` = `digest`, or `"skip"` to
     /// connect without it this once.
     ConfirmRun(Box<ConfirmRun>),
+    /// `~/.ssh` has several keys and none is chosen for this computer: ask which is the
+    /// default (or none), store it with `settings_ssh_default_key_set`, then call again.
+    ChooseKey {
+        host: String,
+        host_id: Uuid,
+        keys: Vec<String>,
+    },
     Failed {
         message: String,
     },
@@ -819,14 +864,43 @@ pub async fn pick_ssh_key<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Option
         .map(|p| p.display().to_string())
 }
 
-/// The keys `ssh` tries by itself.
-fn default_keys() -> Vec<PathBuf> {
-    let Some(home) = std::env::home_dir() else {
-        return Vec::new();
-    };
-    ["id_ed25519", "id_ecdsa", "id_rsa"]
-        .map(|name| home.join(".ssh").join(name))
-        .into()
+/// Per SSH hop with no key file and no password: the key of `~/.ssh` it tries (see
+/// [`crate::ssh_keys`]), or the question which one.
+fn default_keys(
+    home: Option<&Path>,
+    chosen: Option<&str>,
+    hops: &[Hop],
+    ids: &[Uuid],
+    typed: &HashMap<Uuid, Zeroizing<String>>,
+) -> Result<HashMap<Uuid, PathBuf>, OpenError> {
+    let mut keys = HashMap::new();
+    let Some(home) = home else { return Ok(keys) };
+    for (hop, id) in hops.iter().zip(ids) {
+        let has_own = hop.ssh_key.is_some() || hop.no_default_keys;
+        if hop.protocol != Protocol::Ssh
+            || has_own
+            || hop.password.is_some()
+            || typed.contains_key(id)
+        {
+            continue;
+        }
+        let host = crate::ssh_keys::For {
+            name: &hop.name,
+            address: &hop.address,
+            user: hop.user.as_deref().unwrap_or_default(),
+        };
+        match crate::ssh_keys::default_key(home, chosen, &host) {
+            crate::ssh_keys::Choice::Use(key) => keys.extend(key.map(|k| (*id, k))),
+            crate::ssh_keys::Choice::Ask(found) => {
+                return Err(OpenError::ChooseKey {
+                    host: hop.name.clone(),
+                    host_id: *id,
+                    keys: found,
+                });
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// The user's own OpenSSH `known_hosts` (`~/.ssh/known_hosts`, also on Windows).
@@ -839,6 +913,7 @@ fn ssh_hop(
     one_time: Option<Zeroizing<String>>,
     trust: Option<String>,
     passphrase: Option<Zeroizing<String>>,
+    default_key: Option<PathBuf>,
 ) -> Result<ssh::Hop, OpenError> {
     let user = hop.user.ok_or_else(|| {
         failed(tr!(
@@ -859,6 +934,7 @@ fn ssh_hop(
             passphrase,
         }),
         legacy: hop.legacy_ssh,
+        default_key,
         trust,
         id: Some(hop.key_tag),
         user_known_hosts: if hop.user_known_hosts {
@@ -920,7 +996,10 @@ fn gate(
         for n in &pending {
             match n.kind {
                 ap::LEGACY => conn.hops[n.hop].legacy_ssh = false,
-                ap::SSH_KEY => conn.hops[n.hop].ssh_key = None,
+                ap::SSH_KEY => {
+                    let hop = &mut conn.hops[n.hop];
+                    (hop.ssh_key, hop.no_default_keys) = (None, true);
+                }
                 ap::FORWARDS => conn.ssh_forwards = None,
                 ap::COMMANDS => conn.login_commands = None,
                 ap::KEYMAP => {
@@ -1236,6 +1315,8 @@ pub async fn session_open_local(
     let session = Session {
         conn: Conn::Local(input),
         out: Out::Local(out),
+        smart_cards: false,
+        window: None,
         rdp: false,
         swaps: Vec::new(),
         binary: false,
@@ -1397,6 +1478,8 @@ async fn open(
     let ids = conn.ids;
     let mut hops = conn.hops;
     fill_users(&mut hops, &ids, users.unwrap_or_default(), conn.rdp_backend)?;
+    let chosen = crate::file::Config::load(&store.data).ssh_default_key;
+    let mut own_keys = default_keys(sessions.home(), chosen.as_deref(), &hops, &ids, &passwords)?;
     let mut target = hops
         .pop()
         .ok_or_else(|| failed(trs!("Host nie istnieje.", "The host does not exist.")))?;
@@ -1425,6 +1508,7 @@ async fn open(
             passwords.remove(id),
             trust.get(id).cloned(),
             passphrases.remove(id),
+            own_keys.remove(id),
         )?);
     }
     let login_commands = conn.login_commands.clone();
@@ -1445,7 +1529,6 @@ async fn open(
     let opts = ssh::Options {
         known_hosts: sessions.known_hosts.clone(),
         use_agent: true,
-        default_keys: default_keys(),
         cols,
         rows,
         term: terminal_type.clone(),
@@ -1461,6 +1544,8 @@ async fn open(
     let external = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::System;
     let embedded = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::Embedded;
     let mut embed = None;
+    // mstsc's own window (see `Session::window`).
+    let mut own_window = None;
     // Folders the built-in client shares.
     let mut shared = Vec::new();
     // Files through the RDP clipboard and answers of a security key: requests from the output
@@ -1490,7 +1575,10 @@ async fn open(
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
-            open_mstsc(&target, password, (cols, rows), conn.rdp_clipboard, extras)?
+            let (conn_w, out, window) =
+                open_mstsc(&target, password, (cols, rows), conn.rdp_clipboard, extras)?;
+            own_window = Some(window);
+            (conn_w, out)
         }
         Protocol::Rdp if embedded => {
             let password = passwords.remove(&host).or(target.password.take());
@@ -1572,6 +1660,7 @@ async fn open(
                 passwords.remove(&host),
                 trust.get(&host).cloned(),
                 passphrases.remove(&host),
+                own_keys.remove(&host),
             )?);
             let s = ssh::connect(&chain, &opts).await.map_err(hop_error)?;
             used = s.password_used;
@@ -1599,6 +1688,8 @@ async fn open(
         security_keys: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&security_keys)),
         conn: conn_w,
         out,
+        smart_cards: (external || embedded) && extras.smart_cards,
+        window: own_window,
         rdp: protocol == Protocol::Rdp && !external && !embedded,
         swaps: keygrab::swaps(conn.keys.rdp.iter().map(|r| (&*r.from, &*r.to))),
         binary: protocol == Protocol::Rdp,
@@ -1773,7 +1864,7 @@ fn open_mstsc(
     (cols, rows): (u32, u32),
     clipboard: bool,
     extras: mstsc::Extras,
-) -> Result<(Conn, Out), OpenError> {
+) -> Result<(Conn, Out, watch::Sender<bool>), OpenError> {
     if !mstsc::supported() {
         return Err(failed(trs!(
             "Systemowy klient RDP (mstsc) jest dostępny tylko na Windows. \
@@ -1795,8 +1886,12 @@ fn open_mstsc(
         clipboard,
         extras,
     };
-    let (kill, exited) = rdp::start_mstsc(&launch).map_err(failed)?;
-    Ok((Conn::External(Some(kill)), Out::External(exited, None)))
+    let (kill, exited, window) = rdp::start_mstsc(&launch).map_err(failed)?;
+    Ok((
+        Conn::External(Some(kill)),
+        Out::External(exited, None),
+        window,
+    ))
 }
 
 /// Windows' own client drawn in the tab (`mstsc::embed`); returns its handle.
@@ -2078,6 +2173,10 @@ struct Session {
     /// RDP output: frames, not text to decode.
     binary: bool,
     clipboard: bool,
+    /// Windows' own client sharing this computer's smart cards: a lock closes it.
+    smart_cards: bool,
+    /// mstsc's own window: `true` while locked, to have it minimized.
+    window: Option<watch::Sender<bool>>,
     files: Option<Arc<crate::rdp_files::RdpFiles>>,
     security_keys: Option<Arc<crate::security_key::SecurityKeys>>,
     encoding: codec::Charset,
@@ -2131,6 +2230,8 @@ async fn start(
                 security_keys: new.security_keys.clone(),
                 log: log.clone(),
                 windows_client,
+                smart_cards: new.smart_cards,
+                window: new.window,
                 sftp: Arc::new(match conn_w {
                     Conn::Ssh(_) => crate::sftp::Slot::ssh(new.encoding),
                     _ => crate::sftp::Slot::default(),
@@ -2415,7 +2516,7 @@ mod approval_tests {
             skipped
                 .hops
                 .iter()
-                .all(|h| !h.legacy_ssh && h.ssh_key.is_none())
+                .all(|h| !h.legacy_ssh && h.ssh_key.is_none() && h.no_default_keys)
         );
         connect(&a, &doc, id, false, Some(&c.digest)).unwrap();
         // Approved once for the bastion itself too.
@@ -2428,6 +2529,7 @@ mod approval_tests {
         assert!(c.legacy.is_empty() && c.key_files.is_empty() && c.commands.is_some());
         let conn = connect(&a, &doc, id, false, Some("skip")).unwrap();
         assert!(conn.hops[0].legacy_ssh && conn.hops[1].ssh_key.is_some());
+        assert!(conn.hops.iter().all(|h| !h.no_default_keys));
     }
 
     #[test]
@@ -2818,6 +2920,82 @@ mod log_tests {
             assert!(std::time::Instant::now() < deadline, "{got:?}");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_default_key_is_chosen_only_for_an_ssh_hop_without_a_key_and_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(ssh.join(name), "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        }
+        let chosen = ssh.join("b").to_str().unwrap().to_string();
+        let hop = |protocol| super::Hop {
+            name: "h".into(),
+            protocol,
+            address: "10.0.0.1".into(),
+            port: 22,
+            user: Some("root".into()),
+            password: None,
+            legacy_ssh: false,
+            user_known_hosts: false,
+            ssh_key: None,
+            no_default_keys: false,
+            key_tag: String::new(),
+        };
+        let id = super::Uuid::new_v4();
+        let run = |hop: super::Hop, chosen: Option<&str>, typed: bool| {
+            let typed = typed
+                .then(|| (id, super::Zeroizing::new("x".to_string())))
+                .into_iter()
+                .collect();
+            super::default_keys(Some(dir.path()), chosen, &[hop], &[id], &typed)
+        };
+        assert!(matches!(
+            run(hop(model::Protocol::Ssh), None, false),
+            Err(super::OpenError::ChooseKey { host_id, .. }) if host_id == id
+        ));
+        let keys = run(hop(model::Protocol::Ssh), Some(&chosen), false)
+            .ok()
+            .unwrap();
+        assert_eq!(keys[&id], std::path::PathBuf::from(&chosen));
+        let mut skipped = hop(model::Protocol::Ssh);
+        skipped.no_default_keys = true;
+        let mut own = hop(model::Protocol::Ssh);
+        own.ssh_key = Some("~/.ssh/a".into());
+        let mut stored = hop(model::Protocol::Ssh);
+        stored.password = Some(super::Zeroizing::new("x".into()));
+        for (h, typed) in [
+            (skipped, false),
+            (own, false),
+            (stored, false),
+            (hop(model::Protocol::Ssh), true),
+            (hop(model::Protocol::Telnet), false),
+            (hop(model::Protocol::Rdp), false),
+        ] {
+            assert!(run(h, None, typed).ok().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lock_closes_windows_client_with_smart_cards_and_minimizes_the_other_mstsc() {
+        let sessions = super::Sessions::new("known_hosts".into());
+        let (mstsc, mstsc_window) = super::watch::channel(false);
+        let (with_cards, _keep) = super::watch::channel(false);
+        sessions.fake_live(true, true, Some(with_cards));
+        sessions.fake_live(true, true, None); // in the tab
+        let kept = [
+            sessions.fake_live(true, false, Some(mstsc)),
+            sessions.fake_live(true, false, None), // in the tab, hidden by the lock
+            sessions.fake_session(false),
+        ];
+        sessions.locked();
+        assert_eq!(sessions.count(), kept.len());
+        assert!(kept.iter().all(|&id| sessions.get(id).is_ok()));
+        assert!(*mstsc_window.borrow());
+        sessions.unlocked();
+        assert!(!*mstsc_window.borrow());
     }
 
     #[test]

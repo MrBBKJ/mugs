@@ -300,18 +300,18 @@ pub async fn open(c: Connect) -> Result<Outcome, String> {
 /// wait for the user to accept a certificate dialog). Removed earlier if mstsc exits.
 const MSTSC_CREDENTIAL_TTL: Duration = Duration::from_secs(60);
 
+/// A running `mstsc`: the sender that ends it, the reason once it has ended, and `true`
+/// while the hosts file is locked (its windows are minimized).
+type Mstsc = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::watch::Sender<bool>,
+);
+
 /// Starts Windows' own RDP client in its own window. The returned sender ends it (also when
 /// dropped); the receiver fires when it has exited. The stored credential and `.rdp` file are
 /// removed after [`MSTSC_CREDENTIAL_TTL`] or on exit, whichever comes first.
-pub fn start_mstsc(
-    launch: &mstsc::Launch<'_>,
-) -> Result<
-    (
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<String>,
-    ),
-    String,
-> {
+pub fn start_mstsc(launch: &mstsc::Launch<'_>) -> Result<Mstsc, String> {
     let prepared = mstsc::prepare(launch)?;
     let cleanup = prepared.cleanup;
     let mut child = Command::from(prepared.command)
@@ -333,7 +333,13 @@ pub fn start_mstsc(
     }
     let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
     let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
+    let (locked_tx, mut locked) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
+        // The windows minimized already: one the user restores is left restored.
+        let mut minimized = std::collections::HashSet::new();
+        // A window may only appear later (still connecting), so it is looked for again.
+        let mut look = tokio::time::interval(Duration::from_millis(500));
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ttl = tokio::time::sleep(MSTSC_CREDENTIAL_TTL);
         tokio::pin!(ttl);
         let mut cleaned = false;
@@ -342,6 +348,13 @@ pub fn start_mstsc(
                 () = &mut ttl, if !cleaned => {
                     cleanup.now();
                     cleaned = true;
+                }
+                Ok(()) = locked.changed() => minimized.clear(),
+                _ = look.tick(), if *locked.borrow() => {
+                    // Only our own child's windows: its id is not reused while we hold it.
+                    if let Some(pid) = child.id() {
+                        mstsc::minimize_windows(pid, &mut minimized);
+                    }
                 }
                 _ = child.wait() => break,
                 _ = &mut kill_rx => {
@@ -353,7 +366,7 @@ pub fn start_mstsc(
         cleanup.now();
         let _ = exited_tx.send(trs!("Połączenie zakończone.", "Connection ended.").to_string());
     });
-    Ok((kill_tx, exited_rx))
+    Ok((kill_tx, exited_rx, locked_tx))
 }
 
 /// 12-byte header (kind, 3 bytes padding, x, y, width, height as u16 LE) + RGBA pixels.

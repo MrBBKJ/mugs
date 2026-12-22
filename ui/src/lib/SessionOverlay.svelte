@@ -42,6 +42,24 @@
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
+  /** The default key question: `null` nothing picked yet, `''` none. */
+  let key = $state<string | null>(null);
+  let keysEl: HTMLDivElement | undefined = $state();
+  let saving = $state(false);
+  let keyError = $state('');
+  async function chooseKey(e: SubmitEvent) {
+    e.preventDefault();
+    if (key === null) return;
+    saving = true;
+    keyError = '';
+    try {
+      await conn.chooseKeyAndRetry(key);
+    } catch (err) {
+      keyError = String(err);
+    } finally {
+      saving = false;
+    }
+  }
   let picking = $state(false);
   let pickError = $state('');
   /** A folder picked in the question: it asks again, about the new list (never approved from here). */
@@ -85,6 +103,7 @@
     if (conn.retries && typingElsewhere(document.activeElement, overlayEl)) return;
     if (conn.stage === 'trust' || conn.stage === 'confirm') trustEl?.focus();
     else if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') (userEl ?? pwEl)?.focus();
+    else if (conn.stage === 'key') keysEl?.querySelector('input')?.focus();
   }
   // The pane gets the keyboard while it asks. Apart from the effect below: that one clears what is typed.
   $effect(() => { if (keyboard) untrack(() => tick().then(takeFocus)); });
@@ -94,6 +113,11 @@
     // Nothing is preselected on the key question: the card takes the focus (Esc works, Enter trusts nothing).
     if (conn.stage === 'trust' || conn.stage === 'confirm') tick().then(takeFocus);
     if (conn.stage === 'confirm') pickError = '';
+    if (conn.stage === 'key') {
+      key = null;
+      keyError = '';
+      tick().then(takeFocus);
+    }
     if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') {
       user = '';
       password = '';
@@ -118,7 +142,7 @@
     else conn.loginAndRetry(u, p, keep);
   }
 
-  const asking = $derived(['trust', 'confirm', 'user', 'password', 'passphrase'].includes(conn.stage));
+  const asking = $derived(['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage));
   // Only the window that holds the focus gives up (several panes can ask at once).
   const esc = (e: KeyboardEvent) => { if (asking && e.key === 'Escape' && overlayEl?.contains(document.activeElement)) { e.stopPropagation(); giveUp(); } };
 
@@ -314,6 +338,18 @@
         <PasswordField id="ov-pk" label={t('session.passphrase')} autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
         {@render actions(t('session.connect'))}
       </form>
+    {:else if conn.stage === 'key' && problem?.kind === 'chooseKey'}
+      <form class="card login" aria-labelledby="ov-t" onsubmit={chooseKey}>
+        <div><h3 id="ov-t">{t('session.key.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi></p></div>
+        <div class="keys" role="radiogroup" aria-labelledby="ov-t" bind:this={keysEl}>
+          {#each problem.keys as k (k)}
+            <label class="chk"><input type="radio" value={k} bind:group={key} /><code><bdi>{k}</bdi></code></label>
+          {/each}
+          <label class="chk"><input type="radio" value="" bind:group={key} />{t('session.key.none')}</label>
+        </div>
+        {#if keyError}<p class="error" role="alert">{keyError}</p>{/if}
+        <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" type="submit" disabled={key === null || saving}>{t('session.connect')}</button></div>
+      </form>
     {:else if conn.stage === 'retry'}
       <div class="card" role="status">
         <p class="message">{t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries })}</p>
@@ -420,6 +456,9 @@
   .field { height: 40px; width: 100%; padding: 0 var(--space-3); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; min-height: var(--control-h); }
   .chk input { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
+  .keys { max-height: min(220px, 40vh); overflow: auto; }
+  .keys code { min-width: 0; padding: 0; border: 0; background: none; }
+  .keys input { flex: none; }
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
   .row button, .overlay .connecting button { height: var(--control-h); padding: 0 14px; }
 </style>

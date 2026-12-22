@@ -328,6 +328,24 @@
     seen = protocol;
   }
 
+  /** This computer's default key: not part of the hosts file, saved as picked. */
+  let myKey = $state<Awaited<ReturnType<typeof api.sshDefaultKey>> | null>(null);
+  let myKeyError = $state('');
+  const readMyKey = () => api.sshDefaultKey().then((k) => (myKey = k)).catch((e) => (myKeyError = String(e)));
+  // Read when the tab is looked at: a connect may have asked meanwhile.
+  $effect(() => {
+    if (mode.kind === 'defaults' && group === 'terminal' && view === 'ssh') readMyKey();
+  });
+  async function setMyKey(choice: string | null) {
+    myKeyError = '';
+    try {
+      await api.sshDefaultKeySet(choice);
+    } catch (e) {
+      myKeyError = String(e);
+    }
+    await readMyKey();
+  }
+
   /** The document version the fields were loaded from (`Details.version`). */
   let version: number | undefined;
 
@@ -603,6 +621,18 @@
     {#if !defaults}<option value={NO_JUMP}>{t('host.jump.direct')}</option>{/if}
     {#each hosts.filter((h) => h.id !== selfId) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
   </select>
+{/snippet}
+
+{#snippet myKeyField()}
+  {#if myKey}
+    <label for="f-my-key">{t('host.sshKey.mine')}</label>
+    <select id="f-my-key" bind:value={() => myKey!.chosen, setMyKey}>
+      <option value={null}>{t('host.sshKey.unchosen')}</option>
+      <option value="">{t('host.sshKey.none')}</option>
+      {#each myKey.chosen && !myKey.keys.includes(myKey.chosen) ? [...myKey.keys, myKey.chosen] : myKey.keys as k (k)}<option value={k}>{k}</option>{/each}
+    </select>
+  {/if}
+  {#if myKeyError}<p class="error wide" role="alert">{myKeyError}</p>{/if}
 {/snippet}
 
 {#snippet sshKeyField()}
@@ -951,7 +981,7 @@
         <section class="card"><h3>Terminal</h3><div class="grid">{@render lookFields()}</div></section>
       </div>
       <div {...viewPanel('ssh')}>
-        <section class="card"><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
+        <section class="card"><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render myKeyField()}{@render jumpField()}</div></section>
         <section class="card"><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
         <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
       </div>
@@ -1182,7 +1212,7 @@
   /* A value set for this element (not inherited): said in words next to the label, not only by colour.
      No :has() inside :has() (not allowed: the browser would drop the whole rule). */
   .grid > label:has(+ input:not([required], #f-name, #f-user):not(:placeholder-shown))::after,
-  .grid > label:has(+ select:not(#f-parent) > option[value='']:not(:checked))::after,
+  .grid > label:has(+ select:not(#f-parent, #f-my-key) > option[value='']:not(:checked))::after,
   .grid > label:has(+ .row > select:first-child > option[value='']:not(:checked))::after,
   .grid > label:has(+ .row > input.grow:not([required], #f-password):not(:placeholder-shown))::after,
   .grid > label:has(+ textarea:not(#f-notes):not(:placeholder-shown))::after {
@@ -1190,7 +1220,7 @@
     color: var(--fg-muted); border: 1px solid var(--border); vertical-align: 1px;
   }
   /* A value set for this element: a bar at the left of the field. */
-  .grid > input:not([required], #f-name, #f-user):not(:placeholder-shown), .grid > select:not(#f-parent):has(> option[value='']:not(:checked)),
+  .grid > input:not([required], #f-name, #f-user):not(:placeholder-shown), .grid > select:not(#f-parent, #f-my-key):has(> option[value='']:not(:checked)),
   .row > select:first-child:has(> option[value='']:not(:checked)), .row > input.grow:not([required], #f-password):not(:placeholder-shown),
   .grid > textarea:not(#f-notes):not(:placeholder-shown) {
     box-shadow: inset 3px 0 0 var(--accent);

@@ -316,6 +316,8 @@ export type OpenError =
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
+  /** `~/.ssh` has several keys and none is chosen: ask, `sshDefaultKeySet`, open again. */
+  | { kind: 'chooseKey'; host: string; hostId: string; keys: string[] }
   /** Something the hosts file makes this computer do is not approved here: show it, then open
    *  again with `approve` = `digest`, or `'skip'` (this connect without it). `address` is empty
    *  for a terminal on this computer. */
@@ -539,6 +541,10 @@ export const api = {
   fontFaceData: (family: string, n: number) => call<ArrayBuffer>('font_face_data', { family, n }),
   /** Opens the system's file dialog in ~/.ssh; `null`: cancelled. */
   pickSshKey: () => call<string | null>('pick_ssh_key'),
+
+  /** This computer's default key; `chosen` `null`: not chosen, `''`: none. */
+  sshDefaultKey: () => call<{ keys: string[]; chosen: string | null }>('settings_ssh_default_key'),
+  sshDefaultKeySet: (choice: string | null) => call<void>('settings_ssh_default_key_set', { choice }),
 
   /** Rejects with an {@link OpenError}. */
   openSession(host: string, o: OpenOptions, onData: (b: Uint8Array) => void, onClosed: (reason: string) => void) {

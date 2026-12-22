@@ -166,7 +166,7 @@
   /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
   let seen = true;
   function sight() {
-    const want = active || peeking;
+    const want = !locked && (active || peeking);
     if (id === null || external || embed !== null || want === seen) return;
     seen = want;
     // The session may have just ended.
@@ -203,6 +203,7 @@
   });
   $effect(() => {
     void active;
+    void locked;
     untrack(sight);
   });
 

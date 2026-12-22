@@ -376,7 +376,7 @@
     // Read before the await, so taking the keyboard (a split pane picked in the tab bar) re-runs this.
     const takeKeys = keyboard;
     // A question over this pane keeps the keyboard (SessionOverlay takes it).
-    if (active && term) tick().then(() => { layout(); if (takeKeys && !['trust', 'confirm', 'user', 'password', 'passphrase'].includes(conn.stage)) term.focus(); });
+    if (active && term) tick().then(() => { layout(); if (takeKeys && !['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage)) term.focus(); });
   });
 
   // Host settings changed: take the new appearance (key maps apply from the next connection).

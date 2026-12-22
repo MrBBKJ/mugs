@@ -4,7 +4,7 @@
 //!
 //! The slot is set up by the user (`ykman otp chalresp --touch --generate 2`); this crate
 //! only asks the key and reads its serial number. Answers are secrets: never logged, and the
-//! copies this crate keeps are zeroized (hidapi's buffers and reports on the stack are not).
+//! copies this crate keeps are zeroized (hidapi's own buffers are not).
 //!
 //! [`fido`] is the other thing such a key does: FIDO2 sign-in, for any maker's key.
 
@@ -49,12 +49,12 @@ pub type Report = [u8; 8];
 
 /// One 8-byte feature report each way (the report id is the transport's business).
 pub trait Transport {
-    fn get(&mut self) -> Result<Report, Error>;
+    fn get(&mut self) -> Result<Zeroizing<Report>, Error>;
     fn set(&mut self, report: &Report) -> Result<(), Error>;
 }
 
 impl Transport for Box<dyn Transport + Send> {
-    fn get(&mut self) -> Result<Report, Error> {
+    fn get(&mut self) -> Result<Zeroizing<Report>, Error> {
         (**self).get()
     }
     fn set(&mut self, report: &Report) -> Result<(), Error> {
@@ -202,12 +202,11 @@ fn send_frame(t: &mut impl Transport, frame: &[u8; FRAME]) -> Result<(), Error> 
         if seq != 0 && seq != FRAME / DATA - 1 && part.iter().all(|&b| b == 0) {
             continue;
         }
-        let mut report = [0u8; 8];
+        let mut report = Zeroizing::new([0u8; 8]);
         report[..DATA].copy_from_slice(part);
         report[DATA] = WRITE_FLAG | seq as u8;
         wait_writable(t)?;
         t.set(&report)?;
-        zeroize::Zeroize::zeroize(&mut report);
     }
     Ok(())
 }
@@ -337,14 +336,14 @@ impl Device {
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Transport for Device {
-    fn get(&mut self) -> Result<Report, Error> {
-        let mut buf = [0u8; 9];
+    fn get(&mut self) -> Result<Zeroizing<Report>, Error> {
+        let mut buf = Zeroizing::new([0u8; 9]);
         let n = self
             .0
-            .get_feature_report(&mut buf)
+            .get_feature_report(&mut buf[..])
             .map_err(|e| device_error(e.to_string()))?;
         // With the report id first (hidapi's convention), or without it on some systems.
-        let mut r = [0u8; 8];
+        let mut r = Zeroizing::new([0u8; 8]);
         match n {
             9 => r.copy_from_slice(&buf[1..]),
             8 => r.copy_from_slice(&buf[..8]),
@@ -414,15 +413,15 @@ pub mod sim {
     }
 
     impl Transport for SimKey {
-        fn get(&mut self) -> Result<Report, Error> {
+        fn get(&mut self) -> Result<Zeroizing<Report>, Error> {
             if !self.out.is_empty() {
                 if self.polls < self.touch_polls {
                     self.polls += 1;
-                    return Ok([0, 0, 0, 0, 0, 0, 0, TIMEOUT_WAIT]);
+                    return Ok(Zeroizing::new([0, 0, 0, 0, 0, 0, 0, TIMEOUT_WAIT]));
                 }
-                return Ok(self.out.remove(0));
+                return Ok(Zeroizing::new(self.out.remove(0)));
             }
-            Ok([0, 5, 4, 3, self.prog_seq, 0, 0, 0])
+            Ok(Zeroizing::new([0, 5, 4, 3, self.prog_seq, 0, 0, 0]))
         }
 
         fn set(&mut self, r: &Report) -> Result<(), Error> {

@@ -457,6 +457,8 @@ pub struct Hop {
     pub user_known_hosts: bool,
     /// Private key file for SSH (path on this computer).
     pub ssh_key: Option<String>,
+    /// The key file was not approved and was skipped: no `~/.ssh` key stands in for it.
+    pub no_default_keys: bool,
     /// What a learned SSH key is tied to in `known_hosts`: the tree host's id, or [`QUICK_TAG`].
     pub key_tag: String,
 }
@@ -752,6 +754,7 @@ fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
         legacy_ssh: e.legacy_ssh.value,
         user_known_hosts: e.user_known_hosts.value,
         ssh_key: e.ssh_key.map(|k| k.value.to_string()),
+        no_default_keys: false,
         key_tag: id.to_string(),
     })
 }

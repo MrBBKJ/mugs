@@ -26,6 +26,7 @@ mod security_key;
 mod sessions;
 mod sftp;
 mod shared_folders;
+mod ssh_keys;
 mod status;
 mod store;
 mod updates;
@@ -156,6 +157,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             fonts::font_faces,
             fonts::font_face_data,
             sessions::pick_ssh_key,
+            ssh_keys::settings_ssh_default_key,
+            ssh_keys::settings_ssh_default_key_set,
             sessions::session_open,
             sessions::session_open_local,
             store::quick_host,

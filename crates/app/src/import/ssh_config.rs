@@ -30,7 +30,7 @@ const MATCH_BUDGET: usize = 50_000_000;
 const MAX_BLOCKS: usize = 4 * MAX_ITEMS;
 
 /// Arguments of one line: words, with double quotes grouping.
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -61,7 +61,7 @@ fn words(s: &str) -> Vec<String> {
 
 /// `*` and `?` glob, as ssh's `match_pattern` (case-insensitive for host names).
 /// Iterative, so a hostile pattern (`*a*a*a…b`) costs at most pattern × name steps.
-fn glob(pattern: &[char], name: &[char]) -> bool {
+pub(crate) fn glob(pattern: &[char], name: &[char]) -> bool {
     let (mut p, mut n) = (0, 0);
     // The last `*` seen and where in the name it started matching.
     let mut back: Option<(usize, usize)> = None;
@@ -90,7 +90,7 @@ fn glob(pattern: &[char], name: &[char]) -> bool {
 }
 
 /// A `Host` line's patterns, made once: negated or not, and their characters.
-fn compiled(patterns: &[String]) -> Vec<(bool, Vec<char>)> {
+pub(crate) fn compiled(patterns: &[String]) -> Vec<(bool, Vec<char>)> {
     patterns
         .iter()
         .map(|p| match p.strip_prefix('!') {

@@ -360,6 +360,7 @@ fn hop(port: u16, password: Option<&str>) -> Hop {
         trust: None,
         id: None,
         user_known_hosts: None,
+        default_key: None,
     }
 }
 
@@ -375,7 +376,6 @@ fn opts(known_hosts: &std::path::Path) -> Options {
         compression: false,
         known_hosts: known_hosts.to_path_buf(),
         use_agent: false,
-        default_keys: Vec::new(),
         cols: 80,
         rows: 24,
         term: ssh::DEFAULT_TERM.into(),
@@ -888,23 +888,27 @@ async fn a_default_key_logs_in_only_without_a_key_file_and_password() {
     let port = server(key).await;
     let dir = tempfile::tempdir().unwrap();
     let kh = dir.path().join("known_hosts");
-    let defaults = || Options {
-        default_keys: vec![
-            fixture("missing"),
-            fixture("client_ed25519_enc"),
-            fixture("client_ed25519"),
-        ],
-        ..opts(&kh)
+    let with = |mut h: Hop, name: &str| {
+        h.default_key = Some(fixture(name));
+        vec![trusting(h, &fp)]
     };
 
-    let s = connect(vec![trusting(hop(port, None), &fp)], defaults())
+    let s = connect(with(hop(port, None), "client_ed25519"), opts(&kh))
         .await
-        .expect("logged in with a default key");
+        .expect("logged in with the default key");
     assert_eq!(s.password_used, [false]);
-    let s = connect(vec![trusting(hop(port, Some("secret")), &fp)], defaults())
+    let s = connect(with(hop(port, Some("secret")), "client_ed25519"), opts(&kh))
         .await
         .unwrap();
     assert_eq!(s.password_used, [true], "a stored password goes first");
+    for unreadable in ["client_ed25519_enc", "missing"] {
+        assert!(
+            connect(with(hop(port, None), unreadable), opts(&kh))
+                .await
+                .is_err(),
+            "no other key stands in"
+        );
+    }
 }
 
 #[test]

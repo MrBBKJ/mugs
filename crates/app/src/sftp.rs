@@ -100,7 +100,8 @@ struct Item {
 }
 
 enum Source {
-    /// Its path, and the file as it was when picked (see [`identity`]).
+    /// Its path, and which file it was when picked (`vault::file_id`): one swapped in under
+    /// the path while the upload waited is not sent.
     Disk(PathBuf, Option<(u64, u64)>),
     /// Held by the page, of this size.
     Page(u64),
@@ -113,22 +114,6 @@ struct Feed {
     at: u64,
     size: u64,
     to: DuplexStream,
-}
-
-/// Which file this is, so that one swapped in under the same path while the upload waited is
-/// not sent. shortcut: Unix only (std has no stable file id on Windows); use
-/// `GetFileInformationByHandle` there if the swap matters.
-fn identity(m: &std::fs::Metadata) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some((m.dev(), m.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = m;
-        None
-    }
 }
 
 /// Files dropped on the window, held until the page says which file panel was under them.
@@ -173,7 +158,7 @@ fn walk(roots: Vec<PathBuf>, room: usize) -> Res<Vec<Item>> {
             }
             items.push(Item {
                 dir: m.is_dir(),
-                src: Source::Disk(local, identity(&m)),
+                src: Source::Disk(local, vault::path_id(at, &m, false)),
                 rel,
             });
         }
@@ -214,7 +199,7 @@ fn open_folder(dir: &Path, id: Option<(u64, u64)>) -> std::io::Result<(std::fs::
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(dir)?;
-    if identity(&held.metadata()?) != id {
+    if vault::file_id(&held) != id {
         return Err(changed_folder());
     }
     let through = format!("/proc/self/fd/{}", held.as_raw_fd()).into();
@@ -226,7 +211,7 @@ fn open_folder(dir: &Path, id: Option<(u64, u64)>) -> std::io::Result<(std::fs::
 #[cfg(not(target_os = "linux"))]
 fn open_folder(dir: &Path, id: Option<(u64, u64)>) -> std::io::Result<((), PathBuf)> {
     let now = std::fs::symlink_metadata(dir)?;
-    if !now.is_dir() || identity(&now) != id {
+    if !now.is_dir() || vault::path_id(dir, &now, false) != id {
         return Err(changed_folder());
     }
     Ok(((), dir.into()))
@@ -1113,7 +1098,10 @@ pub async fn sftp_pick_upload<R: Runtime>(
             Some(Item {
                 rel: local.file_name()?.into(),
                 dir: false,
-                src: Source::Disk(local, identity(&m)),
+                src: {
+                    let id = vault::path_id(&local, &m, true);
+                    Source::Disk(local, id)
+                },
             })
         })
         .collect();
@@ -1248,13 +1236,14 @@ async fn upload_one(
 ) -> Res<()> {
     // A regular file only (one replaced by a FIFO since it was picked would hang the upload).
     let file = vault::open_file(local).map_err(|e| format!("{}: {e}", local.display()))?;
+    let id = vault::file_id(&file);
     let mut file = tokio::fs::File::from_std(file);
     let meta = file
         .metadata()
         .await
         .map_err(|e| format!("{}: {e}", local.display()))?;
     // The file picked, not one a link or a swapped folder leads to now.
-    if identity(&meta) != picked {
+    if id != picked {
         return Err(trs!(
             "Plik zmienił się od wybrania.",
             "The file changed after it was picked."
@@ -1765,7 +1754,7 @@ mod tests {
     }
 
     fn id_of(p: &Path) -> Option<(u64, u64)> {
-        identity(&std::fs::metadata(p).unwrap())
+        vault::path_id(p, &std::fs::metadata(p).unwrap(), true)
     }
 
     struct Server(Arc<Mutex<Fs>>);
@@ -2587,7 +2576,7 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::write(dir.join("mine"), "").unwrap();
         std::fs::write(other.join("secret"), "").unwrap();
-        let id = identity(&std::fs::metadata(&dir).unwrap());
+        let id = id_of(&dir);
         let (_held, from) = open_folder(&dir, id).unwrap();
         std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
         std::os::unix::fs::symlink(&other, &dir).unwrap();
@@ -2871,11 +2860,11 @@ mod tests {
             trust,
             id: None,
             user_known_hosts: None,
+            default_key: None,
         };
         let opts = ssh::Options {
             known_hosts: kh.path().join("known_hosts"),
             use_agent: false,
-            default_keys: Vec::new(),
             cols: 80,
             rows: 24,
             term: ssh::DEFAULT_TERM.into(),

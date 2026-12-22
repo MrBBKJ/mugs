@@ -606,7 +606,9 @@ pub fn has_backups(path: &Path) -> bool {
 /// wider permissions) is deleted, never reused.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     remove_if_exists(path)?;
-    let mut f = open_private(fs::OpenOptions::new().write(true).create_new(true), path)?;
+    // No Windows ACL here: these are the (encrypted) hosts files, which may be shared between
+    // accounts or synced; the program's own files get theirs from the narrowed data folder.
+    let mut f = open_owner_mode(fs::OpenOptions::new().write(true).create_new(true), path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -614,6 +616,14 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Opens `path` with `opts` as a file only this user can read (0600 on Unix): created so,
 /// and an existing one (older, made by hand, picked in a dialog) narrowed to it.
 pub fn open_private(opts: &mut fs::OpenOptions, path: &Path) -> io::Result<fs::File> {
+    let file = open_owner_mode(opts, path)?;
+    #[cfg(windows)]
+    mstsc::files::only_this_user(&file);
+    Ok(file)
+}
+
+/// The Unix half of [`open_private`].
+fn open_owner_mode(opts: &mut fs::OpenOptions, path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(opts, 0o600);
     let file = opts.open(path)?;
@@ -623,6 +633,69 @@ pub fn open_private(opts: &mut fs::OpenOptions, path: &Path) -> io::Result<fs::F
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Narrows a folder of this user's own to this user (Windows: what is made in it inherits
+/// that). Unix callers create it 0700 themselves. Best effort.
+pub fn narrow_dir(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(dir) = open_for_query(path, false)
+        && dir.metadata().is_ok_and(|m| m.is_dir())
+    {
+        mstsc::files::only_this_user(&dir);
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Opens a file or folder only to ask about it: no access to its contents, nothing fetched
+/// from a cloud, not held against other programs.
+#[cfg(windows)]
+fn open_for_query(path: &Path, follow: bool) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let link = if follow { 0 } else { OPEN_REPARSE_POINT };
+    fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(BACKUP_SEMANTICS | link)
+        .open(path)
+}
+
+#[cfg(windows)]
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// Opens a link itself, not what it points to.
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Which file is open: device and inode (Unix), volume and file index (Windows). `None`
+/// where the system cannot say.
+pub fn file_id(file: &fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let i = mstsc::files::info(file).ok()?;
+        Some((i.volume.into(), i.index))
+    }
+}
+
+/// [`file_id`] of what is at `path`, of which `meta` was just read; `follow`: as
+/// `fs::metadata` reads it, not `fs::symlink_metadata`. Unix takes it from `meta`, without
+/// opening anything.
+pub fn path_id(path: &Path, meta: &fs::Metadata, follow: bool) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = (path, follow);
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        file_id(&open_for_query(path, follow).ok()?)
+    }
 }
 
 /// Opens `path` for reading if it is a regular file, checked on the opened descriptor (a
@@ -657,27 +730,48 @@ pub fn replace_private(path: &Path) -> io::Result<fs::File> {
         opts.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = opts.open(path)?;
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut opts, OPEN_REPARSE_POINT);
+    #[cfg_attr(unix, allow(unused_mut))]
+    let mut file = opts.open(path)?;
     let meta = file.metadata()?;
     #[cfg(unix)]
     let other_names = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
-    // shortcut: no link count on Windows (std has none stable), and the type is that of the
-    // link's target; creating links there needs extra rights. Upgrade with a Windows test.
-    #[cfg(not(unix))]
-    let other_names = false;
+    #[cfg(windows)]
+    let (other_names, reparse) = {
+        let i = mstsc::files::info(&file);
+        // A volume that cannot say has no hard links to speak of.
+        i.map_or((false, false), |i| (i.links > 1, i.attributes & 0x400 != 0))
+    };
     if !meta.is_file() || other_names {
-        return Err(io::Error::other(trs!(
-            "to nie jest zwykły plik albo ma też inną nazwę",
-            "not a regular file, or it also has another name"
-        )));
+        return Err(not_own_file());
+    }
+    // A reparse point that is a file itself (a cloud placeholder, a deduplicated file) is
+    // written the usual way, so its filter does its work; a link is not a file here.
+    #[cfg(windows)]
+    if reparse {
+        let plain = fs::OpenOptions::new().write(true).open(path)?;
+        if file_id(&plain) != file_id(&file) {
+            return Err(not_own_file());
+        }
+        file = plain;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    mstsc::files::only_this_user(&file);
     file.set_len(0)?;
     Ok(file)
+}
+
+fn not_own_file() -> io::Error {
+    io::Error::other(trs!(
+        "to nie jest zwykły plik albo ma też inną nazwę",
+        "not a regular file, or it also has another name"
+    ))
 }
 
 fn remove_if_exists(path: &Path) -> io::Result<()> {
@@ -1040,6 +1134,36 @@ mod tests {
         assert!(replace_private(&dir.path().join("fresh.log")).is_ok());
         assert!(open_file(&log).is_ok());
         assert!(open_file(dir.path()).is_err(), "a folder");
+        // Narrowed to this user, and still this user's to read, add to and find again.
+        let added = dir.path().join("known_hosts");
+        for line in [b"a", b"b"] {
+            open_private(fs::OpenOptions::new().create(true).append(true), &added)
+                .unwrap()
+                .write_all(line)
+                .unwrap();
+        }
+        assert_eq!(fs::read(&added).unwrap(), b"ab");
+        narrow_dir(dir.path());
+        narrow_dir(dir.path());
+        fs::write(dir.path().join("in-narrowed"), b"x").unwrap();
+        let meta = fs::metadata(&added).unwrap();
+        let id = file_id(&open_file(&added).unwrap());
+        assert!(id.is_some() && id == path_id(&added, &meta, true));
+        assert_ne!(id, file_id(&open_file(&log).unwrap()));
+        #[cfg(windows)]
+        {
+            let vault = dir.path().join("hosts.mrmv");
+            fs::write(&vault, b"vault").unwrap();
+            let hard = dir.path().join("hard.log");
+            fs::hard_link(&vault, &hard).unwrap();
+            assert!(replace_private(&hard).is_err(), "a hard link");
+            // Needs a right that not every account has.
+            let link = dir.path().join("link.log");
+            if std::os::windows::fs::symlink_file(&vault, &link).is_ok() {
+                assert!(replace_private(&link).is_err(), "a symlink");
+            }
+            assert_eq!(fs::read(&vault).unwrap(), b"vault", "never cut");
+        }
         #[cfg(unix)]
         {
             let vault = dir.path().join("hosts.mrmv");

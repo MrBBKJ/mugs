@@ -569,7 +569,7 @@ pub(crate) mod tests {
     /// No key answers (unplugged).
     struct Unplugged;
     impl yubikey::Transport for Unplugged {
-        fn get(&mut self) -> Result<yubikey::Report, yubikey::Error> {
+        fn get(&mut self) -> Result<Zeroizing<yubikey::Report>, yubikey::Error> {
             Err(yubikey::Error::NotFound)
         }
         fn set(&mut self, _: &yubikey::Report) -> Result<(), yubikey::Error> {

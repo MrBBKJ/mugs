@@ -8,7 +8,7 @@
 //! preview's row numbers (which hosts the user picked) mean the same hosts at the import.
 
 mod mremoteng;
-mod ssh_config;
+pub(crate) mod ssh_config;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

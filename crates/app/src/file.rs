@@ -97,6 +97,10 @@ pub struct Config {
     /// Folders shared with an RDP host from this computer, by host id.
     #[serde(default)]
     pub rdp_folders: std::collections::BTreeMap<String, Vec<crate::shared_folders::Folder>>,
+    /// The key of `~/.ssh` to log in with where nothing else names one (see [`crate::ssh_keys`]):
+    /// `None`: not chosen yet, empty: none.
+    #[serde(default)]
+    pub ssh_default_key: Option<String>,
 }
 
 /// Scalings besides the default (fit the window): 1:1, 2x and 3x.
@@ -157,6 +161,7 @@ impl Default for Config {
             host_check_minutes: 0,
             rdp_scaling: Default::default(),
             rdp_folders: Default::default(),
+            ssh_default_key: None,
         }
     }
 }
@@ -334,6 +339,7 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    vault::narrow_dir(dir);
     Ok(())
 }
 
@@ -1194,8 +1200,9 @@ fn unreadable(open: &mut Open, st: Option<(u64, SystemTime)>) -> Check {
 
 /// Locks: wipes the key (and documents), then stops connects in progress. Open sessions keep
 /// running behind the lock screen (decision of the user, 2026-12-04), without the keyboard:
-/// Windows' own client in a tab is hidden; session logs and offers of local files to RDP
-/// servers end. Nothing new can start until the file is unlocked (connecting needs the file).
+/// Windows' own client in a tab is hidden and mstsc's window minimized; either one sharing
+/// smart cards is closed (they cannot be taken from it); session logs and offers of local
+/// files to RDP servers end. Nothing new can start until the file is unlocked (connecting needs the file).
 pub fn lock_now(store: &Store, sessions: &Sessions) {
     let open = store.end_session();
     drop(open);

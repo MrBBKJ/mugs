@@ -5853,6 +5853,7 @@ dependencies = [
  "getrandom 0.4.4",
  "lang",
  "libc",
+ "mstsc",
  "tempfile",
  "zeroize",
 ]

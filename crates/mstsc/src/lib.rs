@@ -9,6 +9,8 @@
 extern crate lang;
 
 pub mod embed;
+#[cfg(windows)]
+pub mod files;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -407,6 +409,14 @@ fn ours() -> MutexGuard<'static, Ours> {
     OURS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Minimizes, without activating anything, the visible windows of the process `pid` not yet
+/// in `done`, and adds them there. A no-op outside Windows.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn minimize_windows(pid: u32, done: &mut std::collections::HashSet<isize>) {
+    #[cfg(windows)]
+    win::minimize_windows(pid, done);
+}
+
 /// Removes the `.rdp` file and our credential (if this session stored one); runs once
 /// (also on drop).
 pub struct Cleanup {
@@ -511,7 +521,9 @@ pub fn prepare(l: &Launch<'_>) -> Result<Prepared, String> {
 mod win {
     use super::Owner;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM,
+    };
     use windows_sys::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_DOMAIN_PASSWORD, CRED_TYPE_GENERIC, CREDENTIALW,
         CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
@@ -524,6 +536,10 @@ mod win {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWMINNOACTIVE, ShowWindowAsync,
+    };
+    use windows_sys::core::BOOL;
     use zeroize::Zeroize;
 
     static PLAIN: OnceLock<usize> = OnceLock::new();
@@ -581,6 +597,42 @@ mod win {
                 // SAFETY: a job handle we created and never close.
                 unsafe {
                     TerminateJobObject(job as HANDLE, 0);
+                }
+            }
+        }
+    }
+
+    pub fn minimize_windows(pid: u32, done: &mut std::collections::HashSet<isize>) {
+        struct Found {
+            pid: u32,
+            windows: Vec<isize>,
+        }
+        unsafe extern "system" fn visit(window: HWND, found: LPARAM) -> BOOL {
+            // SAFETY: `found` is the `Found` below, alive and not otherwise used while
+            // `EnumWindows` runs.
+            unsafe {
+                let found = &mut *(found as *mut Found);
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                if pid == found.pid && IsWindowVisible(window) != 0 {
+                    found.windows.push(window as isize);
+                }
+            }
+            1
+        }
+        let mut found = Found {
+            pid,
+            windows: Vec::new(),
+        };
+        // SAFETY: the callback gets a pointer to `found`, which outlives the call.
+        unsafe {
+            EnumWindows(Some(visit), (&raw mut found) as LPARAM);
+        }
+        for window in found.windows {
+            if done.insert(window) {
+                // SAFETY: any value is a safe HWND here. Async: a hung client does not hold us.
+                unsafe {
+                    ShowWindowAsync(window as HWND, SW_SHOWMINNOACTIVE);
                 }
             }
         }

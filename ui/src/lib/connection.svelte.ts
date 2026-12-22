@@ -4,7 +4,7 @@ import { dropPassword, forget, remember, spend, takeAll, type PendingSave } from
 import { answersRevision } from './revision.svelte';
 import { t } from './i18n';
 
-export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'error';
+export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'key' | 'error';
 
 /** The backend's words, in either language, for a connection that went away by itself
  *  (`sessions::dropped()`). */
@@ -70,7 +70,7 @@ export class Connection {
     // A view that is gone no longer speaks for its tab (a reconnect from the tab menu made a new one).
     if (this.destroyed) return;
     // Waiting for the user's decision (key, password) is not an error.
-    const waiting = s === 'trust' || s === 'confirm' || s === 'password' || s === 'passphrase' || s === 'user';
+    const waiting = s === 'trust' || s === 'confirm' || s === 'password' || s === 'passphrase' || s === 'user' || s === 'key';
     this.onstatus(s === 'open' || s === 'closed' ? s : s === 'changed' || s === 'error' ? 'error' : waiting ? 'waiting' : 'connecting');
   }
 
@@ -94,7 +94,7 @@ export class Connection {
       if (mine !== this.attemptId) return;
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
-      spend(this, ['unknownHostKey', 'confirmRun', 'authFailed', 'keyPassphrase', 'needUser'].includes(err.kind));
+      spend(this, ['unknownHostKey', 'confirmRun', 'authFailed', 'keyPassphrase', 'needUser', 'chooseKey'].includes(err.kind));
       if (err.kind === 'unknownHostKey') this.set('trust');
       else if (err.kind === 'confirmRun') this.set('confirm');
       else if (err.kind === 'hostKeyChanged') this.set('changed');
@@ -104,6 +104,7 @@ export class Connection {
       }
       else if (err.kind === 'keyPassphrase') this.set('passphrase');
       else if (err.kind === 'needUser') this.set('user');
+      else if (err.kind === 'chooseKey') this.set('key');
       else if (err.kind === 'cancelled') this.closed(t('session.cancelled'));
       else {
         this.message = err.message;
@@ -140,6 +141,14 @@ export class Connection {
     if (save) remember(this.pending, p.hostId, { username: p.kind === 'needUser' ? user : undefined, password });
     else forget(this.pending, p.hostId);
     this.connect();
+  }
+
+  /** Stores this computer's default key (`''`: none), then connects with the same answers. */
+  async chooseKeyAndRetry(choice: string) {
+    const p = this.problem;
+    await api.sshDefaultKeySet(choice);
+    // Not if the view is gone or another try started meanwhile.
+    if (!this.destroyed && this.stage === 'key' && this.problem === p) this.connect();
   }
 
   /** Whether a "save in host" choice for the host in question is already made (the second window keeps it). */
