@@ -399,7 +399,7 @@
   });
 </script>
 
-<div class="session" class:hidden={!active}>
+<div class={['session', { hidden: !active }]}>
   {#if drives}
     <div class="drives" role="status">{t('session.rdp.drives')}</div>
   {/if}

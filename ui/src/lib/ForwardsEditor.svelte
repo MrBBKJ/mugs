@@ -98,8 +98,8 @@
     <div class="field">
       <span id="fwd-dir">{t('host.forwards.direction')}</span>
       <div class="seg" role="radiogroup" aria-labelledby="fwd-dir">
-        <label class:on={!remote}><input type="radio" name="fwd-dir" bind:group={remote} value={false} />{t('host.forwards.local')}</label>
-        <label class:on={remote}><input type="radio" name="fwd-dir" bind:group={remote} value={true} />{t('host.forwards.remote')}</label>
+        <label class={{ on: !remote }}><input type="radio" name="fwd-dir" bind:group={remote} value={false} />{t('host.forwards.local')}</label>
+        <label class={{ on: remote }}><input type="radio" name="fwd-dir" bind:group={remote} value={true} />{t('host.forwards.remote')}</label>
       </div>
     </div>
     <label class="field">

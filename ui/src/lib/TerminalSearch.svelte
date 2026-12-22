@@ -64,7 +64,7 @@
   <input bind:this={input} type="text" bind:value={query} oninput={() => find(false, true)} onkeydown={key}
     placeholder={t('session.find.placeholder')} aria-label={t('session.find.label')} aria-invalid={invalid}
     autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="200" />
-  <span class="count" class:none={!!query && (result.count === 0 || invalid)} role="status" aria-live="polite">{counter}</span>
+  <span class={['count', { none: !!query && (result.count === 0 || invalid) }]} role="status" aria-live="polite">{counter}</span>
   <button type="button" class="icon prev" title={t('session.find.prev')} aria-label={t('session.find.prev')} disabled={!query} onclick={() => { find(true); input.focus(); }}>
     <Icon name="chevronDown" size={14} />
   </button>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import type { IconName } from './icons';
@@ -59,8 +60,8 @@
   }
 </script>
 
-<div class="tabs" class:vertical={column} class:compact={column && compact} role="tablist" aria-label={label} aria-orientation={column ? 'vertical' : 'horizontal'}
-  bind:this={list} tabindex="-1" onkeydown={key} use:slideMark={{ pick: `#${prefix}-tab-${active}`, deps: [tabs, column] }}>
+<div class={['tabs', { vertical: column, compact: column && compact }]} role="tablist" aria-label={label} aria-orientation={column ? 'vertical' : 'horizontal'}
+  bind:this={list} tabindex="-1" onkeydown={key} {@attach fromAction(slideMark, () => ({ pick: `#${prefix}-tab-${active}`, deps: [JSON.stringify(tabs), column] }))}>
   <span class="ind" aria-hidden="true"></span>
   {#each tabs as tab (tab.id)}
     <button type="button" role="tab" id="{prefix}-tab-{tab.id}" aria-controls="{prefix}-panel-{tab.id}"

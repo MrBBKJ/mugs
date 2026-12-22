@@ -97,9 +97,9 @@
 </script>
 
 <li>
-  <div class="row" style:padding-left="{4 + depth * 14}px" class:line-before={mark === 'before'} class:line-after={mark === 'after'}>
+  <div class={['row', { 'line-before': mark === 'before', 'line-after': mark === 'after' }]} style:padding-left="{4 + depth * 14}px">
     {#if node.folder}
-      <button class="twisty" class:open={expanded} aria-label={t(expanded ? 'main.tree.collapse' : 'main.tree.expand')}
+      <button class={['twisty', { open: expanded }]} aria-label={t(expanded ? 'main.tree.collapse' : 'main.tree.expand')}
         aria-expanded={expanded} disabled={!!tree.filter} onclick={() => tree.toggle(node.id)}>
         <Icon name="chevron" size={14} />
       </button>
@@ -107,12 +107,10 @@
       <span class="twisty"></span>
     {/if}
     <button
-      class="label"
-      class:selected={tree.selected === node.id}
+      class={['label', { selected: tree.selected === node.id, drop: mark === 'into', colored: !!color }]}
       data-node={node.id}
-      class:drop={mark === 'into'}
       draggable={!tree.filter}
-      title={about} aria-label={about} style:--host-color={color?.css ?? null} class:colored={!!color}
+      title={about} aria-label={about} style:--host-color={color?.css ?? null}
       onclick={() => (tree.selected = node.id)}
       ondblclick={() => tree.open(node.id)}
       onkeydown={(e) => {

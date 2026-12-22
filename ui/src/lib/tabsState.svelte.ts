@@ -36,6 +36,8 @@ export interface Tab {
   /** RDP, built-in client: the server's sound is being heard here; muted by the user (kept when connecting again). */
   playing?: boolean;
   muted?: boolean;
+  /** Terminals: "do not ask again" about pasting several lines; kept when connecting again. */
+  pasteTrusted?: boolean;
   /** RDP in Windows' own client: its window takes the keyboard, the page cannot see where it is. */
   embedded?: boolean;
 }

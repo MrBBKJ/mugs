@@ -958,7 +958,7 @@
 
 <svelte:window {onkeydown} onfocusin={focusIn} onfocusout={() => (sessionFocus = null)} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
 
-<div class="shell" class:collapsed={!sidebarOpen} class:sliding style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
+<div class={['shell', { collapsed: !sidebarOpen, sliding }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
   <aside class="sidebar" id="sidebar" inert={!sidebarOpen} aria-hidden={!sidebarOpen}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
@@ -990,7 +990,7 @@
             onmousedown={(e) => e.preventDefault()} onclick={closeSearch}><Icon name="x" size={14} /></button>
         </div>
       {:else}
-        <form class="search quick" class:bad={quickBad} onsubmit={(e) => { e.preventDefault(); quickConnect(); }}>
+        <form class={['search quick', { bad: quickBad }]} onsubmit={(e) => { e.preventDefault(); quickConnect(); }}>
           <Icon name="plug" size={14} />
           <input bind:value={quickText} placeholder="user@host" aria-label={t('main.quick')} aria-invalid={quickBad} title={t('main.quick')}
             maxlength="400" autocomplete="off" autocapitalize="off" spellcheck="false" oninput={() => (quickBad = false)} />
@@ -1000,7 +1000,7 @@
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <nav class="tree" class:drop={!!tree.drop && tree.drop.row === null} aria-label={t('main.tree.label')}
+    <nav class={['tree', { drop: !!tree.drop && tree.drop.row === null }]} aria-label={t('main.tree.label')}
       onclick={(e) => { if (e.target === e.currentTarget) tree.selected = null; }}
       oncontextmenu={(e) => { if (!e.defaultPrevented) { tree.selected = null; openMenu(e, null); } }}
       onkeydown={(e) => {
@@ -1084,8 +1084,8 @@
       {/each}
     </div>
       {#if tabs.find(tabs.active ?? -1)?.files}
-        {@const f = tabs.find(tabs.active ?? -1)!.files!}
-        <button type="button" class="layout-button" aria-pressed={f.open} class:pressed={f.open} aria-label={t('main.files.tip')}
+        {const f = $derived(tabs.find(tabs.active ?? -1)!.files!)}
+        <button type="button" class={['layout-button', { pressed: f.open }]} aria-pressed={f.open} aria-label={t('main.files.tip')}
           title={t('main.files.tip')} onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
       {/if}
       {#if tabs.find(tabs.active ?? -1)?.rdp === false}
@@ -1112,10 +1112,10 @@
     </div>
     <div class="views" bind:this={views}>
       {#each tabs.list as tab (tab.key)}
-        {@const pane = tabs.shown.indexOf(tab.key)}
-        {@const rect = tabs.layout ? tabs.geo.panes[pane]?.rect : undefined}
+        {const pane = $derived(tabs.shown.indexOf(tab.key))}
+        {const rect = $derived(tabs.layout ? tabs.geo.panes[pane]?.rect : undefined)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="slot" class:off={pane < 0} class:focus={!!tabs.layout && tab.key === focusedTab} data-key={tab.key} class:shared={tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active} style:--tab-color={tab.color}
+        <div class={['slot', { off: pane < 0, focus: !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active }]} data-key={tab.key} style:--tab-color={tab.color}
           style:inset={rect ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
           onpointerdown={() => { if (pane >= 0) tabs.active = tab.key; }}>
           {#if tabs.layout && pane >= 0}
@@ -1127,7 +1127,7 @@
           {#if tab.rdp}
             <RdpView host={tab.host} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
           {:else}
-            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
+            <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
@@ -1144,8 +1144,8 @@
           ondismiss={() => { restorable = []; rememberTabs([]); }} />
       {/each}
       {#each tabs.geo.dividers as d (d.path)}
-        {@const [l, top, rr, b] = d.rect}
-        {@const at = d.dir === 'row' ? l + (rr - l) * d.ratio : top + (b - top) * d.ratio}
+        {const [l, top, rr, b] = $derived(d.rect)}
+        {const at = $derived(d.dir === 'row' ? l + (rr - l) * d.ratio : top + (b - top) * d.ratio)}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
         <div class="divider {d.dir}" role="separator" tabindex="0" aria-label={t('main.divider')}
           aria-orientation={d.dir === 'row' ? 'vertical' : 'horizontal'} aria-valuenow={Math.round(d.ratio * 100)}
@@ -1206,8 +1206,8 @@
 </div>
 
 {#if asking[0]}
-  {@const q = asking[0]}
-  {@const names = q.replaceAsk ?? []}
+  {const q = $derived(asking[0])}
+  {const names = $derived(q.replaceAsk ?? [])}
   <ConfirmDialog title={t('session.sftp.replace.title')}
     text={t('session.sftp.replace.text', { names: names.slice(0, 5).join(', ') + (names.length > 5 ? ' ' + others(names.length - 5) : '') })}
     ok={t('session.sftp.replace.ok')} onanswer={(yes) => q.answerReplace(yes)} />

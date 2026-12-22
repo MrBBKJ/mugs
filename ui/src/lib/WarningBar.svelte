@@ -24,7 +24,7 @@
 </script>
 
 {#if warning || opened?.via.length}
-  <div class="bar" class:warn={!!warning} role="status">
+  <div class={['bar', { warn: !!warning }]} role="status">
     {#if warning}<span class="chip"><Icon name={opened?.protocol === 'telnet' || opened?.legacySsh ? 'lockOpen' : 'alert'} size={13} />{t(opened?.protocol === 'telnet' ? 'main.unencrypted' : opened?.legacySsh ? 'main.weaker' : 'main.outdated')}</span><span class="text" title={warning}><span class="full">{warning}</span><span class="brief">{short}</span></span>{/if}
     {#if opened?.via.length}<span class="via" title={opened.via.join(' → ')}>{t('main.warn.via', { hosts: opened.via.join(' → ') })}</span>{/if}
   </div>

@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { slideMark, still } from './motion';
   import { onMount, tick, untrack } from 'svelte';
   import {
@@ -642,7 +643,7 @@
   {@render yn('f-reconnect', t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
     t('host.reconnect.on'), t('host.reconnect.off'))}
   <label for="f-keepalive">{t('host.keepalive')}</label>
-  <input id="f-keepalive" type="number" min="0" max="3600" step="1" bind:value={keepalive} use:validate={keepaliveRule}
+  <input id="f-keepalive" type="number" min="0" max="3600" step="1" bind:value={keepalive} {@attach fromAction(validate, () => keepaliveRule)}
     placeholder={inh(inherited!.keepalive.value ? t('host.keepalive.every', { n: inherited!.keepalive.value }) : t('host.keepalive.off'))} />
 {/snippet}
 
@@ -677,7 +678,7 @@
 
 {#snippet loginField()}
   <label for="f-login-commands">{t('host.loginCommands')}</label>
-  <textarea id="f-login-commands" bind:value={loginCommands} rows="3" maxlength="1024" use:validate={maxBytes(1024)} spellcheck="false" class="mono"
+  <textarea id="f-login-commands" bind:value={loginCommands} rows="3" maxlength="1024" {@attach fromAction(validate, () => maxBytes(1024))} spellcheck="false" class="mono"
     placeholder={inherited!.loginCommands ? inh(inherited!.loginCommands.value.split('\n')[0]) : t('host.loginCommands.placeholder')}></textarea>
 {/snippet}
 
@@ -690,7 +691,7 @@
 
 <!-- RDP: only own maps that have RDP key swaps (the built-in terminal maps have none). -->
 {#snippet keymapField(rdp = false)}
-  {@const own = rdp ? maps.filter((m) => m.rdp?.length) : maps}
+  {const own = $derived(rdp ? maps.filter((m) => m.rdp?.length) : maps)}
   <label for="f-keymap">{t(rdp ? 'host.keymap.rdp' : 'host.keymap')}</label>
   <select id="f-keymap" bind:value={keymap}>
     <option value="">{rdp
@@ -745,7 +746,7 @@
   <span class="label wide" id="resize-label">{t('host.resize')}</span>
   <div class="modes" role="radiogroup" aria-labelledby="resize-label">
     {#if B}
-      {@const [, title, about] = RESIZE_MODES.find(([m]) => m === inherited!.screen.value.mode)!}
+      {const [, title, about] = $derived(RESIZE_MODES.find(([m]) => m === inherited!.screen.value.mode)!)}
       <label class="mode" title={about}><input type="radio" bind:group={resizeMode} value="" /><b>{title}</b></label>
     {:else}
       <label class="mode"><input type="radio" bind:group={resizeMode} value="" /><b>{inh(screenText(inherited!.screen.value))}</b></label>
@@ -862,7 +863,7 @@
   <div class="preview wide" aria-label={t('host.preview')} style:background={p.background} style:color={p.foreground}
     style:font-size="{effSize}px" style:line-height={effLine / 100} style:--cursor={p.cursor}
     style:font-family={fontStack(previewFont || null, 'var(--font-mono)')}>
-    <div>root@aix01:/home/root$ ls -l <b style:color={(boldBright ? boldBright === 'true' : inherited?.look.boldBright.value) ? p.ansi[15] : p.foreground}>{t('host.preview.bold')}</b> <span style:background={p.selection}>{t('host.preview.selected')}</span><span class="cur {effCursor}" class:blink={effBlink}>&nbsp;</span></div>
+    <div>root@aix01:/home/root$ ls -l <b style:color={(boldBright ? boldBright === 'true' : inherited?.look.boldBright.value) ? p.ansi[15] : p.foreground}>{t('host.preview.bold')}</b> <span style:background={p.selection}>{t('host.preview.selected')}</span><span class={['cur', effCursor, { blink: effBlink }]}>&nbsp;</span></div>
     <div>{t('host.preview.icons')} <span aria-label={t('host.preview.iconsLabel')}>{'     '}</span></div>
     <div class="colors">{#each p.ansi as c, i (i)}<span style:background={c} title="ANSI {i}"></span>{/each}</div>
   </div>
@@ -953,7 +954,7 @@
 {/snippet}
 
 <!-- The click comes from nowhere: sections and tabs are buttons. -->
-<form bind:this={form} class:side={sidenav} class:folder class:defaults data-tabs-host novalidate onsubmit={save} style:--own={JSON.stringify(t('host.own'))}>
+<form bind:this={form} class={{ side: sidenav, folder, defaults }} data-tabs-host novalidate onsubmit={save} style:--own={JSON.stringify(t('host.own'))}>
   {#if heading}
     <header><h2 id="editor-title">{title}</h2>{#if headSub}<span class="hint">{headSub}</span>{/if}</header>
   {/if}
@@ -1007,16 +1008,16 @@
     <div class="proto" role="radiogroup" aria-labelledby="proto-label">
       <span id="proto-label">{t('host.protocol')}</span>
       <!-- One highlight slides to the chosen protocol (`slideMark`). -->
-      <div class="seg" use:slideMark={{ pick: 'label.on', deps: protocol }}>
+      <div class="seg" {@attach fromAction(slideMark, () => ({ pick: 'label.on', deps: protocol }))}>
         {#each Object.entries(PROTOCOLS) as [v, pr] (v)}
-          <label class:on={protocol === v}>
+          <label class={{ on: protocol === v }}>
             <input type="radio" name="protocol" id={v === 'ssh' ? 'f-protocol' : undefined} bind:group={protocol} value={v} onchange={protocolChosen} />{pr.label}
           </label>
         {/each}
       </div>
     </div>
 
-    <div class="panels" class:stacked>
+    <div class={['panels', { stacked }]}>
       <nav class="secs"><Tabs tabs={sections} bind:active={sec} prefix="host" label={t('host.sections')} vertical below={640} bind:stacked /></nav>
 
       <div {...panel('ogolne')}>
@@ -1051,7 +1052,7 @@
             {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
           </select>
           <label for="f-notes">{t('host.notes')}</label>
-          <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} use:validate={maxBytes(MAX_NOTES)} spellcheck="false"
+          <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} {@attach fromAction(validate, () => maxBytes(MAX_NOTES))} spellcheck="false"
             placeholder={t('host.notes.placeholder')}></textarea>
         </div></div>
       </div>
@@ -1122,7 +1123,7 @@
       <button type="submit" class={folder ? 'primary' : ''} disabled={!loaded || busy}>{t('host.add')}</button>
       {#if !folder}<button type="submit" value="connect" class="primary" disabled={!loaded || busy}>{t('host.addConnect')}</button>{/if}
     {:else}
-      <button type="submit" class="primary" class:saved={savedPulse} disabled={!loaded || busy || !changed}>{t('host.save')}</button>
+      <button type="submit" class={['primary', { saved: savedPulse }]} disabled={!loaded || busy || !changed}>{t('host.save')}</button>
     {/if}
   </div>
 </form>

@@ -1,19 +1,29 @@
 // Run with `npm run test:ui`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { pasteCheck, pastePreview, pasteQuestion } from './paste.ts';
+import { pasteCheck, pastePreview } from './paste.ts';
 
-test('plain text goes straight in, however many lines or characters', () => {
-  assert.equal(pasteCheck('ls -la /tmp'), false);
-  assert.equal(pasteCheck('a\tb'), false);
-  assert.equal(pasteCheck('ls\nrm -rf x\n'), false);
-  assert.equal(pasteCheck('a\r\nb'), false);
-  assert.equal(pasteCheck('x'.repeat(100_000)), false);
+test('one line without Enter goes straight in, however long', () => {
+  assert.equal(pasteCheck('ls -la /tmp'), null);
+  assert.equal(pasteCheck('a\tb'), null);
+  assert.equal(pasteCheck('x'.repeat(100_000)), null);
+});
+
+test('any line break is asked about', () => {
+  for (const text of ['ls\n', 'ls\r', 'a\r\nb', 'ls\nrm -rf x']) assert.equal(pasteCheck(text), 'lines', JSON.stringify(text));
+});
+
+test('"paste at once" and "do not ask again" skip line breaks only; several panes still ask', () => {
+  assert.equal(pasteCheck('a\nb', { ask: false }), null);
+  assert.equal(pasteCheck('a\nb', { trusted: true }), null);
+  assert.equal(pasteCheck('a\nb', { trusted: true, shared: true }), 'lines');
+  assert.equal(pasteCheck('a\nb', { ask: false, shared: true }), null, 'the program-wide choice holds');
+  assert.equal(pasteCheck('a\x1b\n', { ask: false, trusted: true }), 'control');
 });
 
 test('control characters are asked about', () => {
-  assert.ok(pasteCheck('x\x1b[201~; reboot'), 'ESC could end bracketed paste');
-  assert.ok(pasteCheck('\x9b201~'), 'C1 CSI too');
+  assert.equal(pasteCheck('x\x1b[201~; reboot'), 'control', 'ESC could end bracketed paste');
+  assert.equal(pasteCheck('\x9b201~'), 'control', 'C1 CSI too');
 });
 
 test('the preview is short and shows control characters as symbols', () => {
@@ -35,8 +45,17 @@ test('a control character past the preview is still shown', () => {
   assert.equal(pastePreview('a\u202eb\x1b'), 'a<202e>b^[', 'a character that turns the text around is shown by its code');
 });
 
-test('the question says why, then shows the text', () => {
-  const q = pasteQuestion('a^[b');
-  assert.match(q, /znaki sterujące/);
-  assert.ok(q.endsWith('\n\na^[b'));
+test('a harmless control character does not hide a later one', () => {
+  const p = pastePreview('a\x07\n' + 'x\n'.repeat(7) + '\x1b[201~; reboot');
+  assert.match(p, /^a\^G\n/);
+  assert.match(p, /wiersz 9: …\^\[\[201~; reboot…$/);
+});
+
+test('decoys do not push a later control character out; past the cap the rest is counted', () => {
+  const p = pastePreview('x\n'.repeat(5) + '\x07\n'.repeat(5) + 'x\n'.repeat(9) + '\x1b[201~; reboot');
+  assert.match(p, /\^\[\[201~; reboot/);
+  const many = pastePreview('x\n'.repeat(5) + '\x07\n'.repeat(53));
+  assert.equal(many.match(/wiersz/g)!.length, 50);
+  assert.ok(many.endsWith('Pozostałe znaki sterujące: 3'));
+  assert.equal(pastePreview('x\n'.repeat(5) + '\x07\x07\x07').match(/wiersz/g)!.length, 1);
 });

@@ -114,14 +114,14 @@
 <!-- A submenu sits inside its parent's box: the parent alone watches for clicks outside. -->
 <svelte:window onpointerdowncapture={(e) => { if (!sub && !menu.contains(e.target as Node)) onclose(); }} onblur={() => { if (!sub) onclose(); }} />
 
-<div class="menu" role="menu" aria-label={label} tabindex="-1" bind:this={menu} class:placed style:left="{left}px" style:top="{top}px" style:transform-origin={origin} onkeydown={key}>
+<div class={['menu', { placed }]} role="menu" aria-label={label} tabindex="-1" bind:this={menu} style:left="{left}px" style:top="{top}px" style:transform-origin={origin} onkeydown={key}>
   {#each items as item, i (i)}
     {#if item === 'separator'}
       <div class="sep" role="separator"></div>
     {:else if 'heading' in item}
       <div class="heading" role="presentation">{item.heading}</div>
     {:else if 'submenu' in item}
-      <button type="button" role="menuitem" class="plain" class:on={open?.i === i} aria-haspopup="menu" aria-expanded={open?.i === i}
+      <button type="button" role="menuitem" class={['plain', { on: open?.i === i }]} aria-haspopup="menu" aria-expanded={open?.i === i}
         data-sub={i} disabled={item.disabled}
         onpointerenter={(e) => show(i, e.currentTarget, false)} onclick={(e) => show(i, e.currentTarget, true)}>
         {#if item.icon}<Icon name={item.icon} />{:else if withIcons}<span class="icon-gap"></span>{/if}
@@ -133,7 +133,7 @@
       {/if}
     {:else if item.help || item.panes}
       <button type="button" role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked}
-        class="rich" class:checked={item.checked} disabled={item.disabled} aria-label={item.name} onclick={() => pick(item)}>
+        class={['rich', { checked: item.checked }]} disabled={item.disabled} aria-label={item.name} onclick={() => pick(item)}>
         {#if item.panes}
           <span class="panes" aria-hidden="true" style:grid-template-columns="repeat({item.panes[0]}, 1fr)" style:grid-template-rows="repeat({item.panes[1]}, 1fr)">
             {#each { length: item.panes[0] * item.panes[1] } as _, c (c)}<span></span>{/each}
@@ -143,7 +143,7 @@
         {#if item.keys}<kbd aria-hidden="true">{item.keys}</kbd>{/if}
       </button>
     {:else}
-      <button type="button" role="menuitem" class="plain" class:indent={item.indent && !withIcons} class:danger={item.danger} disabled={item.disabled} aria-label={item.name}
+      <button type="button" role="menuitem" class={['plain', { indent: item.indent && !withIcons, danger: item.danger }]} disabled={item.disabled} aria-label={item.name}
         onpointerenter={() => (open = null)} onclick={() => pick(item)}>
         {#if item.icon}<Icon name={item.icon} />{:else if withIcons}<span class="icon-gap"></span>{/if}
         <span class="grow">{item.label}</span>{#if item.keys}<kbd aria-hidden="true">{item.keys}</kbd>{/if}</button>

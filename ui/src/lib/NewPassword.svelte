@@ -27,7 +27,7 @@
 <PasswordField id={`${idPrefix}-pw`} label={t('vault.newPassword')} autocomplete="new-password" bind:value={password} bind:input={first} />
 <ul class="rules" aria-label={t('vault.rules')}>
   {#each rules as r (r.text)}
-    <li class:met={r.met}>
+    <li class={{ met: r.met }}>
       {#if r.met}<Icon name="check" />{:else}<span class="dot"></span>{/if}
       {r.text}<span class="sr">{t(r.met ? 'vault.rule.met' : 'vault.rule.unmet')}</span>
     </li>

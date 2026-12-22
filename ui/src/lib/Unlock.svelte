@@ -151,9 +151,9 @@
         <NewPassword idPrefix="new" bind:password bind:confirm bind:ok={strong} bind:first />
         <p class="plain">{t('vault.noRecovery')}</p>
         <div class="seg" role="radiogroup" aria-label={t('vault.where')}>
-          <button type="button" role="radio" aria-checked={status.inAppFolder} class:on={status.inAppFolder} disabled={busy}
+          <button type="button" role="radio" aria-checked={status.inAppFolder} class={{ on: status.inAppFolder }} disabled={busy}
             onclick={() => { if (!status.inAppFolder) newLocation(true); }}><Icon name="monitor" />{t('vault.thisComputer')}</button>
-          <button type="button" role="radio" aria-checked={!status.inAppFolder} class:on={!status.inAppFolder} disabled={busy}
+          <button type="button" role="radio" aria-checked={!status.inAppFolder} class={{ on: !status.inAppFolder }} disabled={busy}
             onclick={() => newLocation(false)}><Icon name="folder" />{t('vault.syncFolder')}</button>
         </div>
         <p class="path" title={status.path}>{status.path}</p>

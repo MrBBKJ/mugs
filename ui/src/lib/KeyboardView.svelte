@@ -30,9 +30,8 @@
 
 <div class="kbd" role="group" aria-label={name} style:width="{size.w * u}px" style:height="{size.h * u}px" style:--u="{u}px">
   {#each caps as c (c.id)}
-    {@const info = label?.(c) ?? {}}
-    <button type="button" class="cap {info.kind ?? ''}" class:sel={selected === c.id} class:down={pressed?.has(c.id)}
-      class:over={over === c.id}
+    {const info = $derived(label?.(c) ?? {})}
+    <button type="button" class={['cap', info.kind ?? '', { sel: selected === c.id, down: pressed?.has(c.id), over: over === c.id }]}
       style:left="{c.x * u}px" style:top="{c.y * u}px" style:width="{c.w * u - 3}px" style:height="{c.h * u - 3}px"
       title={info.title ?? (info.sub ? `${c.label || c.id}: ${info.sub}` : c.label || c.id)}
       aria-label={info.sub ? `${c.label || c.id}: ${info.sub}` : c.label || c.id}

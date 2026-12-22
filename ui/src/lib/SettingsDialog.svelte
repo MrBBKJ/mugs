@@ -90,13 +90,13 @@
 
 <svelte:window bind:innerWidth />
 
-<dialog bind:this={dialog} class:wide={tab === 'klawisze'} aria-labelledby="settings-title" oncancel={(e) => { e.preventDefault(); close(); }}>
+<dialog bind:this={dialog} class={{ wide: tab === 'klawisze' }} aria-labelledby="settings-title" oncancel={(e) => { e.preventDefault(); close(); }}>
   <header>
     <h2 id="settings-title">{t('settings.title')}</h2>
     <SettingsSearch root={dialog} {tabs} bind:query ongo={goTo} />
     <button type="button" class="x" aria-label={t('settings.closeSettings')} title={t('settings.closeEsc')} onclick={close}>×</button>
   </header>
-  <div class="layout" class:stacked class:compact data-tabs-host>
+  <div class={['layout', { stacked, compact }]} data-tabs-host>
   <nav class="side"><Tabs {tabs} bind:active={tab} prefix="settings" label={t('settings.title')} vertical below={700} bind:stacked {compact} /></nav>
 
   <!-- All panels stay mounted, so switching tabs keeps unsaved input. -->

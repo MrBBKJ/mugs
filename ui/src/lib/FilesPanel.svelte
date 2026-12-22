@@ -104,7 +104,7 @@
           <button type="button" class="f" disabled={busy} onclick={() => load(listing!.path, e.raw)}
             title={t('session.sftp.open', { name: e.name })}><span class="ic dir"><Icon name="folder" size={16} /></span><span class="n">{e.name}</span></button>
         {:else}
-          <button type="button" class="f" class:on={picked.has(e.raw)} aria-pressed={picked.has(e.raw)} onclick={() => toggle(e.raw)}
+          <button type="button" class={['f', { on: picked.has(e.raw) }]} aria-pressed={picked.has(e.raw)} onclick={() => toggle(e.raw)}
             title={date(e.modified)}><span class="ic"><Icon name={picked.has(e.raw) ? 'check' : 'file'} size={16} /></span><span class="n">{e.name}</span><span class="m">{e.size === null ? '' : bytes(e.size)}</span></button>
         {/if}
       </div>
@@ -118,7 +118,7 @@
   {#if queue.done}<p class="done msg" role="status">{queue.done}</p>{/if}
 
   {#if progress}
-    {@const pct = percent(progress)}
+    {const pct = $derived(percent(progress))}
     <div class="progress" role="status">
       <div class="line">
         <span class="n">{progress.count > 1 ? `${progress.index + 1}/${progress.count}: ` : ''}{progress.file}</span>

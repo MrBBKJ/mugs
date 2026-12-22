@@ -17,14 +17,15 @@
   import Icon from './Icon.svelte';
   import SessionOverlay from './SessionOverlay.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
-  import { pasteCheck, pastePreview, pasteQuestion } from './paste';
+  import { pasteCheck, pastePreview } from './paste';
+  import { pasting as pasteSetting } from './pasting.svelte';
   import { MAC, comboOf, shortcuts } from './shortcuts.svelte';
   import TerminalSearch from './TerminalSearch.svelte';
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false }: {
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -54,6 +55,9 @@
     name?: string;
     /** The hosts file is locked: the session goes on, its log stops (the backend ends it). */
     locked?: boolean;
+    /** Several lines are pasted without a question in this tab. */
+    trusted?: boolean;
+    ontrust?: () => void;
   } = $props();
 
   /** The server's files beside the terminal (SSH only). */
@@ -450,17 +454,24 @@
     onbroadcast?.(text, true);
   }
 
-  /** A paste waiting for a yes (it holds control characters). */
-  let pasteAsk = $state<{ text: string; question: string } | null>(null);
+  /** A paste waiting for a yes (several lines, or control characters). */
+  let pasteAsk = $state<{ text: string; question: string; preview: string; remember: boolean; shared: boolean } | null>(null);
   /** Every paste goes through here: Ctrl+Shift+V, the key map's "Wklej", the browser's paste. */
   function paste(text: string) {
     if (!text || id === null) return;
-    if (!pasteCheck(text)) pasteNow(text);
-    else pasteAsk = { text, question: pasteQuestion(pastePreview(text)) };
+    const shared = !!onbroadcast;
+    const why = pasteCheck(text, { ask: pasteSetting.ask, trusted, shared });
+    if (!why) return pasteNow(text);
+    const question = why === 'control' ? t('session.paste.text') : t('session.paste.lines', { n: text.match(/\r\n|\r|\n/g)!.length });
+    // While typing to several panes the answer is always wanted: no box to stop asking.
+    pasteAsk = { text, question, preview: pastePreview(text, 200, 2000), remember: why === 'lines' && !shared, shared };
   }
-  function pasteAnswer(yes: boolean) {
-    const text = pasteAsk?.text;
+  function pasteAnswer(yes: boolean, remember: boolean) {
+    const { text, shared } = pasteAsk ?? {};
     pasteAsk = null;
+    // Typing to several panes was turned on while the question was open: ask again.
+    if (yes && text && onbroadcast && !shared) return paste(text);
+    if (yes && remember) ontrust?.();
     if (yes && text && id !== null) pasteNow(text);
     // After the dialog is gone (closing it would take the focus away again).
     tick().then(() => term.focus());
@@ -573,7 +584,7 @@
 
 </script>
 
-<div class="session" class:hidden={!active} style:background={palette(look.colors).background}>
+<div class={['session', { hidden: !active }]} style:background={palette(look.colors).background}>
   <WarningBar {opened} />
   <!-- Only when there is something to show: on-screen buttons, logging or its error (start logging: tab menu). -->
   {#if opened && (opened.keys.buttons.length || logging || toolbarError)}
@@ -593,13 +604,14 @@
     </div>
   {/if}
   <div class="main">
-    <div class="term" class:flash={flashing} bind:this={box}></div>
+    <div class={['term', { flash: flashing }]} bind:this={box}></div>
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     {#if filesOpen && opened}<FilesPanel id={opened.id} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
   </div>
   <SessionOverlay {conn} {ongiveup} />
   {#if pasteAsk}
-    <ConfirmDialog title={t('session.paste.title')} text={pasteAsk.question} ok={t('session.paste.ok')} onanswer={pasteAnswer} />
+    <ConfirmDialog title={t('session.paste.title')} text={pasteAsk.question} code={pasteAsk.preview}
+      remember={pasteAsk.remember ? t('session.paste.remember') : ''} ok={t('session.paste.ok')} onanswer={pasteAnswer} />
   {/if}
 </div>
 

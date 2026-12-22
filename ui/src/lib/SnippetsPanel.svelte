@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount } from 'svelte';
   import { api, MAX_SNIPPET_TEXT, type Snippet } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
@@ -78,7 +79,7 @@
       <label for="sn-name">{t('settings.name')}</label>
       <input id="sn-name" bind:this={nameInput} bind:value={edit.name} required maxlength="64" placeholder={t('settings.snippets.namePh')} />
       <label for="sn-text">{t('settings.snippets.text')}</label>
-      <textarea id="sn-text" class="mono" bind:value={edit.text} required rows="3" maxlength={MAX_SNIPPET_TEXT} use:validate={maxBytes(MAX_SNIPPET_TEXT)}
+      <textarea id="sn-text" class="mono" bind:value={edit.text} required rows="3" maxlength={MAX_SNIPPET_TEXT} {@attach fromAction(validate, () => maxBytes(MAX_SNIPPET_TEXT))}
         spellcheck="false" placeholder={t('settings.snippets.textPh')}></textarea>
       <span></span>
       <label class="check"><input type="checkbox" bind:checked={edit.enter} /> {t('settings.snippets.enter')}</label>

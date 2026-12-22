@@ -331,7 +331,7 @@
       <select aria-label={t('settings.km.vtKeyFor', { name })} class="vtkey" bind:value={h.action.key} onchange={touch}>
         <!-- 73 keys: in groups, short names (the group says what UDK is). -->
         {#each VT_KEY_GROUPS as g (g)}
-          {@const keys = (data?.vtKeys ?? []).filter((k) => vtKeyGroup(k) === g)}
+          {const keys = $derived((data?.vtKeys ?? []).filter((k) => vtKeyGroup(k) === g))}
           {#if keys.length}
             <optgroup label={t(`settings.km.group.${g}`)}>
               {#each keys as k (k)}<option value={k}>{g === 'udk' ? vtKeyLabel(k).replace(/ \(.*\)$/, '') : vtKeyLabel(k)}</option>{/each}
@@ -342,7 +342,7 @@
     {:else if h.action.kind === 'send'}
       <input class="send" aria-label={t('settings.km.textFor', { name })} spellcheck="false" value={sendSource(h.action)}
         placeholder={t('settings.km.sendPh')} oninput={(e) => setSend(h, e.currentTarget.value)} />
-      <span class="bytes" class:bad={sendErrors.has(h.action)}>{sendErrors.get(h.action) ?? bytesPreview(h.action.text)}</span>
+      <span class={['bytes', { bad: sendErrors.has(h.action) }]}>{sendErrors.get(h.action) ?? bytesPreview(h.action.text)}</span>
     {/if}
   </span>
 {/snippet}
@@ -400,13 +400,13 @@
             <span class="group-label">{t('settings.km.ownCount', { n: draft.bindings.length })}</span>
             <span class="spacer"></span>
             <button type="button" class="withicon" aria-haspopup="dialog" onclick={() => kbdDialog?.showModal()}><Icon name="keyboard" />{t('settings.km.keyboard')}</button>
-            <button type="button" class="withicon" onclick={() => (capture = { kind: 'binding' })} class:primary={capture?.kind === 'binding'}>
+            <button type="button" class={['withicon', { primary: capture?.kind === 'binding' }]} onclick={() => (capture = { kind: 'binding' })}>
               <Icon name="plus" />{t(capture?.kind === 'binding' ? 'settings.km.pressCancel' : 'settings.km.addBinding')}
             </button>
           </div>
           <div class="table" role="table" aria-label={t('settings.km.ownBindings')}>
             {#each draft.bindings as b, i (i)}
-              {@const fromTemplate = templateRows.some((x) => same(x, b))}
+              {const fromTemplate = $derived(templateRows.some((x) => same(x, b)))}
               <div class="row" role="row">
                 <span class="key" role="cell">{keyLabel(b)}</span>
                 {@render actionEditor(b, keyLabel(b))}
@@ -438,11 +438,11 @@
             <header>
               <h2 id="km-kbd-title">{t('settings.km.kbdTitle', { name: draft.name })}</h2>
               <span class="spacer"></span>
-              <button type="button" class="withicon" class:primary={capture?.kind === 'select'} onclick={() => (capture = { kind: 'select' })}>
+              <button type="button" class={['withicon', { primary: capture?.kind === 'select' }]} onclick={() => (capture = { kind: 'select' })}>
                 <Icon name="keyboard" />{t('settings.km.press')}</button>
               <button type="button" class="x" aria-label={t('settings.km.closeKbd')} title={t('settings.closeEsc')} onclick={() => kbdDialog?.close()}>×</button>
             </header>
-            <div class="kbd-body" class:side bind:clientHeight={bodyH} bind:clientWidth={bodyW}>
+            <div class={['kbd-body', { side }]} bind:clientHeight={bodyH} bind:clientWidth={bodyW}>
               <div class="kbd-main">
               <div class="chips" role="group" aria-label={t('settings.km.layer')} bind:clientHeight={chipsH}>
                 <span class="label-sm">{t('settings.km.layer')}</span>
@@ -471,8 +471,8 @@
               </div>
               <div class="picked" aria-live="polite" bind:clientHeight={pickedH}>
                 {#if pcSel}
-                  {@const own = ownFor(pcSel)}
-                  {@const tpl = templateFor(pcSel)}
+                  {const own = $derived(ownFor(pcSel))}
+                  {const tpl = $derived(templateFor(pcSel))}
                   <strong class="key">{keyLabel(probe(pcSel))}</strong>
                   <span class="arrow"><Icon name="chevron" /></span>
                   {#if own}
@@ -557,7 +557,7 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <span class="spacer"></span>
     {#if dirty}<button type="button" onclick={() => (draft?.id ? pick(data!.maps.find((m) => m.id === draft!.id)!) : pick(data?.maps[0] ?? null))}>{t('settings.km.discard')}</button>{/if}
-    {#if draft}<button type="button" class="primary" class:saved={savedPulse} disabled={!dirty || busy} onclick={save}>{t('settings.save')}</button>{/if}
+    {#if draft}<button type="button" class={['primary', { saved: savedPulse }]} disabled={!dirty || busy} onclick={save}>{t('settings.save')}</button>{/if}
   </footer>
   {/if}
 </div>

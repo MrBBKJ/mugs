@@ -13,7 +13,7 @@
 
 {#if heard.length}
   <!-- `mousedown` is stopped so that the session keeps the keyboard. -->
-  <button type="button" class:muted aria-label="{label}: {name}" title={label}
+  <button type="button" class={{ muted }} aria-label="{label}: {name}" title={label}
     onmousedown={(e) => { if (e.button === 0) e.preventDefault(); }}
     onclick={(e) => { e.stopPropagation(); const on = !muted; for (const x of heard) x.muted = on; }}><Icon name={muted ? 'volumeOff' : 'volume'} size={14} /></button>
 {/if}

@@ -21,7 +21,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="pane-head" class:on={focused} style:--tab-color={tab.color}
+<div class={['pane-head', { on: focused }]} style:--tab-color={tab.color}
   draggable="true" {ondragstart} {ondragend} {oncontextmenu}
   onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
   onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); onclose(); } }}
@@ -34,7 +34,7 @@
   {#if tab.size}<span class="term-info">{tab.termType}, {tab.size}</span>{/if}
   {#if sharing && !tab.rdp}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <label class="join" class:on={tab.listen === true} title={t('main.pane.joinTip')}
+    <label class={['join', { on: tab.listen === true }]} title={t('main.pane.joinTip')}
       onclick={(e) => e.stopPropagation()} onpointerdown={(e) => e.stopPropagation()}>
       <input type="checkbox" aria-label={t('main.pane.joinOf', { name: tab.title })} checked={tab.listen === true} onchange={(e) => (tab.listen = e.currentTarget.checked)} />
       <span class="join-text">{t('main.pane.join')}</span>

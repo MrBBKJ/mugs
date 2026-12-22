@@ -22,7 +22,7 @@
     <div class="set-row">
       <div class="themes" role="radiogroup" aria-label={t('settings.theme')}>
         {#each THEMES as th (th.id)}
-          <label class="theme" class:on={theme.name === th.id}>
+          <label class={['theme', { on: theme.name === th.id }]}>
             <input type="radio" name="theme" value={th.id} bind:group={theme.name} onchange={saveTheme} />
             <span class="swatch" aria-hidden="true">
               {#if th.id === 'system'}

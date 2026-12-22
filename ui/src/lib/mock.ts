@@ -1082,7 +1082,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
         n = { id: crypto.randomUUID(), name: '', folder: i.folder, settings: {}, children: [] };
         siblings(i.parent).push(n);
       }
-      if (new TextEncoder().encode(i.notes ?? '').length > MAX_NOTES) throw { message: 'Notatki są za długie (najwyżej 16 KB).', field: 'f-notes' };
+      if (new TextEncoder().encode(i.notes ?? '').length > MAX_NOTES) throw { message: 'Opis jest za długi (najwyżej 16 KB).', field: 'f-notes' };
       n.name = i.name.trim();
       n.notes = (i.notes ?? '').replace(/\r\n?/g, '\n');
       if (!i.folder) n.address = i.address!.trim();

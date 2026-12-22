@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
   import { api, PROTOCOLS, type ImportPreview, type ImportSource } from './api';
   import Icon from './Icon.svelte';
@@ -92,7 +93,7 @@
   const withPassword = $derived(preview?.rows.filter((r) => r.hasPassword).length ?? 0);
 </script>
 
-<dialog bind:this={dialog} class:loaded={!!preview} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); onclose(null); }}>
+<dialog bind:this={dialog} class={{ loaded: !!preview }} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); onclose(null); }}>
   <header>
     <h2 id="import-title">{t('host.import.title')}</h2>
     <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={() => onclose(null)}><Icon name="x" size={16} /></button>
@@ -127,15 +128,15 @@
         <div class="table">
           <table>
             <thead><tr>
-              <th class="cb"><input type="checkbox" use:dash={all} checked={all === true} aria-label={t('host.import.all')} disabled={more}
+              <th class="cb"><input type="checkbox" {@attach fromAction(dash, () => all)} checked={all === true} aria-label={t('host.import.all')} disabled={more}
                 onchange={(e) => (picked = e.currentTarget.checked ? selectAll(preview!.rows) : new Set())} /></th>
               <th>{t('host.name')}</th><th>{t('host.address')}</th><th>{t('host.protocol')}</th><th>{t('host.user')}</th>{#if withPassword}<th>{t('host.password')}</th>{/if}<th>{t('host.import.jump')}</th>
             </tr></thead>
             <tbody>
               {#each preview.rows as r, i (i)}
-                {@const st = pickState(preview.rows, picked, i)}
-                <tr class:folder={r.folder} class:off={st === false}>
-                  <td class="cb"><input type="checkbox" use:dash={st} checked={st === true} aria-label={r.name} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} /></td>
+                {const st = $derived(pickState(preview.rows, picked, i))}
+                <tr class={{ folder: r.folder, off: st === false }}>
+                  <td class="cb"><input type="checkbox" {@attach fromAction(dash, () => st)} checked={st === true} aria-label={r.name} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} /></td>
                   <td style:padding-left="{8 + r.depth * 16}px">
                     <span class="nm"><Icon name={r.folder ? 'folder' : r.protocol === 'rdp' ? 'monitor' : 'terminal'} size={14} />{r.name}
                       {#if r.hasNotes}<span class="muted" title={t('host.import.hasNote')}><Icon name="notes" size={12} /></span>{/if}</span>

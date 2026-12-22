@@ -5,6 +5,7 @@
   import { t } from './i18n';
   import { language, type LangPref } from './language.svelte';
   import { gpu } from './gpu.svelte';
+  import { pasting } from './pasting.svelte';
   import { update } from './update.svelte';
   import { api, type FileSettings } from './api';
 
@@ -110,7 +111,7 @@
 </script>
 
 {#snippet folderRow(kind: 'log' | 'download', name: string, path: string | null | undefined, none: string)}
-  {@const pick = t(path ? 'settings.change' : 'settings.choose')}
+  {const pick = $derived(t(path ? 'settings.change' : 'settings.choose'))}
   <div class="set-row">
     <span class="name">{name}<span class="sub">{path ?? (settings ? none : '')}</span></span>
     {#if path}<button type="button" disabled={busy} onclick={() => folder(kind, true)} aria-label="{t('settings.folder.unset')}: {name}">{t('settings.folder.unset')}</button>{/if}
@@ -152,6 +153,13 @@
         <option value="off">{t('settings.gpu.off')}</option>
       </select>
     </div>
+    <div class="set-row">
+      <label class="name" for="pp-paste">{t('settings.paste')}</label>
+      <select id="pp-paste" value={pasting.ask ? 'ask' : 'now'} onchange={(e) => pasting.set(e.currentTarget.value === 'ask')}>
+        <option value="ask">{t('settings.paste.ask')}</option>
+        <option value="now">{t('settings.paste.now')}</option>
+      </select>
+    </div>
   </section>
 
   <section class="set">
@@ -190,7 +198,7 @@
       <thead><tr><th scope="col">{t('settings.shortcuts.action')}</th><th scope="col">{t('settings.shortcuts.keys')}</th><th scope="col"><span class="sr-only">{t('settings.shortcuts.changeCol')}</span></th></tr></thead>
       <tbody>
         {#each ACTIONS as a (a.id)}
-          <tr class:recording={recording === a.id}>
+          <tr class={{ recording: recording === a.id }}>
             <th scope="row">{name(a.id)}{#if EVERYWHERE.has(a.id)}<span class="also">{t('settings.shortcuts.inSession')}</span>{/if}</th>
             <td>
               {#if recording === a.id}<span class="wait">{t('settings.shortcuts.press')}</span>
@@ -199,8 +207,8 @@
             </td>
             <td class="actions"><div class="acts">
               <button type="button" class="quiet" onclick={() => record(a.id)} aria-label={t('settings.shortcuts.changeOf', { action: name(a.id) })}>{t('settings.shortcuts.change')}</button>
-              <button type="button" class="quiet" class:ghost={!shortcuts.keys[a.id].length} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = t('settings.shortcuts.cleared', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.removeOf', { action: name(a.id) })}>{t('settings.shortcuts.remove')}</button>
-              <button type="button" class="quiet" class:ghost={shortcuts.isDefault(a.id)} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = t('settings.shortcuts.restored', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.defaultOf', { action: name(a.id) })}>{t('settings.shortcuts.default')}</button>
+              <button type="button" class={['quiet', { ghost: !shortcuts.keys[a.id].length }]} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = t('settings.shortcuts.cleared', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.removeOf', { action: name(a.id) })}>{t('settings.shortcuts.remove')}</button>
+              <button type="button" class={['quiet', { ghost: shortcuts.isDefault(a.id) }]} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = t('settings.shortcuts.restored', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.defaultOf', { action: name(a.id) })}>{t('settings.shortcuts.default')}</button>
             </div></td>
           </tr>
         {/each}

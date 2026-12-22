@@ -15,7 +15,7 @@
   const text = $derived(WORDS[status]);
 </script>
 
-<span class="state {status}" class:word title={text.charAt(0).toUpperCase() + text.slice(1)} aria-hidden="true">
+<span class={['state', status, { word }]} title={text.charAt(0).toUpperCase() + text.slice(1)} aria-hidden="true">
   {#if status === 'connecting'}<span class="spin"><Icon name="loader" size={word ? 13 : 14} /></span>
   {:else if status === 'waiting'}<Icon name="clock" size={word ? 12 : 14} />
   {:else if status === 'error'}<Icon name="alert" size={word ? 13 : 14} />

@@ -52,7 +52,7 @@
     <ul>
       {#each rows as r, i (i)}<li><span class="tag {r.mark === 'nowy' ? 'new' : r.mark === 'usunięty' ? 'gone' : ''}">{MARKS[r.mark]}</span><bdi class="nm">{r.name}</bdi></li>{/each}
     </ul>
-    <button type="button" class:primary={which === 'ours'} disabled={busy} onclick={() => keep(which)}
+    <button type="button" class={{ primary: which === 'ours' }} disabled={busy} onclick={() => keep(which)}
       aria-label={t('vault.conflict.keepOf', { title })} title={t('vault.conflict.keepHint')}>{t('vault.conflict.keep')}</button>
   </section>
 {/snippet}

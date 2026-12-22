@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { tick, type Snippet } from 'svelte';
   import { fade } from './motion';
   import type { Connection } from './connection.svelte';
@@ -112,7 +113,7 @@
     <h4 id="ov-{part}">{title}</h4>
     <div class="box">
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrolled with the keyboard) -->
-      <div class="what {part}" class:more={!read[part]} role="region" tabindex="0" aria-labelledby="ov-{part}" use:readToEnd={part}>
+      <div class={['what', part, { more: !read[part] }]} role="region" tabindex="0" aria-labelledby="ov-{part}" {@attach fromAction(readToEnd, () => part)}>
         {@render list()}
       </div>
       {#if !read[part]}<p class="hint scroll" id="ov-h-{part}">{t('session.confirm.scroll')}</p>{/if}
@@ -123,7 +124,7 @@
 <svelte:window onkeydown={esc} />
 
 {#if conn.stage !== 'open'}
-  {@const problem = conn.problem}
+  {const problem = $derived(conn.problem)}
   <div class="overlay" role="status" bind:this={overlayEl} transition:fade>
     {#if conn.stage === 'connecting'}
       <div class="connecting">
@@ -146,16 +147,16 @@
         <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" onclick={() => conn.trustAndRetry()}>{t('session.trust.ok')}</button></div>
       </div>
     {:else if conn.stage === 'confirm' && problem?.kind === 'confirmRun'}
-      {@const rules = parseForwards(problem.rules.join('\n'))}
-      {@const commands = problem.commands ? commandRows(problem.commands) : []}
-      {@const keys = problem.keys ?? []}
-      {@const allRead = (!commands.length || read.commands) && (!rules.length || read.ports) && (!keys.length || read.keys)}
-      {@const resources = problem.resources ?? []}
-      {@const shared = resources.filter((r) => r !== 'rdp-client')}
-      {@const legacy = problem.legacy ?? []}
-      {@const keyFiles = problem.keyFiles ?? []}
-      {@const title = !commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && shared.length ? 'session.confirm.shareTitle'
-        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length ? 'session.confirm.title' : 'session.confirm.allowTitle'}
+      {const rules = $derived(parseForwards(problem.rules.join('\n')))}
+      {const commands = $derived(problem.commands ? commandRows(problem.commands) : [])}
+      {const keys = $derived(problem.keys ?? [])}
+      {const allRead = $derived((!commands.length || read.commands) && (!rules.length || read.ports) && (!keys.length || read.keys))}
+      {const resources = $derived(problem.resources ?? [])}
+      {const shared = $derived(resources.filter((r) => r !== 'rdp-client'))}
+      {const legacy = $derived(problem.legacy ?? [])}
+      {const keyFiles = $derived(problem.keyFiles ?? [])}
+      {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && shared.length ? 'session.confirm.shareTitle'
+        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
       <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby="ov-d" bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
@@ -250,7 +251,7 @@
         {#if ongiveup}<div class="row"><button type="button" onclick={ongiveup}>{t('session.closeTab')}</button></div>{/if}
       </div>
     {:else if (conn.stage === 'user' && problem?.kind === 'needUser') || (conn.stage === 'password' && problem?.kind === 'authFailed')}
-      {@const both = problem.kind === 'needUser'}
+      {const both = $derived(problem.kind === 'needUser')}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
         <div><h3 id="ov-t">{@render named('session.login.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
         {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
@@ -276,10 +277,10 @@
       </div>
     {:else}
       <div class="card">
-        <p class="message" class:error={conn.stage === 'error'}>{conn.message}</p>
+        <p class={['message', { error: conn.stage === 'error' }]}>{conn.message}</p>
         <div class="row">
           {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
-          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
+          <button type="button" class={{ primary: conn.stage === 'error' }} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
         </div>
       </div>
     {/if}

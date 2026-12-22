@@ -17,7 +17,7 @@
 <div class="bar" role="status">
   <span class="ic"><Icon name={items[0]?.isDir ? 'folder' : 'file'} size={16} /></span>
   {#if sum && files}
-    <span class="what" class:wrap={items.length === 1}><span class="first" title={items.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
+    <span class={['what', { wrap: items.length === 1 }]}><span class="first" title={items.map((x) => x.name).join('\n')}>{sum.first}</span><span class="muted">{sum.rest}{sum.rest ? ' · ' : ''}{sum.total}</span></span>
     {#if sum.tooMany}
       <span class="muted big">{t('session.rdp.tooMany', { n: MAX_FILES })}</span>
     {:else if sum.tooBig}

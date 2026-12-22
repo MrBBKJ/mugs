@@ -28,11 +28,10 @@
 </script>
 
 {#if 'tab' in item}
-  {@const tab = item.tab}
-  {@const on = tabs.view === null && tab.key === tabs.active}
+  {const tab = $derived(item.tab)}
+  {const on = $derived(tabs.view === null && tab.key === tabs.active)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="tab" class:active={on} class:session-focus={tab.key === focusedTab} style:--tab-color={tab.color} class:colored={!!tab.color}
-    class:drop-before={dropBefore} class:dragged
+  <div class={['tab', { active: on, 'session-focus': tab.key === focusedTab, colored: !!tab.color, 'drop-before': dropBefore, dragged }]} style:--tab-color={tab.color}
     draggable="true" title={t('main.tab.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
     onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
@@ -52,11 +51,11 @@
     <button class="tab-close" aria-label={t('main.closeOf', { name: tab.title })} title={t('main.close')} onclick={() => tabs.close(tab.key)}><Icon name="x" size={13} /></button>
   </div>
 {:else}
-  {@const on = tabs.view === item.group}
-  {@const names = item.tabs.map((x) => x.title).join(', ')}
-  {@const waitingIn = item.tabs.filter((x) => x.status === 'waiting').length}
+  {const on = $derived(tabs.view === item.group)}
+  {const names = $derived(item.tabs.map((x) => x.title).join(', '))}
+  {const waitingIn = $derived(item.tabs.filter((x) => x.status === 'waiting').length)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="tab group" class:active={on} class:session-focus={item.tabs.some((t) => t.key === focusedTab)} class:dragged class:drop-before={dropBefore}
+  <div class={['tab group', { active: on, 'session-focus': item.tabs.some((t) => t.key === focusedTab), dragged, 'drop-before': dropBefore }]}
     draggable="true" title={t('main.group.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}>
     <button role="tab" aria-selected={on} class="tab-title"
@@ -64,7 +63,7 @@
       title={t('main.group.title', { names })} onclick={() => tabs.selectGroup(item.group)}>
       <span class="mini" aria-hidden="true">
         {#each geometry(item.layout).panes as p (p.key)}
-          {@const [l, top, r, b] = p.rect}
+          {const [l, top, r, b] = $derived(p.rect)}
           <span style:left="{l * 100}%" style:top="{top * 100}%" style:width="{(r - l) * 100}%" style:height="{(b - top) * 100}%"></span>
         {/each}
       </span>

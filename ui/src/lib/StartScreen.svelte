@@ -60,11 +60,10 @@
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <ul class="recent" aria-label={t('main.start.recentList')} onkeydown={arrows}>
           {#each recent as r (r.id)}
-            {@const n = host(r.id)}
-            {@const color = n.tabColor ? TAB_COLORS[n.tabColor] : null}
+            {const n = $derived(host(r.id))}
+            {const color = $derived(n.tabColor ? TAB_COLORS[n.tabColor] : null)}
             <li>
-              <button type="button" class="recent-host" onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
-                class:colored={!!color?.css}
+              <button type="button" class={['recent-host', { colored: !!color?.css }]} onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
                 aria-label={t('main.start.connect', { name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address: n.address ?? '', color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '', when: when(r.at) })}>
                 <span class="recent-icon" aria-hidden="true"><Icon name={n.protocol === 'rdp' ? 'monitor' : 'terminal'} size={16} /></span>
                 <span class="recent-name"><span class="ellipsis">{n.name}</span></span>

@@ -95,7 +95,7 @@
 {:else if shown}
   <!-- Locked: the window under the lock screen is unreachable and unseen on its own, not only
        through the modal dialog (which an engine may let Esc close). -->
-  <div class="main-wrap" class:veiled={!status?.unlocked} inert={!status?.unlocked}>
+  <div class={['main-wrap', { veiled: !status?.unlocked }]} inert={!status?.unlocked}>
     {#key mainKey}<Main onlock={refresh} onswitched={switched} locked={!status?.unlocked} />{/key}
   </div>
   {#if status && !status.unlocked}

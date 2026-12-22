@@ -1921,8 +1921,8 @@ pub fn node_save(
         return Err(SaveError::at(
             "f-notes",
             tr!(
-                "Notatki są za długie (najwyżej {} KB).",
-                "The notes are too long (at most {} KB).",
+                "Opis jest za długi (najwyżej {} KB).",
+                "The description is too long (at most {} KB).",
                 model::MAX_NOTES / 1024
             ),
         ));

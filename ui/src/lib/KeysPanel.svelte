@@ -5,8 +5,6 @@
   import Icon from './Icon.svelte';
   import { t } from './i18n';
 
-  /** `SHA256:k3Jx…9Qa`: enough to compare by eye; the whole one is in the tooltip and copied. */
-  const short = (fp: string) => (fp.length > 24 ? `${fp.slice(0, 11)}…${fp.slice(-4)}` : fp);
   async function copy(fp: string) {
     error = done = '';
     try {
@@ -63,9 +61,9 @@
           <tr>
             <td>{k.host}{#if k.name}<span class="name">({k.name})</span>{/if}</td>
             <td>{k.kind.toUpperCase()}{k.revoked ? t('settings.keys.revoked') : ''}</td>
-            <td class="fp" title={k.fingerprint ?? ''}>
+            <td class="fp">
               {#if k.fingerprint}
-                {short(k.fingerprint)}
+                {k.fingerprint}
                 <button type="button" class="icon" aria-label={t('settings.keys.copy')} title={t('settings.keys.copy')}
                   onclick={() => copy(k.fingerprint!)}><Icon name="copy" size={14} /></button>
               {:else}{t('settings.keys.unreadable')}{/if}
@@ -93,7 +91,7 @@
   table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
   th, td { text-align: left; padding: var(--space-2); border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--fg-muted); font-weight: 500; }
-  .fp { font-family: var(--font-mono); white-space: nowrap; }
+  .fp { font-family: var(--font-mono); overflow-wrap: anywhere; }
   .fp .icon { display: inline-grid; width: 24px; height: 24px; vertical-align: middle; }
   .act { text-align: right; }
   .act button { height: var(--control-h); }

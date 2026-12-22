@@ -89,7 +89,7 @@ export const pl = {
   // Drzewo
   'main.tree.unencrypted': 'bez szyfrowania',
   'main.tree.weaker': 'słabsze szyfrowanie',
-  'main.tree.notes': 'ma notatki',
+  'main.tree.notes': 'ma opis',
   'main.tree.open': 'sesja otwarta',
   'main.tree.collapse': 'Zwiń',
   'main.tree.expand': 'Rozwiń',
@@ -300,7 +300,7 @@ export const en: Dict<typeof pl> = {
   'main.about.watching': 'will notify when done',
   'main.tree.unencrypted': 'unencrypted',
   'main.tree.weaker': 'weaker encryption',
-  'main.tree.notes': 'has notes',
+  'main.tree.notes': 'has a description',
   'main.tree.open': 'session open',
   'main.tree.collapse': 'Collapse',
   'main.tree.expand': 'Expand',
