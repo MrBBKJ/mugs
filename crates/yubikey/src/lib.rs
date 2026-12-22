@@ -3,7 +3,8 @@
 //! (64 data, slot, CRC-16) sent 7 bytes at a time, the answer read back the same way.
 //!
 //! The slot is set up by the user (`ykman otp chalresp --touch --generate 2`); this crate
-//! only asks the key and reads its serial number. Answers are secrets: zeroized, never logged.
+//! only asks the key and reads its serial number. Answers are secrets: never logged, and the
+//! copies this crate keeps are zeroized (hidapi's buffers and reports on the stack are not).
 //!
 //! [`fido`] is the other thing such a key does: FIDO2 sign-in, for any maker's key.
 
@@ -151,7 +152,7 @@ pub fn challenge_response(
     challenge: &[u8; SLOT_DATA],
     touch: &mut dyn FnMut(),
 ) -> Result<Zeroizing<[u8; 20]>, Error> {
-    let answer = Zeroizing::new(exchange(t, SLOT_CHAL_HMAC2, challenge, touch)?);
+    let answer = exchange(t, SLOT_CHAL_HMAC2, challenge, touch)?;
     let data = checked(&answer, 20)?;
     let mut out = Zeroizing::new([0u8; 20]);
     out.copy_from_slice(&data[..20]);
@@ -181,20 +182,21 @@ fn exchange(
     slot: u8,
     data: &[u8],
     touch: &mut dyn FnMut(),
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut frame = [0u8; FRAME];
     frame[..data.len()].copy_from_slice(data);
     frame[SLOT_DATA] = slot;
     let crc = crc16(&frame[..SLOT_DATA]).to_le_bytes();
     frame[SLOT_DATA + 1..SLOT_DATA + 3].copy_from_slice(&crc);
-    let result = send_frame(t, &frame).and_then(|prog_seq| read_answer(t, prog_seq, touch));
+    let result = send_frame(t, &frame).and_then(|()| read_answer(t, touch));
     // The challenge was in it.
     zeroize::Zeroize::zeroize(&mut frame);
     result
 }
 
-fn send_frame(t: &mut impl Transport, frame: &[u8; FRAME]) -> Result<u8, Error> {
-    let prog_seq = t.get()?[4];
+fn send_frame(t: &mut impl Transport, frame: &[u8; FRAME]) -> Result<(), Error> {
+    // Read first: on macOS the first report is the one refused without the permission.
+    t.get()?;
     for (seq, part) in frame.chunks(DATA).enumerate() {
         // Parts of zeros may be skipped, except the first and the last.
         if seq != 0 && seq != FRAME / DATA - 1 && part.iter().all(|&b| b == 0) {
@@ -207,7 +209,7 @@ fn send_frame(t: &mut impl Transport, frame: &[u8; FRAME]) -> Result<u8, Error> 
         t.set(&report)?;
         zeroize::Zeroize::zeroize(&mut report);
     }
-    Ok(prog_seq)
+    Ok(())
 }
 
 fn wait_writable(t: &mut impl Transport) -> Result<(), Error> {
@@ -224,11 +226,11 @@ fn wait_writable(t: &mut impl Transport) -> Result<(), Error> {
 
 fn read_answer(
     t: &mut impl Transport,
-    prog_seq: u8,
     touch: &mut dyn FnMut(),
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let start = Instant::now();
-    let mut answer = Vec::new();
+    // Room for the longest answer taken (70 bytes): never moved, so no copy is left behind.
+    let mut answer = Zeroizing::new(Vec::with_capacity(SLOT_DATA + DATA));
     let mut seq = 0u8;
     let mut waiting_for_touch = false;
     loop {
@@ -262,7 +264,6 @@ fn read_answer(
             if waiting_for_touch {
                 return Err(Error::TouchTimeout);
             }
-            let _ = prog_seq;
             return Err(Error::Rejected);
         } else {
             if status & TIMEOUT_WAIT != 0 && !waiting_for_touch {
@@ -304,20 +305,33 @@ pub struct Device(hidapi::HidDevice);
 impl Device {
     /// The first YubiKey with an OTP (keyboard) interface.
     pub fn open() -> Result<Device, Error> {
+        let mut all = Self::open_all()?;
+        Ok(all.swap_remove(0))
+    }
+
+    /// Every connected YubiKey with an OTP (keyboard) interface, in the system's order (at
+    /// least one). One that cannot be opened is left out, unless none can.
+    pub fn open_all() -> Result<Vec<Device>, Error> {
         let _usb = usb_lock();
         let api = hidapi::HidApi::new().map_err(|e| Error::Io(e.to_string()))?;
         let mut missing = Error::NotFound;
-        let info = api
-            .device_list()
-            .filter(|d| d.vendor_id() == VENDOR)
-            .inspect(|_| missing = Error::NoOtp)
-            .find(|d| d.usage_page() == 1 && d.usage() == 6);
-        let Some(info) = info else {
+        let mut opened = Vec::new();
+        for info in api.device_list().filter(|d| d.vendor_id() == VENDOR) {
+            if !matches!(missing, Error::NoAccess(_)) {
+                missing = Error::NoOtp;
+            }
+            if info.usage_page() != 1 || info.usage() != 6 {
+                continue;
+            }
+            match info.open_device(&api) {
+                Ok(device) => opened.push(Device(device)),
+                Err(e) => missing = Error::NoAccess(e.to_string()),
+            }
+        }
+        if opened.is_empty() {
             return Err(missing);
-        };
-        info.open_device(&api)
-            .map(Device)
-            .map_err(|e| Error::NoAccess(e.to_string()))
+        }
+        Ok(opened)
     }
 }
 
@@ -349,6 +363,7 @@ impl Transport for Device {
 }
 
 /// A YubiKey in memory, answering like the real one (for tests of this crate and the app).
+#[cfg(any(test, feature = "sim"))]
 pub mod sim {
     use super::*;
 

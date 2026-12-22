@@ -290,7 +290,6 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     port: { value: port ? port[1].port! : { ssh: 22, telnet: 23, rdp: 3389 }[protocol.value] },
     portBuiltin: !port,
     username: user ? { value: user[1].username! } : null,
-    passwordInherited: !!pick('password'),
   };
 }
 
@@ -468,7 +467,7 @@ function openSession(a: Record<string, any>): unknown {
     const digest = JSON.stringify([addressPort(host.address!, e.port.value), rules, typed]);
     if (a.approve === digest) approvals.set(a.host, digest);
     else if (approvals.get(a.host) !== digest) {
-      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, digest };
+      throw { kind: 'confirmRun', host: host.name, hostId: a.host, address: addressPort(host.address!, e.port.value), rules, commands: typed, resources: [], digest };
     }
   }
   const hops = [...(e.jump && e.jump.value.id !== a.host ? [e.jump.value.id] : []), a.host];
@@ -491,7 +490,7 @@ function openSession(a: Record<string, any>): unknown {
         if (a.trust[id] !== fp) throw { kind: 'unknownHostKey', host: n.name, hostId: id, fingerprint: fp, keyType: 'ED25519', address: addressPort(n.address!, he.port.value) };
         trusted.add(fp);
       }
-      if (!he.passwordInherited && a.passwords[id] !== 'test') {
+      if (!n.settings.password && a.passwords[id] !== 'test') {
         throw { kind: 'authFailed', host: n.name, hostId: id, triedPassword: a.passwords[id] != null };
       }
       if (!key) passwordUsed.push(id);
@@ -624,6 +623,17 @@ function paint(d: Desk) {
 }
 
 function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
+  // As the backend: this computer's smart cards (with Windows' own client also its drives and
+  // printers) go to the server only as approved, asked before connecting.
+  const windows = e.rdpBackend.value !== 'builtin';
+  const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [windows && e.rdpPrinters.value, 'printers']] as const)
+    .filter(([on]) => on).map(([, r]) => r);
+  if (resources.length && a.approve !== 'skip') {
+    const address = addressPort(host.address!, e.port.value);
+    const digest = JSON.stringify([address, resources]);
+    if (a.approve === digest) approvals.set(a.host, digest);
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, digest };
+  }
   if (e.rdpBackend.value === 'embedded') {
     // Pretend we are on Windows: the control draws itself; the tab only places it.
     const id = nextSession++;
@@ -646,7 +656,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     if (a.trust[a.host] !== fp) throw { kind: 'unknownHostKey', host: host.name, hostId: a.host, fingerprint: fp, keyType: 'Certyfikat', address: addressPort(host.address!, e.port.value) };
     trusted.add(fp);
   }
-  if (!e.passwordInherited && a.passwords[a.host] !== 'test') {
+  if (!host.settings.password && a.passwords[a.host] !== 'test') {
     throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null };
   }
   const id = nextSession++;

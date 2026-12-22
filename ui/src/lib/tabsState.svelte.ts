@@ -180,6 +180,10 @@ export class TabsState {
     if (!t) return;
     t.gen++;
     t.status = 'connecting';
+    // What the old view set: the new one sets its own.
+    t.write = t.log = t.files = undefined;
+    t.via = [];
+    t.embedded = undefined;
     this.active = key;
   }
 
@@ -225,6 +229,7 @@ export class TabsState {
 
   close(key: number) {
     const i = this.list.findIndex((t) => t.key === key);
+    if (i < 0) return;
     this.list.splice(i, 1);
     const g = this.groupOf(key);
     if (g >= 0) {
@@ -292,7 +297,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false, listen: undefined, embedded: undefined, termType: undefined, size: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

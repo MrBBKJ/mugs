@@ -35,6 +35,9 @@ pub fn client() -> GraphicsPipelineClient {
 /// Pictures in a row a decoder may fail before it is given up.
 const MAX_FAILED: u8 = 3;
 
+/// The longest parameter set kept (a sequence set with scaling lists stays well below).
+const MAX_SET: usize = 4096;
+
 /// The system's H.264 decoder, made anew whenever the stream's parameter sets change.
 #[derive(Default)]
 struct Card {
@@ -59,6 +62,16 @@ impl Card {
             data
         };
         let unit = AccessUnit::parse(data);
+        // Kept until the next reset, up to 256 of each: a long one is refused for this picture
+        // (the decoder and its state stay as they were).
+        if unit
+            .sps
+            .values()
+            .chain(unit.pps.values())
+            .any(|set| set.len() > MAX_SET)
+        {
+            return Err("parameter set too long".into());
+        }
         for (known, new) in [(&mut self.sps, &unit.sps), (&mut self.pps, &unit.pps)] {
             for (&id, &set) in new {
                 if known.get(&id).is_none_or(|k| k != set) {

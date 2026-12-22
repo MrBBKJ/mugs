@@ -399,9 +399,9 @@ mod imp {
         events: Option<(IConnectionPoint, u32)>,
     }
 
-    /// Registers the `AtlAxWin` window class (once; `atl.dll` stays loaded).
     type GetControl = unsafe extern "system" fn(HWND, *mut *mut core::ffi::c_void) -> HRESULT;
 
+    /// Registers the `AtlAxWin` window class (on every open; `atl.dll` stays loaded).
     fn atl() -> Result<GetControl, String> {
         type Init = unsafe extern "system" fn() -> BOOL;
         let missing = || {
@@ -460,7 +460,8 @@ mod imp {
             }
             .map_err(|e| err("okno", e))?;
             clip_siblings(HWND(parent as *mut _));
-            // From here the window is destroyed on every error (by `Desktop::drop`).
+            // Until `Desktop` exists (below) every error path destroys the window itself; after
+            // that `Desktop::drop` does.
             let unknown = {
                 let mut raw = std::ptr::null_mut();
                 // SAFETY: `hwnd` is an AtlAxWin window; on success `raw` holds a reference
@@ -578,7 +579,10 @@ mod imp {
                 // Copies: the UTF-16 buffer and the BSTR in the argument, both zeroed before they are freed.
                 // `BSTR::from(&str)` goes through a Vec<u16> it frees unwiped: build the UTF-16
                 // here, wiped after use.
-                let wide = zeroize::Zeroizing::new(p.encode_utf16().collect::<Vec<u16>>());
+                // Reserved up front (never more UTF-16 units than UTF-8 bytes): no reallocation
+                // leaves a copy behind.
+                let mut wide = zeroize::Zeroizing::new(Vec::<u16>::with_capacity(p.len()));
+                wide.extend(p.encode_utf16());
                 let mut args = [VARIANT::from(BSTR::from_wide(&wide))];
                 let r = invoke_in(&adv, "ClearTextPassword", DISPATCH_PROPERTYPUT, &mut args);
                 // SAFETY: `args[0]` is the VT_BSTR made above; the control only reads it.

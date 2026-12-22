@@ -3,7 +3,8 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { api, TEMPLATES, type Action, type Binding, type KeyMapDef, type Keymaps, type Template } from './api';
   import { bytesPreview, formatSend, keyLabel as vtLabel, parseSend, VT_KEY_GROUPS, vtKeyGroup, vtKeyLabel } from './vt';
-  import { MAC } from './combo';
+  import { comboOf, MAC } from './combo';
+  import { actionLabel as shortcutLabel, EVERYWHERE, shortcuts } from './shortcuts.svelte';
   import { changeCount, effective, KIND_LABELS, noLayer, same, type Layer } from './keymapView';
   import Icon from './Icon.svelte';
   import { drawer } from './motion';
@@ -267,6 +268,9 @@
         const tpl = templateRows.find((x) => same(x, b));
         draft!.bindings.push(tpl ? $state.snapshot(tpl) : b);
         touch();
+        // "Find" and the shortcuts that work in a session too come before the key map.
+        const first = shortcuts.usedBy(comboOf(e) ?? '');
+        if (first && (first === 'find' || EVERYWHERE.has(first))) error = t('settings.km.shadowed', { key: keyLabel(b), action: shortcutLabel(first) });
       }
     } else {
       draft!.rdp[capture.index][capture.side] = e.code;

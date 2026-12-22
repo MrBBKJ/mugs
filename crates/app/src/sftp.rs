@@ -69,6 +69,9 @@ pub struct Slot {
     busy: AtomicBool,
     /// Is data really flowing (see [`Slot::busy`]).
     flow: Mutex<Flow>,
+    /// The file a download is writing now: removed at exit, so that a download cut short by
+    /// quitting leaves no partial file under the final name.
+    partial: Mutex<Option<PathBuf>>,
 }
 
 /// Bytes moved since `start`, and until when the transfer counts as active.
@@ -90,6 +93,18 @@ const FLOW_WINDOW: Duration = Duration::from_secs(10);
 const MAX_AWAKE: Duration = Duration::from_secs(60 * 60);
 
 impl Slot {
+    /// At exit: removes the file of a download still running.
+    pub fn remove_partial(&self) {
+        if let Some(p) = self
+            .partial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     pub fn ssh(charset: Charset) -> Self {
         Slot {
             charset: Some(charset),
@@ -151,8 +166,7 @@ fn unb64(s: &str) -> Res<Vec<u8>> {
 /// A server name for the eyes: decoded with the host's character set, hidden characters
 /// shown as `?`.
 fn shown(charset: Charset, raw: &[u8]) -> String {
-    let utf8 = codec::Decoder::new(charset).decode(raw.to_vec());
-    String::from_utf8_lossy(&utf8)
+    codec::decode_whole(charset, raw)
         .chars()
         .map(|c| if model::hidden_char(c) { '?' } else { c })
         .collect()
@@ -214,6 +228,15 @@ async fn session(sessions: &Sessions, id: u64) -> Res<(Arc<Slot>, Arc<RawSftpSes
     let raw = Arc::new(raw);
     *cached = Some(raw.clone());
     Ok((slot.clone(), raw))
+}
+
+/// After a failed transfer: the next one opens a new channel (one that broke would otherwise
+/// fail every later transfer; another call still holds its own `Arc`). Skipped while another
+/// call is opening one right now.
+fn forget_channel(slot: &Slot) {
+    if let Ok(mut sftp) = slot.sftp.try_lock() {
+        *sftp = None;
+    }
 }
 
 /// After a failure that was not the server's answer the connection may be gone: open anew next time.
@@ -290,16 +313,20 @@ async fn list(raw: &RawSftpSession, charset: Charset, path: &[u8]) -> Result<Lis
         }
     }
     let _ = raw.close(handle).await;
-    // A link to a folder opens like a folder (a few hundred links at most are asked about).
+    // A link to a folder opens like a folder (a few hundred links at most are asked about,
+    // within one request's time in all: past it the rest show as files). A link to a file
+    // shows that file's size.
     let mut out = Vec::with_capacity(entries.len());
     let mut asked = 0;
-    for (name, mut dir, link, attrs) in entries {
+    let until = tokio::time::Instant::now() + Duration::from_secs(REQUEST_SECS);
+    for (name, mut dir, link, mut attrs) in entries {
         if link && asked < 300 {
             asked += 1;
-            dir = raw
-                .stat(abs.join(&name))
-                .await
-                .is_ok_and(|a| a.attrs.file_type().is_dir());
+            let target = tokio::time::timeout_at(until, raw.stat(abs.join(&name))).await;
+            if let Ok(Ok(a)) = target {
+                dir = a.attrs.file_type().is_dir();
+                attrs.size = a.attrs.size;
+            }
         }
         out.push(Entry {
             name: shown(charset, name.as_bytes()),
@@ -481,6 +508,7 @@ impl<'a> Reads<'a> {
 
 /// Saves the server file `remote` into `dir` as `name` (made safe; a new file only). The file
 /// is removed when it does not finish.
+#[cfg(test)]
 async fn download_one(
     raw: &RawSftpSession,
     remote: SftpString,
@@ -490,12 +518,25 @@ async fn download_one(
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<PathBuf> {
-    let local = crate::rdp_files::incoming_name(name).ok_or_else(|| {
-        tr!(
-            "Nazwa „{name}” nie nadaje się na plik.",
-            "The name “{name}” cannot be used for a file."
-        )
-    })?;
+    let partial = Mutex::default();
+    download_into(raw, remote, dir, name, total, on, progress, &partial).await
+}
+
+/// `partial`: holds the file while it is written.
+#[allow(clippy::too_many_arguments)]
+async fn download_into(
+    raw: &RawSftpSession,
+    remote: SftpString,
+    dir: &Path,
+    name: &str,
+    total: &mut u64,
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+    partial: &Mutex<Option<PathBuf>>,
+) -> Res<PathBuf> {
+    // A name Windows does not take (`aux.c`) gets `_` before it: one such file does not stop
+    // the others.
+    let local = crate::rdp_files::incoming_usable_name(name);
     let size = raw
         .stat(remote.clone())
         .await
@@ -510,12 +551,18 @@ async fn download_one(
         .await
         .map_err(error)?
         .handle;
-    let (path, mut out) = crate::rdp_files::create_unique(dir, &local).map_err(|e| {
-        tr!(
-            "Nie można utworzyć pliku „{local}”: {e}",
-            "Cannot create the file “{local}”: {e}"
-        )
-    })?;
+    let (path, mut out) = match crate::rdp_files::create_unique(dir, &local) {
+        Ok(made) => made,
+        Err(e) => {
+            // The server's handle is not left open.
+            let _ = raw.close(handle).await;
+            return Err(tr!(
+                "Nie można utworzyć pliku „{local}”: {e}",
+                "Cannot create the file “{local}”: {e}"
+            ));
+        }
+    };
+    *partial.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
     let result = async {
         use std::io::Write as _;
         // Written so far; asked for so far; the piece size (what the server gives).
@@ -574,12 +621,13 @@ async fn download_one(
     }
     .await;
     let _ = raw.close(handle).await;
-    if let Err(e) = result {
+    let failed = result.is_err();
+    if failed {
         drop(out);
         let _ = std::fs::remove_file(&path);
-        return Err(e);
     }
-    Ok(path)
+    *partial.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    result.map(|()| path)
 }
 
 #[derive(Serialize)]
@@ -653,18 +701,29 @@ pub async fn sftp_download<R: Runtime>(
             }
         };
         let on = || go.on();
-        download_one(&raw, remote, &local, &name, &mut total, &on, &mut report)
-            .await
-            .map_err(|e| {
-                if saved > 0 {
-                    tr!(
-                        "{e} Zapisano wcześniej plików: {saved}.",
-                        "{e} Files saved before: {saved}."
-                    )
-                } else {
-                    e
-                }
-            })?;
+        download_into(
+            &raw,
+            remote,
+            &local,
+            &name,
+            &mut total,
+            &on,
+            &mut report,
+            &slot.partial,
+        )
+        .await
+        // The channel may be what broke: the next transfer opens a new one.
+        .inspect_err(|_| forget_channel(&slot))
+        .map_err(|e| {
+            if saved > 0 {
+                tr!(
+                    "{e} Zapisano wcześniej plików: {saved}.",
+                    "{e} Files saved before: {saved}."
+                )
+            } else {
+                e
+            }
+        })?;
         saved += 1;
     }
     Ok(Some(Downloaded {
@@ -738,9 +797,9 @@ async fn upload_one(
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<()> {
     use tokio::io::AsyncReadExt as _;
-    let mut file = tokio::fs::File::open(local)
-        .await
-        .map_err(|e| format!("{}: {e}", local.display()))?;
+    // A regular file only (one replaced by a FIFO since it was picked would hang the upload).
+    let file = vault::open_file(local).map_err(|e| format!("{}: {e}", local.display()))?;
+    let mut file = tokio::fs::File::from_std(file);
     let size = file.metadata().await.ok().map(|m| m.len());
     let flags = OpenFlags::WRITE
         | OpenFlags::CREATE
@@ -852,22 +911,28 @@ pub async fn sftp_upload(
         )
         .into());
     }
-    let names: Vec<(String, Vec<u8>)> = picked
-        .iter()
-        .map(|p| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let bytes = codec::encode(charset, &name);
-            (name, bytes)
-        })
-        .collect();
+    // Each name exactly as it is here, and no two alike on the server: a name the host's
+    // character set cannot hold would land (or replace a file) under another one.
+    let mut names: Vec<(String, Vec<u8>)> = Vec::with_capacity(picked.len());
+    for p in &picked {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let bytes = codec::encode(charset, name);
+        let back = codec::decode_whole(charset, &bytes);
+        if name.is_empty() || back != name || names.iter().any(|(_, b)| *b == bytes) {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            return Err(tr!(
+                "Nazwy „{name}” nie da się zapisać w kodowaniu serwera.",
+                "The name “{name}” cannot be written in the server's character set."
+            ));
+        }
+        names.push((name.to_string(), bytes));
+    }
     if !replace {
         let mut exists = Vec::new();
-        for (name, bytes) in &names {
+        for (_, bytes) in &names {
             if raw.lstat(dir.join(bytes)).await.is_ok() {
-                exists.push(name.clone());
+                // As the server names it.
+                exists.push(shown(charset, bytes));
             }
         }
         if !exists.is_empty() {
@@ -910,6 +975,7 @@ pub async fn sftp_upload(
             &mut report,
         )
         .await
+        .inspect_err(|_| forget_channel(&slot))
         .map_err(|e| {
             if sent > 0 {
                 tr!(
@@ -1681,8 +1747,8 @@ mod tests {
     }
 
     /// Against a real server, by hand:
-    /// `MRM_SFTP_HOST=root@<serwer> MRM_SFTP_KEY=$HOME/.ssh/key MRM_SFTP_DIR=/tmp/mrm-sftp-test
-    /// MRM_SFTP_SHA=<sha256 of duzy.bin> cargo test --release -p mugs real_server -- --ignored --nocapture`
+    /// `MRM_SFTP_HOST=<user>@<serwer> MRM_SFTP_KEY=$HOME/.ssh/key MRM_SFTP_DIR=<folder printed by
+    /// scripts/sftp-test-folder.sh> MRM_SFTP_SHA=<sha256 of duzy.bin> cargo test --release -p mugs real_server -- --ignored --nocapture`
     /// The folder holds `.bashrc`, `\xb1\xe6.txt` (ISO-8859-2), `a\u{202e}b.txt`, `duzy.bin`
     /// (5 MB), `istniejacy.txt`, `podfolder/` and the link `link-do-folderu`.
     #[tokio::test(flavor = "multi_thread")]
@@ -1932,5 +1998,12 @@ mod tests {
             "unfinished upload removed"
         );
         s.input.close().await;
+    }
+
+    #[test]
+    fn a_name_ending_in_half_a_character_is_not_shown_as_another() {
+        let sjis = Charset::for_label("shift_jis").unwrap();
+        assert_ne!(shown(sjis, b"raport\x82"), shown(sjis, b"raport"));
+        assert_eq!(shown(sjis, b"raport\x82"), "raport\u{fffd}");
     }
 }

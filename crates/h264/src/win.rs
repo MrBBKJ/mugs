@@ -256,11 +256,7 @@ impl Decoder {
         if sps.is_empty() || pps.is_empty() {
             return Err("no parameter sets".into());
         }
-        let mut sets = Vec::new();
-        for set in sps {
-            crate::sps::check(set)?;
-            sets.push(crate::sps::in_order(set).ok_or("invalid H.264 parameter set")?);
-        }
+        let sets = crate::sps::checked(sps)?;
         let sps: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
         let platform = Platform::get()?;
         let wrong = failed("H.264 decoder");

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, when, type ConflictView, type VersionView } from './api';
   import Icon from './Icon.svelte';
   import { conflictRows } from './conflictRows';
@@ -24,6 +24,9 @@
       error = String(e);
       dialog.showModal();
     }
+    // It opens by itself, maybe while the user types: Enter must not keep a version.
+    await tick();
+    dialog.querySelector<HTMLButtonElement>('.later')?.focus();
   });
 
   async function keep(which: 'ours' | 'theirs') {
@@ -55,7 +58,7 @@
 {/snippet}
 
 <dialog bind:this={dialog} aria-labelledby="conflict-title"
-  oncancel={(e) => { e.preventDefault(); onclose(false); }}>
+  oncancel={(e) => { e.preventDefault(); if (!busy) onclose(false); }}>
   <div class="body">
     <h1 id="conflict-title">{t(view?.older ? 'vault.conflict.olderTitle' : 'vault.conflict.title')}</h1>
     {#if view}

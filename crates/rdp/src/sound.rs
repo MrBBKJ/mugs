@@ -86,7 +86,7 @@ struct AnyOrder {
     /// The formats were agreed on.
     started: bool,
     /// Message types noted so far, a bit each.
-    seen: u32,
+    seen: [u64; 4],
 }
 
 impl AnyOrder {
@@ -94,7 +94,7 @@ impl AnyOrder {
         Self {
             channel,
             started: false,
-            seen: 0,
+            seen: [0; 4],
         }
     }
 
@@ -105,9 +105,9 @@ impl AnyOrder {
         mut process: impl FnMut(&[u8]) -> ironrdp_pdu::PduResult<Vec<T>>,
     ) -> Vec<T> {
         let kind = payload.first().copied().unwrap_or_default();
-        let bit = 1u32.checked_shl(kind.into()).unwrap_or_default();
-        if self.seen & bit == 0 {
-            self.seen |= bit;
+        let (word, bit) = (usize::from(kind / 64), 1u64 << (kind % 64));
+        if self.seen[word] & bit == 0 {
+            self.seen[word] |= bit;
             let (channel, len) = (self.channel, payload.len());
             eprintln!("sound: {channel}: first message of type {kind}, {len} bytes");
         }

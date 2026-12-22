@@ -54,8 +54,9 @@ impl KdfParams {
         p_cost: 1,
     };
     /// Ceiling accepted on open, so a hostile file (e.g. dropped into the sync folder) cannot
-    /// exhaust memory or stall unlock: 256 MiB, and see [`Self::MAX_WORK`]. This program
-    /// only ever writes [`Self::DEFAULT`].
+    /// exhaust memory or stall unlock: 256 MiB, and see [`Self::MAX_WORK`]. New keys use
+    /// [`Self::DEFAULT`]; a key opened from a file keeps that file's cost (a re-seal cannot
+    /// change it without the password).
     const MAX: Self = Self {
         m_cost: 256 * 1024,
         t_cost: 8,
@@ -233,9 +234,11 @@ impl Key {
 
     /// Re-encrypts the vault file at `path` (a backup or a kept copy) from `self` to `new`,
     /// in place. A copy of this file that cannot be re-encrypted (damaged, or `foreign`: from
-    /// an older password) is deleted when `remove_foreign` is set, so no copy still opens with
+    /// an older password) is deleted with [`Leftover::Remove`], so no copy still opens with
     /// an old password; otherwise (it may belong to another vault file, or be the damaged main
-    /// file `vault_restore` keeps in `conflicts/`) it is left alone.
+    /// file `vault_restore` keeps in `conflicts/`) it is left alone. With `Remove`, an entry
+    /// that is not a readable regular file at all (too large, a link, a directory) is an error
+    /// left for the caller.
     pub fn rekey_file(&self, path: &Path, new: &Key, leftover: Leftover) -> Result<Rekeyed, Error> {
         let bytes = match read(path) {
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -341,7 +344,8 @@ impl Key {
 /// What [`Key::rekey_file`] does with a file it cannot re-encrypt.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Leftover {
-    /// Deleted (backups: no copy may still open with an old password).
+    /// Deleted (backups: no copy may still open with an old password); an entry that is not
+    /// a readable regular file is an error instead.
     Remove,
     /// Sealed with another key (another vault's file) kept; damaged ones deleted.
     KeepForeign,
@@ -516,11 +520,36 @@ pub fn write_first(path: &Path, bytes: &[u8]) -> io::Result<()> {
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let mut f = options.open(path)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                // Created by us a moment ago (create_new): a cut copy must not pose as a vault
+                // (and turn the next try into "a file appeared"), but a file a sync client put
+                // there since is left alone.
+                if is_this_file(&f, path) {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(e);
+            }
             sync_dir(path);
             Ok(())
         }
+    }
+}
+
+/// `path` still names the file `f` has open.
+fn is_this_file(f: &fs::File, path: &Path) -> bool {
+    let (Ok(open), Ok(named)) = (f.metadata(), fs::symlink_metadata(path)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        open.dev() == named.dev() && open.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        named.is_file()
+            && open.len() == named.len()
+            && open.modified().ok() == named.modified().ok()
     }
 }
 
@@ -722,6 +751,16 @@ mod tests {
     use super::*;
 
     const PW: &[u8] = b"correct horse battery staple";
+
+    #[test]
+    fn the_held_key_refuses_its_salt_under_another_cost() {
+        let key = Key::new_with(PW, KdfParams::MIN).unwrap();
+        let mut file = key.seal(b"x").unwrap();
+        // t_cost 2 -> 3: same salt, another (still accepted) cost.
+        file[9..13].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(key.open(&file), Err(Error::OtherKey)));
+        assert!(!key.owns(&file));
+    }
 
     fn sealed(plaintext: &[u8]) -> Vec<u8> {
         Key::new_with(PW, KdfParams::MIN)

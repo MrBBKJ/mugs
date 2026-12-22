@@ -9,12 +9,18 @@ class Update {
   /** Why the last check gave no answer ('' when it did). */
   error = $state('');
 
+  /** Only the last check started counts (one from before the user turned checks off must not show a version). */
+  #seq = 0;
+
   async check() {
+    const n = ++this.#seq;
     try {
-      this.version = await api.updateCheck();
+      const v = await api.updateCheck();
+      if (n !== this.#seq) return;
+      this.version = v;
       this.error = '';
     } catch (e) {
-      this.error = String(e);
+      if (n === this.#seq) this.error = String(e);
     }
   }
 

@@ -20,9 +20,10 @@ const SKIP: &[&str] = &[
     "ShaderCache",
 ];
 
-/// Copies the old folder next to `new` into `new`, when `new` is missing or empty (so once:
-/// the program and its web view fill it at once). Done in a temporary folder renamed at the
-/// end, so a copy cut short is never taken for data. Returns whether it copied.
+/// Copies the old folder next to `new` into `new`, when `new` is missing or empty (the program
+/// and its web view fill it at once, so normally once; but a `new` emptied by hand while the
+/// old folder is still there gets the old data again). Done in a temporary folder renamed at
+/// the end, so a copy cut short is never taken for data. Returns whether it copied.
 pub fn from_old_folder(new: &Path) -> std::io::Result<bool> {
     let Some(parent) = new.parent() else {
         return Ok(false);
@@ -39,16 +40,22 @@ pub fn from_old_folder(new: &Path) -> std::io::Result<bool> {
     }
     let tmp = parent.join(format!(".{name}.copy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let copied = copy_dir(&old, &tmp).and_then(|()| {
+    if let Err(e) = copy_dir(&old, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let placed = (|| {
         // Folders the web view made before us hold nothing (it starts with the window, later).
         if new.exists() {
             std::fs::remove_dir(new)?;
         }
         std::fs::rename(&tmp, new)
-    });
-    if let Err(e) = copied {
+    })();
+    if let Err(e) = placed {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err(e);
+        // Only putting the copy in place: a second start at the same moment got there first,
+        // and the data is in place. A failed copy above is always an error.
+        return if is_empty(new) { Err(e) } else { Ok(false) };
     }
     repoint(&old, new);
     Ok(true)
@@ -117,7 +124,12 @@ pub fn old_folder(data: &Path) -> Option<PathBuf> {
 /// Regular files and folders only (no links), with their permissions (0600 files and 0700
 /// folders stay so).
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+    // Private while it fills (files wider than 0600 were guarded only by the old 0700 folder);
+    // the old folder's mode comes at the end.
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.recursive(true).create(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;

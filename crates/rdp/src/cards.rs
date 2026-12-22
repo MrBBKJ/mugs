@@ -7,8 +7,9 @@
 //! commands to the reader itself (`Control`, `SetAttrib`) rather than to the card.
 //!
 //! Server data is untrusted: handles are checked against what this session opened, and
-//! contexts, calls and buffers are limited. Commands may hold a PIN: never printed, wiped once
-//! sent to the card. At the end every card left open is reset, so that a PIN entered for it is
+//! contexts, calls and buffers are limited. Commands may hold a PIN: never printed, and the copy
+//! this module keeps is wiped once sent to the card or refused (the PDU decoder's buffers are
+//! not). At the end every card left open is reset, so that a PIN entered for it is
 //! forgotten (one the server closed itself is left as the server asked).
 
 use std::collections::HashMap;
@@ -47,6 +48,9 @@ const LOOK_EVERY: Duration = Duration::from_millis(250);
 const ANY_READER: &str = r"\\?PnP?\Notification";
 /// Readers one call may ask about (Windows itself takes 10 and the name above).
 const MAX_READERS: usize = 32;
+/// ATR masks in one `LocateCardsByATR`: a Windows server sends one per card type it knows,
+/// which can be more than readers.
+const MAX_ATR_MASKS: usize = 256;
 /// Length in a request: "as much as needed".
 const ANY_LENGTH: u32 = u32::MAX;
 
@@ -188,6 +192,8 @@ impl Cards {
                 }
             },
         };
+        let mut call = call;
+        wipe(&mut call);
         self.replies.send(call.error_response(req, why));
     }
 
@@ -544,6 +550,9 @@ impl Worker {
                 ))
             }
             Call::LocateCardsByAtrCall(c) => {
+                if c.states.len() > MAX_READERS || c.atr_masks.len() > MAX_ATR_MASKS {
+                    return Err(Code::InvalidParameter);
+                }
                 self.look(&mut c.states).map_err(code)?;
                 let states = std::mem::take(&mut c.states).into_iter().map(|s| {
                     let mut s = s.common;
@@ -602,9 +611,14 @@ impl Worker {
                 match io {
                     Io::BeginTransaction => service.begin(card),
                     Io::EndTransaction => service.end(card, c.disposition),
+                    // A refused disposition (invalid value or parameter) leaves it open, still
+                    // counted and reset at the end; closed, or gone with its reader, forgotten.
                     Io::Disconnect => {
-                        self.cards.remove(&c.handle);
-                        service.disconnect(card, c.disposition)
+                        let r = service.disconnect(card, c.disposition);
+                        if !matches!(r, Err(0x8010_0011 | 0x8010_0004)) {
+                            self.cards.remove(&c.handle);
+                        }
+                        r
                     }
                     _ => return Err(Code::UnsupportedFeature),
                 }
@@ -612,6 +626,8 @@ impl Worker {
                 done()
             }
             Call::TransmitCall(c) => {
+                // May hold a PIN: wiped on every way out.
+                let command = zeroize::Zeroizing::new(std::mem::take(&mut c.send_buffer));
                 let open = self.card(c.handle)?;
                 open.sent = open.sent.wrapping_add(1);
                 let card = open.card;
@@ -622,8 +638,7 @@ impl Worker {
                 }
                 let protocol = c.send_pci.protocol.bits();
                 let room = c.recv_length as usize;
-                let answer = service.transmit(card, protocol, &c.send_buffer, room);
-                c.send_buffer.zeroize();
+                let answer = service.transmit(card, protocol, &command, room);
                 let pci = c.recv_pci.take().map(|_| esc::SCardIORequest {
                     protocol: CardProtocol::from_bits_retain(protocol),
                     extra_bytes_length: 0,
@@ -790,6 +805,13 @@ fn state(n: u32) -> CardState {
         5 => CardState::Negotiable,
         6 => CardState::SpecificMode,
         _ => CardState::Unknown,
+    }
+}
+
+/// A command that is not sent (it may hold a PIN).
+fn wipe(call: &mut Call) {
+    if let Call::TransmitCall(c) = call {
+        c.send_buffer.zeroize();
     }
 }
 
@@ -979,6 +1001,10 @@ mod tests {
             Ok(2)
         }
         fn disconnect(&self, _: scard::Card, how: u32) -> scard::Result<()> {
+            // As pcsc-lite: an unknown disposition leaves the card open.
+            if how > 3 {
+                return Err(0x8010_0011);
+            }
             self.note(format!("disconnect {how}"));
             Ok(())
         }
@@ -1325,6 +1351,66 @@ mod tests {
         let (code, _) = ask(&mut cards, Io::EstablishContext, establish());
         assert_eq!(code, u32::from(Code::NoMemory));
         drop(busy);
+    }
+
+    #[test]
+    fn a_card_the_server_could_not_close_is_still_reset_at_the_end() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        let close = |disposition| {
+            Call::HCardAndDispositionCall(esc::HCardAndDispositionCall {
+                handle,
+                disposition,
+            })
+        };
+        let (code, _) = ask(&mut cards, Io::Disconnect, close(7));
+        assert_ne!(code, 0);
+        drop(cards);
+        let done = fake.done.lock().unwrap().clone();
+        assert_eq!(done, ["connect", "disconnect 1", "release"]);
+    }
+
+    #[test]
+    fn looking_for_cards_by_atr_is_limited_as_waiting_is() {
+        let (_fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let mask = esc::LocateCardsAtrMask {
+            atr_length: 0,
+            atr: [0; 36],
+            mask: [0; 36],
+        };
+        let look = |states: usize, masks: usize| {
+            let Call::GetStatusChangeCall(c) = wait(context, YUBIKEY, 0, 0) else {
+                unreachable!()
+            };
+            Call::LocateCardsByAtrCall(esc::LocateCardsByAtrCall {
+                context,
+                atr_masks_ptr_length: 1,
+                atr_masks_ptr: 1,
+                atr_masks_length: masks as u32,
+                atr_masks: vec![mask.clone(); masks],
+                states_ptr_length: 1,
+                states_ptr: 1,
+                states_length: states as u32,
+                states: vec![c.states[0].clone(); states],
+            })
+        };
+        let (code, _) = ask(
+            &mut cards,
+            Io::LocateCardsByAtrW,
+            look(MAX_READERS, MAX_ATR_MASKS),
+        );
+        assert_eq!(code, 0);
+        let refused = u32::from(Code::InvalidParameter);
+        let (code, _) = ask(&mut cards, Io::LocateCardsByAtrW, look(MAX_READERS + 1, 1));
+        assert_eq!(code, refused);
+        let (code, _) = ask(
+            &mut cards,
+            Io::LocateCardsByAtrW,
+            look(1, MAX_ATR_MASKS + 1),
+        );
+        assert_eq!(code, refused);
     }
 
     #[test]

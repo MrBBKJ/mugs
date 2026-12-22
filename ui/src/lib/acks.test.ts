@@ -23,3 +23,17 @@ test('acks wait for the session id, then go out in batches', () => {
   assert.equal(sent.length, 3);
   mock.timers.reset();
 });
+
+test('a chunk of the old session drawn after a reconnect counts for nothing', () => {
+  const sent: [number, number][] = [];
+  const acks = new Acks((id, n) => sent.push([id, n]));
+  acks.start(1);
+  const old = acks.gen; // the chunk came in, xterm draws it later
+  acks.stop();
+  acks.add(500, old);
+  acks.start(2);
+  assert.deepEqual(sent, []);
+  acks.add(10, acks.gen);
+  acks.start(2);
+  assert.deepEqual(sent, [[2, 10]]);
+});

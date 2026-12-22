@@ -4,7 +4,7 @@
   import type { Connection } from './connection.svelte';
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
-  import { api } from './api';
+  import { api, type RdpResource } from './api';
   import { commandRows } from './commandRows';
   import { exposed, parseForwards } from './forwards';
   import { t } from './i18n';
@@ -33,6 +33,8 @@
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
+  /** What of this computer an RDP server gets, by the host form's own names for it. */
+  const SHARED = { 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers' } as const satisfies Record<RdpResource, string>;
   /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
   type Part = 'commands' | 'ports';
   const read: Record<Part, boolean> = $state({ commands: false, ports: false });
@@ -135,12 +137,23 @@
       {@const rules = parseForwards(problem.rules.join('\n'))}
       {@const commands = problem.commands ? commandRows(problem.commands) : []}
       {@const allRead = (!commands.length || read.commands) && (!rules.length || read.ports)}
+      {@const shared = problem.resources ?? []}
       <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby="ov-d" bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
-          <div><h3 id="ov-t">{t('session.confirm.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
+          <div><h3 id="ov-t">{t(shared.length ? 'session.confirm.shareTitle' : 'session.confirm.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
         </div>
         <p id="ov-d">{t('session.confirm.text')}</p>
+        {#if shared.length}
+          <section>
+            <h4>{t('session.confirm.shared')}</h4>
+            <ul class="shared">
+              {#each shared as r (r)}
+                <li><Icon name="alert" size={14} />{t(SHARED[r])}</li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
         {#if commands.length}
           {#snippet list()}
             <ol>
@@ -219,7 +232,7 @@
         <p class="message" class:error={conn.stage === 'error'}>{conn.message}</p>
         <div class="row">
           {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
-          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.connect()}>{t('session.reconnect')}</button>
+          <button type="button" class:primary={conn.stage === 'error'} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
         </div>
       </div>
     {/if}
@@ -284,6 +297,8 @@
   .what.more { mask-image: linear-gradient(#000 calc(100% - 56px), transparent calc(100% - 20px)); }
   .what::-webkit-scrollbar { width: 10px; }
   .what::-webkit-scrollbar-thumb { background: var(--fg-muted); background-clip: padding-box; border: 3px solid transparent; border-radius: 5px; }
+  .shared { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+  .shared li { display: flex; align-items: center; gap: var(--space-2); }
   .what ol, .what ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
   .what li { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--fg-muted); }
   .what li.line { align-items: baseline; }

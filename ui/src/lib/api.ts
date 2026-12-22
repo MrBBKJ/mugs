@@ -55,7 +55,6 @@ export interface LookView {
   tabColor: Val<TabColor> | null;
 }
 export type RdpBackend = 'builtin' | 'system' | 'embedded';
-/** Terminal size: follow the window, or fixed columns and rows (font scales). */
 /** What a window resize does: more cells (fit), bigger font (fixed), bigger font only when maximised, nothing (locked). */
 export type ResizeMode = 'fit' | 'fixed' | 'maximised' | 'locked';
 export type Screen = { mode: 'fit' } | { mode: 'fixed' | 'maximised' | 'locked'; cols: number; rows: number };
@@ -67,8 +66,6 @@ export interface EffectiveView {
   /** The protocol's own port (22, 23, 3389), set nowhere. */
   portBuiltin: boolean;
   username: Val<string> | null;
-  /** A password is inherited (never the password itself). */
-  passwordInherited: boolean;
   encoding: Val<string>;
   keymap: Val<KeyMap>;
   legacySsh: Val<boolean>;
@@ -105,13 +102,13 @@ export interface EffectiveView {
   nrcs: Val<Nrcs> | null;
   answerback: Val<string> | null;
 }
-/** A YubiKey added for unlocking; `current`: made for the file's current password. */
 /** A copy of the hosts file kept on this device. */
 export interface CopyView { which: string; savedBy: string; savedAt: number; hosts: number }
 /** A remembered server key; `fingerprint` null: the line cannot be read. */
 export interface KnownKey {
   kind: 'ssh' | 'rdp'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
 }
+/** A YubiKey added for unlocking; `current`: made for the file's current password. */
 export interface YubiKeyView { serial: number; added: number; current: boolean }
 export interface Status {
   path: string; exists: boolean; backups: boolean; unlocked: boolean; inAppFolder: boolean;
@@ -242,8 +239,8 @@ export interface Snippet {
   text: string;
   /** Enter after the text. */
   enter: boolean;
-  /** Only for this host or the hosts in this folder; `null`: every host. */
-  target: string | null;
+  /** Only for this host or the hosts in this folder; missing or `null`: every host. */
+  target?: string | null;
 }
 export type ImportSource = 'ssh-config' | 'mremoteng';
 /** What an import file holds (`import::Preview`); passwords never, only whether a host has one. */
@@ -272,6 +269,9 @@ export interface SftpProgress { file: string; index: number; count: number; done
 export const MAX_NOTES = 16 * 1024;
 export const MAX_SNIPPET_TEXT = 4096;
 
+/** What of this computer an RDP server gets, approved like port forwarding. */
+export type RdpResource = 'smart-cards' | 'drives' | 'printers';
+
 /** `host` is the machine on the way (bastion or target) the problem is about. */
 export type OpenError =
   /** Also the built-in RDP client's certificate (`keyType` "Certyfikat"). `keyType`: "ED25519", "RSA", "ECDSA"…;
@@ -281,10 +281,11 @@ export type OpenError =
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
   | { kind: 'needUser'; host: string; hostId: string }
-  /** What the host does by itself when it connects (port forwarding, commands after login) is not
-   *  approved on this computer: show it, then open again with `approve` = `digest`, or `'skip'`
-   *  (this connect without it). */
-  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; digest: string }
+  /** What the host does by itself when it connects (port forwarding, commands after login; RDP:
+   *  this computer's smart cards, drives, printers on the server) is not approved on this
+   *  computer: show it, then open again with `approve` = `digest`, or `'skip'` (this connect
+   *  without it). */
+  | { kind: 'confirmRun'; host: string; hostId: string; address: string; rules: string[]; commands: string | null; resources: RdpResource[]; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
   | { kind: 'cancelled' };
@@ -506,8 +507,8 @@ export const api = {
     call<void>('session_resize', { id, cols, rows, scale: scale ?? null }),
   ack: (id: number, bytes: number) => call<void>('session_ack', { id, bytes }),
   closeSession: (id: number) => call<void>('session_close', { id }),
-  /** Start saving the output to a file the user picks (its path; `null`: cancelled) or stop. */
-  /** `onStopped(why)`: logging stopped by itself (the 1 GiB limit, the file failed). */
+  /** Start saving the output to a file the user picks (its path; `null`: cancelled) or stop.
+   *  `onStopped(why)`: logging stopped by itself (the 1 GiB limit, the file failed). */
   sessionLog: (id: number, on: boolean, onStopped: (why: string) => void) =>
     call<string | null>('session_log', { id, on, stopped: inTauri ? new Channel<string>(onStopped) : { onmessage: onStopped } }),
   sessionLook: (host: string) => call<LookValues>('session_look', { host }),
@@ -795,7 +796,7 @@ export const ENCODINGS: { group: string; items: [string, string][] }[] = [
     ['KZ-1048', 'common.enc.KZ-1048'],
     ['PTCP154', 'common.enc.PTCP154'],
   ]) },
-  { get group() { return t('common.encGroup.12'); }, items: rows<string, [string, string]>([['Shift_JIS', 'common.enc.Shift_JIS'], ['EUC-JP', 'common.enc.EUC-JP'], ['ISO-2022-JP', 'common.enc.ISO-2022-JP']]) },
+  { get group() { return t('common.encGroup.12'); }, items: rows<string, [string, string]>([['Shift_JIS', 'common.enc.Shift_JIS'], ['EUC-JP', 'common.enc.EUC-JP']]) },
   { get group() { return t('common.encGroup.13'); }, items: rows<string, [string, string]>([['GBK', 'common.enc.GBK'], ['gb18030', 'common.enc.gb18030'], ['Big5', 'common.enc.Big5']]) },
   { get group() { return t('common.encGroup.14'); }, items: rows<string, [string, string]>([['EUC-KR', 'common.enc.EUC-KR']]) },
 ];

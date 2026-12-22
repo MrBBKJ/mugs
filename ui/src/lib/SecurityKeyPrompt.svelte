@@ -45,7 +45,8 @@
   });
 
   function reply(r: KeyReply) {
-    if (sent || (r !== 'cancel' && performance.now() - since < TOO_SOON_MS)) return;
+    // Cancel works after an answer too (the next step may never come).
+    if (r !== 'cancel' && (sent || performance.now() - since < TOO_SOON_MS)) return;
     sent = true;
     pin = '';
     onreply(r);
@@ -56,12 +57,15 @@
     if (prompt.step === 'pin' && ready) reply({ pin: pin.normalize('NFC') });
     else if (prompt.step === 'confirm') reply('confirm');
   }
+  /** Back to the window (after another program): the click that brings it back is not a yes either. */
+  const fresh = () => { if (visible) since = performance.now(); };
   const esc = (e: KeyboardEvent) => {
     if (e.key === 'Escape' && card?.contains(document.activeElement)) { e.stopPropagation(); reply('cancel'); }
   };
 </script>
 
-<svelte:window onkeydown={esc} />
+<svelte:window onkeydown={esc} onfocus={fresh} />
+<svelte:document onvisibilitychange={fresh} />
 
 <div class="overlay" transition:fade>
   <div class="card" role="dialog" tabindex="-1" aria-labelledby="sk-t" aria-describedby="sk-d" bind:this={card}>

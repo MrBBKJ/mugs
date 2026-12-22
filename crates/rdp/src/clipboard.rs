@@ -40,7 +40,8 @@ pub enum Note {
     /// The server copied files: their list, and the lock id to fetch them with.
     /// Each with its size, if the server gave one.
     RemoteFiles(Vec<(ClipFile, Option<u64>)>, Option<u32>),
-    /// A piece of a server file (`None`: refused, or more than was asked for).
+    /// A piece of a server file (`None`: refused, or longer than `FILE_CHUNK`; the app cuts it
+    /// to what it asked for).
     FileChunk {
         stream_id: u32,
         data: Option<Vec<u8>>,

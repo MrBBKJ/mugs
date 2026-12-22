@@ -51,6 +51,7 @@ workspace = true
 [dev-dependencies]
 hmac = "0.13.0"
 tempfile = "3.27.0"
+yubikey = { version = "0.6.0", path = "../yubikey", features = ["sim"] }
 
 [dev-dependencies.tauri]
 version = "2"

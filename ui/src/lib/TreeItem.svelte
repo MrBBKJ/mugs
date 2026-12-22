@@ -55,25 +55,35 @@
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const f = (e.clientY - r.top) / r.height;
     if (node.folder && f > 0.25 && f < 0.75) return { parent: node.id, before: null, row: node.id, at: 'into' };
+    // Below an open folder with something in it the line is above its first child: that is where it goes.
+    if (node.folder && expanded && !tree.filter && node.children.length && f >= 0.75) return { parent: node.id, before: node.children[0].id, row: node.id, at: 'after' };
     if (f < 0.5) return { parent, before: node.id, row: node.id, at: 'before' };
     return { parent, before: next, row: node.id, at: 'after' };
   }
+  /** A folder cannot go into itself or into anything inside it. */
+  const nowhere = (p: DropPlace, dragging: string) => !!p.parent && (p.parent === dragging || tree.inside(p.parent, dragging));
   function dragOver(e: DragEvent) {
     if (!tree.dragging) return;
     // Not on the tree below either (that would mean: to the end of the top level).
     e.stopPropagation();
-    if (tree.dragging === node.id) {
+    const p = place(e);
+    if (tree.dragging === node.id || nowhere(p, tree.dragging)) {
+      // Without preventDefault: the browser shows "cannot drop here".
       tree.drop = null;
       return;
     }
     e.preventDefault();
-    tree.drop = place(e);
+    tree.drop = p;
   }
   function drop(e: DragEvent) {
     if (!tree.dragging) return;
     e.preventDefault();
     e.stopPropagation();
     const p = place(e);
+    if (nowhere(p, tree.dragging)) {
+      tree.dragging = tree.drop = null;
+      return;
+    }
     // On itself, or just after the row above it: it is already there.
     if (tree.dragging !== node.id && p.before !== tree.dragging) tree.move(tree.dragging, p.parent, p.before);
     if (p.parent) tree.expanded.add(p.parent);

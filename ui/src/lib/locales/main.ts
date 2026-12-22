@@ -5,7 +5,7 @@ export const pl = {
   // Pasek stanu: liczba otwartych sesji
   'main.mugs': { one: '{n} kubek na stole', few: '{n} kubki na stole', many: '{n} kubków na stole', other: '{n} kubka na stole' },
   'main.openSessions': { one: '{n} otwarta sesja', few: '{n} otwarte sesje', many: '{n} otwartych sesji', other: '{n} otwartej sesji' },
-  'main.waitingSuffix': ', {n} czeka na Ciebie',
+  'main.waitingSuffix': { one: ', {n} czeka na Ciebie', few: ', {n} czekają na Ciebie', many: ', {n} czeka na Ciebie', other: ', {n} czeka na Ciebie' },
   'main.dismiss': 'Ukryj komunikat',
   // Wspólne
   'main.newHost': 'Nowy host',
@@ -186,7 +186,7 @@ export const pl = {
   'main.file.reloaded': 'Wczytano zmiany z komputera „{computer}”{at}.',
   'main.file.foreign': 'Plik z hostami w folderze ma teraz inne hasło (zmienione na innym komputerze albo plik podmieniono). Zmiany są wstrzymane: zablokuj plik i odblokuj go aktualnym hasłem.',
   'main.file.otherVersion': 'Plik z hostami zapisała nowsza wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.',
-  'main.file.unreadable': 'Plik z hostami w folderze jest uszkodzony. Następna zmiana zapisze go od nowa (stary trafi do kopii zapasowych).',
+  'main.file.unreadable': 'Plik z hostami w folderze jest uszkodzony. Następna zmiana zapisze go od nowa z wersji otwartej tutaj (kopie zapasowe mają ostatnią wersję odczytaną na tym komputerze, nie uszkodzony plik).',
   'main.quit.title': 'Zamknąć program?',
   'main.quit.text': 'Otwarte sesje ({n}) zostaną rozłączone. Pytanie wyłączysz w Ustawienia → Program i skróty.',
   'main.quit.ok': 'Zamknij program',
@@ -376,7 +376,7 @@ export const en: Dict<typeof pl> = {
   'main.file.reloaded': 'Loaded changes from the computer “{computer}”{at}.',
   'main.file.foreign': 'The hosts file in the folder now has another password (changed on another computer, or the file was replaced). Changes are paused: lock the file and unlock it with the current password.',
   'main.file.otherVersion': 'The hosts file was saved by a newer version of the program. Changes are paused and the file will not be overwritten: update the program on this computer.',
-  'main.file.unreadable': 'The hosts file in the folder is damaged. The next change saves it anew (the old one goes to the backups).',
+  'main.file.unreadable': 'The hosts file in the folder is damaged. The next change saves it anew from the version open here (the backups hold the last version read on this computer, not the damaged file).',
   'main.quit.title': 'Quit the program?',
   'main.quit.text': 'Open sessions ({n}) will be disconnected. You can turn this question off in Settings → Program and shortcuts.',
   'main.quit.ok': 'Quit',

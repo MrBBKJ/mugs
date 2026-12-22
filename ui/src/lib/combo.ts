@@ -10,13 +10,23 @@ export const MAC = typeof navigator !== 'undefined' && /^Mac/.test(navigator.pla
 /** Windows: where Windows' own RDP clients (mstsc, embedded) exist. */
 export const WINDOWS = typeof navigator !== 'undefined' && /^Win/.test(navigator.platform ?? '');
 
+/** AltGr typed a character (the layout's third level), so the press is no combination. A press
+ *  with AltGr that types nothing (`key` is 'Unidentified', 'Dead' or a key name) still is. */
+export const altGraph = (e: { key?: string; getModifierState?: (key: string) => boolean }) =>
+  !!e.getModifierState?.('AltGraph') && [...(e.key ?? '')].length === 1;
+
 const MODIFIERS = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight']);
 
 /** The combination pressed (`null` for a modifier alone). `Ctrl` is the system's command key: ⌘ on
  *  a Mac, Ctrl elsewhere. The other one (⌃ Control on a Mac, Win/Super elsewhere) is written
  *  `Other`: it belongs to the terminal and the system, so no shortcut of the program has it. */
-export function comboOf(e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>, mac = MAC): Combo | null {
+export function comboOf(
+  e: Pick<KeyboardEvent, 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'> & { key?: string; getModifierState?: (key: string) => boolean },
+  mac = MAC,
+): Combo | null {
   if (!e.code || MODIFIERS.has(e.code)) return null;
+  // AltGr (Ctrl+Alt on Windows): a character typed with it (~ [ ] @ on many layouts) is no shortcut.
+  if (!mac && altGraph(e)) return null;
   const [cmd, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
   const mods = [other ? 'Other' : '', cmd ? 'Ctrl' : '', e.altKey ? 'Alt' : '', e.shiftKey ? 'Shift' : ''].filter(Boolean);
   return [...mods, e.code].join('+');

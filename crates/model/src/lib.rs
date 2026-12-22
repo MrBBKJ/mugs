@@ -1,4 +1,5 @@
-//! Host tree and setting inheritance (host -> folder -> parent folder -> defaults).
+//! Host tree and setting inheritance (host -> its group's defaults -> built-in; folders pass
+//! down only their tab colour).
 //!
 //! Every setting is optional on every level. The first level that sets a value wins;
 //! if none does, a built-in default applies.
@@ -510,11 +511,33 @@ pub fn check_keepalive(seconds: u32) -> bool {
     seconds == 0 || (5..=3600).contains(&seconds)
 }
 
-/// A key file path: 1–1024 characters, no control characters. Whether the file exists is
-/// checked when connecting (the setting may come from another computer).
+/// A key file path: 1 to 1024 characters, no control characters, not on the network. Whether
+/// the file exists is checked when connecting (the setting may come from another computer).
 pub fn check_ssh_key_path(p: &str) -> bool {
     let n = p.chars().count();
-    n > 0 && n <= MAX_SSH_KEY_PATH && !p.trim().is_empty() && !p.chars().any(char::is_control)
+    n > 0
+        && n <= MAX_SSH_KEY_PATH
+        && !p.trim().is_empty()
+        && !p.chars().any(char::is_control)
+        && !is_network_path(p)
+}
+
+/// A path Windows would open over the network or as a device, and so contact (and log in
+/// to) another machine just by looking at it: two separators first (UNC `\\host\share`,
+/// `\\?\UNC\`, `\\.\`) or an NT path `\??\…`. Checked on every system: the setting may
+/// come from another computer. A local drive in long form (`\\?\C:\…`, `\??\C:\…`) is fine.
+pub fn is_network_path(p: &str) -> bool {
+    let sep = |c: char| c == '\\' || c == '/';
+    let c: Vec<char> = p.chars().take(6).collect();
+    let drive_after =
+        |i: usize| c.get(i).is_some_and(char::is_ascii_alphabetic) && c.get(i + 1) == Some(&':');
+    match c.as_slice() {
+        // `\\?\C:` and `\??\C:`: this computer's drive.
+        [a, b, '?', d, ..] if sep(*a) && sep(*b) && sep(*d) => !drive_after(4),
+        [a, '?', '?', d, ..] if sep(*a) && sep(*d) => !drive_after(4),
+        [a, b, ..] => sep(*a) && sep(*b),
+        _ => false,
+    }
 }
 
 /// Column and row limits of a fixed screen.
@@ -815,6 +838,26 @@ pub fn check_address(address: &str) -> Result<&str, TreeError> {
     Ok(address)
 }
 
+/// Another device may have written two nodes with one id, or the nil id (which stands for
+/// "no bastion", see [`NO_JUMP`]): the tree finds nodes by id, so each of those gets a new one.
+/// Derived from the old id and the tree's order, not random: until the file is saved, every
+/// load gives the same ids (approvals, the selection and sync compare by id).
+fn unique_ids(nodes: &mut [Node], seen: &mut std::collections::HashSet<Uuid>) {
+    for n in nodes {
+        let old = n.id;
+        let mut k: u128 = 0;
+        while n.id == NO_JUMP || seen.contains(&n.id) {
+            k += 1;
+            let mixed = old.as_u128() ^ k.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+            n.id = uuid::Builder::from_random_bytes(mixed.to_be_bytes()).into_uuid();
+        }
+        seen.insert(n.id);
+        if let Kind::Folder { children } = &mut n.kind {
+            unique_ids(children, seen);
+        }
+    }
+}
+
 /// Notes from another device: cleaned and cut to [`MAX_NOTES`].
 fn clean_notes(nodes: &mut [Node]) {
     for n in nodes {
@@ -937,7 +980,7 @@ impl Document {
         Zeroizing::new(serde_json::to_vec(self).expect("document serializes"))
     }
 
-    /// Parses a document. Schema 1 (no history yet) is upgraded; anything else keeps its
+    /// Parses a document. Schemas 1 to `SCHEMA - 1` are upgraded; a newer one keeps its
     /// number, for the caller to refuse.
     pub fn from_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let mut doc: Document = serde_json::from_slice(bytes)?;
@@ -963,6 +1006,7 @@ impl Document {
             .filter_map(Snippet::sanitized)
             .collect();
         clean_notes(&mut doc.nodes);
+        unique_ids(&mut doc.nodes, &mut std::collections::HashSet::new());
         doc.flatten_folder_settings();
         // Before 8 the defaults could hold a tab colour (now a host's or a folder's): the hosts
         // that took it keep it. After the folders, as below.
@@ -1000,7 +1044,8 @@ impl Document {
                             fill(&mut n.settings, folder);
                         }
                         if n.settings.jump == Some(n.id) {
-                            n.settings.jump = None;
+                            // It connected directly, whatever the defaults said.
+                            n.settings.jump = Some(NO_JUMP);
                         }
                     }
                 }
@@ -1045,7 +1090,6 @@ impl Document {
         self.rdp_defaults = self.defaults.clone();
     }
 
-    /// The defaults a group of hosts takes.
     /// Gives each host without a tab colour of its own the one of its defaults (`split`: the
     /// file has separate RDP defaults, schema 7; before, every host took `defaults`).
     fn push_default_colours(&mut self, split: bool) {
@@ -1070,6 +1114,7 @@ impl Document {
         walk(&mut self.nodes, terminal, rdp);
     }
 
+    /// The defaults a group of hosts takes.
     pub fn defaults_of(&self, group: Group) -> &Settings {
         match group {
             Group::Terminal => &self.defaults,
@@ -1271,24 +1316,19 @@ impl Document {
         by: SortBy,
         recursive: bool,
     ) -> Result<(), TreeError> {
-        // Protocols come from inheritance, so they are worked out before borrowing mutably, in
-        // one walk (what `effective` gives: own, else the terminal defaults, else SSH; a lookup
-        // per node made loading a big synced tree quadratic, audit run-2).
+        // Protocols are worked out before borrowing mutably, in one walk (what `effective`
+        // gives: own, else SSH, as the defaults hold no protocol since schema 7; a lookup per
+        // node made loading a big synced tree quadratic, audit run-2).
         let mut protocols = std::collections::HashMap::new();
         if by == SortBy::Protocol {
-            let fallback = self.defaults_of(Group::Terminal).protocol;
-            fn walk(
-                nodes: &[Node],
-                fallback: Option<Protocol>,
-                m: &mut std::collections::HashMap<Uuid, u8>,
-            ) {
+            fn walk(nodes: &[Node], m: &mut std::collections::HashMap<Uuid, u8>) {
                 for n in nodes {
-                    let p = n.settings.protocol.or(fallback).unwrap_or(Protocol::Ssh);
+                    let p = n.settings.protocol.unwrap_or(Protocol::Ssh);
                     m.insert(n.id, p as u8);
-                    walk(n.children(), fallback, m);
+                    walk(n.children(), m);
                 }
             }
-            walk(&self.nodes, fallback, &mut protocols);
+            walk(&self.nodes, &mut protocols);
         }
         fn order(
             list: &mut [Node],
@@ -1466,7 +1506,11 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         rdp_colors: pick(chain, |s| s.rdp_colors.filter(|c| check_rdp_colors(*c)))
             .unwrap_or(builtin(32)),
         rdp_speed: pick(chain, |s| s.rdp_speed).unwrap_or(builtin(RdpSpeed::Lan)),
-        terminal_type: pick(chain, |s| s.terminal_type.as_deref()),
+        terminal_type: pick(chain, |s| {
+            s.terminal_type
+                .as_deref()
+                .filter(|t| check_terminal_type(t))
+        }),
         screen: pick(chain, |s| s.screen).unwrap_or(builtin(Screen::Fit)),
         column_switch: pick(chain, |s| s.column_switch).unwrap_or(builtin(true)),
         look: look::resolve(chain),
@@ -1495,7 +1539,7 @@ impl Document {
     }
 
     /// Bastions to pass through to reach `host`, outermost first (empty = direct).
-    /// A bastion inherited by the bastion itself (it sits in the folder that sets it) is ignored.
+    /// A bastion named by the defaults is not used by that bastion itself.
     pub fn jump_chain(&self, host: Uuid) -> Result<Vec<Uuid>, TreeError> {
         let mut chain = Vec::new();
         let mut current = host;
@@ -1755,7 +1799,21 @@ mod tests {
         let back = Document::from_json(&doc.to_json()).unwrap();
         assert_eq!(back.jump_chain(target_id).unwrap(), vec![inner_id]);
         assert_eq!(back.jump_chain(inner_id).unwrap(), Vec::<Uuid>::new());
-        assert_eq!(back.find(inner_id).unwrap().settings.jump, None);
+        assert_eq!(back.find(inner_id).unwrap().settings.jump, Some(NO_JUMP));
+
+        // ... directly even when the defaults name another bastion.
+        let mut doc = Document::new();
+        let other = Node::host("other", "10.0.0.9");
+        let mut dc = Node::folder("DC");
+        let inner = Node::host("inner", "10.0.0.2");
+        let (other_id, dc_id, inner_id) = (other.id, dc.id, inner.id);
+        dc.settings.jump = Some(inner_id);
+        doc.defaults.jump = Some(other_id);
+        doc.add(None, other).unwrap();
+        doc.add(None, dc).unwrap();
+        doc.add(Some(dc_id), inner).unwrap();
+        let back = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(back.jump_chain(inner_id).unwrap(), Vec::<Uuid>::new());
     }
 
     #[test]
@@ -1815,6 +1873,71 @@ mod tests {
         doc.defaults.rdp_backend = None;
         let json = serde_json::to_string(&doc.defaults).unwrap();
         assert!(!json.contains("rdp_backend"), "unset stays out of the file");
+    }
+
+    #[test]
+    fn network_key_paths_are_refused() {
+        for p in [
+            r"\\attacker\share\key",
+            "//attacker/share/key",
+            r"\/attacker/share/key",
+            r"\\?\UNC\a\b\k",
+            r"\??\UNC\a\b\k",
+            r"\\.\pipe\x",
+            r"\??\Z\x",
+        ] {
+            assert!(!check_ssh_key_path(p), "{p}");
+        }
+        for p in [
+            "~/.ssh/id_ed25519",
+            r"C:\Users\a\.ssh\id",
+            r"\\?\C:\Users\a\.ssh\id",
+            r"\??\D:\keys\id",
+            "/home/a/.ssh/id",
+            "id",
+        ] {
+            assert!(check_ssh_key_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_bad_own_terminal_type_lets_the_defaults_through() {
+        let (mut doc, _, _, host_id) = sample();
+        doc.settings_mut(None).unwrap().terminal_type = Some("vt100".into());
+        doc.settings_mut(Some(host_id)).unwrap().terminal_type = Some("vt220\r\nrm".into());
+        let t = doc
+            .effective(Some(host_id), false)
+            .unwrap()
+            .terminal_type
+            .unwrap();
+        assert_eq!((t.value, t.from), ("vt100", Source::Defaults));
+    }
+
+    #[test]
+    fn repeated_and_nil_ids_from_another_device_get_new_ones() {
+        let mut doc = Document::new();
+        let a = Node::host("a", "10.0.0.1");
+        let b = Node::host("b", "10.0.0.2");
+        let c = Node::host("c", "10.0.0.3");
+        let (a_id, b_id) = (a.id, b.id);
+        doc.add(None, a).unwrap();
+        doc.add(None, b).unwrap();
+        doc.add(None, c).unwrap();
+        // The second host takes the first one's id, the third the nil id.
+        let c_id = doc.nodes[2].id;
+        let json = String::from_utf8(doc.to_json().to_vec())
+            .unwrap()
+            .replace(&b_id.to_string(), &a_id.to_string())
+            .replace(&c_id.to_string(), &Uuid::nil().to_string());
+        let back = Document::from_json(json.as_bytes()).unwrap();
+        let ids: std::collections::HashSet<Uuid> = back.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), 3, "every node has its own id");
+        assert!(!ids.contains(&NO_JUMP));
+        assert!(ids.contains(&a_id), "the first holder keeps its id");
+        let again = Document::from_json(json.as_bytes()).unwrap();
+        let ids_again: Vec<Uuid> = again.nodes.iter().map(|n| n.id).collect();
+        let ids: Vec<Uuid> = back.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids, ids_again, "the same ids at every load");
     }
 
     #[test]

@@ -18,6 +18,25 @@ pub fn text() -> Option<String> {
     (text.len() <= MAX_CLIPBOARD_BYTES).then_some(text)
 }
 
+/// Local text for a paste into a terminal, with a reason when there is none to paste.
+pub fn text_checked() -> Result<String, String> {
+    let mut guard = clipboard().lock().unwrap_or_else(PoisonError::into_inner);
+    let c = guard
+        .as_mut()
+        .ok_or(trs!("Brak schowka systemowego.", "No system clipboard."))?;
+    let text = c
+        .get_text()
+        .map_err(|_| trs!("Schowek nie zawiera tekstu.", "The clipboard has no text."))?;
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(tr!(
+            "Tekst w schowku jest za duży (ponad {} MiB).",
+            "The clipboard text is too large (over {} MiB).",
+            MAX_CLIPBOARD_BYTES >> 20
+        ));
+    }
+    Ok(text)
+}
+
 /// Files copied in a file manager (paths), if the clipboard holds any.
 pub fn files() -> Vec<std::path::PathBuf> {
     let mut guard = clipboard().lock().unwrap_or_else(PoisonError::into_inner);
@@ -79,6 +98,28 @@ pub fn set_image_png(png: Vec<u8>, still: crate::sessions::Focused) {
             }
         },
     );
+}
+
+/// Puts text the user copied in a terminal on the local clipboard. Unlike [`set_text`] it
+/// says when it cannot: otherwise the next paste would bring back what was there before.
+pub fn set_text_checked(text: String) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(tr!(
+            "Zaznaczenie jest za duże do schowka (ponad {} MiB).",
+            "The selection is too large for the clipboard (over {} MiB).",
+            MAX_CLIPBOARD_BYTES >> 20
+        ));
+    }
+    let mut guard = clipboard().lock().unwrap_or_else(PoisonError::into_inner);
+    let c = guard
+        .as_mut()
+        .ok_or(trs!("Brak schowka systemowego.", "No system clipboard."))?;
+    c.set_text(text).map_err(|e| {
+        tr!(
+            "Nie można ustawić schowka: {e}",
+            "Cannot set the clipboard: {e}"
+        )
+    })
 }
 
 /// Puts server text on the local clipboard (already size-limited by the RDP process).

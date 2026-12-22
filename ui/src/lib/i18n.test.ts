@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { t, systemLang, useLanguage, known } from './i18n.ts';
+import { t, systemLang, useLanguage, type Msg } from './i18n.ts';
+import * as common from './locales/common.ts';
+import * as main from './locales/main.ts';
+import * as host from './locales/host.ts';
+import * as settings from './locales/settings.ts';
+import * as session from './locales/session.ts';
+import * as vault from './locales/vault.ts';
 import { usable } from './combo.ts';
 
 test('numbers take the right form in each language', () => {
@@ -32,7 +38,13 @@ test('"as in the system" is Polish only for a Polish system', () => {
   assert.equal(systemLang('plt'), 'en');
 });
 
-test('keys from data are checked before use', () => {
-  assert.ok(known('main.mugs'));
-  assert.ok(!known('main.nothing'));
+test('English has the same places as Polish', () => {
+  const holes = (m: Msg) => [...new Set((typeof m === 'string' ? [m] : Object.values(m)).flatMap((s) => s.match(/\{\w+\}/g) ?? []))].sort();
+  for (const d of [common, main, host, settings, session, vault]) {
+    for (const [k, pl] of Object.entries(d.pl)) assert.deepEqual(holes((d.en as Record<string, Msg>)[k]), holes(pl as Msg), k);
+  }
+});
+
+test('waiting sessions are counted in good Polish', () => {
+  assert.deepEqual([1, 3, 5].map((n) => t('main.waitingSuffix', { n }, 'pl')), [', 1 czeka na Ciebie', ', 3 czekają na Ciebie', ', 5 czeka na Ciebie']);
 });
