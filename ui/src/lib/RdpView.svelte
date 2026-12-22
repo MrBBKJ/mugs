@@ -60,6 +60,7 @@
   let external = $state(false);
   /** This computer's drives are visible on the server (Windows' own client): said all the time. */
   let drives = $state(false);
+  let foldersOnly = $state(false);
   /** Windows' own client draws the desktop in a native window over this tab (its handle). */
   let embed = $state<number | null>(null);
   /** The server's sound (only when the host plays it here; otherwise none arrives). */
@@ -131,6 +132,8 @@
     id = o.id;
     seen = true;
     drives = !!o.drives;
+    // The built-in client shares only chosen folders, not the drives.
+    foldersOnly = !o.external && o.embed === null;
     speed = o.rdpSpeed;
     weak = false;
     // The size was asked before the host's scaling was known (the first time).
@@ -556,7 +559,7 @@
 
 <div class={['session', { hidden: !active }]}>
   {#if drives}
-    <div class="drives" role="status">{t('session.rdp.drives')}</div>
+    <div class="drives" role="status">{t(foldersOnly ? 'session.rdp.folders' : 'session.rdp.drives')}</div>
   {/if}
   <!-- There before connecting, so that the desktop is asked in the size it will have. -->
   {#if !external && embed === null}

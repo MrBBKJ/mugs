@@ -445,6 +445,31 @@ function siblings(parent: string | null): N[] {
 const trusted = new Set<string>();
 /** What hosts may do by themselves on "this computer", by host (the backend keeps a digest). */
 const approvals = new Map<string, string>();
+/** Folders shared per host (this computer's settings). `__pickFolder = null` cancels the next dialog. */
+const rdpShares = new Map<string, { path: string; write: boolean }[]>();
+let pickedFolders = 0;
+const shareViews = (host: string) => (rdpShares.get(host) ?? []).map((f, i, all) => {
+  const base = f.path.split('/').at(-1)!;
+  const before = all.slice(0, i).filter((x) => x.path.split('/').at(-1)!.toLowerCase() === base.toLowerCase()).length;
+  return { name: before ? `${base} ${before + 1}` : base, path: f.path, write: f.write };
+});
+function changeShares(host: string, edit: (list: { path: string; write: boolean }[]) => { path: string; write: boolean }[]) {
+  const list = edit([...(rdpShares.get(host) ?? [])]);
+  approvals.delete(host);
+  rdpShares.set(host, list);
+  return shareViews(host);
+}
+function addShare(host: string, write: boolean) {
+  const next = (window as any).__pickFolder;
+  (window as any).__pickFolder = undefined;
+  if (next === null) return shareViews(host);
+  const path: string = next ?? `/home/ja/Dokumenty/projekt-${++pickedFolders}`;
+  return changeShares(host, (l) => {
+    const rest = l.filter((f) => f.path !== path);
+    if (rest.length >= 8) throw 'Najwyżej 8 folderów na host.';
+    return [...rest, { path, write }];
+  });
+}
 /** As the backend: what an own map types (not its template) is asked about before connecting. */
 function sendsOf(k: KeyMap): { on: string; text: string }[] {
   const m = typeof k === 'object' ? maps.find((m) => m.id === k.custom) : undefined;
@@ -703,11 +728,12 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   const windows = e.rdpBackend.value !== 'builtin';
   const resources = ([[e.rdpSmartCards.value, 'smart-cards'], [windows && e.rdpDrives.value, 'drives'], [windows && e.rdpPrinters.value, 'printers']] as const)
     .filter(([on]) => on).map(([, r]) => r);
-  if (resources.length && a.approve !== 'skip') {
+  const folders = !windows && e.rdpDrives.value ? shareViews(a.host) : [];
+  if ((resources.length || folders.length) && a.approve !== 'skip') {
     const address = addressPort(host.address!, e.port.value);
-    const digest = JSON.stringify([address, resources]);
+    const digest = JSON.stringify([address, resources, folders]);
     if (a.approve === digest) approvals.set(a.host, digest);
-    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, digest };
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, folders, digest };
   }
   if (e.rdpBackend.value === 'embedded') {
     // Pretend we are on Windows: the control draws itself; the tab only places it.
@@ -744,7 +770,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     d.out(msg(2, 6, 6, 12, 12, p));
     if (navigator.platform.startsWith('Linux')) d.out(msg(7, 0, 0, 0, 0, new TextEncoder().encode('gstreamer1.0-plugins-bad')));
   }, (window as any).__rdpPaintDelay ?? 30);
-  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
+  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], drives: folders.length > 0 && a.approve !== 'skip', rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
 }
 
 function rdpInput(id: number, input: any[]) {
@@ -897,6 +923,10 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       else rdpScalings.set(a.host, a.mode);
       return;
     case 'rdp_import': need(); return rdpImport(a.parent);
+    case 'rdp_folders': need(); return shareViews(a.host);
+    case 'rdp_folder_add': need(); return addShare(a.host, a.write);
+    case 'rdp_folder_set': need(); return changeShares(a.host, (l) => l.map((f, i) => (i === a.index ? { ...f, write: a.write } : f)));
+    case 'rdp_folder_remove': need(); return changeShares(a.host, (l) => l.filter((_, i) => i !== a.index));
     case 'rdp_graphics_cards': return [
       { name: 'Intel', plugin: 'va', present: true, package: 'gst-plugin-va', command: 'sudo pacman -S gst-plugin-va' },
       { name: 'NVIDIA', plugin: 'nvcodec', present: false, package: 'gst-plugins-bad-libs', command: 'sudo pacman -S gst-plugins-bad-libs' },

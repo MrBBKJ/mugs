@@ -304,6 +304,8 @@ export const MAX_SNIPPET_TEXT = 4096;
 /** A graphics card and the GStreamer plugin it needs for video in RDP (Linux only). */
 export interface GraphicsCard { name: string; plugin: string; present: boolean; package: string; command: string | null }
 export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers';
+/** A folder of this computer the built-in RDP client shows the server as a drive. */
+export interface RdpFolder { name: string; path: string; write: boolean }
 
 /** `host` is the machine on the way (bastion or target) the problem is about. */
 export type OpenError =
@@ -323,7 +325,7 @@ export type OpenError =
       /** Servers reached with old SSH algorithms. */
       legacy?: string[];
       keyFiles?: { server: string; path: string }[];
-      resources: RdpResource[]; digest: string }
+      resources: RdpResource[]; folders?: RdpFolder[]; digest: string }
   | { kind: 'failed'; message: string }
   /** The connect was abandoned (`cancelOpen`, or the file was locked meanwhile). */
   | { kind: 'cancelled' };
@@ -389,7 +391,7 @@ export interface Opened {
   rightClickPaste?: boolean;
   /** Save the output to the log folder from the start. */
   autoLog?: boolean;
-  /** RDP in Windows' own client with this computer's drives on the server. */
+  /** RDP with this computer's drives (Windows' own client) or shared folders (built-in) on the server. */
   drives?: boolean;
   /** Hosts whose server checked and accepted the password: only their typed password may be saved. */
   passwordUsed: string[];
@@ -629,6 +631,12 @@ export const api = {
   rdpCombo: (id: number, combo: RdpCombo) => call<void>('rdp_combo', { id, combo }),
   /** The session connects again; the host's saved mode stays. */
   rdpQuality: (id: number, speed: RdpSpeed) => call<void>('rdp_quality', { id, speed }),
+  // Kept in this computer's settings, saved at once; they apply from the next connection.
+  rdpFolders: (host: string) => call<RdpFolder[]>('rdp_folders', { host }),
+  /** The system's folder dialog (opened by the backend); cancelled: the list as it was. */
+  rdpFolderAdd: (host: string, write: boolean) => call<RdpFolder[]>('rdp_folder_add', { host, write }),
+  rdpFolderSet: (host: string, index: number, write: boolean) => call<RdpFolder[]>('rdp_folder_set', { host, index, write }),
+  rdpFolderRemove: (host: string, index: number) => call<RdpFolder[]>('rdp_folder_remove', { host, index }),
   rdpScaling: (host: string, mode: RdpScaling) => call<void>('settings_rdp_scaling', { host, mode }),
   /** `null`: no file was chosen. */
   rdpImport: (parent: string | null) => call<RdpImported | null>('rdp_import', { parent }),

@@ -209,6 +209,20 @@ pub struct Connect {
     /// Let programs on the server ask for a FIDO2 security key here (the WebAuthn dynamic
     /// channel); `false`: the channel is refused.
     pub security_keys: bool,
+    /// Folders of this computer the server sees as drives (the RDPDR channel); empty: none.
+    pub drives: Vec<SharedFolder>,
+    /// Most bytes the server may write into them in this session.
+    pub write_limit: u64,
+}
+
+/// One folder shared with the server.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SharedFolder {
+    /// As the server names the drive.
+    pub name: String,
+    pub path: String,
+    /// The server may change what is in it, not only read.
+    pub write: bool,
 }
 
 impl Drop for Connect {
@@ -584,6 +598,8 @@ mod tests {
             sound: true,
             smart_cards: false,
             security_keys: false,
+            drives: Vec::new(),
+            write_limit: 0,
         });
         assert_eq!(roundtrip(&c).await, c);
         let i = Request::Input(vec![
@@ -716,6 +732,8 @@ mod tests {
             sound: false,
             smart_cards: false,
             security_keys: false,
+            drives: Vec::new(),
+            write_limit: 0,
         };
         assert!(!format!("{c:?}").contains("topsecret"));
     }

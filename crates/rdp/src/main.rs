@@ -9,7 +9,9 @@ extern crate lang;
 
 mod cards;
 mod clipboard;
+mod devices;
 mod dib;
+mod drives;
 mod graphics;
 mod sound;
 mod tls;
@@ -69,6 +71,8 @@ fn limit_memory() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let _ = rlimit::setrlimit(rlimit::Resource::DATA, MAX_DATA, MAX_DATA);
+        // Shared folders keep files open; macOS starts with 256 at most.
+        let _ = rlimit::increase_nofile_limit(4096);
     }
 }
 
@@ -193,7 +197,15 @@ async fn run(
     let (sound_tx, mut sound) = mpsc::channel(sound::QUEUE);
     // Smart cards only for a host where the user turned them on.
     let cards = c.smart_cards.then(scard::open).flatten();
+    // Smart card answers and those about shared folders wait for the session loop.
     let cards_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Shared folders, opened once; the limits are kept over a reconnect too.
+    let roots = drives::open_roots(&c.drives);
+    let budget = drives::Budget {
+        written: Arc::default(),
+        limit: c.write_limit,
+        queued: Arc::default(),
+    };
     let mut keys = webauthn::Keys::new();
     let mut reconnecting = false;
     // Not shown in the app (kept over a reconnect).
@@ -210,13 +222,21 @@ async fn run(
             ready: false,
             locks: std::collections::HashMap::new(),
         };
-        let cards = cards.clone().map(|service| {
-            cards::SafeRdpdr::new(service, cards_ready.clone(), Arc::clone(&locked))
-        });
+        let cards = cards
+            .clone()
+            .map(|service| cards::Cards::new(service, cards_ready.clone(), Arc::clone(&locked)));
+        let drives = drives::Drives::new(
+            &roots,
+            cards_ready.clone(),
+            Arc::clone(&locked),
+            budget.clone(),
+        );
+        let devices =
+            (cards.is_some() || drives.is_some()).then(|| devices::SafeRdpdr::new(cards, drives));
         // The whole connect, not only TCP: a server that goes quiet after the TCP handshake
         // must not hang the tab (the app waits `connect_timeout` + 60 s).
         let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
-        let connecting = connect(&c, size, backend, &sound_tx, (cards, security_keys));
+        let connecting = connect(&c, size, backend, &sound_tx, (devices, security_keys));
         let connected = match tokio::time::timeout(limit, connecting)
             .await
             .unwrap_or_else(|_| {
@@ -530,7 +550,7 @@ async fn connect(
     size: DesktopSize,
     clipboard: clipboard::TextClipboard,
     sound: &mpsc::Sender<sound::Block>,
-    (cards, security_keys): (Option<cards::SafeRdpdr>, Option<webauthn::Listener>),
+    (devices, security_keys): (Option<devices::SafeRdpdr>, Option<webauthn::Listener>),
 ) -> Result<Connected, String> {
     let stream = tokio::time::timeout(
         Duration::from_secs(c.connect_timeout.clamp(5, 300).into()),
@@ -566,18 +586,18 @@ async fn connect(
     }
     // Sound off for this host: no RDPSND channel (and the client info says no playback). But
     // a server talks on RDPDR only with RDPSND there too (MS-RDPEFS, Appendix A <1>): with
-    // smart cards it is there, and what comes on it is dropped.
+    // smart cards or shared folders it is there, and what comes on it is dropped.
     if c.sound {
         connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone(), low));
-    } else if cards.is_some() {
+    } else if devices.is_some() {
         let (nowhere, _) = mpsc::channel(1);
         connector = connector.with_static_channel(sound::SafeRdpsnd::new(nowhere, low));
     }
 
     // Without an RDPDR channel some Windows servers send no sound either: their Remote Audio is
-    // there, but nothing comes on any sound channel. With smart cards off for this host (or no
-    // PC/SC here) it offers no device.
-    if let Some(devices) = cards.or_else(|| c.sound.then(cards::SafeRdpdr::empty)) {
+    // there, but nothing comes on any sound channel. With nothing shared (and no smart cards, or
+    // no PC/SC here) it offers no device.
+    if let Some(devices) = devices.or_else(|| c.sound.then(devices::SafeRdpdr::empty)) {
         connector = connector.with_static_channel(devices);
     }
 
@@ -663,6 +683,8 @@ const MAX_CHANNEL_MESSAGE: usize = clipboard::MAX_DIB_BYTES + 64 * 1024;
 /// Largest dynamic-channel message a server may announce: a part of the picture on the graphics
 /// channel, compressed (the largest desktop is 256 MB uncompressed).
 const MAX_DYNAMIC_MESSAGE: usize = 32 * 1024 * 1024;
+/// Largest request about a shared folder (a write): 64 of them may wait.
+const MAX_FOLDER_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// What IronRDP holds while joining static channel messages, counted before it sees each piece:
 /// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB). Dynamic
@@ -673,6 +695,9 @@ struct ChannelGuard {
     /// Per static channel: bytes since the last piece marked last; `None` while a message
     /// announced as too large is left out.
     held: std::collections::HashMap<u16, Option<usize>>,
+    /// The channel of shared folders: its requests are smaller (they wait in a queue), and
+    /// one left out is still answered.
+    folders: Option<(u16, Arc<drives::Refuser>)>,
 }
 
 impl ChannelGuard {
@@ -708,11 +733,23 @@ impl ChannelGuard {
         let total = u32::from_le_bytes([total[0], total[1], total[2], total[3]]);
         let first = flags[0] & 0x01 != 0; // CHANNEL_FLAG_FIRST
         let last = flags[0] & 0x02 != 0; // CHANNEL_FLAG_LAST
+        let folders = self.folders.as_ref().filter(|f| f.0 == channel);
+        let most = if folders.is_some() {
+            MAX_FOLDER_MESSAGE
+        } else {
+            MAX_CHANNEL_MESSAGE
+        };
         let held = self.held.entry(channel).or_insert(Some(0));
         // A new message, whatever came before it: its announced length is checked.
         if first {
             *held = Some(0);
-            if usize::try_from(total).map_or(true, |t| t > MAX_CHANNEL_MESSAGE) {
+            if usize::try_from(total).map_or(true, |t| t > most) {
+                // CHANNEL_PACKET_COMPRESSED (second byte 0x20): no header to read.
+                if let Some((_, refuser)) = folders
+                    && flags[2] & 0x20 == 0
+                {
+                    refuser.refuse(data);
+                }
                 if !last {
                     *held = None;
                 }
@@ -731,7 +768,7 @@ impl ChannelGuard {
             Some(0) if !first => Ok(true),
             Some(n) => {
                 let n = n + data.len();
-                if n > MAX_CHANNEL_MESSAGE {
+                if n > most {
                     return Err("channel message from the server is too large");
                 }
                 *held = Some(if last { 0 } else { n });
@@ -1070,7 +1107,11 @@ async fn session(
         io: result.io_channel_id,
         message: result.message_channel_id,
         held: std::collections::HashMap::new(),
+        folders: None,
     };
+    let folders = result
+        .static_channels
+        .get_channel_id_by_type::<devices::SafeRdpdr>();
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
@@ -1082,6 +1123,11 @@ async fn session(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
+    guard.folders = folders.zip(
+        stage
+            .get_svc_processor_mut::<devices::SafeRdpdr>()
+            .and_then(devices::SafeRdpdr::refuser),
+    );
     let mut db = Database::new();
     // Server files on offer: the lock to fetch them with, and the pieces asked for (stream ->
     // file index); one at a time, the app asks for the next after the last arrived.
@@ -1327,11 +1373,10 @@ async fn session(
                     // The stdin thread has set the flag already: here the open cards are let go.
                     Request::Locked(on) => {
                         if on
-                            && let Some(cards) = stage
-                                .get_svc_processor_mut::<cards::SafeRdpdr>()
-                                .and_then(cards::SafeRdpdr::cards)
+                            && let Some(devices) =
+                                stage.get_svc_processor_mut::<devices::SafeRdpdr>()
                         {
-                            cards.lock();
+                            devices.lock();
                         }
                         let withdrawn = on && local.lock().unwrap_or_else(std::sync::PoisonError::into_inner).withdraw();
                         if withdrawn {
@@ -1384,7 +1429,7 @@ async fn session(
                     }
                     Vec::new()
                 }
-                () = cards_ready.notified() => cards::replies(&mut stage)?,
+                () = cards_ready.notified() => devices::replies(&mut stage)?,
                 // What waited for its turn goes even when the server has gone quiet.
                 () = tokio::time::sleep_until(sent + every), if changed.is_some() && !every.is_zero() => Vec::new(),
                 note = notes.recv() => match note {
@@ -1820,6 +1865,7 @@ mod tests {
             io: 1003,
             message: None,
             held: std::collections::HashMap::new(),
+            folders: None,
         };
         // CHANNEL_PDU_HEADER: total length (as announced), flags; then the data.
         let piece = |total: usize, flags: u32, data: &[u8]| {

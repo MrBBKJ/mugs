@@ -6,7 +6,7 @@
   import { answersRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
   import PasswordField from './PasswordField.svelte';
-  import { api, type RdpResource } from './api';
+  import { api, type RdpFolder, type RdpResource } from './api';
   import { commandRows } from './commandRows';
   import { typingElsewhere } from './focus';
   import { exposed, parseForwards } from './forwards';
@@ -42,6 +42,21 @@
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
+  let picking = $state(false);
+  let pickError = $state('');
+  /** A folder picked in the question: it asks again, about the new list (never approved from here). */
+  async function pickFolder(host: string, shown: RdpFolder[]) {
+    picking = true;
+    pickError = '';
+    try {
+      const now = await api.rdpFolderAdd(host, false);
+      if (JSON.stringify(now) !== JSON.stringify(shown) && conn.stage === 'confirm') conn.reconnect();
+    } catch (e) {
+      pickError = String(e);
+    } finally {
+      picking = false;
+    }
+  }
   /** What of this computer an RDP server gets, by the host form's own names for it. */
   const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers' } as const satisfies Record<RdpResource, string>;
   /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
@@ -78,6 +93,7 @@
   $effect(() => {
     // Nothing is preselected on the key question: the card takes the focus (Esc works, Enter trusts nothing).
     if (conn.stage === 'trust' || conn.stage === 'confirm') tick().then(takeFocus);
+    if (conn.stage === 'confirm') pickError = '';
     if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') {
       user = '';
       password = '';
@@ -170,22 +186,36 @@
       {const shared = $derived(resources.filter((r) => r !== 'rdp-client'))}
       {const legacy = $derived(problem.legacy ?? [])}
       {const keyFiles = $derived(problem.keyFiles ?? [])}
-      {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && shared.length ? 'session.confirm.shareTitle'
-        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
-      <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby="ov-d" bind:this={trustEl}>
+      {const folders = $derived(problem.folders ?? [])}
+      {const onlyFolders = $derived(folders.length > 0 && !commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && !resources.length)}
+      {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !keyFiles.length && (shared.length || folders.length) ? 'session.confirm.shareTitle'
+        : (commands.length || rules.length) && !keys.length && !legacy.length && !keyFiles.length && !resources.length && !folders.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
+      <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby={onlyFolders ? 'ov-folders' : 'ov-d'} bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
           <div><h3 id="ov-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address} · <bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)} {i ? '→' : '·'} <bdi>{v}</bdi>{/each}</p></div>
         </div>
-        <p id="ov-d">{t('session.confirm.text')}</p>
-        {#if shared.length}
+        <!-- Folders alone are this computer's settings, not the hosts file's. -->
+        {#if !onlyFolders}<p id="ov-d">{t('session.confirm.text')}</p>{/if}
+        {#if shared.length || folders.length}
           <section>
             <h4>{t('session.confirm.shared')}</h4>
-            <ul class="shared">
-              {#each shared as r (r)}
-                <li><Icon name="alert" size={14} />{t(SHARED[r])}</li>
-              {/each}
-            </ul>
+            {#if shared.length}
+              <ul class="shared">
+                {#each shared as r (r)}
+                  <li><Icon name="alert" size={14} />{t(SHARED[r])}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if folders.length}
+              <ul class="shared folders" id="ov-folders">
+                {#each folders as f (f.path)}
+                  <li><Icon name="folder" size={14} /><code><bdi>{f.path}</bdi></code><span class={['chip', { write: f.write }]}>{t(f.write ? 'host.share.write' : 'host.share.read')}</span></li>
+                {/each}
+              </ul>
+              <button type="button" class="pick" disabled={picking} onclick={() => pickFolder(problem.hostId, folders)}><Icon name="plus" size={16} />{t('host.share.add')}</button>
+              {#if pickError}<p class="error" role="alert">{pickError}</p>{/if}
+            {/if}
           </section>
         {/if}
         {#if resources.includes('rdp-client')}
@@ -364,6 +394,10 @@
   .what::-webkit-scrollbar-thumb { background: var(--fg-muted); background-clip: padding-box; border: 3px solid transparent; border-radius: 5px; }
   .shared { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
   .shared li { display: flex; align-items: center; gap: var(--space-2); }
+  .shared.folders li { flex-wrap: wrap; }
+  .folders code { flex: 1 1 16ch; min-width: 0; padding: 0; border: 0; background: none; }
+  .chip.write { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
+  .pick { display: inline-flex; align-items: center; gap: var(--space-2); height: var(--control-h); padding: 0 14px; margin-top: var(--space-2); }
   .what ol, .what ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
   .what li { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--fg-muted); }
   .what li.line { align-items: baseline; }

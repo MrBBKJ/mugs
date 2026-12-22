@@ -44,6 +44,8 @@ ironrdp-cliprdr = "0.10"
 ironrdp-rdpsnd = "0.12"
 ironrdp-rdpdr = "0.10"
 ironrdp-rdpewa = "0.4"
+# Shared folders: every path the server names is resolved inside the folder, links too.
+cap-std = "3.4"
 
 # setrlimit without unsafe code here (memory ceiling for this process, Linux and macOS).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -58,6 +60,7 @@ unsafe_code = "forbid"
 
 # The test server is crates/rdp-testserver (own workspace), run as a process by tests/session.rs.
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["process", "io-util", "rt-multi-thread", "macros", "net", "time"] }
 
 # Same as the main workspace: smaller debug builds in the shared target/.

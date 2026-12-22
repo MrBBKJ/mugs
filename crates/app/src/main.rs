@@ -25,6 +25,7 @@ mod rdp_import;
 mod security_key;
 mod sessions;
 mod sftp;
+mod shared_folders;
 mod status;
 mod store;
 mod updates;
@@ -223,6 +224,10 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             updates::update_open,
             file::settings_rdp_files,
             file::settings_rdp_scaling,
+            shared_folders::rdp_folders,
+            shared_folders::rdp_folder_add,
+            shared_folders::rdp_folder_set,
+            shared_folders::rdp_folder_remove,
             rdp_import::rdp_import,
             file::app_quit,
             sessions::session_log_auto,
@@ -1554,6 +1559,22 @@ mod ipc_tests {
             (
                 "settings_rdp_scaling",
                 json!({ "host": "00000000-0000-0000-0000-000000000001", "mode": "2x" }),
+            ),
+            (
+                "rdp_folders",
+                json!({ "host": "00000000-0000-0000-0000-000000000001" }),
+            ),
+            (
+                "rdp_folder_add",
+                json!({ "host": "00000000-0000-0000-0000-000000000001", "write": true }),
+            ),
+            (
+                "rdp_folder_set",
+                json!({ "host": "00000000-0000-0000-0000-000000000001", "index": 0, "write": true }),
+            ),
+            (
+                "rdp_folder_remove",
+                json!({ "host": "00000000-0000-0000-0000-000000000001", "index": 0 }),
             ),
             ("rdp_combo", json!({ "id": 1, "combo": "ctrlAltDel" })),
             ("rdp_quality", json!({ "id": 1, "speed": "modem" })),

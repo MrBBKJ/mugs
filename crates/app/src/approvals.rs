@@ -38,6 +38,8 @@ pub const RDP_CLIENT: &str = "rdp-client";
 pub const SMART_CARDS: &str = "smart-cards";
 pub const DRIVES: &str = "drives";
 pub const PRINTERS: &str = "printers";
+/// Folders shared by the built-in client: their paths and what the server may do with them.
+pub const FOLDERS: &str = "rdp-folders";
 
 /// The `file` of typed (quick) hosts: they are in no hosts file.
 const QUICK: &str = "quick";
@@ -159,6 +161,20 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                 }
             }
             Protocol::Rdp if target => {
+                if conn.rdp_backend == RdpBackend::Builtin
+                    && conn.rdp_drives
+                    && !conn.rdp_folders.is_empty()
+                {
+                    let shared: Vec<(&str, bool)> = conn
+                        .rdp_folders
+                        .iter()
+                        .map(|f| (f.path.as_str(), f.write))
+                        .collect();
+                    out.push(need(
+                        FOLDERS,
+                        &serde_json::to_string(&shared).expect("plain data"),
+                    ));
+                }
                 let client = windows && conn.rdp_backend != RdpBackend::Builtin;
                 if client {
                     out.push(need(RDP_CLIENT, &format!("{:?}", conn.rdp_backend)));
@@ -264,7 +280,13 @@ pub fn shown(text: &str) -> String {
 }
 
 /// Every approval the file's hosts, maps and defaults ask for, one per id and kind.
-fn all_needs(doc: &Document, file: &str, windows: bool) -> HashMap<(Uuid, &'static str), Need> {
+fn all_needs(
+    doc: &Document,
+    file: &str,
+    windows: bool,
+    // This computer's settings: the folders shared with hosts.
+    config: &crate::file::Config,
+) -> HashMap<(Uuid, &'static str), Need> {
     // One index instead of a walk of the tree per host and hop: this runs under the store lock.
     fn walk<'a>(nodes: &'a [Node], index: &mut HashMap<Uuid, &'a Node>, hosts: &mut Vec<Uuid>) {
         for n in nodes {
@@ -297,7 +319,10 @@ fn all_needs(doc: &Document, file: &str, windows: bool) -> HashMap<(Uuid, &'stat
             next = n.settings.jump.or(doc.defaults_of(group).jump);
         }
         crate::store::connection_in(&alone, id, file)
-            .map(|c| host_needs(&c, windows))
+            .map(|mut c| {
+                c.rdp_folders = config.folders(id);
+                host_needs(&c, windows)
+            })
             .unwrap_or_default()
     });
     needs
@@ -410,6 +435,16 @@ impl Approved {
         self.update(|i, _, _, _| i == id, &[])
     }
 
+    /// The folders shared with this host changed: what was approved of them goes.
+    pub fn forget_folders(&self, id: Uuid) -> std::io::Result<()> {
+        self.update(|i, kind, _, _| i == id && kind == FOLDERS, &[])
+    }
+
+    /// This computer's settings, beside the approvals.
+    fn config(&self) -> crate::file::Config {
+        crate::file::Config::load(self.path.parent().unwrap_or(Path::new("")))
+    }
+
     /// The hosts file is now at another path: its approvals go with it.
     pub fn moved(&self, from: &str, to: &str) -> std::io::Result<()> {
         let _one = self.write.lock().unwrap_or_else(PoisonError::into_inner);
@@ -433,7 +468,7 @@ impl Approved {
         if self.read()?.is_empty() {
             return Ok(());
         }
-        let current: HashSet<String> = all_needs(doc, file, windows)
+        let current: HashSet<String> = all_needs(doc, file, windows, &self.config())
             .values()
             .map(Need::line)
             .collect();
@@ -499,11 +534,13 @@ impl Approved {
         from_current: bool,
     ) -> std::io::Result<()> {
         if from_current {
-            let old = all_needs(before, file, windows);
-            let new = all_needs(after, file, windows);
+            let config = self.config();
+            let old = all_needs(before, file, windows, &config);
+            let new = all_needs(after, file, windows, &config);
             let mut add = Vec::new();
             for (key, n) in &new {
-                if n.kind == KEYMAP {
+                // Folders never go to another server without asking, also after an edit here.
+                if n.kind == KEYMAP || n.kind == FOLDERS {
                     continue;
                 }
                 let carried = match old.get(key) {

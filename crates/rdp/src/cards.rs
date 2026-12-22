@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ironrdp_pdu::utils::{CharacterSet, encoded_multistring_len};
-use ironrdp_rdpdr::Rdpdr;
 use ironrdp_rdpdr::backend::RdpdrBackend;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
@@ -33,8 +32,6 @@ use scard::{Reader, Service};
 use tokio::sync::Notify;
 use zeroize::Zeroize as _;
 
-/// The only device offered.
-const DEVICE: u32 = 1;
 /// Contexts a server may have open (every program using cards there opens one or two).
 const MAX_CONTEXTS: usize = 64;
 /// Cards open in one context.
@@ -112,7 +109,8 @@ impl std::fmt::Debug for Cards {
 ironrdp_core::impl_as_any!(Cards);
 
 impl Cards {
-    fn new(service: Arc<dyn Service>, ready: Arc<Notify>, locked: Arc<AtomicBool>) -> Self {
+    /// `ready` is notified when there is something to send.
+    pub fn new(service: Arc<dyn Service>, ready: Arc<Notify>, locked: Arc<AtomicBool>) -> Self {
         let (alive, ended) = channel();
         Self {
             service,
@@ -896,75 +894,9 @@ fn code(e: scard::Error) -> Code {
         .unwrap_or(Code::UnknownError)
 }
 
-/// RDPDR, with the smart card device or with none; a PDU it cannot process is dropped instead
-/// of failing the whole session.
-#[derive(Debug)]
-pub struct SafeRdpdr(Rdpdr);
-
-impl SafeRdpdr {
-    /// `ready` is notified when [`replies`] has something to send.
-    pub fn new(service: Arc<dyn Service>, ready: Arc<Notify>, locked: Arc<AtomicBool>) -> Self {
-        let cards = Box::new(Cards::new(service, ready, locked));
-        Self(Rdpdr::new(cards, "mugs".into()).with_smartcard(DEVICE))
-    }
-
-    /// The smart card side, when this channel has one.
-    pub fn cards(&mut self) -> Option<&mut Cards> {
-        self.0.downcast_backend_mut::<Cards>()
-    }
-
-    /// Offers the server no device of this computer.
-    pub fn empty() -> Self {
-        let none = Box::new(ironrdp_rdpdr::backend::noop::NoopRdpdrBackend);
-        Self(Rdpdr::new(none, "mugs".into()))
-    }
-}
-
-ironrdp_core::impl_as_any!(SafeRdpdr);
-
-impl ironrdp_svc::SvcProcessor for SafeRdpdr {
-    fn channel_name(&self) -> ironrdp_pdu::gcc::ChannelName {
-        self.0.channel_name()
-    }
-    fn compression_condition(&self) -> ironrdp_svc::CompressionCondition {
-        self.0.compression_condition()
-    }
-    fn start(&mut self) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
-        self.0.start()
-    }
-    fn process(&mut self, payload: &[u8]) -> ironrdp_pdu::PduResult<Vec<SvcMessage>> {
-        self.0.process(payload).or_else(|e| {
-            eprintln!("rdpdr: skipped a PDU: {}", crate::error_chain(&e));
-            Ok(Vec::new())
-        })
-    }
-}
-
-impl ironrdp_svc::SvcClientProcessor for SafeRdpdr {}
-
-/// The frame with the answers that are ready, if any.
-pub fn replies(
-    stage: &mut ironrdp_session::ActiveStage,
-) -> ironrdp_session::SessionResult<Vec<ironrdp_session::ActiveStageOutput>> {
-    let Some(Ok(messages)) = stage
-        .get_svc_processor_mut::<SafeRdpdr>()
-        .map(|r| r.0.poll_deferred_messages())
-    else {
-        return Ok(Vec::new());
-    };
-    if messages.is_empty() {
-        return Ok(Vec::new());
-    }
-    let frame = stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
-        SafeRdpdr,
-    >::new(messages))?;
-    Ok(vec![ironrdp_session::ActiveStageOutput::ResponseFrame(
-        frame,
-    )])
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::devices::SafeRdpdr;
     use ironrdp_rdpdr::pdu::efs::{DeviceIoRequest, MajorFunction, MinorFunction};
     use ironrdp_svc::SvcProcessor as _;
     use scard::Status;
@@ -1093,7 +1025,7 @@ mod tests {
     fn req(io: Io) -> Req {
         DeviceControlRequest {
             header: DeviceIoRequest {
-                device_id: DEVICE,
+                device_id: 1,
                 file_id: 1,
                 completion_id: 9,
                 major_function: MajorFunction::DeviceControl,
@@ -1585,7 +1517,8 @@ mod tests {
     #[test]
     fn the_channel_offers_the_device_and_answers_calls_from_the_wire() {
         let fake = Arc::new(Fake::default());
-        let mut channel = SafeRdpdr::new(fake, Arc::default(), Arc::default());
+        let mut channel =
+            SafeRdpdr::new(Some(Cards::new(fake, Arc::default(), Arc::default())), None);
         let send = |channel: &mut SafeRdpdr, id: &[u8; 2], body: &[&[u8]]| {
             let pdu = [b"rD", &id[..], &body.concat()].concat();
             channel.process(&pdu).unwrap()
@@ -1613,7 +1546,7 @@ mod tests {
             irp
         };
         let answer = |channel: &mut SafeRdpdr| {
-            let cards = channel.0.downcast_backend_mut::<Cards>().unwrap();
+            let cards = channel.cards().unwrap();
             reply(cards)
         };
         assert!(send(&mut channel, b"RI", &[&call(0x0009_0014, &[2, 0, 0, 0])]).is_empty());

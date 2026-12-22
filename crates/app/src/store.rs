@@ -496,6 +496,9 @@ pub struct Connection {
     pub rdp_drives: bool,
     pub rdp_printers: bool,
     pub rdp_smart_cards: bool,
+    /// Folders of this computer shared with the host: from this computer's settings, not the
+    /// file ([`connection_in`] leaves it empty).
+    pub rdp_folders: Vec<crate::shared_folders::Folder>,
     pub rdp_security_keys: bool,
     pub rdp_colors: u8,
     pub rdp_speed: model::RdpSpeed,
@@ -656,6 +659,7 @@ impl Store {
                 None => &o.doc,
             };
             let mut conn = connection_in(doc, id, &file)?;
+            conn.rdp_folders = crate::file::Config::load(&self.data).folders(id);
             if let Some(target) = conn.hops.last_mut().filter(|_| typed) {
                 target.key_tag = QUICK_TAG.into();
             }
@@ -708,6 +712,7 @@ pub fn connection_in(doc: &Document, id: Uuid, file: &str) -> Res<Connection> {
         rdp_drives: e.rdp_drives.value,
         rdp_printers: e.rdp_printers.value,
         rdp_smart_cards: e.rdp_smart_cards.value,
+        rdp_folders: Vec::new(),
         rdp_security_keys: e.rdp_security_keys.value,
         rdp_colors: e.rdp_colors.value,
         rdp_speed: e.rdp_speed.value,

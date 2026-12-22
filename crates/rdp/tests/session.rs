@@ -135,7 +135,7 @@ async fn start(
                 let _ = input_tx.send(i.to_string());
             } else if let Some(c) = line.strip_prefix("clip ") {
                 let _ = clip_tx.send(c.to_string());
-            } else if line.starts_with("display ") {
+            } else if line.starts_with("display ") || line.starts_with("drive ") {
                 let _ = clip_tx.send(line.clone());
             }
         }
@@ -218,6 +218,8 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         // Offered in every test: the test server has no such channel and must not mind.
         smart_cards: true,
         security_keys: true,
+        drives: Vec::new(),
+        write_limit: 0,
     })
 }
 
@@ -647,6 +649,64 @@ async fn connected(port: u16) -> Proc {
     // Display control opens a moment after logon.
     tokio::time::sleep(Duration::from_millis(500)).await;
     p
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_folder_is_read_and_written_and_nothing_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let share = dir.path().join("share");
+    std::fs::create_dir(&share).unwrap();
+    std::fs::write(share.join("hello.txt"), "hello").unwrap();
+    let (srv, _seen, said) = start(Some("drives")).await;
+    let port = srv.port;
+    let mut p = spawn();
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    let mut p = spawn();
+    let Request::Connect(mut c) = connect(port, "secret", None, Some(fingerprint)) else {
+        unreachable!()
+    };
+    c.smart_cards = false;
+    c.drives = vec![rdp_proto::SharedFolder {
+        name: "share".into(),
+        path: share.canonicalize().unwrap().to_str().unwrap().into(),
+        write: true,
+    }];
+    c.write_limit = 1 << 20;
+    p.send(Request::Connect(c)).await;
+    assert!(matches!(p.next().await, Event::Connected { .. }));
+    // The session loop sends the answers: read its events meanwhile.
+    tokio::spawn(async move {
+        loop {
+            p.next().await;
+        }
+    });
+    let lines = tokio::task::spawn_blocking(move || {
+        let mut lines = Vec::new();
+        while lines.len() < 3 {
+            match said.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) if line.starts_with("drive ") => lines.push(line),
+                Ok(_) => {}
+                Err(e) => panic!("after {lines:?}: {e}"),
+            }
+        }
+        lines
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        lines,
+        [
+            "drive read hello",
+            "drive wrote 11",
+            "drive outside c0000033"
+        ]
+    );
+    let written = std::fs::read_to_string(share.join("new.txt")).unwrap();
+    assert_eq!(written, "from server");
+    assert!(!dir.path().join("x").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -94,6 +94,9 @@ pub struct Config {
     /// Text, not an enum: an unknown value must not lose the other settings.
     #[serde(default)]
     pub rdp_scaling: std::collections::BTreeMap<String, String>,
+    /// Folders shared with an RDP host from this computer, by host id.
+    #[serde(default)]
+    pub rdp_folders: std::collections::BTreeMap<String, Vec<crate::shared_folders::Folder>>,
 }
 
 /// Scalings besides the default (fit the window): 1:1, 2x and 3x.
@@ -113,6 +116,13 @@ impl Config {
             .get(&host.to_string())
             .filter(|s| SCALINGS.contains(&s.as_str()))
             .cloned()
+    }
+
+    pub fn folders(&self, host: uuid::Uuid) -> Vec<crate::shared_folders::Folder> {
+        self.rdp_folders
+            .get(&host.to_string())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn rdp_limits(&self) -> crate::rdp_files::Limits {
@@ -146,6 +156,7 @@ impl Default for Config {
             rdp_max_total_gb: default_max_total(),
             host_check_minutes: 0,
             rdp_scaling: Default::default(),
+            rdp_folders: Default::default(),
         }
     }
 }

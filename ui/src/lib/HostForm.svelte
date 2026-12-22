@@ -23,6 +23,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
+  import RdpFolders from './RdpFolders.svelte';
   import ForwardsEditor from './ForwardsEditor.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
   import { rows, t } from './i18n';
@@ -179,6 +180,7 @@
   let rdpBackend = $state<RdpBackend | ''>('');
   /** This host connects through Windows' own client, here (only on Windows does it run). */
   const windowsClient = $derived(WINDOWS && (rdpBackend || inherited?.rdpBackend.value || 'builtin') !== 'builtin');
+  const builtinClient = $derived((rdpBackend || inherited?.rdpBackend.value || 'builtin') === 'builtin');
   let rdpClipboard = $state<Tri>('');
   /** Seconds between keepalives; `null`: inherit, 0: off. */
   let keepalive = $state<number | null>(null);
@@ -876,13 +878,19 @@
 {#snippet resourceFields()}
   {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
     t('host.clipboard.on'), t('host.clipboard.off'))}
-  <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); drives and
-       printers reach the server only through Windows' own client: shown only where that client is used. -->
+  <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); whole drives
+       and printers only through Windows' own client, chosen folders only through the built-in one. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
   {#if !windowsClient && (rdpSound || inherited!.rdpSound.value) === 'server'}<p class="hint">{t('host.sound.builtinHint')}</p>{/if}
   {#if windowsClient}
     {@render yn('f-rdp-drives', t('host.drives'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.drives.on'), t('host.drives.off'))}
     {@render yn('f-rdp-printers', t('host.printers'), () => rdpPrinters, (v) => (rdpPrinters = v), inherited!.rdpPrinters.value, t('host.printers.on'), t('host.printers.off'))}
+  {:else if builtinClient}
+    {@render yn('f-rdp-drives', t('host.share'), () => rdpDrives, (v) => (rdpDrives = v), inherited!.rdpDrives.value, t('host.share.on'), t('host.share.off'))}
+    {#if !defaults && (fromTri(rdpDrives) ?? inherited!.rdpDrives.value)}
+      <span class="label">{t('host.share.list')}</span>
+      <RdpFolders host={selfId} label={t('host.share.list')} />
+    {/if}
   {/if}
   {@render yn('f-rdp-smart-cards', t('host.smartCards'), () => rdpSmartCards, (v) => (rdpSmartCards = v), inherited!.rdpSmartCards.value, t('host.smartCards.on'), t('host.smartCards.off'))}
   {#if fromTri(rdpSmartCards) ?? inherited!.rdpSmartCards.value}
@@ -1189,6 +1197,7 @@
   }
   /* Name of a setting on the left, the field on the right. */
   .grid { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: var(--space-3) var(--space-6); align-items: start; }
+  span.label { font-weight: 500; }
   .grid > label, .label { grid-column: 1; align-self: start; padding-top: 6px; line-height: 1.3; }
   @container (max-width: 560px) {
     .grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }

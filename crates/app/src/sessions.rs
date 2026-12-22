@@ -240,6 +240,10 @@ fn stuck() -> &'static str {
     )
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a short queue; the one large request is sent once"
+)]
 enum Command {
     Text(String),
     /// Terminal: columns and rows. RDP: physical pixels and the scale factor in percent.
@@ -696,6 +700,8 @@ pub struct ConfirmRun {
     /// RDP: Windows' own client, and what of this computer the server gets
     /// ("rdp-client", "smart-cards", "drives", "printers").
     resources: Vec<String>,
+    /// RDP, built-in client: folders of this computer the server gets as drives.
+    folders: Vec<crate::shared_folders::FolderView>,
     digest: String,
 }
 
@@ -755,7 +761,7 @@ pub struct Opened {
     right_click_paste: bool,
     /// Save the output to this computer's log folder from the start.
     auto_log: bool,
-    /// Windows' own client shows this computer's drives on the server (a mark in the tab).
+    /// The server sees this computer's drives or shared folders (a mark in the tab).
     drives: bool,
     /// Built-in RDP: the speed mode it connected with.
     rdp_speed: Option<model::RdpSpeed>,
@@ -922,7 +928,13 @@ fn gate(
                         conn.keys = m.without_guarded().resolve();
                     }
                 }
-                ap::RDP_CLIENT => conn.rdp_backend = RdpBackend::Builtin,
+                // The built-in client would share what was asked about for Windows' own
+                // client, and folders that were not asked about at all.
+                ap::RDP_CLIENT => {
+                    conn.rdp_backend = RdpBackend::Builtin;
+                    (conn.rdp_drives, conn.rdp_printers) = (false, false);
+                }
+                ap::FOLDERS => conn.rdp_drives = false,
                 ap::SMART_CARDS => conn.rdp_smart_cards = false,
                 ap::DRIVES => conn.rdp_drives = false,
                 ap::PRINTERS => conn.rdp_printers = false,
@@ -1006,6 +1018,11 @@ fn gate(
                 })
             })
             .collect(),
+        folders: if asked(ap::FOLDERS) {
+            crate::shared_folders::views(&conn.rdp_folders)
+        } else {
+            Vec::new()
+        },
         resources: [ap::RDP_CLIENT, ap::SMART_CARDS, ap::DRIVES, ap::PRINTERS]
             .into_iter()
             .filter(|k| asked(k))
@@ -1116,6 +1133,8 @@ struct RdpHost {
     clipboard: bool,
     smart_cards: bool,
     security_keys: bool,
+    drives: bool,
+    folders: Vec<crate::shared_folders::Folder>,
 }
 
 impl RdpHost {
@@ -1130,6 +1149,8 @@ impl RdpHost {
             clipboard: conn.rdp_clipboard,
             smart_cards: conn.rdp_smart_cards,
             security_keys: conn.rdp_security_keys,
+            drives: conn.rdp_drives,
+            folders: conn.rdp_folders.clone(),
         })
     }
 
@@ -1146,6 +1167,7 @@ impl RdpHost {
             && (&self.address, self.port, self.backend) == (&then.address, then.port, then.backend)
             && (self.clipboard, self.smart_cards, self.security_keys)
                 == (then.clipboard, then.smart_cards, then.security_keys)
+            && (self.drives, &self.folders) == (then.drives, &then.folders)
     }
 }
 
@@ -1439,6 +1461,8 @@ async fn open(
     let external = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::System;
     let embedded = protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::Embedded;
     let mut embed = None;
+    // Folders the built-in client shares.
+    let mut shared = Vec::new();
     // Files through the RDP clipboard and answers of a security key: requests from the output
     // side to the RDP process.
     let (file_tx, file_requests) = mpsc::unbounded_channel();
@@ -1485,6 +1509,22 @@ async fn open(
         }
         Protocol::Rdp => {
             let password = passwords.remove(&host).or(target.password.take());
+            // The list the gate asked about, not the settings read anew.
+            if conn.rdp_drives {
+                for folder in &conn.rdp_folders {
+                    let real = crate::shared_folders::check(store, Path::new(&folder.path))
+                        .map_err(failed)?;
+                    // A link put in the folder's place since it was picked and approved.
+                    if real.to_str() != Some(folder.path.as_str()) {
+                        return Err(failed(tr!(
+                            "Folder „{}” prowadzi teraz gdzie indziej: wybierz go jeszcze raz.",
+                            "The folder “{}” now leads elsewhere: pick it again.",
+                            folder.path
+                        )));
+                    }
+                }
+                shared = crate::shared_folders::named(&conn.rdp_folders);
+            }
             let rdp = Rdp {
                 host,
                 password,
@@ -1501,6 +1541,8 @@ async fn open(
                 // Windows lets only its own WebAuthn service talk to these keys; its own client
                 // passes them.
                 security_keys: conn.rdp_security_keys,
+                drives: shared.clone(),
+                write_limit: crate::file::Config::load(&store.data).rdp_limits().total,
             };
             let then = RdpHost::of(&store.connection(host).map_err(failed)?);
             let current = current.clone();
@@ -1596,7 +1638,7 @@ async fn open(
         copy_on_select: conn.copy_on_select,
         right_click_paste: conn.right_click_paste,
         auto_log: terminal && conn.auto_log,
-        drives: (external || embed.is_some()) && extras.drives,
+        drives: (external || embed.is_some()) && extras.drives || !shared.is_empty(),
         rdp_speed: (protocol == Protocol::Rdp && !external && !embedded).then_some(conn.rdp_speed),
         rdp_scaling: (protocol == Protocol::Rdp)
             .then(|| crate::file::Config::load(&store.data).rdp_scaling(host))
@@ -1809,6 +1851,8 @@ struct Rdp {
     sound: bool,
     smart_cards: bool,
     security_keys: bool,
+    drives: Vec<rdp_proto::SharedFolder>,
+    write_limit: u64,
 }
 
 /// What a speed mode means to the built-in client. The colour depth stays the host's: 16 and
@@ -1889,6 +1933,8 @@ async fn open_rdp(
         sound: rdp.sound,
         smart_cards: rdp.smart_cards,
         security_keys: rdp.security_keys,
+        drives: rdp.drives,
+        write_limit: rdp.write_limit,
     };
     match rdp::open(connect).await.map_err(failed)? {
         Outcome::Connected {
@@ -2479,6 +2525,78 @@ mod approval_tests {
         let mut other = doc.clone();
         other.rdp_defaults.rdp_backend = Some(model::RdpBackend::System);
         connect(&a, &other, id, false, None).unwrap();
+    }
+
+    #[test]
+    fn folders_are_shared_only_as_approved_with_their_paths_and_mode() {
+        use crate::shared_folders::Folder;
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let id = add(&mut doc, "pulpit", "10.0.0.2", Protocol::Rdp);
+        doc.rdp_defaults.rdp_drives = Some(true);
+        let settings = |write| {
+            let mut config = crate::file::Config::default();
+            let folders = vec![Folder {
+                path: "/home/u/share".into(),
+                write,
+            }];
+            config.rdp_folders.insert(id.to_string(), folders);
+            config.save(dir.path()).unwrap();
+            config
+        };
+        let try_connect = |doc: &Document, windows, answer: Option<&str>| {
+            let mut conn = connection_in(doc, id, "f").unwrap();
+            conn.rdp_folders = crate::file::Config::load(dir.path()).folders(id);
+            match gate(&a, id, &mut conn, windows, answer) {
+                Ok(()) => Ok(conn),
+                Err(OpenError::ConfirmRun(c)) => Err(c),
+                Err(e) => panic!("{}", serde_json::to_string(&e).unwrap()),
+            }
+        };
+        settings(false);
+        let ask = try_connect(&doc, false, None).err().unwrap();
+        assert_eq!(ask.folders.len(), 1);
+        assert!(ask.resources.is_empty());
+        assert!(!try_connect(&doc, false, Some("skip")).unwrap().rdp_drives);
+        assert!(
+            try_connect(&doc, false, Some(&ask.digest))
+                .unwrap()
+                .rdp_drives
+        );
+        // A look at the file keeps it; a change of the mode asks again.
+        a.sweep(&doc, "f", false).unwrap();
+        assert!(try_connect(&doc, false, None).is_ok());
+        settings(true);
+        assert!(try_connect(&doc, false, None).is_err());
+        settings(false);
+        // Changing the folders forgets it, also when they end up as they were.
+        let ask = try_connect(&doc, false, None).err();
+        if let Some(ask) = ask {
+            try_connect(&doc, false, Some(&ask.digest)).unwrap();
+        }
+        a.forget_folders(id).unwrap();
+        assert!(try_connect(&doc, false, None).is_err());
+
+        // Another address, set here: not carried over, asked again.
+        let ask = try_connect(&doc, false, None).err().unwrap();
+        try_connect(&doc, false, Some(&ask.digest)).unwrap();
+        let before = doc.clone();
+        doc.nodes[0].kind = model::Kind::Host {
+            address: "10.0.0.9".into(),
+        };
+        a.record(&before, &doc, "f", false, true).unwrap();
+        assert!(try_connect(&doc, false, None).is_err());
+
+        // Windows' own client was approved with its drives, the folders never: leaving that
+        // client out must not share them.
+        doc.rdp_defaults.rdp_backend = Some(model::RdpBackend::System);
+        let ask = try_connect(&doc, true, None).err().unwrap();
+        try_connect(&doc, true, Some(&ask.digest)).unwrap();
+        let mut other = doc.clone();
+        other.rdp_defaults.rdp_backend = Some(model::RdpBackend::Embedded);
+        let conn = try_connect(&other, true, Some("skip")).unwrap();
+        assert!(conn.rdp_backend == model::RdpBackend::Builtin && !conn.rdp_drives);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! sound (one PCM block, `image::SERVER_SOUND`, as soon as a client takes sound), and optionally
 //! a clipboard that offers files or an image.
 //!
-//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles]` (`tiles`: the picture comes as
+//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles|drives]` (`tiles`: the picture comes as
 //! [`TILES`] x [`TILES`] touching squares, each its own update). It listens on a free port of 127.0.0.1
 //! and reports on stdout, one line each:
 //! - `port <n>` first, once it listens;
@@ -13,6 +13,7 @@
 //!   `dib ok` / `dib other (<n> B)`);
 //! - `display suppressed` / `display resumed`: the client's Suppress Output. Suppressed, the
 //!   bitmap is sent once more all the same (the client must not pass it on).
+//! - `drive <text>`: what was done with the client's shared folder.
 //!
 //! It ends when its standard input closes (the test drops it).
 
@@ -23,11 +24,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu as clip;
+use ironrdp_pdu::PduResult;
+use ironrdp_rdpdr::pdu::efs::{
+    self, CreateDisposition, CreateOptions, DesiredAccess, DeviceAnnounceHeader,
+};
 use ironrdp_server::{
     BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
     MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
     RdpServerInputHandler, ServerEvent, ServerResult, TlsIdentityCtx,
 };
+use ironrdp_server::{RdpdrServerBackend, RdpdrServerMessage};
 use tokio::sync::mpsc;
 
 #[path = "../../rdp/tests/support/image.rs"]
@@ -415,6 +421,181 @@ impl ironrdp_server::SoundServerFactory for SoundFactory {
     }
 }
 
+/// Uses the first shared folder: reads `hello.txt`, writes `new.txt`, then tries to get out.
+/// What came of each step is reported.
+#[derive(Debug)]
+struct Shared {
+    events: Option<mpsc::UnboundedSender<ServerEvent>>,
+    device: u32,
+    /// The request being waited for.
+    step: u32,
+    file: u32,
+}
+
+impl Shared {
+    fn send(&self, m: RdpdrServerMessage) {
+        if let Some(events) = &self.events {
+            let _ = events.send(ServerEvent::Rdpdr(m));
+        }
+    }
+    fn open(
+        &self,
+        path: &str,
+        desired_access: DesiredAccess,
+        create_disposition: CreateDisposition,
+    ) {
+        self.send(RdpdrServerMessage::Create {
+            device_id: self.device,
+            path: path.into(),
+            desired_access,
+            create_disposition,
+            create_options: CreateOptions::empty(),
+        });
+    }
+}
+
+ironrdp_core::impl_as_any!(Shared);
+
+impl RdpdrServerBackend for Shared {
+    fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {
+        if let Some(first) = devices.first() {
+            self.device = first.device_id();
+            self.step = 1;
+            self.open(
+                r"\hello.txt",
+                DesiredAccess::GENERIC_READ,
+                CreateDisposition::FILE_OPEN,
+            );
+        }
+        devices.iter().map(|d| (d.device_id(), true)).collect()
+    }
+    fn on_device_remove(&mut self, _: &[u32]) {}
+    fn on_client_name(&mut self, _: &str) {}
+    fn on_create_complete(&mut self, r: &efs::DeviceCreateResponse) -> PduResult<()> {
+        let status = u32::from(r.device_io_reply.io_status);
+        self.file = r.file_id;
+        match self.step {
+            1 => self.send(RdpdrServerMessage::Read {
+                device_id: self.device,
+                file_id: self.file,
+                length: 100,
+                offset: 0,
+            }),
+            2 => self.send(RdpdrServerMessage::Write {
+                device_id: self.device,
+                file_id: self.file,
+                data: b"from server".to_vec(),
+                offset: 0,
+            }),
+            _ => report(&format!("drive outside {status:08x}")),
+        }
+        Ok(())
+    }
+    fn on_read_complete(&mut self, r: &efs::DeviceReadResponse) -> PduResult<()> {
+        report(&format!(
+            "drive read {}",
+            String::from_utf8_lossy(&r.read_data)
+        ));
+        self.step = 2;
+        self.open(
+            r"\new.txt",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_CREATE,
+        );
+        Ok(())
+    }
+    fn on_write_complete(&mut self, r: &efs::DeviceWriteResponse) -> PduResult<()> {
+        report(&format!("drive wrote {}", r.length));
+        self.send(RdpdrServerMessage::Close {
+            device_id: self.device,
+            file_id: self.file,
+        });
+        Ok(())
+    }
+    fn on_close_complete(&mut self, _: &efs::DeviceCloseResponse) -> PduResult<()> {
+        self.step = 3;
+        self.open(
+            r"\..\x",
+            DesiredAccess::GENERIC_WRITE,
+            CreateDisposition::FILE_CREATE,
+        );
+        Ok(())
+    }
+    fn on_flush_buffers_complete(&mut self, _: &efs::DeviceFlushBuffersResponse) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_device_control_complete(&mut self, _: &efs::DeviceControlResponse) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_query_information_complete(
+        &mut self,
+        _: &efs::ClientDriveQueryInformationResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_set_information_complete(
+        &mut self,
+        _: &efs::ClientDriveSetInformationResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_query_directory_complete(
+        &mut self,
+        _: &efs::ClientDriveQueryDirectoryResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_notify_change_directory_complete(
+        &mut self,
+        _: &efs::ClientDriveNotifyChangeDirectoryResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_query_volume_information_complete(
+        &mut self,
+        _: &efs::ClientDriveQueryVolumeInformationResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_lock_control_complete(
+        &mut self,
+        _: &efs::ClientDriveLockControlResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_query_security_complete(
+        &mut self,
+        _: &efs::ClientDriveQuerySecurityResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+    fn on_set_security_complete(
+        &mut self,
+        _: &efs::ClientDriveSetSecurityResponse,
+    ) -> PduResult<()> {
+        Ok(())
+    }
+}
+
+struct SharedFactory(Option<mpsc::UnboundedSender<ServerEvent>>);
+
+impl ironrdp_server::ServerEventSender for SharedFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        self.0 = Some(sender);
+    }
+}
+
+impl ironrdp_server::RdpdrServerFactory for SharedFactory {
+    fn build_backend(&self) -> Box<dyn RdpdrServerBackend> {
+        Box::new(Shared {
+            events: self.0.clone(),
+            device: 0,
+            step: 0,
+            file: 0,
+        })
+    }
+}
+
 // The server future is not `Send`: one thread is enough.
 #[expect(deprecated, reason = "test server only")]
 #[tokio::main(flavor = "current_thread")]
@@ -423,8 +604,9 @@ async fn main() -> anyhow::Result<()> {
     let fixtures = std::path::PathBuf::from(args.next().expect("fixtures dir"));
     let mode = args.next();
     let tiles = mode.as_deref() == Some("tiles");
+    let drives = mode.as_deref() == Some("drives");
     let offer = match mode.as_deref() {
-        None | Some("tiles") => None,
+        None | Some("tiles" | "drives") => None,
         Some("files") => Some(Offer::Files),
         Some("image") => Some(Offer::Image),
         Some(other) => anyhow::bail!("unknown offer {other}"),
@@ -436,24 +618,28 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = identity.make_acceptor()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], port))
-        .with_hybrid(acceptor, identity.pub_key)
-        .with_input_handler(Input)
-        .with_display_handler(Display::new(tiles))
-        // The protocol's largest desktop: the test chooses the size.
-        .with_honor_client_desktop_size(Some(DesktopSize {
-            width: 8192,
-            height: 8192,
-        }))
-        .with_sound_factory(Some(Box::new(SoundFactory(None))))
-        .with_cliprdr_factory(offer.map(|offer| {
-            Box::new(ClipFactory {
-                events: None,
-                offer,
-            }) as Box<dyn ironrdp_server::CliprdrServerFactory>
-        }))
-        .build();
+    let mut server =
+        RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], port))
+            .with_hybrid(acceptor, identity.pub_key)
+            .with_input_handler(Input)
+            .with_display_handler(Display::new(tiles))
+            // The protocol's largest desktop: the test chooses the size.
+            .with_honor_client_desktop_size(Some(DesktopSize {
+                width: 8192,
+                height: 8192,
+            }))
+            .with_sound_factory(Some(Box::new(SoundFactory(None))))
+            .with_rdpdr_factory(drives.then(|| {
+                Box::new(SharedFactory(None)) as Box<dyn ironrdp_server::RdpdrServerFactory>
+            }))
+            .with_cliprdr_factory(offer.map(|offer| {
+                Box::new(ClipFactory {
+                    events: None,
+                    offer,
+                }) as Box<dyn ironrdp_server::CliprdrServerFactory>
+            }))
+            .build();
     server.set_credentials(Some(Credentials {
         username: "admin".into(),
         password: "secret".into(),
