@@ -14,6 +14,12 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Smaller programs (Linux about a third, Windows 11-22 %): one codegen unit and optimization across crates. Costs build
+# time in release only. panic, overflow checks and symbols stay at Cargo's defaults.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 # Argon2 is unusably slow unoptimized; keep dev unlock times close to release.
 [profile.dev.package.argon2]
 opt-level = 3

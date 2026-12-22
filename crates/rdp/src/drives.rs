@@ -717,7 +717,7 @@ impl Folder {
         let delete = r
             .create_options
             .contains(CreateOptions::FILE_DELETE_ON_CLOSE);
-        let writes = r.desired_access.intersects(data.clone())
+        let writes = r.desired_access.intersects(data)
             || (self.write && r.desired_access.contains(Access::MAXIMUM_ALLOWED));
         let change = writes || r.desired_access.intersects(others);
         // Opening the folder itself with such rights is what Explorer does; nothing done with

@@ -136,11 +136,12 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
     let text = std::str::from_utf8(bytes)
         .map_err(|_| trs!("Plik nie jest w UTF-8.", "The file is not in UTF-8.").to_string())?;
     let text = text.trim_start_matches('\u{feff}');
-    let options = roxmltree::ParsingOptions {
+    let options = || roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_XML_NODES,
+        entity_resolver: None,
     };
-    let xml = roxmltree::Document::parse_with_options(text, options).map_err(|e| {
+    let xml = roxmltree::Document::parse_with_options(text, options()).map_err(|e| {
         tr!(
             "To nie jest plik połączeń mRemoteNG (XML): {e}",
             "This is not an mRemoteNG connections file (XML): {e}"
@@ -227,7 +228,7 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
             "Could not decrypt the file's contents."
         ))?;
         let wrapped = Zeroizing::new(format!("<r>{}</r>", inner.as_str()));
-        let inner = roxmltree::Document::parse_with_options(&wrapped, options).map_err(|e| {
+        let inner = roxmltree::Document::parse_with_options(&wrapped, options()).map_err(|e| {
             tr!(
                 "Odszyfrowana zawartość nie jest poprawnym XML: {e}",
                 "The decrypted contents are not valid XML: {e}"

@@ -3,7 +3,7 @@
   import { onMount, tick } from 'svelte';
   import { api, PROTOCOLS, type ImportPreview, type ImportSource, type RdpImported } from './api';
   import Icon from './Icon.svelte';
-  import { selectAll, state as pickState, toggleRow } from './importSelect';
+  import { dash, selectAll, state as pickState, toggleRow } from './importSelect';
   import { t } from './i18n';
   import { applyPrefs, changedPrefs } from './prefs';
   import { fileLine, prefLine, type Line } from './importChanges';
@@ -156,11 +156,6 @@
   const more = $derived(!!preview?.more);
   const count = $derived(more ? (preview?.hosts ?? 0) : picked.size);
   const selected = $derived(more || all === true ? null : [...picked].sort((a, b) => a - b));
-  /** Half-picked folder: the box shows a dash. */
-  function dash(node: HTMLInputElement, v: boolean | null) {
-    node.indeterminate = v === null;
-    return { update: (n: boolean | null) => { node.indeterminate = n === null; } };
-  }
   /** An export file with no hosts to take: only its maps, commands and settings. */
   const noHosts = $derived(bundle && !count);
   const withPassword = $derived(preview?.rows.filter((r) => r.hasPassword).length ?? 0);

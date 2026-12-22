@@ -487,10 +487,7 @@ impl Store {
     }
 
     fn set_retired_salts(&self, salts: &HashSet<[u8; 16]>) {
-        let mut lines: Vec<String> = salts
-            .iter()
-            .map(|s| s.iter().map(|b| format!("{b:02x}")).collect())
-            .collect();
+        let mut lines: Vec<String> = salts.iter().map(|s| crate::yubikey::hex(s)).collect();
         lines.sort();
         let _ = private_dir(&self.data);
         let _ = vault::write_file(
@@ -503,7 +500,7 @@ impl Store {
     /// that same password under a fresh salt is still recognised as the old password.
     fn keep_password_marker(&self, old: &vault::Key) {
         let dir = self.data.join("retired-passwords");
-        let name: String = old.salt().iter().map(|b| format!("{b:02x}")).collect();
+        let name: String = crate::yubikey::hex(&old.salt());
         if private_dir(&dir).is_ok()
             && let Ok(bytes) = old.seal(b"retired master password")
         {
@@ -554,7 +551,7 @@ impl Store {
             return;
         }
         let dir = self.data.join("retired-passwords");
-        let name: String = old.iter().map(|b| format!("{b:02x}")).collect();
+        let name: String = crate::yubikey::hex(&old);
         if private_dir(&dir).is_ok() {
             let _ = std::fs::rename(&marker, dir.join(format!("{name}.mrmv")));
         }

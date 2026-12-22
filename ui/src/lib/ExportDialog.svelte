@@ -4,7 +4,7 @@
   import { api, type ExportPick, type TreeNode } from './api';
   import Icon from './Icon.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
-  import { pickOnly, pickedIds, selectAll, state as pickState, toggleRow, treeRows } from './importSelect';
+  import { dash, pickOnly, pickedIds, selectAll, state as pickState, toggleRow, treeRows } from './importSelect';
   import { t } from './i18n';
   import { collectPrefs } from './prefs';
 
@@ -37,11 +37,6 @@
   // Passwords alone are nothing to export.
   const empty = $derived(!picked.size && !parts.defaults && !parts.keymaps && !parts.snippets && !parts.program);
   const all = $derived(rows ? pickState(rows, picked) : false);
-  /** Half-picked folder: the box shows a dash. */
-  function dash(node: HTMLInputElement, v: boolean | null) {
-    node.indeterminate = v === null;
-    return { update: (n: boolean | null) => { node.indeterminate = n === null; } };
-  }
 
   async function run([current, password]: string[]) {
     const pick: ExportPick = { nodes: pickedIds(rows!, picked), ...parts };

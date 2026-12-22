@@ -8,7 +8,7 @@
   import Editor, { type EditorMode } from './Editor.svelte';
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
-  import { api, PROTOCOLS, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
+  import { api, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import AddonBar from './AddonBar.svelte';
@@ -41,7 +41,7 @@
   import { ancestors } from './treeNav';
   import { TabsState, type Tab, type Zone } from './tabsState.svelte';
   import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
-  import { lastTabs, recentHosts, rememberTabs, when } from './recent';
+  import { lastTabs, recentHosts, rememberTabs } from './recent';
   import { MAC, TREE_KEYS, shortcuts, type ActionId } from './shortcuts.svelte';
   import { t, type Key } from './i18n';
   import { certWarning } from './cert';
@@ -414,12 +414,15 @@
     const bar = e.currentTarget as HTMLElement;
     bar.setPointerCapture(e.pointerId);
     const left = (bar.closest('.shell') as HTMLElement).getBoundingClientRect().left;
-    const move = (m: PointerEvent) => setSidebarWidth(m.clientX - left, false);
+    follow(bar, (m) => setSidebarWidth(m.clientX - left, false), () => setSidebarWidth(sidebarRaw));
+  }
+  /** The pointer's moves over a captured divider, until it is let go. */
+  function follow(bar: HTMLElement, move: (m: PointerEvent) => void, done?: () => void) {
     const up = () => {
       bar.removeEventListener('pointermove', move);
       bar.removeEventListener('pointerup', up);
       bar.removeEventListener('pointercancel', up);
-      setSidebarWidth(sidebarRaw);
+      done?.();
     };
     bar.addEventListener('pointermove', move);
     bar.addEventListener('pointerup', up);
@@ -814,22 +817,14 @@
     if (e.button !== 0) return;
     const bar = e.currentTarget as HTMLElement;
     bar.setPointerCapture(e.pointerId);
-    const move = (m: PointerEvent) => {
+    follow(bar, (m) => {
       if (!tabs.layout) return;
       const box = views.getBoundingClientRect();
       const ratio = dir === 'row'
         ? ((m.clientX - box.left) / box.width - l) / (rr - l)
         : ((m.clientY - box.top) / box.height - t) / (b - t);
       tabs.layout = setRatio(tabs.layout, path, ratio);
-    };
-    const up = () => {
-      bar.removeEventListener('pointermove', move);
-      bar.removeEventListener('pointerup', up);
-      bar.removeEventListener('pointercancel', up);
-    };
-    bar.addEventListener('pointermove', move);
-    bar.addEventListener('pointerup', up);
-    bar.addEventListener('pointercancel', up);
+    });
   }
 
   function dividerKey(e: KeyboardEvent, path: string, ratio: number) {

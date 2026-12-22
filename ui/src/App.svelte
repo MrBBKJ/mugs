@@ -3,9 +3,11 @@
   import { api, when, type Status } from './lib/api';
   import { fileState } from './lib/fileState.svelte';
   import Unlock from './lib/Unlock.svelte';
-  import Main from './lib/Main.svelte';
   import ConfirmDialog from './lib/ConfirmDialog.svelte';
   import { t } from './lib/i18n';
+
+  // A chunk of its own: the unlock screen paints without the terminals' code.
+  const mainView = import('./lib/Main.svelte');
 
   let status = $state<Status | null>(null);
   let error = $state('');
@@ -100,7 +102,11 @@
   <!-- Locked: the window under the lock screen is unreachable and unseen on its own, not only
        through the modal dialog (which an engine may let Esc close). -->
   <div class={['main-wrap', { veiled: !status?.unlocked }]} inert={!status?.unlocked}>
-    {#key mainKey}<Main onlock={refresh} onswitched={switched} locked={!status?.unlocked} />{/key}
+    {#await mainView then { default: Main }}
+      {#key mainKey}<Main onlock={refresh} onswitched={switched} locked={!status?.unlocked} />{/key}
+    {:catch e}
+      <p class="error fatal" role="alert">{String(e)}</p>
+    {/await}
   </div>
   {#if status && !status.unlocked}
     <!-- The lock screen over the sessions, which keep running behind it. Closed by the engine

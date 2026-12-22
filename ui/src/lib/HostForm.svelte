@@ -665,6 +665,14 @@
     placeholder={inh(inherited!.keepalive.value ? t('host.keepalive.every', { n: inherited!.keepalive.value }) : t('host.keepalive.off'))} />
 {/snippet}
 
+{#snippet parentField()}
+  <label for="f-parent">{t('host.folder')}</label>
+  <select id="f-parent" bind:value={parent}>
+    <option value={null}>{t('host.topLevel')}</option>
+    {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
+  </select>
+{/snippet}
+
 {#snippet jumpField()}
   <label for="f-jump">{t('host.jump')}</label>
   <select id="f-jump" bind:value={jump}>
@@ -1039,11 +1047,7 @@
     <div class="grid">
       <label for="f-name">{t('host.name')}</label>
       <input id="f-name" bind:this={nameInput} bind:value={name} required maxlength="200" />
-      <label for="f-parent">{t('host.folder')}</label>
-      <select id="f-parent" bind:value={parent}>
-        <option value={null}>{t('host.topLevel')}</option>
-        {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
-      </select>
+      {@render parentField()}
       <!-- The one thing a folder passes down: its hosts' tabs take the colour. -->
       <label for="f-tab-color">{t('host.folderColor')}</label>
       <div class="stack-tight">
@@ -1131,11 +1135,7 @@
           </div>
           {#if protocol === 'ssh'}{@render sshKeyField()}{@render sshCertField()}{/if}
           {#if protocol === 'rdp'}{@render rdpClient()}{:else}{@render jumpField()}{/if}
-          <label for="f-parent">{t('host.folder')}</label>
-          <select id="f-parent" bind:value={parent}>
-            <option value={null}>{t('host.topLevel')}</option>
-            {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
-          </select>
+          {@render parentField()}
           <label for="f-notes">{t('host.notes')}</label>
           <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} {@attach fromAction(validate, () => maxBytes(MAX_NOTES))} spellcheck="false"
             placeholder={t('host.notes.placeholder')}></textarea>

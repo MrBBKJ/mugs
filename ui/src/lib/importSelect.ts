@@ -46,3 +46,9 @@ export function pickedIds(rows: (Row & { node: { id: string } })[], sel: Set<num
   if (rows.length && state(rows, sel) === true) return null;
   return rows.flatMap((r, i) => (state(rows, sel, i) === true ? [r.node.id] : []));
 }
+
+/** Half-picked folder: the box shows a dash (a Svelte action). */
+export function dash(node: HTMLInputElement, v: boolean | null) {
+  node.indeterminate = v === null;
+  return { update: (n: boolean | null) => { node.indeterminate = n === null; } };
+}

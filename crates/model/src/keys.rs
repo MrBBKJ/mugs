@@ -39,19 +39,6 @@ pub enum KeyMap {
     Custom(Uuid),
 }
 
-impl KeyMap {
-    /// The built-in maps, in the order the editor lists them.
-    pub const BUILT_IN: [KeyMap; 7] = [
-        KeyMap::Standard,
-        KeyMap::BackspaceCtrlH,
-        KeyMap::Vt100,
-        KeyMap::Vt220,
-        KeyMap::Vt320,
-        KeyMap::Aixterm,
-        KeyMap::Sco,
-    ];
-}
-
 /// What an own map starts from.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]

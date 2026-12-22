@@ -15,7 +15,6 @@ use std::path::PathBuf;
 
 use model::{Document, Kind, Node, Protocol, Secret, Settings};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Runtime, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -225,10 +224,7 @@ fn read(source: Source, picked: bool, session: u64) -> Res<(Vec<u8>, String)> {
         .into());
     }
     // Of this session too: a preview made in another one does not pass.
-    let digest: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = crate::approvals::hex(&bytes);
     let hash = format!("{session}-{digest}");
     Ok((bytes, hash))
 }

@@ -28,7 +28,6 @@ pub mod status {
     pub const INVALID_PARAMETER: u8 = 0x02;
     pub const NO_CREDENTIALS: u8 = 0x2e;
     pub const EXCLUDED: u8 = 0x19;
-    pub const DENIED: u8 = 0x27;
     pub const ACTION_TIMEOUT: u8 = 0x2f;
     pub const PIN_INVALID: u8 = 0x31;
     pub const PIN_BLOCKED: u8 = 0x32;

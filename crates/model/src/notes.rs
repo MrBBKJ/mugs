@@ -159,15 +159,6 @@ impl Snippet {
         self.text = cut(clean_text(&self.text), MAX_SNIPPET_TEXT);
         (!self.name.trim().is_empty() && !self.text.is_empty()).then_some(self)
     }
-
-    /// What goes to the session: new lines as CR, and CR at the end when asked.
-    pub fn to_send(&self) -> String {
-        let mut s = self.text.replace('\n', "\r");
-        if self.enter {
-            s.push('\r');
-        }
-        s
-    }
 }
 
 #[cfg(test)]
@@ -208,7 +199,6 @@ mod tests {
             .unwrap();
         assert_eq!(s.name.chars().count(), MAX_SNIPPET_NAME);
         assert_eq!(s.text, "ls\nwho");
-        assert_eq!(s.to_send(), "ls\rwho\r");
         assert_eq!(snippet("\u{202e}", "x").sanitized(), None);
     }
 }

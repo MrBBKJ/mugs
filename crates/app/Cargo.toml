@@ -25,7 +25,7 @@ model = { version = "0.7.0", path = "../model" }
 mstsc = { version = "0.7.0", path = "../mstsc" }
 pbkdf2 = "0.13.0"
 rdp-proto = { version = "0.7.0", path = "../rdp-proto" }
-roxmltree = "0.20.0"
+roxmltree = "0.21.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -52,7 +52,6 @@ zeroize = { version = "1.9.2", features = ["serde"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 libc = "0.2.191"
-webkit2gtk = "3"
 
 [lints]
 workspace = true
