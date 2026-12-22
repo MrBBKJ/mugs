@@ -119,13 +119,16 @@ fn without(
         return Err(changed().into());
     }
     // RDP: the same certificate under another spelling of the server (or twice) would stay
-    // trusted. A different one stays: it has its own row.
+    // trusted, and so would a CA written twice. A different one stays: it has its own row.
     let same: Vec<usize> = all
         .iter()
         .filter(|e| {
-            kind == "rdp"
-                && server_key(&e.host).is_some_and(|k| Some(k) == server_key(host))
-                && e.fingerprint.as_deref() == fingerprint
+            let same_server = match kind {
+                "rdp" => server_key(&e.host).is_some_and(|k| Some(k) == server_key(host)),
+                "ca" => e.kind == "ca" && e.host == host,
+                _ => false,
+            };
+            same_server && e.fingerprint.as_deref() == fingerprint
         })
         .map(|e| e.line)
         .collect();
@@ -185,9 +188,11 @@ pub fn known_keys_remove(
         .into_iter()
         .find(|e| e.line == line)
         .and_then(|e| Uuid::parse_str(&e.name?).ok());
-    // An RDP line names no host of the tree: every RDP host at that server.
+    // An RDP line names no host of the tree: every RDP host at that server. A CA: every SSH
+    // host (bastions too) it vouched for.
     let ids = match kind {
         "rdp" => store.with_open(|o| Ok(rdp_hosts_at(&o.doc, &host)))?,
+        "ca" => store.with_open(|o| Ok(ssh_hosts_under(&o.doc, &host)))?,
         _ => tag.into_iter().collect(),
     };
     remove(kind, path, line, &host, fingerprint.as_deref())?;
@@ -214,6 +219,25 @@ fn rdp_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
             .then(|| c.ids.last().copied())?
         })
         .collect()
+}
+
+/// The SSH hosts and bastions a CA with `pattern` vouches for.
+fn ssh_hosts_under(doc: &model::Document, pattern: &str) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = doc
+        .host_names()
+        .into_iter()
+        .filter_map(|(id, _)| crate::store::connection_in(doc, id, "").ok())
+        .flat_map(|c| c.ids.into_iter().zip(c.hops))
+        .filter(|(_, h)| {
+            h.protocol == model::Protocol::Ssh
+                && ssh::known_hosts::ca_covers(pattern, &h.address, h.port)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    // A bastion of many hosts, once.
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn remove(
@@ -388,6 +412,42 @@ mod tests {
             without("ca", &text, 2, "*.lan", fp).unwrap(),
             format!("*.lan ssh-ed25519 {ED}\n")
         );
+    }
+
+    #[test]
+    fn a_ca_written_twice_is_removed_whole() {
+        let line = format!("@cert-authority *.lan ssh-ed25519 {ED}\n");
+        let other = format!("@cert-authority *.wan ssh-ed25519 {ED}\n*.lan ssh-ed25519 {ED}\n");
+        let text = format!("{line}{other}{line}");
+        let fp = entries("ssh", &text)[0].fingerprint.clone();
+        assert_eq!(
+            without("ca", &text, 1, "*.lan", fp.as_deref()).unwrap(),
+            other
+        );
+    }
+
+    #[test]
+    fn a_ca_covers_hosts_and_bastions_its_pattern_matches() {
+        let mut doc = model::Document::new();
+        let mut add = |name: &str, address: &str, port| {
+            let mut n = model::Node::host(name, address);
+            let s = &mut n.settings;
+            (s.protocol, s.port) = (Some(model::Protocol::Ssh), Some(port));
+            let id = n.id;
+            doc.add(None, n).unwrap();
+            id
+        };
+        let bastion = add("b", "gw.lan", 2222);
+        let (inner, other) = (add("i", "10.0.0.2", 22), add("o", "a.wan", 22));
+        doc.node_mut(inner).unwrap().settings.jump = Some(bastion);
+        let under = |p: &str| ssh_hosts_under(&doc, p);
+        // Without the port, and with it.
+        assert_eq!(under("*.lan"), [bastion]);
+        assert_eq!(under("[gw.lan]:2222"), [bastion]);
+        assert!(under("[gw.lan]:22").is_empty());
+        assert_eq!(under("10.0.0.*,a.wan").len(), 2);
+        let all = under("*,!a.wan");
+        assert!(all.len() == 2 && !all.contains(&other));
     }
 
     #[test]

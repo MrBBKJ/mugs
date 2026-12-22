@@ -91,7 +91,8 @@ pub struct Kerberos {
     pub name: Option<String>,
     /// Hand the ticket on to the server.
     pub delegate: bool,
-    /// Whether the password may be used when Kerberos fails.
+    /// Whether another method (key, certificate, agent, password) may be used when Kerberos
+    /// fails.
     pub fallback: bool,
 }
 
@@ -1531,7 +1532,15 @@ async fn login(
     if let Some(k) = &hop.kerberos {
         match kerberos_login(h, user, &hop.target.host, k, kerberos_wait).await {
             Ok(()) => return Login::WithoutPassword,
-            Err(why) => notes.push(why),
+            Err(why) => {
+                notes.push(why);
+                // Kerberos only: no key, certificate, agent or password instead.
+                if !k.fallback {
+                    return Login::Failed {
+                        password_sent: false,
+                    };
+                }
+            }
         }
     }
     // Whether the certificate had a key to go with.
@@ -1575,8 +1584,7 @@ async fn login(
             .into(),
         );
     }
-    let fallback = hop.kerberos.as_ref().is_none_or(|k| k.fallback);
-    let Some(password) = password.filter(|_| fallback) else {
+    let Some(password) = password else {
         return Login::Failed {
             password_sent: false,
         };

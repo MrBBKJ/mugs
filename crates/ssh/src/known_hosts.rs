@@ -43,7 +43,16 @@ pub fn lookup(
 /// The `@cert-authority` keys for `host`:`port`. As OpenSSH does, a pattern without the port
 /// covers a server on another port too.
 pub fn authorities(path: &Path, host: &str, port: u16) -> Result<Vec<Recorded>, String> {
-    scan(path, &[name_of(host, port), host.to_string()], None, true)
+    scan(path, &ca_names(host, port), None, true)
+}
+
+/// Whether a CA line with `patterns` is one of [`authorities`] for `host`:`port`.
+pub fn ca_covers(patterns: &str, host: &str, port: u16) -> bool {
+    ca_names(host, port).iter().any(|n| matches(patterns, n))
+}
+
+fn ca_names(host: &str, port: u16) -> [String; 2] {
+    [name_of(host, port), host.to_string()]
 }
 
 /// How a server is named in a known_hosts line.

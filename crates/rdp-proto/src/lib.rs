@@ -228,7 +228,8 @@ pub struct Kerberos {
     pub kdc: Option<String>,
     /// The server's name in Kerberos; `None`: `server_name`.
     pub name: Option<String>,
-    /// NTLM when the KDC cannot be reached or does not know the server.
+    /// NTLM when the KDC cannot be reached or does not know the server (the server may also pick
+    /// NTLM itself, and an IP address as the name means NTLM).
     pub fallback: bool,
 }
 

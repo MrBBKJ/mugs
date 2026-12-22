@@ -1581,6 +1581,23 @@ async fn a_failed_kerberos_sign_in_falls_back_only_when_allowed() {
         matches!(&refused, Some(HopError { error: Error::Kerberos(n), .. }) if n.contains("Kerberos")),
         "{refused:?}"
     );
+    // Nor is a key the server takes.
+    let mut h = with("secret", false);
+    h.key = Some(KeyFile {
+        path: fixture("client_ed25519"),
+        passphrase: None,
+    });
+    let refused = connect(vec![h], opts(&kh)).await.err();
+    assert!(
+        matches!(
+            &refused,
+            Some(HopError {
+                error: Error::Kerberos(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
 
     // A named certificate with no key to go with is told about, not silently left out.
     let file = dir.path().join("other-cert.pub");

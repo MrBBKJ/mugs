@@ -1122,6 +1122,18 @@ fn gate(
     let skip = answer == Some("skip");
     if skip {
         for n in &pending {
+            // Kerberos only: going without it must not let a password or a key in (nor NTLM).
+            // The built-in client, in place of Windows' own, goes without it too.
+            let hop = &conn.hops[n.hop];
+            if matches!(n.kind, ap::KERBEROS | ap::RDP_CLIENT)
+                && hop.kerberos.as_ref().is_some_and(|k| !k.fallback)
+            {
+                return Err(failed(tr!(
+                    "Host „{}” dopuszcza tylko Kerberos („Inna metoda, gdy Kerberos nie działa” jest wyłączone): bez niego nie można się połączyć.",
+                    "“{}” allows only Kerberos (“Another method when Kerberos fails” is off): it cannot be connected to without it.",
+                    hop.name
+                )));
+            }
             match n.kind {
                 ap::LEGACY => conn.hops[n.hop].legacy_ssh = false,
                 ap::SSH_KEY => {
@@ -2684,6 +2696,33 @@ mod approval_tests {
             .unwrap();
         // No such file yet: approved, so it says so.
         assert_eq!(status().unwrap().state, "unreadable");
+    }
+
+    #[test]
+    fn skipping_kerberos_does_not_allow_other_methods_when_they_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let bastion = add(&mut doc, "b", "10.0.0.1", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.2", Protocol::Ssh);
+        let rdp = add(&mut doc, "r", "10.0.0.3", Protocol::Rdp);
+        doc.node_mut(id).unwrap().settings.jump = Some(bastion);
+        for node in [bastion, rdp] {
+            let s = &mut doc.node_mut(node).unwrap().settings;
+            (s.kerberos, s.kerberos_fallback) = (Some(true), Some(false));
+        }
+        let refused = |id, windows| {
+            let mut conn = connection_in(&doc, id, "f").unwrap();
+            matches!(
+                super::gate(&a, id, &mut conn, windows, Some("skip")),
+                Err(OpenError::Failed { .. })
+            )
+        };
+        assert!(refused(id, false) && refused(rdp, false));
+        // Windows' own client skipped: the built-in one would sign in with NTLM.
+        let mut system = doc.clone();
+        system.node_mut(rdp).unwrap().settings.rdp_backend = Some(model::RdpBackend::System);
+        let mut conn = connection_in(&system, rdp, "f").unwrap();
+        assert!(super::gate(&a, rdp, &mut conn, true, Some("skip")).is_err());
     }
 
     /// Windows' own client never takes the options; skipping it must not turn them on for the
