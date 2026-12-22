@@ -401,6 +401,7 @@ export interface FileSettings {
   rdpFilesClipboard: boolean; rdpMaxFileGb: number; rdpMaxTotalGb: number;
   /** The previous version's data folder, while it is there (still opens with its old password). */
   oldFolder: string | null;
+  hostCheckMinutes: number;
 }
 
 /** What the tab asks about a security key wanted by a program on the RDP server. */
@@ -595,6 +596,10 @@ export const api = {
   settingsFolder: (kind: 'log' | 'download', clear: boolean) => call<string | null>('settings_folder', { kind, clear }),
   setConfirmQuit: (on: boolean) => call<void>('settings_confirm_quit', { on }),
   setUpdateCheck: (on: boolean) => call<void>('settings_update_check', { on }),
+  /** Minutes between host status checks (0 = off, 1, 5, 15). */
+  setHostCheck: (minutes: number) => call<void>('settings_host_check', { minutes }),
+  /** Reachable or not by host id (no entry: unknown); `null`: the checks are off or locked. */
+  hostStatus: () => call<Record<string, boolean> | null>('host_status'),
   /** The newer version's number; `null`: none, no network, or the check is off. */
   updateCheck: () => call<string | null>('update_check'),
   /** The release page in the browser. */

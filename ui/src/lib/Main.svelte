@@ -157,6 +157,27 @@
     }
     tree.live = live;
   });
+  // Host status: read from the backend (which does the checking) while unlocked; closing the
+  // settings asks at once.
+  $effect(() => {
+    void settings;
+    if (locked) {
+      tree.reach = null;
+      return;
+    }
+    let current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    // The next question only after the answer. `null` (off): no more until this runs again
+    // (settings, unlock).
+    const ask = async () => {
+      const r = await api.hostStatus().catch(() => undefined);
+      if (!current) return;
+      if (r !== undefined) tree.reach = r;
+      if (r !== null) timer = setTimeout(ask, 3000);
+    };
+    ask();
+    return () => { current = false; clearTimeout(timer); };
+  });
   /** The search takes the field's place only while it is used. */
   let searchOpen = $state(false);
   const searching = $derived(searchOpen || !!tree.filter);

@@ -53,6 +53,7 @@ pub struct Store {
     path: Mutex<PathBuf>,
     open: Arc<Mutex<Option<Open>>>,
     pub(crate) file: crate::file::FileState,
+    pub(crate) reach: crate::status::Reach,
     /// One edit writes at a time; held while writing the file, which happens without `open`
     /// locked, so a hung network share cannot hold up locking. Lock order: `writing`, `open`.
     writing: Mutex<()>,
@@ -86,6 +87,7 @@ impl Store {
             path: Mutex::new(path),
             open: Arc::default(),
             file: crate::file::FileState::new(&config),
+            reach: crate::status::Reach::new(config.host_check_minutes),
             writing: Mutex::new(()),
             external: AtomicU64::new(0),
             quick: Default::default(),

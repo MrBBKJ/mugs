@@ -23,6 +23,9 @@ export class TreeState {
    *  key, a password), shown next to their name. */
   live = $state<Record<string, 'open' | 'connecting' | 'waiting'>>({});
 
+  /** Host status checks: reachable or not by host id (no entry: unknown); `null`: off. */
+  reach = $state<Record<string, boolean> | null>(null);
+
   constructor(
     readonly open: (id: string) => void,
     readonly move: (id: string, parent: string | null, before: string | null) => void,

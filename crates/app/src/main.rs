@@ -23,6 +23,7 @@ mod rdp_files;
 mod security_key;
 mod sessions;
 mod sftp;
+mod status;
 mod store;
 mod updates;
 mod yubikey;
@@ -186,6 +187,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             file::settings_folder,
             file::settings_confirm_quit,
             file::settings_update_check,
+            status::host_status,
+            status::settings_host_check,
             updates::update_check,
             updates::update_open,
             file::settings_rdp_files,
@@ -263,6 +266,7 @@ fn main() {
             // Credentials a previous run left for mstsc (it ended without cleaning up).
             mstsc::forget_all();
             file::start(app.handle().clone());
+            status::start(app.handle().clone());
             Ok(())
         })
         .build(context())

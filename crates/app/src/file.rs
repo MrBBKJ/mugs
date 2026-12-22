@@ -87,6 +87,9 @@ pub struct Config {
     pub rdp_max_file_gb: u32,
     #[serde(default = "default_max_total")]
     pub rdp_max_total_gb: u32,
+    /// Minutes between host status checks; 0 = off.
+    #[serde(default)]
+    pub host_check_minutes: u32,
 }
 
 fn default_max_file() -> u32 {
@@ -127,6 +130,7 @@ impl Default for Config {
             rdp_files_clipboard: false,
             rdp_max_file_gb: default_max_file(),
             rdp_max_total_gb: default_max_total(),
+            host_check_minutes: 0,
         }
     }
 }
@@ -1292,6 +1296,7 @@ pub struct SettingsView {
     rdp_files_clipboard: bool,
     rdp_max_file_gb: u32,
     rdp_max_total_gb: u32,
+    host_check_minutes: u32,
     /// The previous version's data folder (copied at the first start of Mugs), while it is
     /// there: it still opens with the password it had then.
     old_folder: Option<String>,
@@ -1313,6 +1318,7 @@ pub fn settings_get(store: State<'_, Store>) -> SettingsView {
         rdp_files_clipboard: config.rdp_files_clipboard,
         rdp_max_file_gb: (limits.file >> 30) as u32,
         rdp_max_total_gb: (limits.total >> 30) as u32,
+        host_check_minutes: store.reach.minutes(),
         old_folder: crate::migrate::old_folder(&store.data).map(|p| p.display().to_string()),
     }
 }

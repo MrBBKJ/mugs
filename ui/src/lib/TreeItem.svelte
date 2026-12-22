@@ -45,9 +45,12 @@
   const mark = $derived(tree.drop?.row === node.id ? tree.drop.at : null);
   const color = $derived(node.tabColor ? TAB_COLORS[node.tabColor] : null);
   const live = $derived(tree.live[node.id]);
+  /** Host status (`null`: folders, or the checks are off). */
+  const reach = $derived(node.folder || !tree.reach ? null : node.id in tree.reach ? (tree.reach[node.id] ? 'up' : 'down') : 'unknown');
+  const reachText = $derived(reach ? t(`main.tree.reach.${reach}`) : '');
   /** Said in words too (not only by colour): the name, protocol, address, colour, session. */
   const about = $derived(node.folder ? [node.name, color && t('main.colorOf', { color: color.label.toLowerCase() })].filter(Boolean).join(', ')
-    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && t('main.colorOf', { color: color.label.toLowerCase() }), node.protocol === 'telnet' && t('main.tree.unencrypted'), node.legacySsh && t('main.tree.weaker'), node.hasNotes && t('main.tree.notes'),
+    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && t('main.colorOf', { color: color.label.toLowerCase() }), node.protocol === 'telnet' && t('main.tree.unencrypted'), node.legacySsh && t('main.tree.weaker'), node.hasNotes && t('main.tree.notes'), reachText,
       live === 'open' ? t('main.tree.open') : live === 'connecting' ? t('main.about.connecting') : live === 'waiting' ? t('main.state.waiting') : ''].filter(Boolean).join(', '));
 
   /** Upper half: before this row; lower half: after it; the middle of a folder: into it. */
@@ -128,6 +131,7 @@
       {#if node.protocol === 'telnet'}<span class="warn-mark" role="img" title={t('main.telnetPlain')} aria-label={t('main.telnetPlain')}><Icon name="lockOpen" size={13} /></span>{/if}
       {#if node.legacySsh}<span class="warn-mark" role="img" title={t('main.tree.legacy')} aria-label={t('main.tree.legacy')}><Icon name="alert" size={13} /></span>{/if}
       {#if node.hasNotes}<span class="notes-mark" aria-hidden="true"><Icon name="notes" size={13} /></span>{/if}
+      {#if reach}<span class={['reach', reach]} title={reachText} aria-hidden="true">{#if reach === 'up'}<Icon name="check" size={13} />{/if}</span>{/if}
       {#if live}<span class="meta"><SessionState status={live} word /></span>
       {:else if !node.folder}<span class="meta">{PROTOCOLS[node.protocol!].label}</span>{/if}
     </button>
@@ -175,6 +179,15 @@
   .label.colored { box-shadow: inset 3px 0 0 var(--host-color); }
   .warn-mark { display: grid; flex: none; color: var(--warn); }
   .notes-mark { display: grid; flex: none; color: var(--fg-muted); }
+  /* A shape for each state, not a colour alone: a tick, a cross, a hollow ring (a dot is a session). */
+  .reach { flex: none; width: 8px; height: 8px; box-sizing: border-box; border-radius: 50%; }
+  .reach.up { display: grid; place-items: center; }
+  .reach.up :global(svg) { color: var(--accent); }
+  .reach.down {
+    border-radius: 0; background: var(--danger);
+    clip-path: polygon(20% 0, 50% 30%, 80% 0, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0 80%, 30% 50%, 0 20%);
+  }
+  .reach.unknown { border: 1.5px solid var(--fg-muted); }
   .meta { flex: none; font-size: var(--text-sm); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   /* On the selection background the muted grey is too faint (below 4.5:1 in dark themes). */
   .label.selected .meta { color: var(--fg); }

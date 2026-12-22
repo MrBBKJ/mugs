@@ -38,6 +38,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 local = { version = "0.6.0", path = "../local" }
+tcp = { version = "0.6.0", path = "../tcp" }
 telnet = { version = "0.6.0", path = "../telnet" }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 # The new-version notice only (src/updates.rs), on ring like the SSH side: no C toolchain.

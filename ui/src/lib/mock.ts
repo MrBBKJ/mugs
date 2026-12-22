@@ -35,7 +35,7 @@ const sftpFs: Record<string, FakeEntry[]> = {
   '/etc': [{ name: 'hosts', size: 220 }],
 };
 /** This computer's own settings (config.json). */
-const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, updateCheck: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16 };
+const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, updateCheck: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16, hostCheckMinutes: 0 };
 let sftpPicked: { name: string; size: number }[] = [];
 const VT_KEYS = [
   ...Array.from({ length: 20 }, (_, i) => `f${i + 1}`), 'help', 'do',
@@ -397,6 +397,13 @@ function view(nodes: N[], above?: TabColor): TreeNode[] {
       hasNotes: !!n.notes,
       children: view(n.children, (n.color !== 'none' ? n.color : undefined) ?? above),
     }));
+}
+/** No network here: every second direct host answers; behind a bastion no entry (unknown). */
+function hostStatus(tree: TreeNode[]) {
+  const all = (nodes: TreeNode[]): TreeNode[] => nodes.flatMap((n) => (n.folder ? all(n.children) : [n]));
+  return Object.fromEntries(all(tree)
+    .filter((n) => (effective(n.id, false).jump?.value.id ?? n.id) === n.id)
+    .map((n, i) => [n.id, i % 2 === 0]));
 }
 const inherits = (builtinOnly: boolean): Inherits => ({
   inheritedTerminal: effective(null, builtinOnly, 'terminal'), inheritedRdp: effective(null, builtinOnly, 'rdp'),
@@ -850,6 +857,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       return mockDownload(serverList.filter((f) => !f.is_dir).length);
     case 'settings_confirm_quit': device.confirmQuit = a.on; return null;
     case 'settings_update_check': device.updateCheck = a.on; return null;
+    case 'settings_host_check':
+      need();
+      if (![0, 1, 5, 15].includes(a.minutes)) throw 'Niedozwolony czas sprawdzania hostów.';
+      device.hostCheckMinutes = a.minutes; return null;
+    case 'host_status': return unlocked && device.hostCheckMinutes ? hostStatus(view(roots)) : null;
     case 'update_check':
       if ((window as any).__offline) throw 'Nie udało się sprawdzić, czy jest nowa wersja.';
       return device.updateCheck ? ((window as any).__newVersion ?? null) : null;

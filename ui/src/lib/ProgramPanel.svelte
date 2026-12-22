@@ -61,6 +61,17 @@
     }
   }
 
+  async function hostCheck(minutes: number) {
+    if (!settings) return;
+    error = '';
+    try {
+      await api.setHostCheck(minutes);
+      settings.hostCheckMinutes = minutes;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   /** The action waiting for its new keys (the next combination pressed). */
   let recording = $state<ActionId | null>(null);
   let note = $state('');
@@ -191,6 +202,18 @@
     {@render folderRow('download', t('settings.downloads'), settings?.downloadFolder, t('settings.downloads.none'))}
   </section>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+
+  <section class="set">
+    <h3>{t('settings.hostStatus')}</h3>
+    <div class="set-row">
+      <label class="name" for="pp-hosts">{t('settings.hostStatus.every')}</label>
+      <select id="pp-hosts" disabled={!settings} value={String(settings?.hostCheckMinutes ?? 0)}
+        onchange={(e) => hostCheck(Number(e.currentTarget.value))}>
+        <option value="0">{t('settings.hostStatus.off')}</option>
+        {#each [1, 5, 15] as m (m)}<option value={String(m)}>{m} min</option>{/each}
+      </select>
+    </div>
+  </section>
 
   <section class="set">
     <h3>{t('settings.shortcuts')}</h3>
