@@ -82,7 +82,7 @@
   .tab { animation: tab-in var(--dur-pop) var(--ease-move); }
   @keyframes tab-in { from { opacity: 0; transform: scale(0.92); } }
   .tab {
-    position: relative; flex: 0 0 auto; display: flex; align-items: center; height: 36px; min-width: 120px; margin-bottom: 4px;
+    position: relative; flex: 0 0 auto; display: flex; align-items: center; height: 36px; margin-bottom: 4px;
     border-radius: var(--radius); color: var(--fg-muted);
     transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }

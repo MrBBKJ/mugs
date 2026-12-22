@@ -496,6 +496,26 @@
       if (Math.abs(dx) > 1) el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }], { duration, easing: 'cubic-bezier(0.33, 1, 0.68, 1)' });
     }
   });
+  /** More tabs than fit: arrows on both sides, each off at its end of the strip. */
+  let scrolled = $state({ over: false, left: false, right: false });
+  function measureTabs() {
+    if (!tabStrip) return;
+    const max = tabStrip.scrollWidth - tabStrip.clientWidth;
+    scrolled = { over: max > 1, left: tabStrip.scrollLeft > 1, right: tabStrip.scrollLeft < max - 1 };
+  }
+  $effect(() => {
+    void tabs.bar.length; void tabs.bar.map((i) => ('tab' in i ? i.tab.key : i.group));
+    if (!tabStrip) return;
+    // The strip and every entry: a renamed host or a resized window changes what fits.
+    const sizes = new ResizeObserver(measureTabs);
+    sizes.observe(tabStrip);
+    for (const el of tabStrip.children) sizes.observe(el);
+    measureTabs();
+    return () => sizes.disconnect();
+  });
+  function scrollTabs(side: -1 | 1) {
+    tabStrip?.scrollBy({ left: side * tabStrip.clientWidth * 0.8, behavior: still() ? 'auto' : 'smooth' });
+  }
   /** The wheel scrolls the (scrollbar-less) tab strip sideways. */
   function tabWheel(e: WheelEvent) {
     if (tabStrip && e.deltaX === 0 && e.deltaY !== 0) tabStrip.scrollLeft += e.deltaY;
@@ -1093,8 +1113,12 @@
     <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
       title={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')}
       aria-label={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
+    {#if scrolled.over}
+      <button type="button" class="icon tab-arrow back" disabled={!scrolled.left} aria-label={t('main.tabbar.left')}
+        title={t('main.tabbar.left')} onclick={() => scrollTabs(-1)}><Icon name="chevron" size={16} /></button>
+    {/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="tabs" role="tablist" aria-label={t('main.sessions')} tabindex="-1" onwheel={tabWheel} bind:this={tabStrip}
+    <div class="tabs" role="tablist" aria-label={t('main.sessions')} tabindex="-1" onwheel={tabWheel} onscroll={measureTabs} bind:this={tabStrip}
       ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore ??= -1; } }}
       ondragleave={(e) => { if (e.target === e.currentTarget) tabBefore = null; }}
       ondrop={(e) => barDrop(e, tabBefore ?? -1)}>
@@ -1114,6 +1138,10 @@
         {/if}
       {/each}
     </div>
+    {#if scrolled.over}
+      <button type="button" class="icon tab-arrow" disabled={!scrolled.right} aria-label={t('main.tabbar.right')}
+        title={t('main.tabbar.right')} onclick={() => scrollTabs(1)}><Icon name="chevron" size={16} /></button>
+    {/if}
       {#if tabs.find(tabs.active ?? -1)?.files}
         {const f = $derived(tabs.find(tabs.active ?? -1)!.files!)}
         <button type="button" class={['layout-button', { pressed: f.open }]} aria-pressed={f.open} aria-label={t('main.files.tip')}
@@ -1363,6 +1391,8 @@
   }
   .tabs { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding-right: var(--space-2); }
   .tabs::-webkit-scrollbar { display: none; }
+  .tab-arrow { flex: none; align-self: center; width: 28px; height: 32px; padding: 0; display: grid; place-items: center; }
+  .tab-arrow.back :global(svg) { transform: rotate(180deg); }
   .layout-button {
     flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px;
     background: none; white-space: nowrap;
