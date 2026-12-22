@@ -30,6 +30,10 @@ export interface Tab {
   watchQuiet?: boolean;
   /** SSH: the file panel (set by the terminal view once connected). */
   files?: { open: boolean; toggle: () => void };
+  /** The notes beside the session are open. */
+  notes?: boolean;
+  /** When the session started (Unix seconds), for notes about it. */
+  connectedAt?: number;
   /** SSH: the addons panel. */
   addons?: { session: number; open: boolean; toggle: () => void };
   /** Terminals: the type the server was told and columns × rows, for the pane header. */

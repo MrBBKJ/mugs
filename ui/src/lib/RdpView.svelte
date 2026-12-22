@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts">
-  import { typingElsewhere } from './focus';
+  import { inOwnNotes, typingElsewhere } from './focus';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { api, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
@@ -144,7 +144,7 @@
       return;
     }
     // An automatic try does not take the focus from a field typed in elsewhere.
-    const takes = () => !(conn.retries && typingElsewhere(document.activeElement, box));
+    const takes = () => !inOwnNotes(box) && !(conn.retries && typingElsewhere(document.activeElement, box));
     if (o.embed !== null) {
       embed = o.embed;
       onopened(o);
@@ -360,6 +360,8 @@
 
   function blurred() {
     queue('ReleaseAll');
+    // Their release goes elsewhere; a later release of the same key must reach the server.
+    kept.clear();
     release();
   }
 
@@ -526,13 +528,14 @@
   $effect(() => {
     // Shown, hidden, or given the keyboard (split panes).
     void active;
-    if (embed !== null) placeEmbed(keyboard);
+    if (embed !== null) placeEmbed(keyboard && !inOwnNotes(box));
   });
 
   $effect(() => {
     // The question about a security key keeps the keyboard; the desktop gets it back after.
     if (active && keyboard && !keyAsked && canvas && id !== null && !external && embed === null) {
       tick().then(() => {
+        if (inOwnNotes(box)) return;
         canvas.focus();
         // An engine that kept the hidden canvas focused fires no focus event: take the grab
         // (and offer the clipboard) ourselves. Not while the user is in another program: the

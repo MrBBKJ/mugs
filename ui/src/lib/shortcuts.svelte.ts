@@ -9,7 +9,7 @@ export { MAC, comboOf, shown, usable, type Combo };
 
 export type ActionId =
   | 'search' | 'find' | 'newHost' | 'settings' | 'lock' | 'closeTab' | 'duplicate' | 'nextTab' | 'prevTab'
-  | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'nextPane' | 'prevPane' | 'broadcast' | 'sidebar';
+  | 'layoutSingle' | 'layoutRow' | 'layoutColumn' | 'layoutGrid' | 'nextPane' | 'prevPane' | 'broadcast' | 'sidebar' | 'notes';
 
 
 /** The actions, in the order Settings lists them; their names come from `actionLabel`. */
@@ -33,14 +33,16 @@ export const ACTIONS: { id: ActionId; keys: Combo[] }[] = [
   { id: 'prevPane', keys: ['Ctrl+Alt+BracketLeft'] },
   { id: 'broadcast', keys: [] },
   { id: 'sidebar', keys: [] },
+  // No keys of its own: any combination would be taken from some program on the server.
+  { id: 'notes', keys: [] },
 ];
 
 /** The action's name in the program's language. */
 export const actionLabel = (id: ActionId) => t(`settings.action.${id}`);
 
-/** Moving between tabs and panes, duplicating and closing: these work in a session too, before the
+/** Moving between tabs and panes, duplicating, closing and the notes: these work in a session too, before the
  *  server and the key map get the key (the user's decision, 2026-12-08). */
-export const EVERYWHERE: ReadonlySet<ActionId> = new Set(['nextPane', 'prevPane', 'nextTab', 'prevTab', 'duplicate', 'closeTab']);
+export const EVERYWHERE: ReadonlySet<ActionId> = new Set(['nextPane', 'prevPane', 'nextTab', 'prevTab', 'duplicate', 'closeTab', 'notes']);
 
 /** Keys that work in their own places, listed for reference (not changed here); written for the
  *  system the program runs on (a Mac has ⌘, Fn and no menu key). */

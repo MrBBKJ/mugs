@@ -15,6 +15,7 @@
   import { ADDONS_ENABLED } from './addons';
   import { fullScreen } from './fullscreen';
   import { feed } from './addonFeed.svelte';
+  import NotesPanel from './NotesPanel.svelte';
   import SerialDialog from './SerialDialog.svelte';
   import WorkspaceDialog from './WorkspaceDialog.svelte';
   import { capture, MAX_TABS, removeWorkspace, saveWorkspace, workspaces, type Workspace } from './workspaces';
@@ -61,6 +62,7 @@
       importing = false;
       exporting = null;
       menu = null;
+      notesFor = null;
       askRdpClient = false;
       workspaceAsk = false;
       wasLocked = true;
@@ -218,13 +220,45 @@
   // A question that needs the program around it: nobody is left with a bare screen.
   $effect(() => {
     if (full === null) return;
-    if (asking[0] || ask || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk
+    if (asking[0] || ask || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor
       || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
   });
   const isFull = $derived(full !== null);
   $effect(() => {
     if (isFull) return untrack(() => fullScreen(() => (full = null), (why) => (fileState.notice = why)));
   });
+  /** The host whose notes are open in a window of their own (no session needed). */
+  let notesFor = $state<string | null>(null);
+  /** Opens the notes beside the tab's session and puts the cursor in a new one. One panel beside
+   *  a session at a time. Only hosts of the file have notes (not quick connect or this computer). */
+  async function openNotes(tab: Tab) {
+    if (!index.has(tab.host)) return;
+    full = null;
+    if (tab.files?.open) tab.files.toggle();
+    if (tab.addons?.open) tab.addons.toggle();
+    tab.notes = true;
+    await tick();
+    views.querySelector<HTMLElement>(`[data-key="${tab.key}"] .notes textarea`)?.focus();
+  }
+  /** Closes it; the keyboard goes back to the session. */
+  async function closeNotes(tab: Tab) {
+    tab.notes = false;
+    await tick();
+    views.querySelector<HTMLElement>(`[data-key="${tab.key}"] :is(.xterm-helper-textarea, canvas)`)?.focus();
+  }
+  function toggleNotes() {
+    const tab = tabs.find(tabs.active ?? -1);
+    if (!tab) return;
+    if (tab.notes && document.activeElement?.closest('.notes')) closeNotes(tab);
+    else openNotes(tab);
+  }
+  // A press in the notes must not pick the pane yet: the terminal would take the keyboard before the
+  // note field has it. Its focus picks the pane right after.
+  const inNotes = (e: Event) => !!(e.target as Element).closest('.notes, dialog');
+  function notesDialog(d: HTMLDialogElement) {
+    d.showModal();
+    d.querySelector('textarea')?.focus();
+  }
   /** Said in the status bar while such a session is on the screen (every pane of a split). */
   const shares = $derived(new Set(tabs.list.flatMap((t) => (t.status === 'open' && t.shares && tabs.shown.includes(t.key) ? [t.shares] : []))));
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
@@ -481,6 +515,7 @@
             'separator',
             { ...fixed(t('main.edit'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
+            { label: t('main.notes'), icon: 'note', action: () => (notesFor = node.id) },
             { label: t('main.copyAddress'), icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
             { label: t('settings.file.export'), icon: 'upload', action: () => (exporting = node.id) },
             'separator',
@@ -1030,7 +1065,7 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || workspaceAsk || ask || showConflict || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || ask || showConflict || notesFor || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -1053,6 +1088,7 @@
       prevPane: () => tabs.pane(-1),
       broadcast: () => (tabs.broadcast ? (tabs.broadcast = false) : terminalPanes().length >= 2 && startSharing()),
       sidebar: () => toggleSidebar(),
+      notes: () => toggleNotes(),
     };
     e.preventDefault();
     act[id]();
@@ -1221,12 +1257,17 @@
       {#if tabs.find(tabs.active ?? -1)?.files}
         {const f = $derived(tabs.find(tabs.active ?? -1)!.files!)}
         <button type="button" class={['layout-button', { pressed: f.open }]} aria-pressed={f.open} aria-label={t('main.files.tip')}
-          title={t('main.files.tip')} onclick={f.toggle}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
+          title={t('main.files.tip')} onclick={() => { if (!f.open) tabs.find(tabs.active ?? -1)!.notes = false; f.toggle(); }}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
       {/if}
       {#if addons.length && tabs.find(tabs.active ?? -1)?.addons}
         {const a = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
         <button type="button" class={['layout-button', { pressed: a.open }]} aria-pressed={a.open} aria-label={t('addons.button')}
-          title={t('addons.button')} onclick={a.toggle}><Icon name="puzzle" size={16} /><span class="btn-label">{t('addons.button')}</span></button>
+          title={t('addons.button')} onclick={() => { if (!a.open) tabs.find(tabs.active ?? -1)!.notes = false; a.toggle(); }}><Icon name="puzzle" size={16} /><span class="btn-label">{t('addons.button')}</span></button>
+      {/if}
+      {#if index.has(tabs.find(tabs.active ?? -1)?.host ?? '')}
+        {const tab = $derived(tabs.find(tabs.active ?? -1)!)}
+        <button type="button" class={['layout-button', { pressed: tab.notes }]} aria-pressed={!!tab.notes} aria-label={t('main.notes')}
+          title={withKeys(t('main.notes'), 'notes')} onclick={() => (tab.notes ? closeNotes(tab) : openNotes(tab))}><Icon name="note" size={16} /><span class="btn-label">{t('main.notes')}</span></button>
       {/if}
       {#if tabs.find(tabs.active ?? -1)?.rdp === false}
         <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.snippets')}
@@ -1257,24 +1298,30 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class={['slot', { off: pane < 0 || (isFull && full !== tab.key), focus: !isFull && !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active }]} data-key={tab.key} style:--tab-color={tab.color}
           style:inset={rect && full !== tab.key ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
-          onpointerdown={() => { if (pane >= 0) tabs.active = tab.key; }}>
+          onpointerdown={(e) => { if (pane >= 0 && !inNotes(e)) tabs.active = tab.key; }}>
           {#if tabs.layout && pane >= 0 && full !== tab.key}
             <PaneHead {tab} focused={tab.key === tabs.active} sharing={tabs.broadcast} onclose={() => tabs.close(tab.key)}
               ondragstart={(e) => startTabDrag(e, tab.key)} ondragend={endTabDrag} oncontextmenu={(e) => tabMenu(e, tab)} />
           {/if}
           <div class="pane-body">
+          <div class="pane-view">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
+            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0 && !isFull} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
-              onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
+              onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
               onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} {addons} onaddons={(p) => (tab.addons = p)} name={tab.title} />
           {/if}
           {/key}
+          </div>
+          <!-- Beside the view, not over it: an embedded Windows client is a window of its own. -->
+          {#if tab.notes && !locked && full !== tab.key && index.has(tab.host)}
+            <NotesPanel host={tab.host} connectedAt={tab.connectedAt ?? null} title={t('main.notes')} onclose={() => closeNotes(tab)} />
+          {/if}
           </div>
         </div>
       {:else}
@@ -1341,7 +1388,7 @@
       {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
         {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
         {#each addons.filter((a) => a.meters.length && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
-          <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) p.toggle(); }} />
+          <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) { tabs.find(tabs.active ?? -1)!.notes = false; p.toggle(); } }} />
         {/each}
       {/if}
     </div>
@@ -1372,6 +1419,12 @@
   <ConfirmDialog title={t('session.sftp.replace.title')}
     text={t('session.sftp.replace.text', { names: names.join(', ') + (total > names.length ? ' ' + others(total - names.length) : '') })}
     ok={t('session.sftp.replace.ok')} onanswer={(yes) => q.answerReplace(yes)} />
+{/if}
+
+{#if notesFor && index.has(notesFor)}
+  <dialog class="notes-dialog" {@attach notesDialog} aria-label={t('main.notes')} oncancel={(e) => { e.preventDefault(); notesFor = null; }}>
+    <NotesPanel host={notesFor} title={t('main.notes.of', { name: index.get(notesFor)!.name })} onclose={() => (notesFor = null)} />
+  </dialog>
 {/if}
 
 {#if serialAsk}
@@ -1509,7 +1562,14 @@
   .views { position: relative; min-height: 0; background: var(--bg); }
   /* The header's contents follow the pane's width (container queries below). */
   .slot { position: absolute; display: flex; flex-direction: column; container-type: inline-size; }
-  .pane-body { position: relative; flex: 1; min-height: 0; }
+  .pane-body { flex: 1; min-height: 0; display: flex; }
+  .pane-view { position: relative; flex: 1; min-width: 0; }
+  .notes-dialog {
+    width: min(520px, calc(100vw - 32px)); height: min(640px, calc(100vh - 64px)); padding: 0; overflow: hidden; color: var(--fg);
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
+  }
+  .notes-dialog[open] { display: flex; }
+  .notes-dialog > :global(.notes) { width: 100%; max-width: none; border: 0; }
   .drop-layer { position: absolute; inset: 0; z-index: 10; }
   .drop-zone {
     position: absolute; display: grid; place-items: center; pointer-events: none;
@@ -1523,7 +1583,7 @@
   .btn-short { display: none; }
   .layout-button.pressed { border-color: var(--accent); }
   /* A narrow window: the tabs keep the room, the buttons show icons (their names stay for screen readers). */
-  @media (max-width: 1200px) {
+  @media (max-width: 1400px) {
     .btn-label { display: none; }
     .btn-short { display: inline; }
   }

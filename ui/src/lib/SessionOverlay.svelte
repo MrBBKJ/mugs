@@ -8,7 +8,7 @@
   import PasswordField from './PasswordField.svelte';
   import { api, type RdpFolder, type RdpResource } from './api';
   import { commandRows } from './commandRows';
-  import { typingElsewhere } from './focus';
+  import { inOwnNotes, typingElsewhere } from './focus';
   import { exposed, parseForwards } from './forwards';
   import { t, type Key } from './i18n';
   import { quickHosts } from './quick';
@@ -99,6 +99,7 @@
 
   function takeFocus() {
     if (!keyboard || !overlayEl || overlayEl.contains(document.activeElement)) return;
+    if (inOwnNotes(overlayEl)) return;
     // Asked after an automatic try: not out of a field typed in elsewhere.
     if (conn.retries && typingElsewhere(document.activeElement, overlayEl)) return;
     if (conn.stage === 'trust' || conn.stage === 'confirm') trustEl?.focus();

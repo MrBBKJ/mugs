@@ -12,7 +12,7 @@
   import { loadFont } from './fonts';
   import { drawWithGpu, gpu } from './gpu.svelte';
   import { Acks } from './acks';
-  import { typingElsewhere } from './focus';
+  import { inOwnNotes, typingElsewhere } from './focus';
   import { settingsRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
   import SessionOverlay from './SessionOverlay.svelte';
@@ -217,7 +217,7 @@
     layout();
     // A pane without the keyboard never takes it: typing elsewhere would land on this server.
     // Nor does an automatic try take it from a field typed in outside this view.
-    if (active && keyboard && !finding && !(conn.retries && typingElsewhere(document.activeElement, view))) term.focus();
+    if (active && keyboard && !finding && !inOwnNotes(view) && !(conn.retries && typingElsewhere(document.activeElement, view))) term.focus();
   });
 
   const review = $derived(reviewing && ['closed', 'error', 'retry', 'connecting'].includes(conn.stage));
@@ -382,7 +382,7 @@
     // Read before the await, so taking the keyboard (a split pane picked in the tab bar) re-runs this.
     const takeKeys = keyboard;
     // A question over this pane keeps the keyboard (SessionOverlay takes it).
-    if (active && term) tick().then(() => { layout(); if (takeKeys && !['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage)) term.focus(); });
+    if (active && term) tick().then(() => { layout(); if (takeKeys && !['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage) && !inOwnNotes(view)) term.focus(); });
   });
 
   // Host settings changed: take the new appearance (key maps apply from the next connection).

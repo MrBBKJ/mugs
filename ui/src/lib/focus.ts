@@ -7,3 +7,9 @@ export function typingElsewhere(
     && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || !!focused.isContentEditable)
     && !view.contains(focused as never);
 }
+
+/** A note is being typed beside this very session: what happens there must not take the keyboard. */
+export function inOwnNotes(view: Element | undefined): boolean {
+  const notes = document.activeElement?.closest('.notes');
+  return !!notes && notes.closest('.slot') === view?.closest('.slot');
+}

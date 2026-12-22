@@ -87,6 +87,7 @@ export const pl = {
   'settings.action.prevPane': 'Poprzedni panel',
   'settings.action.broadcast': 'Pisz do wielu paneli (włącz / wyłącz)',
   'settings.action.sidebar': 'Pokaż / zwiń drzewo hostów',
+  'settings.action.notes': 'Notatki przy sesji',
   // Sprawdzanie nowego skrótu
   'settings.usable.needModMac': 'Skrót musi zawierać ⌘ albo ⌥.',
   'settings.usable.needMod': 'Skrót musi zawierać Ctrl albo Alt.',
@@ -413,6 +414,7 @@ export const en: Dict<typeof pl> = {
   'settings.action.prevPane': 'Previous pane',
   'settings.action.broadcast': 'Type into several panes (on / off)',
   'settings.action.sidebar': 'Show / hide the host tree',
+  'settings.action.notes': 'Session notes',
   'settings.usable.needModMac': 'A shortcut needs ⌘ or ⌥.',
   'settings.usable.needMod': 'A shortcut needs Ctrl or Alt.',
   'settings.usable.controlMac': '⌃ Control stays with the terminal. Use ⌘ or ⌥.',
