@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 # COM for the embedded client; `windows-core` for its `implement`/`interface` macros (the version Tauri already uses: nothing new to build).
 windows = { version = "0.62", features = [
     "Win32_Foundation",

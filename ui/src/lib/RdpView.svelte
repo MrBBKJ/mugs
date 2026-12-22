@@ -6,7 +6,8 @@
 <script lang="ts">
   import { typingElsewhere } from './focus';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { api, type KeyPrompt, type KeyReply, type Opened, type RdpInput } from './api';
+  import { api, RDP_SCALINGS, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed } from './api';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
   import { SCANCODES } from './scancodes';
@@ -20,7 +21,7 @@
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false }: {
+  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, onpeek, locked = false }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -34,6 +35,8 @@
     /** Cancel in a connect question: the parent closes the tab. */
     ongiveup?: () => void;
     onopened: (o: Opened) => void;
+    /** A small picture of the desktop can be had (built-in client, connected), or no longer. */
+    onpeek?: (peek: ((target: HTMLCanvasElement) => () => void) | undefined) => void;
     /** The lock screen covers this. */
     locked?: boolean;
   } = $props();
@@ -44,8 +47,14 @@
   let id: number | null = null;
   // The session may have just ended: a refused ack is fine.
   const acks = new Acks((id, n) => api.ack(id, n).catch(() => {}));
-  /** CSS size of the canvas; the canvas itself has physical pixels (HiDPI-sharp). */
-  let size = $state({ width: 0, height: 0 });
+  /** The server's desktop, in its pixels (also the canvas's). */
+  let desk = $state({ w: 0, h: 0 });
+  /** The tab's area in CSS pixels. */
+  let area = $state({ w: 0, h: 0 });
+  /** How the desktop is shown: remembered for the host on this computer (`Opened.rdpScaling`). */
+  let scaling = $state<RdpScaling>('fit');
+  const zoomOf = (s: RdpScaling | null) => (s === '2x' ? 2 : s === '3x' ? 3 : 1);
+  const zoom = () => zoomOf(scaling);
   let cursor = $state('default');
   /** mstsc runs the session in its own window; the tab only shows a note. */
   let external = $state(false);
@@ -60,18 +69,46 @@
   let painted = $state(false);
   /** The host's key map: physical key `from` acts as key `to` (e.g. Caps Lock as Ctrl). */
   let remap = new Map<string, string>();
-  const dpr = () => window.devicePixelRatio || 1;
+  /** State: the window may move to a screen with another scaling, at the same CSS size. */
+  let ratio = $state(window.devicePixelRatio || 1);
+  const dpr = () => ratio;
+  $effect(() => {
+    const query = window.matchMedia(`(resolution: ${ratio}dppx)`);
+    const changed = () => (ratio = window.devicePixelRatio || 1);
+    query.addEventListener('change', changed);
+    // Also on resize: not every engine knows `resolution`.
+    window.addEventListener('resize', changed);
+    return () => {
+      query.removeEventListener('change', changed);
+      window.removeEventListener('resize', changed);
+    };
+  });
   /** With the scrollbars: they show only until the desktop has shrunk to the window, and without
       them it would be resized twice. */
   const physical = () => ({ w: Math.round(box.offsetWidth * dpr()), h: Math.round(box.offsetHeight * dpr()) });
+  /** The desktop asked of the server: the window, or a half or third of it, shown magnified. */
+  const wanted = () => {
+    const { w, h } = physical();
+    const n = zoom();
+    return n === 1 ? { w, h } : { w: Math.max(200, Math.floor(w / n)), h: Math.max(200, Math.floor(h / n)) };
+  };
   /** Windows scales its UI by this (100..500 %) instead of drawing tiny text. */
-  const scale = () => Math.max(100, Math.min(500, Math.round(dpr() * 100)));
+  const scale = () => Math.max(100, Math.min(500, Math.round((dpr() * 100) / zoom())));
+  /** CSS pixels per pixel of the server's desktop. "Fit" shrinks or grows a desktop that did not
+   *  follow the window; a pixel or two of rounding is not worth a blurred picture. */
+  const shown = $derived.by(() => {
+    const n = zoom();
+    const r = dpr();
+    if (scaling !== 'fit' || !desk.w || !area.w) return n / r;
+    if (Math.abs(desk.w - area.w * r) <= 2 && Math.abs(desk.h - area.h * r) <= 2) return 1 / r;
+    return Math.min(area.w / desk.w, area.h / desk.h);
+  });
 
   const conn = new Connection((s) => onstatus(s), async () => {
     painted = false;
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: physical().w, rows: physical().h, scale: scale() },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: wanted().w, rows: wanted().h, scale: scale() },
       draw,
       (reason) => {
         release();
@@ -81,6 +118,8 @@
         external = false;
         embed = null;
         keyPrompt = null;
+        askSpeed = null;
+        weak = false;
         conn.closed(reason);
       },
     );
@@ -92,6 +131,11 @@
     id = o.id;
     seen = true;
     drives = !!o.drives;
+    speed = o.rdpSpeed;
+    weak = false;
+    // The size was asked before the host's scaling was known (the first time).
+    const late = zoomOf(o.rdpScaling) !== zoom();
+    scaling = o.rdpScaling ?? 'fit';
     remap = new Map(o.keys.rdp.map((r) => [r.from, r.to]));
     if (o.external) {
       external = true;
@@ -112,39 +156,76 @@
     resizeCanvas(o.width ?? 800, o.height ?? 600);
     onopened(o);
     await tick();
+    if (late) follow(true);
     if (active && keyboard && takes()) canvas.focus();
   });
 
   /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
   let seen = true;
   function sight() {
-    if (id === null || external || embed !== null || active === seen) return;
-    seen = active;
+    const want = active || peeking;
+    if (id === null || external || embed !== null || want === seen) return;
+    seen = want;
     // The session may have just ended.
-    api.rdpVisible(id, active).catch(() => {});
+    api.rdpVisible(id, want).catch(() => {});
   }
+
+  /** A preview of this tab is open: the desktop is sent though the tab is hidden. */
+  let peeking = false;
+  /** A small copy of the desktop, redrawn now and then; returns how to end it. No input. */
+  function peek(target: HTMLCanvasElement) {
+    peeking = true;
+    // Called from an attachment: what `sight` reads must not restart the preview.
+    untrack(sight);
+    const copy = () => {
+      if (!canvas.width) return;
+      target.width = 320;
+      target.height = Math.max(1, Math.round((320 * canvas.height) / canvas.width));
+      target.getContext('2d')!.drawImage(canvas, 0, 0, target.width, target.height);
+    };
+    copy();
+    // The whole desktop comes again once it is seen: the second look is soon.
+    const soon = setTimeout(copy, 300);
+    const now = setInterval(copy, 1000);
+    return () => {
+      clearTimeout(soon);
+      clearInterval(now);
+      peeking = false;
+      sight();
+    };
+  }
+  $effect(() => {
+    const can = conn.stage === 'open' && !external && embed === null && !locked;
+    untrack(() => onpeek?.(can ? peek : undefined));
+  });
   $effect(() => {
     void active;
     untrack(sight);
   });
 
   function resizeCanvas(width: number, height: number) {
-    size = { width: width / dpr(), height: height / dpr() };
+    desk = { w: width, h: height };
     canvas.width = width;
     canvas.height = height;
   }
 
-  /** CSS cursor from the server's pointer image (RGBA), shown at its intended size on HiDPI. */
-  function setPointer(rgba: Uint8ClampedArray<ArrayBuffer>, w: number, h: number, hx: number, hy: number) {
+  /** The server's pointer image, drawn again when the picture's size changes. */
+  let pointer = $state.raw<{ rgba: Uint8ClampedArray<ArrayBuffer>; w: number; h: number; hx: number; hy: number } | null>(null);
+  /** CSS cursor from it (RGBA), as large as the picture's pixels. */
+  function pointerCursor({ rgba, w, h, hx, hy }: NonNullable<typeof pointer>, k: number) {
     const img = document.createElement('canvas');
     [img.width, img.height] = [w, h];
     img.getContext('2d')!.putImageData(new ImageData(rgba, w, h), 0, 0);
-    const r = dpr();
+    // Engines ignore cursors over 128 px.
+    k = Math.min(k, 128 / Math.max(w, h));
     const out = document.createElement('canvas');
-    [out.width, out.height] = [Math.max(1, Math.round(w / r)), Math.max(1, Math.round(h / r))];
+    [out.width, out.height] = [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
     out.getContext('2d')!.drawImage(img, 0, 0, out.width, out.height);
-    cursor = `url(${out.toDataURL()}) ${Math.round(hx / r)} ${Math.round(hy / r)}, default`;
+    return `url(${out.toDataURL()}) ${Math.round(hx * k)} ${Math.round(hy * k)}, default`;
   }
+  $effect(() => {
+    if (pointer) cursor = pointerCursor(pointer, shown);
+  });
 
   /** Files the server copied to its clipboard (names, sizes); shown in a bar until saved. */
   let remoteFiles = $state<ClipFile[] | null>(null);
@@ -217,9 +298,9 @@
     switch (bytes[0]) {
       case 0: if (complete) { ctx.putImageData(new ImageData(pixels(), w, h), x, y); painted = true; } break;
       case 1: resizeCanvas(w, h); break;
-      case 2: if (complete) setPointer(pixels(), w, h, x, y); break;
-      case 3: cursor = 'default'; break;
-      case 4: cursor = 'none'; break;
+      case 2: if (complete) pointer = { rgba: pixels(), w, h, hx: x, hy: y }; break;
+      case 3: pointer = null; cursor = 'default'; break;
+      case 4: pointer = null; cursor = 'none'; break;
       // Sound: the rate in x (low) and y (high), channels in w.
       case 6: audio.play(x | (y << 16), w, bytes.subarray(12)); break;
       // Linux without the GStreamer plugin for the graphics card: the package that has it.
@@ -227,6 +308,8 @@
         if (!pluginSaid) fileState.notice = t('session.rdp.plugin', { package: new TextDecoder().decode(bytes.subarray(12)) });
         pluginSaid = true;
         break;
+      // The link became weak (x = 1) or good again.
+      case 9: weak = x === 1; break;
       case 5: {
         // The server copied files: their list (JSON). Nothing is saved until asked.
         try {
@@ -306,8 +389,8 @@
 
   function pos(e: MouseEvent) {
     const r = canvas.getBoundingClientRect();
-    const x = Math.round(((e.clientX - r.left) * canvas.width) / r.width);
-    const y = Math.round(((e.clientY - r.top) * canvas.height) / r.height);
+    const x = Math.floor(((e.clientX - r.left) * canvas.width) / r.width);
+    const y = Math.floor(((e.clientY - r.top) * canvas.height) / r.height);
     return { x: Math.max(0, Math.min(canvas.width - 1, x)), y: Math.max(0, Math.min(canvas.height - 1, y)) };
   }
 
@@ -332,22 +415,68 @@
 
   // Follow the window size; the server resizes live (or the process reconnects).
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-  function follow() {
-    const { w, h } = physical();
+  function follow(chosen = false) {
+    const { w, h } = wanted();
+    // A collapsed pane asks for nothing (`wanted` never goes under 200).
+    const room = physical();
     if (embed !== null) placeEmbed(false, true);
-    else if (active && id !== null && w > 200 && h > 200 && (w !== canvas.width || h !== canvas.height)) {
+    // "1:1" keeps the desktop as it is while the window changes.
+    else if ((scaling !== '1:1' || chosen) && active && id !== null && room.w > 200 && room.h > 200 && (w !== canvas.width || h !== canvas.height)) {
       api.resize(id, w, h, scale());
     }
   }
+
+  const COMBOS: [RdpCombo, string][] = [['ctrlAltDel', 'Ctrl+Alt+Del'], ['win', 'Win'], ['altTab', 'Alt+Tab'], ['ctrlEsc', 'Ctrl+Esc'], ['printScreen', 'PrtSc']];
+  function combo(c: RdpCombo) {
+    if (id === null) return;
+    flush();
+    api.rdpCombo(id, c).catch((e) => (fileState.notice = String(e)));
+    canvas.focus();
+  }
+
+  function setScaling(mode: RdpScaling) {
+    scaling = mode;
+    api.rdpScaling(host, mode).catch((e) => (fileState.notice = String(e)));
+    follow(true);
+    canvas.focus();
+  }
+
+  /** The speed mode connected with (`null`: not the built-in client). */
+  let speed = $state<RdpSpeed | null>(null);
+  /** A mode picked, waiting for a yes: the session connects again. */
+  let askSpeed = $state<RdpSpeed | null>(null);
+  /** The server says the link is weak. */
+  let weak = $state(false);
+  const slower = $derived<RdpSpeed | null>(speed === 'lan' ? 'broadband' : speed === 'broadband' ? 'modem' : null);
+  async function answerSpeed(yes: boolean) {
+    const want = askSpeed;
+    askSpeed = null;
+    if (yes && want && id !== null) {
+      try {
+        await api.rdpQuality(id, want);
+        speed = want;
+        weak = false;
+      } catch (e) {
+        fileState.notice = String(e);
+      }
+    }
+    await tick();
+    canvas.focus();
+  }
+  $effect(() => {
+    if (locked) askSpeed = null;
+  });
   // A window resized while this tab was hidden, or behind the lock screen: the server follows
   // once it is shown.
   $effect(() => {
+    void ratio;
     if (active && !locked) untrack(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(follow, 400); });
   });
   onMount(() => {
     // The desktop is opaque; `desynchronized` skips a step to the screen where the engine can.
     ctx = canvas.getContext('2d', { alpha: false, desynchronized: true })!;
     const observer = new ResizeObserver(() => {
+      area = { w: box.offsetWidth, h: box.offsetHeight };
       placeEmbed();
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(follow, 400);
@@ -378,7 +507,7 @@
     if (embed === null) return;
     const r = box.getBoundingClientRect();
     const k = dpr();
-    const covered = document.querySelector('dialog[open], [role="menu"]') !== null;
+    const covered = document.querySelector('dialog[open], [role="menu"], [data-cover]') !== null;
     const rect = active && !covered && r.width > 0 && r.height > 0
       ? [Math.round(r.left * k), Math.round(r.top * k), Math.round(r.width * k), Math.round(r.height * k)]
       : null;
@@ -391,6 +520,7 @@
 
   onDestroy(() => {
     acks.stop();
+    onpeek?.(undefined);
     // A focused canvas going away fires no blur: stop capturing system keys explicitly.
     release();
     audio.close();
@@ -428,6 +558,32 @@
   {#if drives}
     <div class="drives" role="status">{t('session.rdp.drives')}</div>
   {/if}
+  <!-- There before connecting, so that the desktop is asked in the size it will have. -->
+  {#if !external && embed === null}
+    {const open = $derived(conn.stage === 'open')}
+    <div class="bar" role="group" aria-label={t('session.rdp.bar')}
+      onwheel={(e) => (e.currentTarget.scrollLeft += e.deltaY)}>
+      {#each COMBOS as [c, keys] (c)}
+        <!-- `mousedown` is stopped so that the desktop keeps the keyboard. -->
+        <button type="button" class="quiet" disabled={!open} title={t('session.rdp.send', { keys })}
+          onmousedown={(e) => e.preventDefault()} onclick={() => combo(c)}>{keys}</button>
+      {/each}
+      <span class="spacer"></span>
+      {#if weak && slower}
+        <button type="button" class="weak" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })} onclick={() => (askSpeed = slower)}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
+      {/if}
+      {#if speed}
+        <label>{t('session.rdp.quality')}
+          <select disabled={!open} value={speed} onchange={(e) => { const want = e.currentTarget.value as RdpSpeed; e.currentTarget.value = speed!; askSpeed = want; }}>
+            {#each Object.entries(SPEEDS) as [v, label] (v)}<option value={v}>{label}</option>{/each}
+          </select></label>
+      {/if}
+      <label>{t('session.rdp.scaling')}
+        <select disabled={!open} value={scaling} onchange={(e) => setScaling(e.currentTarget.value as RdpScaling)}>
+          {#each Object.entries(RDP_SCALINGS) as [v, label] (v)}<option value={v}>{label}</option>{/each}
+        </select></label>
+    </div>
+  {/if}
   <div class="screen" bind:this={box}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <canvas
@@ -435,8 +591,9 @@
       tabindex={external || embed !== null ? -1 : 0}
       inert={keyAsked}
       aria-label={t('session.rdp.desktop')}
-      style:width="{size.width}px"
-      style:height="{size.height}px"
+      class={{ pixels: zoom() > 1 }}
+      style:width="{desk.w * shown}px"
+      style:height="{desk.h * shown}px"
       style:cursor={cursor}
       onmousemove={(e) => queue({ MouseMove: pos(e) })}
       onpointerdown={(e) => canvas.setPointerCapture(e.pointerId)}
@@ -474,6 +631,9 @@
     <SecurityKeyPrompt prompt={keyPrompt} visible={active} keyboard={active && keyboard} onreply={keyReply} />
   {/if}
   <SessionOverlay {conn} cert {ongiveup} keyboard={active && keyboard} />
+  {#if askSpeed}
+    <ConfirmDialog title={t('session.rdp.qualityAsk', { mode: SPEEDS[askSpeed] })} text={t('session.rdp.reconnects')} ok={t('session.rdp.switch')} onanswer={answerSpeed} />
+  {/if}
 </div>
 
 <style>
@@ -481,6 +641,20 @@
   .hidden { visibility: hidden; }
   .screen { position: relative; flex: 1; min-height: 0; overflow: auto; }
   canvas { display: block; outline: none; cursor: default; }
+  .pixels { image-rendering: pixelated; }
+  /* One line, so that a narrow pane does not change the desktop's height. */
+  .bar {
+    flex: none; display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2);
+    /* No scrollbar (it would take height from the desktop): the wheel and focus scroll it. */
+    overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+    font-size: var(--text-sm); background: var(--surface); color: var(--fg); border-bottom: 1px solid var(--line);
+  }
+  .bar::-webkit-scrollbar { display: none; }
+  .bar > * { flex: none; }
+  .bar button, .bar select { height: 28px; font-size: var(--text-sm); }
+  .spacer { flex: 1 0 var(--space-3); }
+  .bar label { display: flex; align-items: center; gap: var(--space-2); margin-left: var(--space-2); color: var(--fg-muted); }
+  .bar .weak { display: flex; align-items: center; gap: var(--space-2); color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
   /* Before the first picture: a quiet note (it waits a moment, so a quick desktop shows no flash). */
   .waiting {
     position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;

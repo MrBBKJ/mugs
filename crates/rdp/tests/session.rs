@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rdp_proto::{Connect, Event, Input, Request};
+use rdp_proto::{Connect, Event, Input, Quality, Request};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -213,7 +213,7 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         keepalive: 30,
         connect_timeout: 20,
         colors: 32,
-        performance_flags: 0,
+        quality: Default::default(),
         sound: false,
         // Offered in every test: the test server has no such channel and must not mind.
         smart_cards: true,
@@ -784,6 +784,23 @@ async fn a_resize_before_display_control_reconnects_at_the_new_size() {
         }
     }
     panic!("the resize never took the reconnect path");
+}
+
+/// Another speed mode: a new connection (with the password the process has), after the app's
+/// yes; frames held back to a few a second still all arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_speed_mode_connects_again_and_still_draws() {
+    let (srv, mut seen) = server().await;
+    let mut p = connected(srv.port).await;
+    let before = srv.accepted();
+    p.send(Request::Quality(Quality {
+        performance_flags: 0x2f,
+        frame_ms: 125,
+        low_sound: true,
+    }))
+    .await;
+    resized_and_alive(&mut p, &mut seen, 800, 600).await;
+    assert_eq!(srv.accepted(), before + 1);
 }
 
 /// The app says no (the file locked, the host or its certificate changed): no new connection,

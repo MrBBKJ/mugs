@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LEAD, MAX_AHEAD, QUIET_AFTER, RdpAudio, deinterleave, startAt } from './rdpAudio.ts';
+import { LEAD, MAX_AHEAD, MAX_LIVE, QUIET_AFTER, RdpAudio, deinterleave, startAt } from './rdpAudio.ts';
 
 test('blocks follow each other, a dry or overlong queue starts over', () => {
   assert.equal(startAt(10, 0), 10 + LEAD, 'first block');
@@ -78,5 +78,14 @@ test('the tab hears of sound, not of silence, and a muted session plays nothing'
   assert.equal(fake.playing(), 1);
   audio.close();
   assert.deepEqual(told, [true, false, true, false], 'the session ended');
+  fake.remove();
+});
+
+test('tiny blocks never pile up past MAX_LIVE', () => {
+  const fake = fakeAudio();
+  const audio = new RdpAudio();
+  const tiny = new Uint8Array(4 * 4); // a few frames: thousands fit within MAX_AHEAD
+  for (let i = 0; i < 3 * MAX_LIVE; i++) audio.play(44_100, 2, tiny);
+  assert.ok(fake.playing() <= MAX_LIVE, `${fake.playing()} blocks queued`);
   fake.remove();
 });

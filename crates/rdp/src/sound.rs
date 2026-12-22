@@ -35,13 +35,39 @@ const fn pcm(rate: u32) -> AudioFormat {
 
 /// CD quality first; 22.05 kHz for a server that offers no better.
 static FORMATS: [AudioFormat; 2] = [pcm(44_100), pcm(22_050)];
+/// A slow link: the lower rate first (the server may still take the other).
+static LOW_FORMATS: [AudioFormat; 2] = [pcm(22_050), pcm(44_100)];
+
+/// Most sound blocks passed on in a second. Windows sends a few to some tens; a server
+/// sending thousands of tiny ones would have the webview make an audio node for each.
+const MAX_BLOCKS: u32 = 200;
+
+/// Counts blocks in the current second.
+#[derive(Default)]
+pub struct Rate {
+    since: Option<std::time::Instant>,
+    blocks: u32,
+}
+
+impl Rate {
+    pub fn allows(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .since
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(1))
+        {
+            (self.since, self.blocks) = (Some(now), 0);
+        }
+        self.blocks = self.blocks.saturating_add(1);
+        self.blocks <= MAX_BLOCKS
+    }
+}
 
 #[derive(Debug)]
-struct Speaker(mpsc::Sender<Block>);
+struct Speaker(mpsc::Sender<Block>, bool);
 
 impl RdpsndClientHandler for Speaker {
     fn get_formats(&self) -> &[AudioFormat] {
-        &FORMATS
+        if self.1 { &LOW_FORMATS } else { &FORMATS }
     }
 
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
@@ -137,9 +163,9 @@ impl AnyOrder {
 pub struct SafeRdpsnd(Rdpsnd, AnyOrder);
 
 impl SafeRdpsnd {
-    pub fn new(blocks: mpsc::Sender<Block>) -> Self {
+    pub fn new(blocks: mpsc::Sender<Block>, low: bool) -> Self {
         Self(
-            Rdpsnd::new(Box::new(Speaker(blocks))),
+            Rdpsnd::new(Box::new(Speaker(blocks, low))),
             AnyOrder::new("static"),
         )
     }
@@ -172,9 +198,9 @@ const MAX_OPEN: usize = 4;
 
 impl SafeRdpsndDvc {
     /// `open`: shared by the channels of one session, to count them.
-    pub fn new(blocks: mpsc::Sender<Block>, open: std::sync::Arc<()>) -> Self {
+    pub fn new(blocks: mpsc::Sender<Block>, open: std::sync::Arc<()>, low: bool) -> Self {
         Self(
-            RdpsndDvc::new(Box::new(Speaker(blocks))),
+            RdpsndDvc::new(Box::new(Speaker(blocks, low))),
             AnyOrder::new("dynamic"),
             open,
         )
@@ -221,7 +247,7 @@ mod tests {
 
     fn speaker() -> (Speaker, mpsc::Receiver<Block>) {
         let (tx, rx) = mpsc::channel(QUEUE);
-        (Speaker(tx), rx)
+        (Speaker(tx, false), rx)
     }
 
     #[test]
@@ -287,8 +313,8 @@ mod tests {
             vec![message(7, &[0; 3]), formats(), training],
         ] {
             let (tx, mut rx) = mpsc::channel(QUEUE);
-            let mut fixed = SafeRdpsnd::new(tx.clone());
-            let mut dynamic = SafeRdpsndDvc::new(tx, Default::default());
+            let mut fixed = SafeRdpsnd::new(tx.clone(), false);
+            let mut dynamic = SafeRdpsndDvc::new(tx, Default::default(), false);
             // Opened, closed and opened again: the second time starts from the beginning.
             for id in [5, 6] {
                 dynamic.start(id).unwrap();
@@ -307,6 +333,14 @@ mod tests {
                 assert_eq!(block, Some(vec![1, 2, 3, 4]), "{before:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_flood_of_blocks_is_cut_to_the_limit() {
+        let (mut rate, start) = (Rate::default(), std::time::Instant::now());
+        let passed = (0..1000).filter(|_| rate.allows(start)).count();
+        assert_eq!(passed, MAX_BLOCKS as usize);
+        assert!(rate.allows(start + std::time::Duration::from_secs(1)));
     }
 
     #[test]

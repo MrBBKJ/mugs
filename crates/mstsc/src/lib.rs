@@ -767,6 +767,31 @@ mod win {
     }
 }
 
+/// How long ago this computer had keyboard or mouse input, in any window. Elsewhere than on
+/// Windows (no client of its own there) zero.
+#[cfg_attr(windows, allow(unsafe_code))]
+pub fn input_idle() -> std::time::Duration {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut last = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        // SAFETY: a structure of the size it says; GetTickCount takes nothing.
+        unsafe {
+            if GetLastInputInfo(&mut last) == 0 {
+                // Unknown: not counted, so the lock comes.
+                return std::time::Duration::MAX;
+            }
+            std::time::Duration::from_millis(GetTickCount().wrapping_sub(last.dwTime).into())
+        }
+    }
+    #[cfg(not(windows))]
+    std::time::Duration::ZERO
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

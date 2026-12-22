@@ -30,12 +30,13 @@ use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, fast_path};
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, split_tokio_framed};
-use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Request};
+use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Quality, Request};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -197,6 +198,8 @@ async fn run(
     let mut reconnecting = false;
     // Not shown in the app (kept over a reconnect).
     let mut hidden = false;
+    // The app was told the link is weak (kept over a reconnect too).
+    let mut weak = false;
     loop {
         // The channel only for a host where security keys are on: else the server is refused.
         let security_keys = c.security_keys.then(|| keys.listener());
@@ -285,20 +288,29 @@ async fn run(
             &mut requests,
             (&notes_tx, &mut notes),
             &local,
-            (&mut sound, &cards_ready, &mut keys, &mut hidden, &*locked),
+            (
+                &mut sound,
+                &cards_ready,
+                &mut keys,
+                &mut hidden,
+                &*locked,
+                c.quality,
+                &mut weak,
+            ),
             events,
         )
         .await
         {
-            Ok(Flow::Reconnect(w, h, scale)) => {
+            Ok(Flow::Reconnect(w, h, scale, quality)) => {
                 reconnecting = true;
                 size = DesktopSize {
                     width: w,
                     height: h,
                 };
-                c.scale = scale;
+                c.scale = scale.unwrap_or(c.scale);
+                c.quality = quality.unwrap_or(c.quality);
                 let _ = events.send(Event::MayReconnect).await;
-                if !may_reconnect(&mut requests, &mut size, &mut c.scale, &mut hidden).await {
+                if !may_reconnect(&mut requests, &mut size, &mut c, &mut hidden).await {
                     c.password.zeroize();
                     return trs!(
                         "Nie połączono ponownie: plik z hostami jest zablokowany albo zmieniły się ustawienia hosta lub klucz serwera.",
@@ -328,7 +340,7 @@ async fn run(
 async fn may_reconnect(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     size: &mut DesktopSize,
-    scale: &mut u32,
+    c: &mut Connect,
     hidden: &mut bool,
 ) -> bool {
     loop {
@@ -343,9 +355,10 @@ async fn may_reconnect(
                     width: width.max(200),
                     height: height.max(200),
                 };
-                *scale = s.clamp(100, 500);
+                c.scale = s.clamp(100, 500);
             }
             Some(Request::Visible(shown)) => *hidden = !shown,
+            Some(Request::Quality(q)) => c.quality = q,
             Some(Request::Close) | None => return false,
             Some(_) => {}
         }
@@ -380,7 +393,7 @@ fn on_newer_graphics(stage: &ironrdp_session::ActiveStage) -> bool {
 /// The dynamic channels offered to the server: resizing, the newer graphics, and sound if it
 /// plays here.
 fn dynamic_channels(
-    sound: Option<&mpsc::Sender<sound::Block>>,
+    (sound, low): (Option<&mpsc::Sender<sound::Block>>, bool),
     graphics: bool,
 ) -> ironrdp_dvc::DrdynvcClient {
     let mut channels = ironrdp_dvc::DrdynvcClient::new()
@@ -399,7 +412,7 @@ fn dynamic_channels(
     // A new one for each opening: one registered channel would be refused while it is open.
     let open = std::sync::Arc::new(());
     channels.with_dynamic_channel_factory(ironrdp_rdpsnd::client::DVC_CHANNEL_NAME, move || {
-        sound::SafeRdpsndDvc::new(sound.clone(), open.clone())
+        sound::SafeRdpsndDvc::new(sound.clone(), open.clone(), low)
     })
 }
 
@@ -481,7 +494,7 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         pointer_software_rendering: false,
         multitransport_flags: None,
         compression_type: Some(CompressionType::K64),
-        performance_flags: PerformanceFlags::from_bits_truncate(c.performance_flags),
+        performance_flags: PerformanceFlags::from_bits_truncate(c.quality.performance_flags),
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
@@ -538,7 +551,8 @@ async fn connect(
     }
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
-    let mut drdynvc = dynamic_channels(c.sound.then_some(sound), newer_graphics(c));
+    let low = c.quality.low_sound;
+    let mut drdynvc = dynamic_channels((c.sound.then_some(sound), low), newer_graphics(c));
     if let Some(listener) = security_keys {
         drdynvc = drdynvc.with_listener(listener);
     }
@@ -554,10 +568,10 @@ async fn connect(
     // a server talks on RDPDR only with RDPSND there too (MS-RDPEFS, Appendix A <1>): with
     // smart cards it is there, and what comes on it is dropped.
     if c.sound {
-        connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone()));
+        connector = connector.with_static_channel(sound::SafeRdpsnd::new(sound.clone(), low));
     } else if cards.is_some() {
         let (nowhere, _) = mpsc::channel(1);
-        connector = connector.with_static_channel(sound::SafeRdpsnd::new(nowhere));
+        connector = connector.with_static_channel(sound::SafeRdpsnd::new(nowhere, low));
     }
 
     // Without an RDPDR channel some Windows servers send no sound either: their Remote Audio is
@@ -639,7 +653,8 @@ async fn connect(
 }
 
 enum Flow {
-    Reconnect(u16, u16, u32),
+    /// Connect again at this size; the scale or the mode, if it is another now.
+    Reconnect(u16, u16, Option<u32>, Option<Quality>),
     Ended(String),
 }
 
@@ -926,6 +941,22 @@ fn rows_per_band(width: u16) -> u16 {
     (MAX_FRAME_BYTES / row_bytes).clamp(1, usize::from(u16::MAX)) as u16
 }
 
+/// Whether the link, as the server measured it, is one to suggest a slower mode on: an answer
+/// after 150 ms or more, or under 2 Mbit/s (none or 0: not measured).
+fn weak_link(rtt_ms: u32, kbps: Option<u32>) -> bool {
+    rtt_ms >= 150 || kbps.is_some_and(|k| (1..2000).contains(&k))
+}
+
+/// The smallest rectangle with both.
+fn around(a: &InclusiveRectangle, b: &InclusiveRectangle) -> InclusiveRectangle {
+    InclusiveRectangle {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
 /// Two changed rectangles as one, if that sends little that neither of them has.
 fn joined(a: &InclusiveRectangle, b: &InclusiveRectangle) -> Option<InclusiveRectangle> {
     /// Pixels more than the two have: cheaper than one more message to the app.
@@ -934,12 +965,7 @@ fn joined(a: &InclusiveRectangle, b: &InclusiveRectangle) -> Option<InclusiveRec
         u64::from(r.right.saturating_sub(r.left) + 1)
             * u64::from(r.bottom.saturating_sub(r.top) + 1)
     };
-    let both = InclusiveRectangle {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    };
+    let both = around(a, b);
     (area(&both) <= area(a) + area(b) + SLACK).then_some(both)
 }
 
@@ -1009,13 +1035,15 @@ async fn session(
     local: &clipboard::Local,
     // What comes off this loop besides notes: sound to play, smart card answers to send, and
     // requests for a security key.
-    (sound, cards_ready, keys, hidden, locked): (
+    (sound, cards_ready, keys, hidden, locked, quality, weak): (
         &mut mpsc::Receiver<sound::Block>,
         &tokio::sync::Notify,
         &mut webauthn::Keys,
         &mut bool,
         // The hosts file is locked.
         &AtomicBool,
+        Quality,
+        &mut bool,
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
@@ -1080,6 +1108,10 @@ async fn session(
     // The picture changed here and not sent yet (with others that came at once), and since when.
     let mut changed: Option<InclusiveRectangle> = None;
     let mut since = std::time::Instant::now();
+    // A slower mode: the picture goes to the app only this often, as one rectangle.
+    let every = Duration::from_millis(quality.frame_ms.into());
+    let mut sent = tokio::time::Instant::now();
+    let mut blocks = sound::Rate::default();
     // Some of the desktop came: there is something to show again after being hidden.
     let mut drawn = false;
     let mut suppressible = result.suppress_output_support;
@@ -1103,10 +1135,13 @@ async fn session(
                 };
             }
             if early.is_none()
+                && sent.elapsed() >= every
                 && let Some(r) = changed.take()
-                && !send_rect(&image, &r, events).await
             {
-                break closed_by_app();
+                sent = tokio::time::Instant::now();
+                if !send_rect(&image, &r, events).await {
+                    break closed_by_app();
+                }
             }
         }
         // The hold is counted from the last turn that listened to everything: rectangles that do
@@ -1146,7 +1181,7 @@ async fn session(
                         // was playing, until the next connection: connect again at once.
                         // On the newer graphics channel a resize does not stop the session.
                         if !on_newer_graphics(&stage) && heard.is_some_and(|t| t.elapsed() < PLAYING) {
-                            return Ok(Flow::Reconnect(w as u16, h as u16, scale));
+                            return Ok(Flow::Reconnect(w as u16, h as u16, Some(scale), None));
                         }
                         match stage.encode_resize(w, h, Some(scale), None) {
                             Some(Ok(frame)) => {
@@ -1156,7 +1191,7 @@ async fn session(
                             // Not sent: the session goes on at its size (the next resize tries again).
                             Some(Err(_)) => Vec::new(),
                             // No live resize on this server: reconnect at the new size.
-                            None => return Ok(Flow::Reconnect(w as u16, h as u16, scale)),
+                            None => return Ok(Flow::Reconnect(w as u16, h as u16, Some(scale), None)),
                         }
                     }
                     // Sent before the lock, read after it: not offered any more.
@@ -1249,10 +1284,20 @@ async fn session(
                         };
                         cliprdr(&mut stage, ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(response))?
                     }
+                    Request::Quality(q) if q != quality => {
+                        // At the size last asked for, even if the server has not answered yet.
+                        let (w, h, scale) = match asked {
+                            Some((w, h, scale)) => (w, h, Some(scale)),
+                            None => (image.width(), image.height(), None),
+                        };
+                        return Ok(Flow::Reconnect(w, h, scale, Some(q)));
+                    }
+                    Request::Quality(_) => Vec::new(),
                     // Asked once: a closed stdin would otherwise make every turn of this loop
                     // send another Shutdown Request. The server's answer ends the session;
                     // `CLOSE_WAIT` after it ends it if none comes.
                     Request::Close => {
+                        keys.close();
                         closing_since = Some(tokio::time::Instant::now());
                         stage.graceful_shutdown()?
                     }
@@ -1332,11 +1377,16 @@ async fn session(
                 }
                 // Never `None`: `run` keeps a sender for the next connection.
                 Some(block) = sound.recv() => {
-                    heard = Some(std::time::Instant::now());
-                    let _ = events.send(Event::Audio { rate: block.rate, channels: block.channels, pcm: block.pcm }).await;
+                    let now = std::time::Instant::now();
+                    heard = Some(now);
+                    if blocks.allows(now) {
+                        let _ = events.send(Event::Audio { rate: block.rate, channels: block.channels, pcm: block.pcm }).await;
+                    }
                     Vec::new()
                 }
                 () = cards_ready.notified() => cards::replies(&mut stage)?,
+                // What waited for its turn goes even when the server has gone quiet.
+                () = tokio::time::sleep_until(sent + every), if changed.is_some() && !every.is_zero() => Vec::new(),
                 note = notes.recv() => match note {
                     Some(clipboard::Note::Cliprdr(m)) => cliprdr(&mut stage, m)?,
                     Some(clipboard::Note::RemoteText(text)) => {
@@ -1439,6 +1489,11 @@ async fn session(
                     if *hidden {
                         continue;
                     }
+                    // Held for longer: one rectangle around all of it.
+                    if !every.is_zero() {
+                        changed = Some(changed.map_or(region.clone(), |c| around(&c, &region)));
+                        continue;
+                    }
                     match changed.as_ref().map(|c| joined(c, &region)) {
                         Some(Some(both)) => changed = Some(both),
                         apart => {
@@ -1503,7 +1558,9 @@ async fn session(
                             }
                             // After our resize: try the new size by connecting again.
                             Err(e) => match asked {
-                                Some((w, h, scale)) => return Ok(Flow::Reconnect(w, h, scale)),
+                                Some((w, h, scale)) => {
+                                    return Ok(Flow::Reconnect(w, h, Some(scale), None));
+                                }
                                 None => return Err(e),
                             },
                         };
@@ -1611,6 +1668,19 @@ async fn session(
                         }
                     }
                 }
+                ActiveStageOutput::AutoDetect(
+                    AutoDetectRequest::NetworkCharacteristicsResult {
+                        bandwidth_kbps,
+                        average_rtt_ms,
+                        ..
+                    },
+                ) => {
+                    let now = weak_link(average_rtt_ms, bandwidth_kbps);
+                    if now != *weak {
+                        *weak = now;
+                        let _ = events.send(Event::WeakLink(now)).await;
+                    }
+                }
                 ActiveStageOutput::Terminate(reason) => {
                     break 'outer tr!(
                         "Serwer zakończył sesję ({reason}).",
@@ -1657,6 +1727,10 @@ mod tests {
         assert!(joined(&row, &r(10, 10, 20, 20)).is_some());
         // Opposite corners would send the whole desktop.
         assert!(joined(&r(0, 0, 63, 63), &r(1856, 1016, 1919, 1079)).is_none());
+        let all = around(&r(0, 0, 63, 63), &r(1856, 1016, 1919, 1079));
+        assert_eq!(all, r(0, 0, 1919, 1079));
+        assert!(weak_link(150, None) && weak_link(10, Some(1999)));
+        assert!(!weak_link(149, Some(0)) && !weak_link(10, Some(2000)));
         // The largest desktop does not overflow.
         let all = r(0, 0, 8191, 8191);
         assert_eq!(joined(&all, &all), Some(all.clone()));
@@ -1668,7 +1742,7 @@ mod tests {
     fn the_sound_channel_can_be_opened_again_while_open() {
         use ironrdp_svc::SvcProcessor as _;
         let (tx, _rx) = mpsc::channel(sound::QUEUE);
-        let mut channels = dynamic_channels(Some(&tx), true);
+        let mut channels = dynamic_channels((Some(&tx), false), true);
         let open = |channels: &mut ironrdp_dvc::DrdynvcClient, id: u8| {
             let request = [&[0x10, id][..], b"AUDIO_PLAYBACK_DVC\0"].concat();
             let sent = channels.process(&request).unwrap();
@@ -1686,13 +1760,13 @@ mod tests {
         channels.process(&[0x40, 5]).unwrap();
         assert!(open(&mut channels, 7));
         // Sound off: refused.
-        assert!(!open(&mut dynamic_channels(None, true), 3));
+        assert!(!open(&mut dynamic_channels((None, false), true), 3));
     }
 
     #[test]
     fn the_graphics_channel_is_open_once_at_a_time() {
         use ironrdp_svc::SvcProcessor as _;
-        let mut channels = dynamic_channels(None, true);
+        let mut channels = dynamic_channels((None, false), true);
         let open = |channels: &mut ironrdp_dvc::DrdynvcClient, id: u8| {
             let request = [&[0x10, id][..], ironrdp_egfx::CHANNEL_NAME.as_bytes(), &[0]].concat();
             let sent = channels.process(&request).unwrap();
@@ -1705,7 +1779,10 @@ mod tests {
         assert!(!open(&mut channels, 4), "refused while open");
         channels.process(&[0x40, 3]).unwrap();
         assert!(open(&mut channels, 5), "opened again after it closed");
-        assert!(!open(&mut dynamic_channels(None, false), 3), "turned off");
+        assert!(
+            !open(&mut dynamic_channels((None, false), false), 3),
+            "turned off"
+        );
     }
 
     #[test]
@@ -1799,7 +1876,7 @@ mod tests {
     #[test]
     fn an_oversized_dynamic_channel_message_closes_its_channel() {
         use ironrdp_svc::SvcProcessor as _;
-        let mut channels = dynamic_channels(None, true);
+        let mut channels = dynamic_channels((None, false), true);
         // Capabilities (version 3), then the server opens the graphics channel, id 7.
         channels
             .process(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])

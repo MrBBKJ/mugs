@@ -339,3 +339,25 @@ fn on_windows_a_tab_nobody_looks_at_asks_first() {
     s.keys.done(2);
     assert!(s.prompts.try_recv().is_err());
 }
+
+#[test]
+fn a_blocked_or_missing_pin_is_not_told_before_a_yes() {
+    let blocked = || {
+        let mut key = jan();
+        key.tries = 0;
+        key
+    };
+    let unset = || {
+        let mut key = jan();
+        key.pin = None;
+        key
+    };
+    for key in [blocked as fn() -> SimKey, unset] {
+        let mut s = session(true, key);
+        s.keys.asked(sign_in(1, true), true);
+        s.prompt("failed");
+        let (_, answer) = s.answer();
+        assert_eq!(answer.hresult, FAILED);
+        assert!(answer.ctap.is_empty() && answer.product.is_empty());
+    }
+}

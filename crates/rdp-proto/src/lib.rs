@@ -155,6 +155,21 @@ pub enum Request {
     /// sent and the server is asked to stop sending the picture; shown again, the whole desktop.
     /// Last, so earlier messages keep their numbers.
     Visible(bool),
+    /// Another speed mode: the server takes it only at a connect, so the process connects again
+    /// (with the password it has) after the usual [`Event::MayReconnect`]. Last, as above.
+    Quality(Quality),
+}
+
+/// What a speed mode changes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quality {
+    /// What the server leaves out (RDP performance flags).
+    pub performance_flags: u32,
+    /// Changes of the picture go to the app at most this often (ms); 0: as they come. The
+    /// protocol has no frame rate of its own: the server sends what it sends.
+    pub frame_ms: u16,
+    /// Sound at 22.05 kHz preferred over 44.1 kHz.
+    pub low_sound: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -184,8 +199,7 @@ pub struct Connect {
     pub connect_timeout: u32,
     /// Colour depth (16, 24 or 32 bits).
     pub colors: u8,
-    /// Visual effects off for slower links (RDP performance flags).
-    pub performance_flags: u32,
+    pub quality: Quality,
     /// Play the server's sound here (the RDPSND channel); `false`: the channel is not offered
     /// and the server plays nothing for this session.
     pub sound: bool,
@@ -325,6 +339,8 @@ pub enum Event {
     /// A new connection to the server is needed (a resize): it waits for [`Request::Reconnect`],
     /// as only the app knows whether the file is unlocked and the certificate still trusted.
     MayReconnect,
+    /// The server measured the link and it became weak, or good again. Last, as above.
+    WeakLink(bool),
 }
 
 /// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
@@ -386,7 +402,8 @@ impl Wipe for Request {
             | Request::SecurityKeyBySystem(_)
             | Request::Locked(_)
             | Request::Reconnect(_)
-            | Request::Visible(_) => true,
+            | Request::Visible(_)
+            | Request::Quality(_) => true,
         }
     }
 }
@@ -412,7 +429,8 @@ impl Wipe for Event {
             | Event::SecurityKey(_)
             | Event::SecurityKeyStopped(_)
             | Event::SecurityKeyDone(_)
-            | Event::MayReconnect => true,
+            | Event::MayReconnect
+            | Event::WeakLink(_) => true,
         }
     }
 }
@@ -559,7 +577,10 @@ mod tests {
             keepalive: 0,
             connect_timeout: 20,
             colors: 16,
-            performance_flags: 1,
+            quality: Quality {
+                performance_flags: 1,
+                ..Quality::default()
+            },
             sound: true,
             smart_cards: false,
             security_keys: false,
@@ -691,7 +712,7 @@ mod tests {
             keepalive: 30,
             connect_timeout: 20,
             colors: 32,
-            performance_flags: 0,
+            quality: Quality::default(),
             sound: false,
             smart_cards: false,
             security_keys: false,

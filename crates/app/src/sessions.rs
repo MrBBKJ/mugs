@@ -757,6 +757,10 @@ pub struct Opened {
     auto_log: bool,
     /// Windows' own client shows this computer's drives on the server (a mark in the tab).
     drives: bool,
+    /// Built-in RDP: the speed mode it connected with.
+    rdp_speed: Option<model::RdpSpeed>,
+    /// RDP: the scaling remembered for this host on this computer (`None`: fit the window).
+    rdp_scaling: Option<String>,
     /// Hosts (bastions and target) whose server checked and accepted the password: only
     /// these may have a typed password saved ("Zapisz w hoście"). A key or agent login, Telnet
     /// and Windows' own client (logs in after this returns) never count.
@@ -1247,6 +1251,8 @@ pub async fn session_open_local(
         right_click_paste: defaults.right_click_paste,
         auto_log: false,
         drives: false,
+        rdp_speed: None,
+        rdp_scaling: None,
         password_used: Vec::new(),
     })
 }
@@ -1450,7 +1456,10 @@ async fn open(
             move || on && unlocked(),
         )
     };
-    let rdp_files = Arc::new(crate::rdp_files::RdpFiles::new(file_tx));
+    let mut rdp_files = crate::rdp_files::RdpFiles::new(file_tx);
+    // Nothing the process says about files counts for a host with the clipboard off.
+    rdp_files.no_remote = !conn.rdp_clipboard;
+    let rdp_files = Arc::new(rdp_files);
     // Per hop in `ids` order: the server accepted our password (see `Opened::password_used`).
     let mut used = Vec::new();
     let mut old_openssh = None;
@@ -1588,6 +1597,10 @@ async fn open(
         right_click_paste: conn.right_click_paste,
         auto_log: terminal && conn.auto_log,
         drives: (external || embed.is_some()) && extras.drives,
+        rdp_speed: (protocol == Protocol::Rdp && !external && !embedded).then_some(conn.rdp_speed),
+        rdp_scaling: (protocol == Protocol::Rdp)
+            .then(|| crate::file::Config::load(&store.data).rdp_scaling(host))
+            .flatten(),
         password_used,
     })
 }
@@ -1798,6 +1811,21 @@ struct Rdp {
     security_keys: bool,
 }
 
+/// What a speed mode means to the built-in client. The colour depth stays the host's: 16 and
+/// 24 bits lose the newer graphics channel and H.264.
+fn quality(speed: model::RdpSpeed) -> rdp_proto::Quality {
+    use model::RdpSpeed as S;
+    rdp_proto::Quality {
+        performance_flags: speed.flags(),
+        frame_ms: match speed {
+            S::Lan => 0,
+            S::Broadband => 50,
+            S::Modem => 125,
+        },
+        low_sound: speed == S::Modem,
+    }
+}
+
 /// The built-in RDP client (always directly: RDP never goes through a bastion); also returns
 /// the desktop size.
 async fn open_rdp(
@@ -1857,7 +1885,7 @@ async fn open_rdp(
         keepalive: rdp.keepalive,
         connect_timeout: rdp.timeout,
         colors: rdp.colors,
-        performance_flags: rdp.speed.flags(),
+        quality: quality(rdp.speed),
         sound: rdp.sound,
         smart_cards: rdp.smart_cards,
         security_keys: rdp.security_keys,
@@ -2959,6 +2987,76 @@ pub fn rdp_visible(sessions: State<'_, Sessions>, id: u64, visible: bool) -> Res
     sessions.send(id, Command::Request(rdp_proto::Request::Visible(visible)))
 }
 
+/// A key combination the page cannot type: this computer's system takes it first.
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Combo {
+    CtrlAltDel,
+    Win,
+    AltTab,
+    CtrlEsc,
+    PrintScreen,
+}
+
+impl Combo {
+    /// Releases what is held, presses in order, lets go in reverse.
+    fn input(self) -> Vec<rdp_proto::Input> {
+        let keys: &[u16] = match self {
+            Combo::CtrlAltDel => &[0x1D, 0x38, 0xE053],
+            Combo::Win => &[0xE05B],
+            Combo::AltTab => &[0x38, 0x0F],
+            Combo::CtrlEsc => &[0x1D, 0x01],
+            Combo::PrintScreen => &[0xE037],
+        };
+        let key = |down| move |&scancode: &u16| rdp_proto::Input::Key { scancode, down };
+        std::iter::once(rdp_proto::Input::ReleaseAll)
+            .chain(keys.iter().map(key(true)))
+            .chain(keys.iter().rev().map(key(false)))
+            .collect()
+    }
+}
+
+/// Sends a key combination to a built-in RDP session.
+#[tauri::command]
+pub fn rdp_combo(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    combo: Combo,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    built_in(&sessions, id)?;
+    sessions.send(id, Command::Rdp(combo.input()))
+}
+
+/// Another speed mode for a built-in RDP session: it connects again by itself (the host's
+/// saved mode stays as it is).
+#[tauri::command]
+pub fn rdp_quality(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    speed: model::RdpSpeed,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    built_in(&sessions, id)?;
+    sessions.send(
+        id,
+        Command::Request(rdp_proto::Request::Quality(quality(speed))),
+    )
+}
+
+fn built_in(sessions: &Sessions, id: u64) -> Result<(), String> {
+    match sessions.get(id)?.rdp {
+        true => Ok(()),
+        false => Err(trs!(
+            "To działa tylko we wbudowanym kliencie pulpitu zdalnego.",
+            "This works only in the built-in remote desktop client."
+        )
+        .into()),
+    }
+}
+
 /// Keyboard and mouse input for an RDP session (desktop pixels, PC scancodes).
 #[tauri::command]
 pub fn rdp_input(
@@ -3123,11 +3221,11 @@ pub fn rdp_clipboard_sync(
     if !live.clipboard {
         return Ok(());
     }
+    let left = live.files.as_ref().map(|f| f.left.load(Ordering::Acquire));
     // Files and folders copied here (built-in client): offered by name and size; read only on
     // request.
     // Anything else copied since ends the offer: the server can no longer read those files.
     if let Some(files) = &live.files {
-        let left = files.left.load(Ordering::Acquire);
         let (paths, list) = match crate::rdp_files::local_offer(crate::os_clipboard::files()) {
             Ok(offer) => offer,
             // Nothing is offered, also nothing copied before (empty text ends any offer).
@@ -3143,7 +3241,7 @@ pub fn rdp_clipboard_sync(
         store.require_unlocked()?;
         if !list.is_empty() {
             // Listing a large folder took a while and the user is elsewhere by now.
-            if files.left.load(Ordering::Acquire) != left {
+            if Some(files.left.load(Ordering::Acquire)) != left {
                 return Ok(());
             }
             let offer = offered.set(paths);
@@ -3158,18 +3256,21 @@ pub fn rdp_clipboard_sync(
     }
     // Then text, then an image (as PNG: a screenshot is larger than a message), else nothing:
     // empty text ends an earlier offer (the RDP process ignores it when nothing is on offer).
-    if let Some(text) = crate::os_clipboard::text() {
-        sessions.send(id, Command::Clipboard(text))
+    let command = if let Some(text) = crate::os_clipboard::text() {
+        Command::Clipboard(text)
     } else if let Some(png) =
         crate::os_clipboard::image().and_then(|i| rdp_proto::image::to_png(&i))
     {
-        sessions.send(
-            id,
-            Command::Request(rdp_proto::Request::ClipboardImage(png)),
-        )
+        Command::Request(rdp_proto::Request::ClipboardImage(png))
     } else {
-        sessions.send(id, Command::Clipboard(String::new()))
+        Command::Clipboard(String::new())
+    };
+    // Reading and encoding take a while: not after a lock, nor once the user is elsewhere.
+    store.require_unlocked()?;
+    if live.files.as_ref().map(|f| f.left.load(Ordering::Acquire)) != left {
+        return Ok(());
     }
+    sessions.send(id, command)
 }
 
 /// The user's answer to the question about a security key (`turn`: which one).
@@ -3392,7 +3493,8 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         crate::os_clipboard::files(),
         image(),
     );
-    if let Some(n) = crate::rdp_files::already_on_clipboard(&shown, &held) {
+    let listed = files.list_id();
+    if let Some(n) = crate::rdp_files::already_on_clipboard(listed, &shown, &held) {
         return Ok(n);
     }
     let root = staging_root(&app).ok_or(trs!(
@@ -3444,7 +3546,7 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
     match saved {
         Ok(saved) => {
             let n = saved.files;
-            crate::rdp_files::staging_on_clipboard(dir, shown, saved);
+            crate::rdp_files::staging_on_clipboard(dir, listed, shown, saved);
             Ok(n)
         }
         Err(e) => {
@@ -3457,6 +3559,24 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_combination_lets_everything_go() {
+        use rdp_proto::Input::{Key, ReleaseAll};
+        let key = |scancode, down| Key { scancode, down };
+        assert_eq!(
+            Combo::AltTab.input(),
+            [
+                ReleaseAll,
+                key(0x38, true),
+                key(0x0F, true),
+                key(0x0F, false),
+                key(0x38, false)
+            ]
+        );
+        assert_eq!(quality(model::RdpSpeed::Lan).frame_ms, 0);
+        assert!(quality(model::RdpSpeed::Modem).low_sound);
+    }
 
     /// Only hosts whose server checked the password may get a typed one saved.
     #[test]

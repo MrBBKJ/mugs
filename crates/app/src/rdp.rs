@@ -25,6 +25,8 @@ pub const AUDIO: u8 = 6;
 pub const PLUGIN: u8 = 7;
 /// The question about a security key as JSON (`security_key::Prompt`), or `null`: none.
 pub const SECURITY_KEY: u8 = 8;
+/// The server measured the link: x = 1 weak (suggest a slower mode), 0 good again.
+pub const WEAK_LINK: u8 = 9;
 /// Largest desktop side the webview will size a canvas for (as in the RDP process).
 const MAX_SIDE: u16 = 8192;
 
@@ -457,6 +459,7 @@ pub async fn next(
             Event::SecurityKeyStopped(id) => keys.stopped(id),
             Event::SecurityKeyDone(id) => keys.done(id),
             Event::MayReconnect => reconnect(),
+            Event::WeakLink(weak) => return Some(frame(WEAK_LINK, weak.into(), 0, 0, 0, &[])),
             // An error comes first, then `Closed` with the general reason; both are shown.
             Event::Error { message } => *ended = Some(shown_reason(&message)),
             Event::Closed { reason } => {

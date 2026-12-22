@@ -21,6 +21,7 @@ mod migrate;
 mod os_clipboard;
 mod rdp;
 mod rdp_files;
+mod rdp_import;
 mod security_key;
 mod sessions;
 mod sftp;
@@ -195,6 +196,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sftp::sftp_cancel,
             store::session_look,
             sessions::rdp_input,
+            sessions::rdp_combo,
+            sessions::rdp_quality,
             sessions::rdp_clipboard_sync,
             sessions::rdp_save_files,
             sessions::rdp_clip_files,
@@ -217,6 +220,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             updates::update_check,
             updates::update_open,
             file::settings_rdp_files,
+            file::settings_rdp_scaling,
+            rdp_import::rdp_import,
             file::app_quit,
             sessions::session_log_auto,
             file::vault_move,
@@ -1518,6 +1523,13 @@ mod ipc_tests {
             ("settings_update_check", json!({ "on": false })),
             ("settings_folder", json!({ "kind": "log", "clear": true })),
             ("yubikey_remove", json!({ "serial": 1 })),
+            (
+                "settings_rdp_scaling",
+                json!({ "host": "00000000-0000-0000-0000-000000000001", "mode": "2x" }),
+            ),
+            ("rdp_combo", json!({ "id": 1, "combo": "ctrlAltDel" })),
+            ("rdp_quality", json!({ "id": 1, "speed": "modem" })),
+            ("rdp_import", json!({ "parent": null })),
             (
                 "settings_rdp_files",
                 json!({ "clipboard": false, "maxFileGb": 1, "maxTotalGb": 1 }),

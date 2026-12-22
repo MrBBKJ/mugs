@@ -155,6 +155,12 @@ impl Keys {
         Listener(self.asked.clone())
     }
 
+    /// The session is closing: the system's window goes, and a late answer is not sent.
+    pub fn close(&mut self) {
+        self.asked.stop();
+        self.asked.state().waiting = None;
+    }
+
     /// The app lets the system have request `id`; what it answers comes on `done`.
     pub fn pass_on(&self, id: u32) {
         let Some(system) = self.asked.system.clone() else {
@@ -481,6 +487,12 @@ ironrdp_core::impl_as_any!(Channel);
 impl DvcProcessor for Channel {
     fn channel_name(&self) -> &str {
         CHANNEL_NAME
+    }
+
+    /// Far above a request; a longer message closes the channel before it is put together.
+    fn max_message_size(&self) -> Option<usize> {
+        // The request wraps the CTAP parameters (at most this) in a CBOR map of its own.
+        Some(2 * MAX_KEY_BYTES)
     }
 
     fn start(&mut self, _: u32) -> PduResult<Vec<DvcMessage>> {

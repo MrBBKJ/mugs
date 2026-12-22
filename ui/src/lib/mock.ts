@@ -613,6 +613,22 @@ function rdpExtras(e: EffectiveView) {
 
 // Fake RDP desktop: a gradient, and a red square where the mouse button goes down.
 interface Desk { out: (b: Uint8Array) => void; w: number; h: number; mouse: { x: number; y: number } }
+/** Scaling remembered per host; speed changes and key combinations asked for. */
+const rdpScalings = new Map<string, string>();
+(window as any).__combos = [] as unknown[];
+(window as any).__qualities = [] as unknown[];
+/** The server says the link is weak (kind 9), or good again with `false`. */
+(window as any).__weak = (on = true) => { for (const d of desks.values()) d.out(msg(9, on ? 1 : 0, 0, 0, 0)); };
+/** `__rdpImport = null`: the file picker is cancelled. */
+let rdpImports = 0;
+function rdpImport(parent: string | null): unknown {
+  if ((window as any).__rdpImport === null) return null;
+  const id = `rdp-import-${++rdpImports}`;
+  const list = parent ? path(parent)?.at(-1)?.children : roots;
+  if (!list) throw 'Nie ma takiego folderu.';
+  list.push({ id, name: `serwer-${rdpImports}`, folder: false, address: 'serwer.example.com', children: [], settings: { protocol: 'rdp', username: 'admin' } });
+  return { added: [id], failed: [{ file: 'uszkodzony.rdp', reason: 'W pliku nie ma adresu serwera.' }] };
+}
 const desks = new Map<number, Desk>();
 const ends = new Map<number, () => void>();
 const externals = new Map<number, { onmessage: (r: string) => void }>();
@@ -693,13 +709,13 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     // Pretend we are on Windows: the control draws itself; the tab only places it.
     const id = nextSession++;
     externals.set(id, a.closed);
-    return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: null, height: null, external: false, embed: id, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e) };
+    return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: null, height: null, external: false, embed: id, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), rdpSpeed: null, rdpScaling: rdpScalings.get(a.host) ?? null };
   }
   if (e.rdpBackend.value === 'system') {
     // Pretend we are on Windows: mstsc runs in its own window, the tab only shows a panel.
     const id = nextSession++;
     externals.set(id, a.closed);
-    return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: null, height: null, external: true, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e) };
+    return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: null, height: null, external: true, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), rdpSpeed: null, rdpScaling: rdpScalings.get(a.host) ?? null };
   }
   if (!e.username) throw { kind: 'failed', message: `Ustaw nazwę użytkownika dla „${host.name}”.` };
   // For trying the screens: `__rdpFail = 'message'` refuses the next connection, `__rdpPaintDelay`
@@ -724,7 +740,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     d.out(msg(2, 6, 6, 12, 12, p));
     if (navigator.platform.startsWith('Linux')) d.out(msg(7, 0, 0, 0, 0, new TextEncoder().encode('gstreamer1.0-plugins-bad')));
   }, (window as any).__rdpPaintDelay ?? 30);
-  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host] };
+  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
 }
 
 function rdpInput(id: number, input: any[]) {
@@ -854,7 +870,29 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       else (window as any).__key({ step: 'touch' });
       return;
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
-    case 'rdp_visible': ((window as any).__visible ??= []).push([a.id, a.visible]); return;
+    case 'rdp_visible': {
+      ((window as any).__visible ??= []).push([a.id, a.visible]);
+      const d = desks.get(a.id);
+      // Seen again: the whole desktop comes.
+      if (d && a.visible) paint(d);
+      return;
+    }
+    case 'rdp_combo': need(); (window as any).__combos.push([a.id, a.combo]); return;
+    case 'rdp_quality': {
+      need();
+      const d = desks.get(a.id);
+      if (!d) throw 'Sesja jest już zamknięta.';
+      (window as any).__qualities.push([a.id, a.speed]);
+      // The process connects again: the desktop comes anew.
+      setTimeout(() => { d.out(msg(1, 0, 0, d.w, d.h)); paint(d); }, 200);
+      return;
+    }
+    case 'settings_rdp_scaling':
+      need();
+      if (a.mode === 'fit') rdpScalings.delete(a.host);
+      else rdpScalings.set(a.host, a.mode);
+      return;
+    case 'rdp_import': need(); return rdpImport(a.parent);
     case 'rdp_graphics_cards': return [
       { name: 'Intel', plugin: 'va', present: true, package: 'gst-plugin-va', command: 'sudo pacman -S gst-plugin-va' },
       { name: 'NVIDIA', plugin: 'nvcodec', present: false, package: 'gst-plugins-bad-libs', command: 'sudo pacman -S gst-plugins-bad-libs' },

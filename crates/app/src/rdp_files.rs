@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -100,6 +100,10 @@ pub struct RdpFiles {
     pub left: AtomicUsize,
     /// The server's files: index on its list, safe name, size (0: not given).
     pub remote: Mutex<Vec<(u32, ClipFile)>>,
+    /// Which of all server lists of this run `remote` is (0: none yet).
+    list_id: AtomicU64,
+    /// The host's clipboard is off: no list of server files is taken.
+    pub no_remote: bool,
     /// Where pieces go while a save runs (one at a time).
     pub pieces: Mutex<Option<mpsc::Sender<Piece>>>,
     /// Requests to the RDP process. Not the session's command channel: closing the session
@@ -134,6 +138,8 @@ impl RdpFiles {
         RdpFiles {
             offered: Mutex::default(),
             remote: Mutex::default(),
+            list_id: AtomicU64::new(0),
+            no_remote: false,
             pieces: Mutex::default(),
             requests,
             left: AtomicUsize::default(),
@@ -170,14 +176,23 @@ impl RdpFiles {
     pub fn set_remote(&self, files: Vec<ClipFile>) -> Vec<ClipFile> {
         let safe: Vec<(u32, ClipFile)> = (0u32..)
             .zip(files)
+            .filter(|_| !self.no_remote)
             .take(MAX_CLIPBOARD_FILES + 1)
             .map(|(i, f)| (i, incoming(f)))
             .collect();
         let shown = safe.iter().map(|(_, f)| f.clone()).collect();
         *lock(&self.remote) = safe;
+        static LISTS: AtomicU64 = AtomicU64::new(0);
+        self.list_id
+            .store(LISTS.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Release);
         // A download under way is of the old list: dropping its sender ends it with an error.
         lock(&self.pieces).take();
         shown
+    }
+
+    /// Tells one server list from any other, of this session or another one.
+    pub fn list_id(&self) -> u64 {
+        self.list_id.load(Ordering::Acquire)
     }
 
     /// A piece arrived from the RDP process: to the save that asked for it, if one runs.
@@ -792,6 +807,9 @@ pub(crate) fn fresh_staging(root: &Path) -> std::io::Result<PathBuf> {
 /// and what was saved. Only this folder is kept between downloads.
 struct Staged {
     dir: PathBuf,
+    /// [`RdpFiles::list_id`]: names and sizes alone are the server's word, another server (or a
+    /// later copy) may give the same ones.
+    listed: u64,
     list: Vec<ClipFile>,
     saved: Saved,
 }
@@ -799,18 +817,27 @@ struct Staged {
 static ON_CLIPBOARD: Mutex<Option<Staged>> = Mutex::new(None);
 
 /// `saved` in `dir` is now on the clipboard: the previous staging folder is no longer needed.
-pub(crate) fn staging_on_clipboard(dir: PathBuf, list: Vec<ClipFile>, saved: Saved) {
-    let new = Staged { dir, list, saved };
+pub(crate) fn staging_on_clipboard(dir: PathBuf, listed: u64, list: Vec<ClipFile>, saved: Saved) {
+    let new = Staged {
+        dir,
+        listed,
+        list,
+        saved,
+    };
     if let Some(old) = lock(&ON_CLIPBOARD).replace(new) {
         let _ = std::fs::remove_dir_all(old.dir);
     }
 }
 
 /// How many files, if `list` is what the clipboard (`current` paths) already holds from us.
-pub(crate) fn already_on_clipboard(list: &[ClipFile], current: &[PathBuf]) -> Option<usize> {
+pub(crate) fn already_on_clipboard(
+    listed: u64,
+    list: &[ClipFile],
+    current: &[PathBuf],
+) -> Option<usize> {
     let on = lock(&ON_CLIPBOARD);
     let s = on.as_ref()?;
-    (s.list == list && s.saved.top == current).then_some(s.saved.files)
+    (s.listed == listed && s.list == list && s.saved.top == current).then_some(s.saved.files)
 }
 
 /// Most an automatic download (no question asked) may take.
@@ -1554,5 +1581,25 @@ mod tests {
         );
         let small = Limits::from_gb(1, 1).unwrap();
         assert_eq!(small.auto(), small);
+    }
+
+    /// The same names and sizes from another copy (or another server) are not what is on the
+    /// clipboard; a host with the clipboard off has no server files at all.
+    #[test]
+    fn server_lists_are_told_apart_and_refused_with_the_clipboard_off() {
+        let file = ClipFile {
+            name: "a".into(),
+            size: 1,
+            ..ClipFile::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (one, mut off) = (RdpFiles::new(tx.clone()), RdpFiles::new(tx));
+        off.no_remote = true;
+        assert!(off.set_remote(vec![file.clone()]).is_empty());
+        one.set_remote(vec![file.clone()]);
+        let first = one.list_id();
+        one.set_remote(vec![file.clone()]);
+        assert_ne!(one.list_id(), first);
+        assert_ne!(off.list_id(), one.list_id());
     }
 }

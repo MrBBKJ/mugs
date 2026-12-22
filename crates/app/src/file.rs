@@ -90,7 +90,14 @@ pub struct Config {
     /// Minutes between host status checks; 0 = off.
     #[serde(default)]
     pub host_check_minutes: u32,
+    /// How an RDP host's desktop is scaled on this computer, by host id; see [`SCALINGS`].
+    /// Text, not an enum: an unknown value must not lose the other settings.
+    #[serde(default)]
+    pub rdp_scaling: std::collections::BTreeMap<String, String>,
 }
+
+/// Scalings besides the default (fit the window): 1:1, 2x and 3x.
+const SCALINGS: [&str; 3] = ["1:1", "2x", "3x"];
 
 fn default_max_file() -> u32 {
     crate::rdp_files::Limits::DEFAULT_GB.0
@@ -101,6 +108,13 @@ fn default_max_total() -> u32 {
 }
 
 impl Config {
+    pub fn rdp_scaling(&self, host: uuid::Uuid) -> Option<String> {
+        self.rdp_scaling
+            .get(&host.to_string())
+            .filter(|s| SCALINGS.contains(&s.as_str()))
+            .cloned()
+    }
+
     pub fn rdp_limits(&self) -> crate::rdp_files::Limits {
         let (f, t) = crate::rdp_files::Limits::DEFAULT_GB;
         crate::rdp_files::Limits::from_gb(self.rdp_max_file_gb, self.rdp_max_total_gb)
@@ -131,6 +145,7 @@ impl Default for Config {
             rdp_max_file_gb: default_max_file(),
             rdp_max_total_gb: default_max_total(),
             host_check_minutes: 0,
+            rdp_scaling: Default::default(),
         }
     }
 }
@@ -1215,6 +1230,14 @@ pub fn start(app: AppHandle) {
 }
 
 pub(crate) fn auto_lock(store: &Store, sessions: &Sessions) {
+    auto_lock_after(store, sessions, mstsc::input_idle);
+}
+
+/// Keys and mouse this recent count: the check runs every [`POLL`].
+const RECENT_INPUT: Duration = Duration::from_secs(10);
+
+/// `idle`: how long ago this computer last had keyboard or mouse input.
+fn auto_lock_after(store: &Store, sessions: &Sessions, idle: fn() -> Duration) {
     {
         let open = store.lock();
         if open.is_none() {
@@ -1232,10 +1255,10 @@ pub(crate) fn auto_lock(store: &Store, sessions: &Sessions) {
                 "The file was locked after {minutes} min without activity."
             ),
         });
-    } else if sessions.windows_client_open() || sessions.transferring() {
-        // Work in Windows' own client never reaches the page, and a long transfer needs no
-        // keys (decisions of the user, 2026-12-03). Checked after the due time, so a long
-        // sleep still locks.
+    } else if sessions.transferring() || (sessions.windows_client_open() && idle() < RECENT_INPUT) {
+        // Work in Windows' own client never reaches the page (so the system is asked whether
+        // anyone types at all), and a long transfer needs no keys (decisions of the user,
+        // 2026-12-03). Checked after the due time, so a long sleep still locks.
         store.file.touch();
     }
 }
@@ -1531,6 +1554,22 @@ pub fn settings_rdp_files(
     config.rdp_files_clipboard = clipboard;
     config.rdp_max_file_gb = max_file_gb;
     config.rdp_max_total_gb = max_total_gb;
+    config.save(&store.data)
+}
+
+/// Remembers on this computer how a host's desktop is scaled: "fit" (the default), "1:1",
+/// "2x" or "3x".
+#[tauri::command]
+pub fn settings_rdp_scaling(store: State<'_, Store>, host: uuid::Uuid, mode: String) -> Res<()> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    if mode == "fit" {
+        config.rdp_scaling.remove(&host.to_string());
+    } else if SCALINGS.contains(&mode.as_str()) {
+        config.rdp_scaling.insert(host.to_string(), mode);
+    } else {
+        return Err(trs!("Nieznane skalowanie.", "Unknown scaling.").into());
+    }
     config.save(&store.data)
 }
 
@@ -2672,14 +2711,20 @@ mod tests {
         };
         // Just under the limit: not locked, and the activity is renewed.
         idle(14 * 60);
-        auto_lock(&store, &sessions);
+        auto_lock_after(&store, &sessions, || Duration::ZERO);
         assert!(store.lock().is_some());
         assert!(store.file.last_activity.lock().unwrap().0.elapsed() < Duration::from_secs(5));
         // Over it (e.g. the computer slept): locked even with the session open.
         store.file.last_activity.lock().unwrap().1 =
             SystemTime::now() - Duration::from_secs(16 * 60);
-        auto_lock(&store, &sessions);
+        auto_lock_after(&store, &sessions, || Duration::ZERO);
         assert!(store.lock().is_none(), "auto-locked");
+        // A client left open with nobody at the computer does not keep the file unlocked.
+        let before = (Instant::now() - Duration::from_secs(60), SystemTime::now());
+        *store.file.last_activity.lock().unwrap() = before;
+        sessions.fake_windows_client();
+        auto_lock_after(&store, &sessions, || RECENT_INPUT);
+        assert_eq!(*store.file.last_activity.lock().unwrap(), before);
     }
 
     #[test]

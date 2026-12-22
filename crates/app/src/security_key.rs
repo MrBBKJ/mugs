@@ -261,8 +261,8 @@ impl SecurityKeys {
             if keys.by_system {
                 keys.pass_on(&run, seen);
             } else {
-                let (result, about) = keys.work(&run);
-                keys.finish(&run, result, about);
+                let (result, about, agreed) = keys.work(&run);
+                keys.finish(&run, result, about, agreed);
             }
             keys.threads.fetch_sub(1, Ordering::AcqRel);
         });
@@ -352,6 +352,7 @@ impl SecurityKeys {
             keys: self,
             run,
             touching: false,
+            agreed: false,
         };
         // Asked after `now` was set: locking the file cancels what is in it.
         let refused = if !(self.unlocked)() {
@@ -368,7 +369,7 @@ impl SecurityKeys {
         } else {
             Error::Stopped
         };
-        self.finish(run, Err(refused), KeyAnswer::default());
+        self.finish(run, Err(refused), KeyAnswer::default(), false);
     }
 
     /// The system is done: it answered the server itself.
@@ -380,8 +381,10 @@ impl SecurityKeys {
         }
     }
 
-    fn work(&self, run: &Running) -> (Result<Vec<u8>, Error>, KeyAnswer) {
+    fn work(&self, run: &Running) -> (Result<Vec<u8>, Error>, KeyAnswer, bool) {
         let mut about = KeyAnswer::default();
+        // The user said yes (a button or the PIN) in the tab.
+        let mut agreed = false;
         let result = (|| {
             // Asked here, after `now` was set: locking the file cancels what is in it.
             if !(self.unlocked)() {
@@ -394,14 +397,18 @@ impl SecurityKeys {
                 keys: self,
                 run,
                 touching: false,
+                agreed: false,
             };
-            fido::run(&mut *key, &info, &run.op, &mut user)
+            let done = fido::run(&mut *key, &info, &run.op, &mut user);
+            agreed = user.agreed;
+            done
         })();
-        // A question without the user does not tell which key is plugged in.
-        if run.op.probe && result.is_err() {
+        // A question without the user does not tell which key is plugged in, nor does one that
+        // failed before the user agreed to it (no PIN set, PIN blocked).
+        if result.is_err() && !agreed {
             about = KeyAnswer::default();
         }
-        (result, about)
+        (result, about, agreed)
     }
 
     /// The key plugged in; waits for one.
@@ -436,7 +443,13 @@ impl SecurityKeys {
         }
     }
 
-    fn finish(&self, run: &Running, result: Result<Vec<u8>, Error>, about: KeyAnswer) {
+    fn finish(
+        &self,
+        run: &Running,
+        result: Result<Vec<u8>, Error>,
+        about: KeyAnswer,
+        agreed: bool,
+    ) {
         let failed = match &result {
             Ok(_) => None,
             Err(Error::Stopped) if run.timed_out() => {
@@ -461,6 +474,12 @@ impl SecurityKeys {
         }
         match result {
             Ok(ctap) => self.answer(run.id, KeyAnswer { ctap, ..about }),
+            // The state of the key's PIN is not told before the user agreed; the tab says it.
+            Err(Error::Key(status::PIN_NOT_SET | status::PIN_BLOCKED))
+                if !agreed && !run.op.probe =>
+            {
+                self.refuse(run.id, FAILED)
+            }
             Err(Error::Key(code)) => {
                 let ctap = vec![code];
                 self.answer(run.id, KeyAnswer { ctap, ..about });
@@ -498,6 +517,8 @@ struct User<'a> {
     run: &'a Running,
     /// A touch was already asked for.
     touching: bool,
+    /// The user confirmed or gave the PIN.
+    agreed: bool,
 }
 
 impl User<'_> {
@@ -523,13 +544,18 @@ impl Ask for User<'_> {
     }
 
     fn confirm(&mut self) -> bool {
-        matches!(self.question(Step::Confirm), Some(Reply::Confirm))
+        let yes = matches!(self.question(Step::Confirm), Some(Reply::Confirm));
+        self.agreed |= yes;
+        yes
     }
 
     fn pin(&mut self, left: Option<u8>, wrong: bool) -> Option<Zeroizing<String>> {
         self.touching = false;
         match self.question(Step::Pin { left, wrong })? {
-            Reply::Pin(pin) => Some(pin),
+            Reply::Pin(pin) => {
+                self.agreed = true;
+                Some(pin)
+            }
             _ => None,
         }
     }

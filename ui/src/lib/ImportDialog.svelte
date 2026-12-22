@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
-  import { api, PROTOCOLS, type ImportPreview, type ImportSource } from './api';
+  import { api, PROTOCOLS, type ImportPreview, type ImportSource, type RdpImported } from './api';
   import Icon from './Icon.svelte';
   import { selectAll, state as pickState, toggleRow } from './importSelect';
   import { t } from './i18n';
@@ -48,8 +48,41 @@
 
   const hostsN = (n: number) => t('host.import.hosts', { n });
 
+  /** `.rdp` files: no preview, the chosen ones become new hosts at once. */
+  let rdp = $state(false);
+  /** The folder they go into (`''`: the top level). */
+  let rdpInto = $state('');
+  let imported = $state<RdpImported | null>(null);
+  const importedNote = (r: RdpImported) => t('host.import.done', { hosts: hostsN(r.added.length), folder: folders.find((f) => f.id === rdpInto)?.label ?? t('host.import.top') });
+  /** Closing, also after an import that left some files out. */
+  function close() {
+    if (imported?.added.length) onclose(rdpInto || imported.added[0], importedNote(imported));
+    else onclose(null);
+  }
+  function rdpSource() {
+    rdp = true;
+    source = path = preview = null;
+    error = '';
+  }
+  async function importRdp() {
+    error = '';
+    busy = true;
+    try {
+      const r = await api.rdpImport(rdpInto || null);
+      if (!r) return;
+      // Kept over another try: what was added before is still reported.
+      imported = { added: [...(imported?.added ?? []), ...r.added], failed: r.failed };
+      if (!r.failed.length) close();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   /** A newly chosen source or file: nothing chosen for the last one carries over. */
   function start(s: ImportSource, p: string | null) {
+    rdp = false;
     preview = null;
     picked = new Set();
     parent = folder = password = '';
@@ -148,10 +181,10 @@
   </details>
 {/snippet}
 
-<dialog bind:this={dialog} class={{ loaded: !!preview }} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); onclose(null); }}>
+<dialog bind:this={dialog} class={{ loaded: !!preview }} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); close(); }}>
   <header>
     <h2 id="import-title">{t(bundle ? 'host.import.fileTitle' : 'host.import.title')}</h2>
-    <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={() => onclose(null)}><Icon name="x" size={16} /></button>
+    <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={close}><Icon name="x" size={16} /></button>
   </header>
   <div class="body">
     {#if !mugs}
@@ -164,11 +197,19 @@
         mRemoteNG…<small>{source === 'mremoteng' && preview?.hosts ? hostsN(preview.hosts) : 'confCons.xml'}</small></button>
       <button type="button" role="radio" aria-checked={source === 'mugs'} class="src" disabled={busy} onclick={() => pick('mugs')}>
         Mugs…<small>{source === 'mugs' && preview?.hosts ? hostsN(preview.hosts) : t('host.import.exportFile')}</small></button>
+      <button type="button" role="radio" aria-checked={rdp} class="src" disabled={busy} onclick={rdpSource}>
+        .rdp<small>{t('host.import.rdpFiles')}</small></button>
     </div>
     {/if}
 
     {#if busy}<p class="hint" role="status">{t('host.import.loading')}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if rdp && imported?.failed.length}
+      <div role="alert">
+        <strong>{t('host.import.failed', { n: imported.failed.length })}</strong>
+        <ul class="skipped">{#each imported.failed as f, i (i)}<li><bdi>{f.file}</bdi>: {f.reason}</li>{/each}</ul>
+      </div>
+    {/if}
 
     {#if preview && source}
       {#if preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword'}
@@ -255,7 +296,19 @@
       {/if}
     {/if}
   </div>
-  {#if preview?.hosts || preview?.mugs}
+  {#if rdp}
+    <footer>
+      <label for="imp-rdp">{t('host.import.into')}</label>
+      <select id="imp-rdp" bind:value={rdpInto} disabled={busy || !!imported?.added.length}>
+        <option value="">{t('host.import.top')}</option>
+        {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
+      </select>
+      <span class="actions">
+        <button type="button" onclick={close}>{t(imported ? 'host.import.close' : 'host.cancel')}</button>
+        <button type="button" class="primary" disabled={busy} onclick={importRdp}>{t('host.import.pickFiles')}</button>
+      </span>
+    </footer>
+  {:else if preview?.hosts || preview?.mugs}
     <footer>
       {#if !noHosts}
         <label for="imp-parent">{t('host.import.into')}</label>
@@ -288,9 +341,9 @@
   .body { flex: 1 1 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
   .hint { margin: 0; }
   .pad { padding: var(--space-2) var(--space-3); }
-  .sources { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
+  .sources { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-3); }
   .src {
-    height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden;
   }
   .src small { font-size: var(--text-sm); font-weight: 400; color: var(--fg-muted); }
   .src[aria-checked='true'] { border-color: var(--accent); background: var(--selection); }

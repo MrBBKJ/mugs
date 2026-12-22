@@ -365,6 +365,10 @@ export interface Opened {
   height: number | null;
   /** RDP in the system client's own window (mstsc): nothing is drawn in the tab. */
   external: boolean;
+  /** Built-in RDP: the speed mode connected with. */
+  rdpSpeed: RdpSpeed | null;
+  /** RDP: the scaling remembered on this computer (`null`: fit the window). */
+  rdpScaling: Exclude<RdpScaling, 'fit'> | null;
   /** Windows' own client drawn in the tab: its handle for `rdpEmbedPlace`. */
   embed: number | null;
   /** Terminal type the server was told (`null` for RDP). */
@@ -449,6 +453,11 @@ export type KeyPrompt = {
   | { step: 'failed'; message: string }
 );
 export type KeyReply = 'confirm' | 'cancel' | { pin: string } | { account: number };
+
+export type RdpCombo = 'ctrlAltDel' | 'win' | 'altTab' | 'ctrlEsc' | 'printScreen';
+export type RdpScaling = 'fit' | '1:1' | '2x' | '3x';
+/** `.rdp` files imported as new hosts; `failed`: those that were not, and why. */
+export interface RdpImported { added: string[]; failed: { file: string; reason: string }[] }
 
 /** RDP input, in the JSON shape of `rdp_proto::Input`. */
 export type RdpInput =
@@ -608,6 +617,12 @@ export const api = {
   snippets: () => call<Snippet[]>('snippets_get'),
   snippetSave: (snippet: Omit<Snippet, 'id'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
   snippetDelete: (id: string) => call<void>('snippet_delete', { id }),
+  rdpCombo: (id: number, combo: RdpCombo) => call<void>('rdp_combo', { id, combo }),
+  /** The session connects again; the host's saved mode stays. */
+  rdpQuality: (id: number, speed: RdpSpeed) => call<void>('rdp_quality', { id, speed }),
+  rdpScaling: (host: string, mode: RdpScaling) => call<void>('settings_rdp_scaling', { host, mode }),
+  /** `null`: no file was chosen. */
+  rdpImport: (parent: string | null) => call<RdpImported | null>('rdp_import', { parent }),
   rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }).catch(() => {}),
   /** Offer the local clipboard to the RDP server (on focus). */
   rdpClipboardSync: (id: number) => call<void>('rdp_clipboard_sync', { id }),
@@ -730,6 +745,7 @@ export const CURSOR_STYLES = labels<CursorStyle>({ block: 'common.cursor.block',
 
 export const BELLS = labels<Bell>({ none: 'host.bell.none', visual: 'host.bell.visual', sound: 'host.bell.sound' });
 export const SOUNDS = labels<RdpSound>({ local: 'host.sound.local', server: 'host.sound.server', off: 'host.sound.off' });
+export const RDP_SCALINGS = labels<RdpScaling>({ fit: 'session.rdp.scaling.fit', '1:1': 'session.rdp.scaling.1:1', '2x': 'session.rdp.scaling.2x', '3x': 'session.rdp.scaling.3x' });
 export const SPEEDS = labels<RdpSpeed>({ lan: 'host.rdpSpeed.lan', broadband: 'host.rdpSpeed.broadband', modem: 'host.rdpSpeed.modem' });
 export const RDP_COLORS = labels<string>({ '32': 'host.rdpColors.32', '24': 'host.rdpColors.24', '16': 'host.rdpColors.16' });
 

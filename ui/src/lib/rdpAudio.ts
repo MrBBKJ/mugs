@@ -27,6 +27,9 @@ export function deinterleave(pcm: Uint8Array, channels: number): Float32Array<Ar
  *  memory of blocks waiting to play keeps growing. */
 export const tooFarAhead = (now: number, queuedUntil: number) => queuedUntil > now + MAX_AHEAD;
 
+/** Most blocks waiting at once: tiny ones would pile up within `MAX_AHEAD`. */
+export const MAX_LIVE = 256;
+
 /** Silence this long, and nothing is being heard any more (ms): a pause between words is not the end. */
 export const QUIET_AFTER = 1500;
 /** Windows also sends blocks of silence: only something louder counts as sound. */
@@ -69,8 +72,9 @@ export class RdpAudio {
     const source = this.ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(this.ctx.destination);
-    if (tooFarAhead(this.ctx.currentTime, this.queuedUntil)) {
+    if (tooFarAhead(this.ctx.currentTime, this.queuedUntil) || this.live.size >= MAX_LIVE) {
       this.drop();
+      this.queuedUntil = 0;
     }
     const at = startAt(this.ctx.currentTime, this.queuedUntil);
     this.live.add(source);
