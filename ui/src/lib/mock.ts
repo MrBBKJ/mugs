@@ -557,6 +557,11 @@ function openSession(a: Record<string, any>): unknown {
   // `__drop(id)`: the connection breaks by itself (what the backend reports as dropped).
   (w.__dropped ??= new Map()).set(id, () => { shells.delete(id); a.closed.onmessage('Połączenie zostało zerwane.'); });
   w.__drop = (sid: number) => w.__dropped.get(sid)?.();
+  // As the backend: a closed session still reports its end, a moment later.
+  ends.set(id, () => setTimeout(() => a.closed.onmessage('Sesja zamknięta.'), 200));
+  // `__out(id, text)`: the server sends this.
+  (w.__outs ??= new Map()).set(id, out);
+  w.__out = (sid: number, text: string) => w.__outs.get(sid)?.(text);
   shells.set(id, (s) => {
     w.__writes.push(s);
     if (s.startsWith('\x1b[?') || !/^[ -~\r\x7f\x08]*$/.test(s)) return; // replies and key sequences, not typing
@@ -607,6 +612,7 @@ function rdpExtras(e: EffectiveView) {
 // Fake RDP desktop: a gradient, and a red square where the mouse button goes down.
 interface Desk { out: (b: Uint8Array) => void; w: number; h: number; mouse: { x: number; y: number } }
 const desks = new Map<number, Desk>();
+const ends = new Map<number, () => void>();
 const externals = new Map<number, { onmessage: (r: string) => void }>();
 (window as any).__keygrab = [] as unknown[];
 (window as any).__mstscExit = (id: number) => externals.get(id)?.onmessage('Połączenie zakończone.');
@@ -798,7 +804,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       const n = path(a.host)?.at(-1);
       if (!n?.address?.includes('wolny')) return openSession(a);
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pendingOpens.delete(a.attempt); resolve(openSession(a)); }, 30000);
+        const timer = setTimeout(() => { pendingOpens.delete(a.attempt); try { resolve(openSession(a)); } catch (e) { reject(e); } }, 30000);
         pendingOpens.set(a.attempt, () => { clearTimeout(timer); reject({ kind: 'cancelled' }); });
       });
     }
@@ -814,7 +820,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
     case 'session_cancel': pendingOpens.get(a.attempt)?.(); pendingOpens.delete(a.attempt); return;
     case 'clipboard_text': return (window as any).__clip ?? navigator.clipboard.readText();
     case 'clipboard_set': (window as any).__clip = a.text; return;
-    case 'session_write': shells.get(a.id)?.(a.data); return;
+    case 'session_write': need(); shells.get(a.id)?.(a.data); return;
     case 'session_resize': {
       ((window as any).__sizes ??= []).push([a.cols, a.rows]);
       const d = desks.get(a.id);
@@ -822,7 +828,12 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       return;
     }
     case 'session_ack': return;
-    case 'rdp_input': return rdpInput(a.id, a.input);
+    // Locked: only letting go of held keys, as the backend.
+    case 'rdp_input': {
+      const input = unlocked ? a.input : (a.input as unknown[]).filter((i) => i === 'ReleaseAll');
+      if (!input.length) need();
+      return rdpInput(a.id, input);
+    }
     case 'rdp_save_files':
       if (!serverList.length) throw 'Serwer nie ma teraz plików w schowku.';
       return mockDownload({ count: serverList.filter((f) => !f.is_dir).length, folder: '/home/test/Pobrane' });
@@ -1102,7 +1113,9 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
       if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
       logStopped = a.on ? a.stopped : null;
       return a.on ? '/home/ja/sesja.log' : null;
-    case 'session_close': shells.delete(a.id); desks.delete(a.id); externals.delete(a.id); return;
+    case 'session_close':
+      if (shells.delete(a.id)) ends.get(a.id)?.();
+      ends.delete(a.id); desks.delete(a.id); externals.delete(a.id); return;
     case 'tree': need(); return view(roots);
     case 'node_details': {
       need();

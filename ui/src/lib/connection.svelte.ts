@@ -76,11 +76,14 @@ export class Connection {
 
   async connect() {
     this.attemptId = crypto.getRandomValues(new Uint32Array(1))[0];
+    const mine = this.attemptId;
     this.set('connecting');
     this.problem = null;
     this.passwordUsed = [];
     try {
       await this.attempt();
+      // A newer attempt (a reconnect from the tab menu) speaks for the view now.
+      if (mine !== this.attemptId) return;
       this.retries = 0;
       // Used up: a later reconnect asks again (a removed server key or a changed host must not get them).
       spend(this, false);
@@ -88,6 +91,7 @@ export class Connection {
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
       for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
     } catch (e) {
+      if (mine !== this.attemptId) return;
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
       spend(this, ['unknownHostKey', 'confirmRun', 'authFailed', 'keyPassphrase', 'needUser'].includes(err.kind));
@@ -168,6 +172,14 @@ export class Connection {
     clearInterval(this.retryTimer);
     this.retries = 0;
     this.connect();
+  }
+
+  /** "Połącz ponownie" in the tab menu: as a new view would, asking again what was agreed to or typed. */
+  restart() {
+    this.cancel();
+    this.approve = undefined;
+    this.forget();
+    this.reconnect();
   }
 
   /** "Połącz teraz" during the countdown, or its end. */

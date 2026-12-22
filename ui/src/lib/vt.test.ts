@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyUdk, bytesPreview, deviceAttributes, fits, fontFor, formatSend, keyLabel, matches, MAX_FONT, MIN_FONT,
-  osc7Path, parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme,
+  clearsScreen, endLine, intoHistory, localStamp, SESSION_END, osc7Path, parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme,
 } from './vt.ts';
 
 // A typical monospace cell at 14 px.
@@ -157,4 +157,18 @@ test('OSC 7 gives only a plain absolute folder', () => {
   assert.equal(read('file:///za%C5%BC%C3%B3%C5%82%C4%87/100%'), '/zażółć/100%');
   for (const bad of ['', 'file://host', 'http://host/a', 'kitty-shell-cwd://h/a', '/srv', 'file:///a%0ab', 'file:///a%00', 'file:///a%1b[0m', 'file:///a%C2%9B', 'file:///' + 'a'.repeat(4096)])
     assert.equal(osc7Path(bad), null, JSON.stringify(bad.slice(0, 40)));
+});
+
+test('the end of a session: nothing that answers or erases, a dated line under the text', () => {
+  // CAN first; no query (DA, DSR, ENQ), no erase and no reset of the whole terminal.
+  assert.ok(SESSION_END.startsWith('\x18'));
+  assert.doesNotMatch(SESSION_END, /\x1bc|\x05|\x1b\[[\d;?]*[cnJ]/);
+  assert.equal(endLine(4, 'Rozłączono'), '\x1b[5;1H\r\n\x1b[0;7m Rozłączono \x1b[0m\r\n');
+  assert.equal(localStamp(new Date(2026, 0, 2, 3, 4, 5)), '2026-01-02 03:04:05');
+});
+
+test('a clear at the next login is recognised; the old screen goes into the history first', () => {
+  for (const s of ['\x1b[2J', 'a\x1bc', '\x1b[H\x1b[J', '\x1b[1;1H\x1b[0J']) assert.ok(clearsScreen(s), JSON.stringify(s));
+  for (const s of ['\x1b[J', '\x1b[K$ ', 'text']) assert.ok(!clearsScreen(s), JSON.stringify(s));
+  assert.equal(intoHistory(24, 2), '\x1b[24;1H\r\n\r\n\x1b[H');
 });

@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { typingElsewhere } from './focus';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { api, type KeyPrompt, type KeyReply, type Opened, type RdpInput } from './api';
   import { Connection, type TabStatus } from './connection.svelte';
@@ -94,17 +95,19 @@
       onopened(o);
       return;
     }
+    // An automatic try does not take the focus from a field typed in elsewhere.
+    const takes = () => !(conn.retries && typingElsewhere(document.activeElement, box));
     if (o.embed !== null) {
       embed = o.embed;
       onopened(o);
-      placeEmbed(true);
+      placeEmbed(takes());
       return;
     }
     acks.start(id);
     resizeCanvas(o.width ?? 800, o.height ?? 600);
     onopened(o);
     await tick();
-    canvas.focus();
+    if (active && keyboard && takes()) canvas.focus();
   });
 
   function resizeCanvas(width: number, height: number) {
@@ -447,7 +450,7 @@
   {#if keyPrompt && conn.stage === 'open'}
     <SecurityKeyPrompt prompt={keyPrompt} visible={active} keyboard={active && keyboard} onreply={keyReply} />
   {/if}
-  <SessionOverlay {conn} cert {ongiveup} />
+  <SessionOverlay {conn} cert {ongiveup} keyboard={active && keyboard} />
 </div>
 
 <style>

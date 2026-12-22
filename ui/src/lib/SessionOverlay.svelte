@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
-  import { tick, type Snippet } from 'svelte';
+  import { tick, untrack, type Snippet } from 'svelte';
   import { fade } from './motion';
   import type { Connection } from './connection.svelte';
   import { answersRevision } from './revision.svelte';
@@ -8,16 +8,21 @@
   import PasswordField from './PasswordField.svelte';
   import { api, type RdpResource } from './api';
   import { commandRows } from './commandRows';
+  import { typingElsewhere } from './focus';
   import { exposed, parseForwards } from './forwards';
   import { t, type Key } from './i18n';
   import { quickHosts } from './quick';
 
-  let { conn, cert = false, ongiveup }: {
+  let { conn, cert = false, ongiveup, keyboard = true, onreview }: {
     conn: Connection;
     /** RDP: the server's certificate (not a host key) changed. */
     cert?: boolean;
     /** Cancel in a question (password, key, user), or "Zamknij kartę" after an error: the tab closes. */
     ongiveup?: () => void;
+    /** This pane has the keyboard: only then may a question take the focus. */
+    keyboard?: boolean;
+    /** "Przejrzyj" after an ended session (terminals). */
+    onreview?: () => void;
   } = $props();
   let user = $state('');
   let password = $state('');
@@ -59,15 +64,25 @@
     user = password = '';
   });
 
+  function takeFocus() {
+    if (!keyboard || !overlayEl || overlayEl.contains(document.activeElement)) return;
+    // Asked after an automatic try: not out of a field typed in elsewhere.
+    if (conn.retries && typingElsewhere(document.activeElement, overlayEl)) return;
+    if (conn.stage === 'trust' || conn.stage === 'confirm') trustEl?.focus();
+    else if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') (userEl ?? pwEl)?.focus();
+  }
+  // The pane gets the keyboard while it asks. Apart from the effect below: that one clears what is typed.
+  $effect(() => { if (keyboard) untrack(() => tick().then(takeFocus)); });
+
   // Each question starts clean; "Zapisz w hoście" starts unticked (kept only when the same host was ticked before).
   $effect(() => {
     // Nothing is preselected on the key question: the card takes the focus (Esc works, Enter trusts nothing).
-    if (conn.stage === 'trust' || conn.stage === 'confirm') tick().then(() => trustEl?.focus());
+    if (conn.stage === 'trust' || conn.stage === 'confirm') tick().then(takeFocus);
     if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') {
       user = '';
       password = '';
       save = conn.saving;
-      tick().then(() => (userEl ?? pwEl)?.focus());
+      tick().then(takeFocus);
     }
   });
 
@@ -273,6 +288,7 @@
       <div class="card" role="status">
         <p class="message">{t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries })}</p>
         <div class="row"><button type="button" onclick={() => conn.stopRetrying()}>{t('session.retry.stop')}</button>
+          {#if onreview}<button type="button" onclick={onreview}>{t('session.review')}</button>{/if}
           <button class="primary" type="button" onclick={() => conn.retryNow()}>{t('session.retry.now')}</button></div>
       </div>
     {:else}
@@ -280,6 +296,7 @@
         <p class={['message', { error: conn.stage === 'error' }]}>{conn.message}</p>
         <div class="row">
           {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
+          {#if onreview}<button type="button" onclick={onreview}>{t('session.review')}</button>{/if}
           <button type="button" class={{ primary: conn.stage === 'error' }} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
         </div>
       </div>

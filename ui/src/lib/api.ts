@@ -533,7 +533,8 @@ export const api = {
     // A line entered, however it was (typed, saved command, broadcast): the file panel
     // may have a new folder to follow.
     if (data.includes('\r')) window.dispatchEvent(new CustomEvent('mugs-entered', { detail: id }));
-    return call<void>('session_write', { id, data });
+    // Refused (the session ended, the file is locked): the keys are dropped.
+    return call<void>('session_write', { id, data }).catch(() => {});
   },
   /** The OS clipboard text (WKWebView does not let the page read it); rejects when there is none. */
   clipboardText: () => call<string>('clipboard_text'),
@@ -593,7 +594,7 @@ export const api = {
   snippets: () => call<Snippet[]>('snippets_get'),
   snippetSave: (snippet: Omit<Snippet, 'id'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
   snippetDelete: (id: string) => call<void>('snippet_delete', { id }),
-  rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }),
+  rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }).catch(() => {}),
   /** Offer the local clipboard to the RDP server (on focus). */
   rdpClipboardSync: (id: number) => call<void>('rdp_clipboard_sync', { id }),
   /** The user's answer to the question about a security key (`turn` of its prompt). */

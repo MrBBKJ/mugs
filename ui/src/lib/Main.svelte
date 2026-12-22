@@ -783,11 +783,15 @@
   }
   /** The window is in front (a bell in the tab in view is then already seen). */
   let windowFocused = $state(document.hasFocus());
+  let flashed = 0;
   function bell(tab: Tab) {
-    if (tab.key === tabs.active && windowFocused) return;
     // A server that keeps ringing notifies once, until the tab is looked at.
-    if (tab.activity !== 'bell') tell('bell', tab.title, t('main.notify.bell'));
+    if ((tab.key === tabs.active && windowFocused) || tab.activity === 'bell') return;
     tab.activity = 'bell';
+    tell('bell', tab.title, t('main.notify.bell'));
+    // One limit for all tabs: several ringing servers must not flood the system.
+    if (Date.now() - flashed < 3000) return;
+    flashed = Date.now();
     api.attention().catch(() => {});
   }
   // Looked at: the marks go (new data once on screen, a bell or "quiet" once selected).
@@ -1152,7 +1156,7 @@
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
-              onwriter={(w) => (tab.write = w)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
+              onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
               onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} name={tab.title} />
           {/if}
           {/key}

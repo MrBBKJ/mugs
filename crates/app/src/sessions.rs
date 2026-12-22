@@ -2772,19 +2772,39 @@ pub async fn session_log_auto(
     Ok(path.display().to_string())
 }
 
+/// Behind the lock screen only letting go of held keys goes through: the canvas loses the focus
+/// as the file locks, maybe in one batch with a last movement.
+fn keep_releases(input: &mut Vec<rdp_proto::Input>) {
+    input.retain(|i| matches!(i, rdp_proto::Input::ReleaseAll));
+}
+
 /// Keyboard and mouse input for an RDP session (desktop pixels, PC scancodes).
 #[tauri::command]
 pub fn rdp_input(
     sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
     id: u64,
-    input: Vec<rdp_proto::Input>,
+    mut input: Vec<rdp_proto::Input>,
 ) -> Result<(), String> {
+    if let Err(locked) = store.require_unlocked() {
+        keep_releases(&mut input);
+        if input.is_empty() {
+            return Err(locked);
+        }
+    }
     sessions.send(id, Command::Rdp(input))
 }
 
 /// Keyboard input. Sync on purpose: runs in arrival order, so keystrokes stay in order.
 #[tauri::command]
-pub fn session_write(sessions: State<'_, Sessions>, id: u64, data: String) -> Result<(), String> {
+pub fn session_write(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    data: String,
+) -> Result<(), String> {
+    // Also xterm.js's own replies: the page cannot be trusted to tell them from typing.
+    store.require_unlocked()?;
     sessions.send(id, Command::Text(data))
 }
 
@@ -3272,5 +3292,25 @@ mod tests {
                 "fingerprint": "SHA256:abc", "keyType": "RSA", "address": "[fe80::1]:2222" })
         );
         assert_eq!(addresses[0], "b.example:22");
+    }
+}
+
+#[cfg(test)]
+mod lock_input_tests {
+    use super::keep_releases;
+    use rdp_proto::Input;
+
+    #[test]
+    fn a_locked_batch_keeps_only_the_releases() {
+        let mut input = vec![
+            Input::MouseMove { x: 1, y: 1 },
+            Input::ReleaseAll,
+            Input::Key {
+                scancode: 1,
+                down: true,
+            },
+        ];
+        keep_releases(&mut input);
+        assert_eq!(input, [Input::ReleaseAll]);
     }
 }

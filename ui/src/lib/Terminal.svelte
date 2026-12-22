@@ -7,11 +7,12 @@
   import { api, type Action, type Binding, type LookValues, type Opened } from './api';
   import { BASE_FONT,
     actionText, applyUdk, deviceAttributes, fits, fontFor, fontInstalled, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
-    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path } from './vt';
+    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path, localStamp, SESSION_END, endLine, clearsScreen, intoHistory } from './vt';
   import { Connection, type TabStatus } from './connection.svelte';
   import { loadFont } from './fonts';
   import { drawWithGpu, gpu } from './gpu.svelte';
   import { Acks } from './acks';
+  import { typingElsewhere } from './focus';
   import { settingsRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
   import SessionOverlay from './SessionOverlay.svelte';
@@ -24,7 +25,7 @@
   import FilesPanel from './FilesPanel.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -40,6 +41,8 @@
     onlog?: (log: { on: boolean; toggle: () => void }) => void;
     /** Gives the parent a way to type into this session (writing to several panes at once). */
     onwriter?: (write: (data: string, paste?: boolean) => void) => void;
+    /** "Połącz ponownie" in the tab menu: the same terminal, its history kept. */
+    onreconnect?: (again: () => void) => void;
     /** Set while this pane's typing should also go to the other panes. A paste goes as text, so
      *  each pane wraps it its own way (bracketed paste). */
     onbroadcast?: (data: string, paste?: boolean) => void;
@@ -63,6 +66,7 @@
   let filesOpen = $state(false);
 
   let box: HTMLDivElement;
+  let view: HTMLDivElement;
   let term: Terminal;
   const fit = new FitAddon();
   const search = new SearchAddon();
@@ -96,30 +100,93 @@
   let reported = $state.raw<{ path: string } | null>(null);
   let toolbarError = $state('');
 
-  const conn = new Connection((s) => onstatus(s), async () => {
+  /** The attempt whose session this view shows: output and the end of an older one are ignored. */
+  let turn = 0;
+  /** A session is open and its end not yet written into the terminal. */
+  let up = false;
+  /** A new session after an ended one, until the user types: its clearing of the screen must not
+   *  erase what was left there. */
+  let fresh = false;
+  /** "Przejrzyj": the window over an ended session is put away, to read what was there. */
+  let reviewing = $state(false);
+
+  function ended() {
+    id = null;
+    acks.stop();
+    logging = null;
+    clearTimeout(loginTimer);
+    pendingLogin = null;
+    // A paste asked about in this session must not go to the next one.
+    pasteAsk = null;
+    if (!up) return;
+    up = false;
+    const line = t('session.endedAt', { when: localStamp(new Date()) });
+    term.write(SESSION_END, () => {
+      const b = term.buffer.active;
+      let row = term.rows - 1;
+      while (row > b.cursorY && !b.getLine(b.baseY + row)?.translateToString(true)) row--;
+      term.write(endLine(row, line));
+    });
+    fresh = true;
+  }
+
+  function reconnectNow() {
+    reviewing = false;
+    if (conn.stage === 'retry') conn.retryNow();
+    else conn.reconnect();
+  }
+
+  function again() {
+    reviewing = false;
+    turn++;
+    if (id !== null) api.closeSession(id);
+    ended();
+    conn.restart();
+  }
+
+  const conn: Connection = new Connection((s) => onstatus(s), async () => {
+    const mine = ++turn;
     wide = false;
     logging = null;
+    // What the last session sent is parsed with its own rights; the new one starts without any.
+    await new Promise<void>((done) => term.write('', done));
+    if (conn.destroyed || mine !== turn) return;
     udk = { keys: new Map(), locked: false };
+    udkAllowed = columnSwitch = false;
+    terminalType = null;
+    term.options.windowOptions = { ...term.options.windowOptions, setWinLines: false };
     const o = await api.openSession(
       host,
       { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: term.cols, rows: term.rows },
       (bytes) => {
+        if (mine !== turn) return;
         // ENQ: the server asks for the answerback message.
         if (answerback && id !== null && bytes.includes(5)) api.write(id, answerback);
+        // shortcut: a clearing sequence cut between two chunks is missed.
+        if (fresh && clearsScreen(new TextDecoder().decode(bytes))) {
+          term.write(intoHistory(term.rows, term.buffer.active.cursorY));
+        }
         // Ack after xterm has parsed the chunk: this is the flow control.
         const gen = acks.gen;
         term.write(bytes, () => acks.add(bytes.length, gen));
         onoutput?.();
         if (pendingLogin) sendLoginSoon(500);
       },
-      (reason) => { id = null; acks.stop(); logging = null; conn.closed(reason); },
+      (reason) => {
+        if (mine !== turn) return;
+        ended();
+        conn.closed(reason);
+      },
     );
-    conn.passwordUsed = o.passwordUsed;
-    if (conn.destroyed) {
+    if (conn.destroyed || mine !== turn) {
       api.closeSession(o.id);
       return;
     }
+    conn.passwordUsed = o.passwordUsed;
     id = o.id;
+    up = true;
+    // The user may have been reading the history of the last session: show the new one.
+    term.scrollToBottom();
     acks.start(id);
     bindings = o.keys.bindings;
     fixed = o.screen;
@@ -142,8 +209,13 @@
     applyLook(o.look);
     await tick();
     layout();
-    term.focus();
+    // A pane without the keyboard never takes it: typing elsewhere would land on this server.
+    // Nor does an automatic try take it from a field typed in outside this view.
+    if (active && keyboard && !finding && !(conn.retries && typingElsewhere(document.activeElement, view))) term.focus();
   });
+
+  const review = $derived(reviewing && ['closed', 'error', 'retry', 'connecting'].includes(conn.stage));
+  $effect(() => { if (conn.stage === 'open') reviewing = false; });
 
   const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -170,9 +242,14 @@
           wide = final === 'h';
           setTimeout(layout);
         }
-        return false;
+        // At a new login xterm.js's switch would reset the terminal, history and all.
+        // shortcut: other modes in the same sequence are lost with it.
+        return fresh && params.includes(3);
       });
     }
+    // Nor may the login wipe the history (ED 3) or reset the terminal (RIS).
+    for (const id of [{ final: 'J' }, { prefix: '?', final: 'J' }]) term.parser.registerCsiHandler(id, (params) => fresh && params[0] === 3);
+    term.parser.registerEscHandler({ final: 'c' }, () => fresh);
     // "Who are you" (primary DA): answer as the VT type the server was told about.
     term.parser.registerCsiHandler({ final: 'c' }, (params) => {
       const reply = deviceAttributes(terminalType);
@@ -209,6 +286,7 @@
       // of the terminal's as typed (it would go to the other panes).
       const typed = user;
       user = false;
+      if (typed && id !== null) fresh = false;
       if (id === null) return;
       api.write(id, d);
       // Mouse reports count as user input in xterm.js, but a click belongs to this pane only.
@@ -252,6 +330,7 @@
       paste(e.clipboardData?.getData('text/plain') ?? '');
     }, { capture: true });
     layout();
+    onreconnect?.(again);
     conn.connect();
     return () => {
       observer.disconnect();
@@ -261,6 +340,7 @@
   });
 
   onDestroy(() => {
+    turn++;
     clearTimeout(loginTimer);
     audio?.close().catch(() => {});
     acks.stop();
@@ -269,21 +349,34 @@
     conn.wipe();
   });
 
+  /** The card went away: tried again a moment later, a few times (panes must not keep evicting each other). */
+  let redraw = $state(0);
+  let losses = 0;
+  let lostAt = 0;
   // The graphics card draws only the terminals on screen (a page gets few WebGL contexts).
   // Before the size below: the cells differ a little between the two ways of drawing.
   $effect(() => {
+    void redraw;
     if (!active || !gpu.on || !term) return;
-    const stop = drawWithGpu(term, () => layout());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = drawWithGpu(term, () => {
+      layout();
+      // Losses far apart (each after a sleep) do not count together.
+      if (Date.now() - lostAt > 60_000) losses = 0;
+      lostAt = Date.now();
+      if (++losses <= 3) timer = setTimeout(() => redraw++, 1000);
+    });
     if (!stop) return;
     untrack(layout);
-    return stop;
+    return () => { clearTimeout(timer); stop(); };
   });
 
   // A tab that becomes visible again needs its size recomputed.
   $effect(() => {
     // Read before the await, so taking the keyboard (a split pane picked in the tab bar) re-runs this.
     const takeKeys = keyboard;
-    if (active && term) tick().then(() => { layout(); if (takeKeys) term.focus(); });
+    // A question over this pane keeps the keyboard (SessionOverlay takes it).
+    if (active && term) tick().then(() => { layout(); if (takeKeys && !['trust', 'confirm', 'user', 'password', 'passphrase'].includes(conn.stage)) term.focus(); });
   });
 
   // Host settings changed: take the new appearance (key maps apply from the next connection).
@@ -594,7 +687,7 @@
 
 </script>
 
-<div class={['session', { hidden: !active }]} style:background={palette(look.colors).background}>
+<div bind:this={view} class={['session', { hidden: !active }]} style:background={palette(look.colors).background}>
   <WarningBar {opened} />
   <!-- Only when there is something to show: on-screen buttons, logging or its error (start logging: tab menu). -->
   {#if opened && (opened.keys.buttons.length || logging || toolbarError)}
@@ -618,7 +711,17 @@
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     {#if filesOpen && opened}<FilesPanel id={opened.id} cwd={reported} onclose={() => { filesOpen = false; term.focus(); }} />{/if}
   </div>
-  <SessionOverlay {conn} {ongiveup} />
+  {#if review}
+    <div class="review" role="status">
+      <span class="why">{conn.stage === 'connecting' ? t('session.connecting') : conn.stage === 'retry' ? t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries }) : conn.message}</span>
+      <button type="button" onclick={() => (reviewing = false)}>{t('session.review.back')}</button>
+      {#if conn.stage === 'connecting'}<button type="button" onclick={() => conn.cancel()}>{t('session.stop')}</button>
+      {:else}<button type="button" onclick={reconnectNow}>{t(conn.stage === 'retry' ? 'session.retry.now' : 'session.reconnect')}</button>{/if}
+    </div>
+  {:else}
+    <SessionOverlay {conn} {ongiveup} keyboard={active && keyboard}
+      onreview={opened ? () => { reviewing = true; term.focus(); } : undefined} />
+  {/if}
   {#if pasteAsk}
     <ConfirmDialog title={t('session.paste.title')} text={pasteAsk.question} code={pasteAsk.preview}
       remember={pasteAsk.remember ? t('session.paste.remember') : ''} ok={t('session.paste.ok')} onanswer={pasteAnswer} />
@@ -642,4 +745,11 @@
   .toolbar .on { color: var(--danger); border-color: var(--danger); }
   .rec { color: var(--danger); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
   .err { color: var(--danger); }
+  /* In the flow, below the terminal: it covers none of the last lines. */
+  .review {
+    flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2);
+    background: var(--surface); color: var(--fg); border-top: 1px solid var(--border); font-size: var(--text-help);
+  }
+  .why { flex: 1; min-width: 12ch; max-height: 40px; overflow: auto; overflow-wrap: anywhere; }
+  .review button { height: var(--control-h); padding: 0 var(--space-3); }
 </style>

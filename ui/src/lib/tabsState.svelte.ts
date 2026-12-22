@@ -21,6 +21,8 @@ export interface Tab {
   log?: { on: boolean; toggle: () => void };
   /** Writes to this session as if typed (set by the terminal view once connected). */
   write?: (data: string, paste?: boolean) => void;
+  /** Terminals: connects again in the same view. */
+  again?: () => void;
   /** Something happened while the user looked elsewhere (cleared when the tab is looked at). */
   activity?: 'output' | 'bell' | 'quiet';
   /** Tell the user once the output stops for a while (a long command finished). */
@@ -183,17 +185,20 @@ export class TabsState {
     return key;
   }
 
-  /** The same tab connects again (a new view; the old session is closed). */
+  /** The same tab connects again, the old session closed: a terminal keeps its view and history
+   *  (`again`), a desktop gets a new view. */
   reconnect(key: number) {
     const t = this.find(key);
     if (!t) return;
-    t.gen++;
+    this.active = key;
+    // Set first: an open session replaced on purpose is not told as "ended".
     t.status = 'connecting';
+    if (t.again) return t.again();
+    t.gen++;
     // What the old view set: the new one sets its own.
     t.write = t.log = t.files = undefined;
     t.via = [];
     t.embedded = undefined;
-    this.active = key;
   }
 
   /** New tabs for `hosts` (up to 16) in an even grid; returns how many were opened. */

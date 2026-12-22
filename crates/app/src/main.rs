@@ -29,6 +29,9 @@ mod store;
 mod updates;
 mod yubikey;
 
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use tauri::Manager;
 
 #[tauri::command]
@@ -42,10 +45,25 @@ fn set_language(lang: String) {
     lang::set(&lang);
 }
 
+/// A server ringing without end must not flood the system with attention requests.
+fn attention_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|l| now.duration_since(l) >= Duration::from_secs(3));
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
 /// A bell or a session gone quiet: flashes the taskbar entry, only when the window is not in front.
 #[tauri::command]
 fn window_attention<R: tauri::Runtime>(window: tauri::Window<R>) {
-    if !window.is_focused().unwrap_or(true) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !window.is_focused().unwrap_or(true)
+        && attention_due(
+            &mut LAST.lock().unwrap_or_else(PoisonError::into_inner),
+            Instant::now(),
+        )
+    {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
 }
@@ -1707,7 +1725,19 @@ mod ipc_tests {
             call(&w, "tree", json!({})).is_err(),
             "but the file is locked"
         );
-        call(&w, "session_write", json!({ "id": id, "data": "x" })).unwrap();
+        assert!(
+            call(&w, "session_write", json!({ "id": id, "data": "x" })).is_err(),
+            "nothing is typed behind the lock screen"
+        );
+        assert!(
+            call(
+                &w,
+                "session_resize",
+                json!({ "id": id, "cols": 90, "rows": 30 })
+            )
+            .is_ok(),
+            "the session itself goes on"
+        );
         call(&w, "session_close", json!({ "id": id })).unwrap();
         assert_eq!(
             hangup.recv_timeout(std::time::Duration::from_secs(5)),
@@ -2529,5 +2559,18 @@ mod ipc_tests {
             tree.contains("win01"),
             "same hosts after the change: {tree}"
         );
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::{Duration, Instant, attention_due};
+
+    #[test]
+    fn a_flood_asks_for_attention_once_in_a_while() {
+        let (mut last, t) = (None, Instant::now());
+        assert!(attention_due(&mut last, t));
+        assert!(!attention_due(&mut last, t + Duration::from_secs(1)));
+        assert!(attention_due(&mut last, t + Duration::from_secs(3)));
     }
 }

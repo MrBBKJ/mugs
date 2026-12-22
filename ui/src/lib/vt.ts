@@ -377,3 +377,25 @@ export function fontInstalled(name: string): boolean {
     return ctx.measureText(text).width !== plain;
   });
 }
+
+/** `2026-12-22 14:03:11`, this computer's time. */
+export function localStamp(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/**
+ * Written when a session ends, keeping the history. CAN first (a half-sent sequence of the server's
+ * must not take our line in), then: the normal screen, no mouse, focus or bracketed paste reports,
+ * a soft reset (colours, scroll region, cursor, keys). None of it makes the terminal answer.
+ */
+export const SESSION_END = '\x18\x1b[?1047l\x1b[?9;1000;1002;1003;1004;1006;1016;2004l\x1b[!p\x1b>';
+
+/** The line that says when the session ended, below the last row with text (`row`, from 0). Local text only. */
+export const endLine = (row: number, text: string) => `\x1b[${row + 1};1H\r\n\x1b[0;7m ${text} \x1b[0m\r\n`;
+
+/** Output that wipes the screen (ED 2, RIS, home + ED 0), as some servers send at login. */
+export const clearsScreen = (text: string) => /\x1b\[2J|\x1bc|\x1b\[(?:1;1)?H\x1b\[0?J/.test(text);
+
+/** Moves the `used` rows at the top of the screen into the history and goes home. */
+export const intoHistory = (rows: number, used: number) => `\x1b[${rows};1H${'\r\n'.repeat(used)}\x1b[H`;
