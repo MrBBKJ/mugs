@@ -54,9 +54,9 @@
     if (e.buttons) return disarm();
     const r = e.currentTarget.getBoundingClientRect();
     const [x, y] = [e.clientX - r.left, e.clientY - r.top];
-    if (peek) peek = inZone(x, y, r.width, 40);
-    else if (!inZone(x, y, r.width, 8)) disarm();
-    else dwell ??= setTimeout(() => { peek = true; dwell = undefined; }, 280);
+    if (peek) peek = inZone(x, y, r.width, 56);
+    else if (!inZone(x, y, r.width, 20)) disarm();
+    else dwell ??= setTimeout(() => { peek = true; dwell = undefined; }, 60);
   }
   function down(e: MouseEvent) {
     disarm();
