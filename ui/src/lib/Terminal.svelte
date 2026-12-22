@@ -54,7 +54,7 @@
     onfiles?: (files: { open: boolean; toggle: () => void }) => void;
     /** Allowed addons (SSH), and their panel for the tab bar. */
     addons?: Addon[];
-    onaddons?: (panel: { open: boolean; toggle: () => void }) => void;
+    onaddons?: (panel: { session: number; open: boolean; toggle: () => void }) => void;
     /** Columns × rows now (for the pane header). */
     onsize?: (cols: number, rows: number) => void;
     /** The host's name, for the automatic log file. */
@@ -688,7 +688,7 @@
 
   $effect(() => { if (opened) onlog?.({ on: !!logging, toggle: toggleLog }); });
   $effect(() => { if (opened?.protocol === 'ssh') onfiles?.({ open: side === 'files', toggle: () => (side = side === 'files' ? null : 'files') }); });
-  $effect(() => { if (opened?.protocol === 'ssh') onaddons?.({ open: side === 'addons', toggle: () => (side = side === 'addons' ? null : 'addons') }); });
+  $effect(() => { if (opened?.protocol === 'ssh') onaddons?.({ session: opened.id, open: side === 'addons', toggle: () => (side = side === 'addons' ? null : 'addons') }); });
   // A paste shared from another pane was already confirmed there.
   $effect(() => { if (opened) onwriter?.((d, paste) => id !== null && (paste ? term.paste(d) : api.write(id, d))); });
 

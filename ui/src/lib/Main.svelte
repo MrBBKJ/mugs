@@ -11,6 +11,8 @@
   import { api, PROTOCOLS, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import AddonBar from './AddonBar.svelte';
+  import { feed } from './addonFeed.svelte';
   import SerialDialog from './SerialDialog.svelte';
   import WorkspaceDialog from './WorkspaceDialog.svelte';
   import { capture, MAX_TABS, removeWorkspace, saveWorkspace, workspaces, type Workspace } from './workspaces';
@@ -1299,6 +1301,12 @@
         <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
       </span>
     {/if}
+    {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
+      {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
+      {#each addons.filter((a) => a.meters.length && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
+        <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) p.toggle(); }} />
+      {/each}
+    {/if}
     {#each shares as kind (kind)}
       {const full = $derived(t(kind === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders'))}
       <span class="shares" role="status" title={full}>
@@ -1513,7 +1521,7 @@
   }
   .status { font-variant-numeric: tabular-nums; }
   .status > * { white-space: nowrap; flex: none; }
-  .status > .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .status > :global(button[title]:not(.link)), .status > .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .status .spacer { flex: 1 1 0; min-width: 0; }
   .mugs { display: flex; align-items: center; gap: 6px; }
   .mugs :global(svg) { color: var(--accent); }

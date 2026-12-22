@@ -3,6 +3,7 @@
   import { api, type Addon, type AddonFrom, type AddonPreview, type Addons } from './api';
   import AddonConsent from './AddonConsent.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import { feed } from './addonFeed.svelte';
   import { language } from './language.svelte';
   import { t } from './i18n';
 
@@ -82,6 +83,10 @@
           {#if a.verified}<span class="badge ok">{t('addons.verified')}</span>{/if}
           {#if a.state === 'needsApproval'}<span class="badge warn">{t('addons.needsApproval')}</span>{/if}
           <span class="sub"><bdi>{a.verified ? 'Mugs' : a.source}</bdi>{a.version ? ` · ${a.version}` : ''}{a.commit ? ` · ${a.commit.slice(0, 7)}` : ''}{a.state === 'ready' && a.actions.length ? ` · ${t(a.control ? 'addons.control' : 'addons.view')}` : ''}</span></span>
+        {#if a.state === 'ready' && a.meters.length}
+          <label><input type="checkbox" checked={feed.onBar.includes(a.id)} aria-label={t('addons.named', { action: t('addons.onBar'), name })}
+            onchange={(e) => feed.setBar(a.id, e.currentTarget.checked)} />{t('addons.onBar')}</label>
+        {/if}
         {#if a.state === 'needsApproval'}
           <button type="button" class="primary" disabled={busy} aria-label={t('addons.named', { action: t('addons.approve'), name })}
             onclick={() => ask({ kind: 'installed', id: a.id }, t('addons.approve'), a)}>{t('addons.approve')}</button>
@@ -136,6 +141,8 @@
 
 <style>
   .name { overflow-wrap: anywhere; }
+  label { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-h); font-weight: 400; white-space: nowrap; }
+  label input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
   .badge { margin-left: var(--space-1); font-size: var(--text-sm); font-weight: 400; padding: 0 6px; border-radius: var(--radius-sm); white-space: nowrap; }
   .badge.ok { border: 1px solid var(--accent); color: var(--accent); }
   .badge.warn { background: var(--warn-bg); color: var(--warn-fg); }

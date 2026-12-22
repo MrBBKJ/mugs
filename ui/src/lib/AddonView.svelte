@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { api, type Addon, type AddonData } from './api';
   import { reading } from './addons';
+  import { feed, inTurn, poll } from './addonFeed.svelte';
   import { slideIn } from './motion';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
@@ -18,23 +19,7 @@
     onclose: () => void;
   } = $props();
 
-  function saved() {
-    try {
-      return localStorage.getItem('addon') ?? '';
-    } catch {
-      return '';
-    }
-  }
-  let chosen = $state(saved());
-  const addon = $derived(addons.find((a) => a.id === chosen) ?? addons[0]);
-  function choose(id: string) {
-    chosen = id;
-    try {
-      localStorage.setItem('addon', id);
-    } catch {
-      // No storage: the choice lasts while the panel is open.
-    }
-  }
+  const addon = $derived(addons.find((a) => a.id === feed.chosen) ?? addons[0]);
 
   let data = $state<{ of: string; got: AddonData } | null>(null);
   const shown = $derived(data && data.of === addon.id ? data.got : null);
@@ -45,9 +30,6 @@
   let visible = $state(document.visibilityState === 'visible');
   /** Raised to read at once. */
   let again = $state(0);
-  /** A read on its way: the next one waits for it (no two commands of ours at a time). */
-  let inFlight: Promise<unknown> = Promise.resolve();
-
   // Primitives: a reread list (a new object, the same addon) must not restart this.
   const id = $derived(addon.id);
   const every = $derived(addon.interval);
@@ -56,27 +38,17 @@
     void [again, every];
     const of = id;
     if (paused) return;
-    let current = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const read = async () => {
-      await inFlight;
-      if (!current) return;
-      const call = api.addonView(session, of);
-      inFlight = call.catch(() => {});
-      try {
-        const got = await call;
-        if (!current) return;
-        data = { of, got };
-        error = '';
-      } catch (e) {
-        if (!current) return;
-        error = String(e);
-      }
-      timer = setTimeout(read, every * 1000);
-    };
-    untrack(read);
-    return () => { current = false; clearTimeout(timer); };
+    return untrack(() => poll(session, of, every, (got, failed) => {
+      // A failed read keeps the last table beside its error.
+      if (got) data = { of, got };
+      error = failed;
+    }));
   });
+  // For the status bar: after a failure it gets nothing, never old numbers.
+  $effect(() => {
+    feed.panel[session] = { id, got: error ? null : shown };
+  });
+  onDestroy(() => delete feed.panel[session]);
   $effect(() => {
     void id;
     error = actionError = '';
@@ -92,7 +64,7 @@
     actionError = '';
     running = true;
     try {
-      await api.addonAction(session, q.addon, q.action, q.row);
+      await inTurn(session, () => api.addonAction(session, q.addon, q.action, q.row));
     } catch (e) {
       actionError = String(e);
     } finally {
@@ -106,7 +78,7 @@
 <aside class="addons" aria-label={t('addons.button')} transition:slideIn>
   <div class="bar">
     {#if addons.length > 1}
-      <select aria-label={t('addons.pick')} value={addon.id} onchange={(e) => choose(e.currentTarget.value)}>
+      <select aria-label={t('addons.pick')} value={addon.id} onchange={(e) => feed.choose(e.currentTarget.value)}>
         {#each addons as a (a.id)}<option value={a.id}>{a.name?.[language.lang] ?? a.source}</option>{/each}
       </select>
     {:else}

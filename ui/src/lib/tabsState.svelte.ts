@@ -31,7 +31,7 @@ export interface Tab {
   /** SSH: the file panel (set by the terminal view once connected). */
   files?: { open: boolean; toggle: () => void };
   /** SSH: the addons panel. */
-  addons?: { open: boolean; toggle: () => void };
+  addons?: { session: number; open: boolean; toggle: () => void };
   /** Terminals: the type the server was told and columns × rows, for the pane header. */
   termType?: string;
   size?: string;

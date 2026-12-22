@@ -811,7 +811,7 @@ type AddonDef = Pick<Addon, 'name' | 'source' | 'verified' | 'version' | 'commit
 const addonDef = (from: AddonFrom): AddonDef => {
   const base = { verified: true, version: '1', commit: null, meters: [], columns: [], actions: [] };
   const kind = from.kind === 'installed' ? addonList.find((a) => a.id === from.id)?.source : from.kind === 'builtin' ? from.name : from.repo;
-  if (kind === 'monitor') return { ...base, source: kind, name: L('Monitor zasobów', 'Resource monitor'), interval: 5, meters: [{ id: 'cpu', label: L('Procesor', 'CPU') }, { id: 'ram', label: L('Pamięć', 'Memory') }, { id: 'disk', label: L('Dysk /', 'Disk /') }] };
+  if (kind === 'monitor') return { ...base, source: kind, name: L('Monitor zasobów', 'Resource monitor'), interval: 5, meters: [{ id: 'cpu', label: L('Procesor', 'CPU') }, { id: 'ram', label: L('Pamięć', 'Memory') }, { id: 'disk', label: L('Dysk', 'Disk') }] };
   if (kind === 'docker') return { ...base, source: kind, name: L('Docker', 'Docker'), interval: 10, columns: [L('Nazwa', 'Name'), L('Obraz', 'Image'), L('Stan', 'Status')],
     actions: [{ id: 'start', label: L('Uruchom', 'Start') }, { id: 'stop', label: L('Zatrzymaj', 'Stop') }, { id: 'restart', label: L('Restart', 'Restart') }] };
   const repo = String(kind).replace(/^https:\/\/github\.com\//, '');
@@ -1324,7 +1324,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       const GB = 1024 ** 3;
       return {
         more: false,
-        meters: x.meters.map((m) => m.id === 'cpu' ? { id: m.id, value: 12 + (Date.now() / 1000 % 30 | 0), max: 100, unit: '%' }
+        meters: x.meters.map((m) => m.id === 'cpu' ? { id: m.id, value: (window as any).__cpu ?? 12 + (Date.now() / 1000 % 30 | 0), max: 100, unit: '%' }
           : m.id === 'ram' ? { id: m.id, value: 5.4 * GB, max: 16 * GB, unit: 'B' } : { id: m.id, value: 71 * GB, max: 98 * GB, unit: 'B' }),
         rows: x.columns.length ? containers.map((c) => ({ id: c.id, cells: [c.name, c.image, c.up ? 'Up 3 hours' : 'Exited (0) 2 days ago'] })) : [],
       };
