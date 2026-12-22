@@ -913,8 +913,8 @@ mod tests {
         let (offer, _) = local_offer(vec![link]).unwrap();
         let file = offer.last().unwrap();
         assert_eq!(read_piece(file, 0, 10).unwrap(), b"jawne");
-        // Saved anew by an editor: still that file.
-        std::fs::remove_file(docs.join("sub/secret")).unwrap();
+        // Written again in place: still that file. (A file made anew may or may not get the
+        // same inode, which depends on the filesystem.)
         std::fs::write(docs.join("sub/secret"), "nowe").unwrap();
         assert_eq!(read_piece(file, 0, 10).unwrap(), b"nowe");
         std::fs::remove_file(docs.join("sub/secret")).unwrap();
