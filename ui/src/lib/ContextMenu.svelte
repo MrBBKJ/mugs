@@ -133,7 +133,8 @@
       {/if}
     {:else if item.help || item.panes}
       <button type="button" role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked}
-        class={['rich', { checked: item.checked }]} disabled={item.disabled} aria-label={item.name} onclick={() => pick(item)}>
+        class={['rich', { checked: item.checked }]} disabled={item.disabled} aria-label={item.name}
+        onpointerenter={() => (open = null)} onclick={() => pick(item)}>
         {#if item.panes}
           <span class="panes" aria-hidden="true" style:grid-template-columns="repeat({item.panes[0]}, 1fr)" style:grid-template-rows="repeat({item.panes[1]}, 1fr)">
             {#each { length: item.panes[0] * item.panes[1] } as _, c (c)}<span></span>{/each}

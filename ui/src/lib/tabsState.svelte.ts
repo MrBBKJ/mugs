@@ -9,6 +9,7 @@ import {
   balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
   type Layout, type Rect, type Side as Edge,
 } from './layout';
+import { relabel, type Workspace } from './workspaces';
 
 export interface Tab {
   key: number; host: string; title: string; address: string; protocol: string; rdp: boolean;
@@ -210,6 +211,19 @@ export class TabsState {
     this.view = null;
     this.setLayout(grid(keys));
     return keys.length;
+  }
+
+  /** Adds the tabs of a saved layout (hosts `has` does not know are left out) with its splits
+   *  and proportions; nothing is closed. */
+  openWorkspace(w: Workspace, has: (host: string) => boolean) {
+    const keys = w.tabs.map((h) => (has(h) ? this.add(h) : undefined));
+    const first = keys[w.active] ?? keys.find((k) => k !== undefined);
+    if (first === undefined) return;
+    for (const g of w.groups) {
+      const l = relabel(g, (i) => keys[i]);
+      if (l) this.groups.push(l);
+    }
+    this.select(first);
   }
 
   /** A new session to `host` next to the focused pane. */

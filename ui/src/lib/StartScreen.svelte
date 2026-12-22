@@ -3,14 +3,15 @@
   import { PROTOCOLS, type TreeNode } from './api';
   import { TAB_COLORS } from './vt';
   import { when, type Recent } from './recent';
+  import type { Workspace } from './workspaces';
   import { shortcuts, type ActionId } from './shortcuts.svelte';
   import { t, type Key } from './i18n';
 
   /** What the start screen shows of a host. */
   export type HostBrief = { name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] };
 
-  /** The session area with no tab open: hosts used last, tabs to open again, shortcuts. */
-  let { recent, reopen, host, sidebarOpen, onsidebar, empty, onnew, onimport, onconnect, onrestore, ondismiss }: {
+  /** The session area with no tab open: hosts used last, tabs to open again, saved layouts, shortcuts. */
+  let { recent, reopen, host, sidebarOpen, onsidebar, empty, onnew, onimport, onconnect, onrestore, ondismiss, workspaces, onworkspace }: {
     recent: Recent[];
     /** Hosts of the tabs open last time (offered once after unlocking). */
     reopen: string[];
@@ -24,6 +25,9 @@
     onconnect: (id: string) => void;
     onrestore: () => void;
     ondismiss: () => void;
+    /** Saved working layouts that have something to open. */
+    workspaces: Workspace[];
+    onworkspace: (w: Workspace) => void;
   } = $props();
 
   /** Up and down move between the rows of the recent hosts (Tab enters the list, Enter connects). */
@@ -76,6 +80,14 @@
         </ul>
       {/if}
     {/if}
+    {#if workspaces.length}
+      <h2 id="start-workspaces">{t('main.workspace.title')}</h2>
+      <ul class="workspaces" aria-labelledby="start-workspaces">
+        {#each workspaces as w (w.name)}
+          <li><button type="button" title={w.name} onclick={() => onworkspace(w)}><Icon name="columns" size={15} /><span class="ellipsis">{w.name}</span></button></li>
+        {/each}
+      </ul>
+    {/if}
     <ul class="chips" aria-label={t('main.start.shortcuts')}>
       {#each START_KEYS as [what, id] (id)}
         {#if shortcuts.label(id)}<li><kbd>{shortcuts.label(id)}</kbd> {t(what)}</li>{/if}
@@ -111,6 +123,10 @@
   .recent-icon { display: grid; place-items: center; color: var(--fg-muted); }
   .recent-addr, .recent-proto, .recent-when { color: var(--fg-muted); font-size: var(--text-sm); }
   .recent-when { text-align: right; font-variant-numeric: tabular-nums; }
+  .start h2 { margin: 16px 0 0 16px; font-size: var(--text-md); font-weight: 600; }
+  .workspaces { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 0 16px; padding: 0; }
+  .workspaces li { max-width: 100%; }
+  .workspaces button { display: flex; align-items: center; gap: 8px; max-width: 100%; }
   .chips { list-style: none; display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 24px 0 0 16px; padding: 0; color: var(--fg-muted); font-size: var(--text-sm); }
   .chips li { display: inline-flex; align-items: center; gap: 8px; }
   kbd {

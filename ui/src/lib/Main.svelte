@@ -12,10 +12,12 @@
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import SerialDialog from './SerialDialog.svelte';
+  import WorkspaceDialog from './WorkspaceDialog.svelte';
+  import { capture, MAX_TABS, removeWorkspace, saveWorkspace, workspaces, type Workspace } from './workspaces';
   import { others } from './fmt';
   import { asking } from './transfers.svelte';
   import type { TabStatus } from './connection.svelte';
-  import { SHELL_HOST } from './localHost';
+  import { localTarget, SHELL_HOST } from './localHost';
   import RdpClientDialog from './RdpClientDialog.svelte';
   import { onDestroy, onMount, untrack, tick } from 'svelte';
   import { WINDOWS } from './combo';
@@ -56,6 +58,7 @@
       exporting = null;
       menu = null;
       askRdpClient = false;
+      workspaceAsk = false;
       wasLocked = true;
       forgetAnswers();
     } else if (wasLocked) {
@@ -224,6 +227,36 @@
     restorable = [];
     for (const h of hosts) tabs.connect(h);
     if (hosts.length > 1) tabs.grid();
+  }
+  /** Saved working layouts (this computer only). */
+  let spaces = $state(workspaces());
+  let workspaceAsk = $state(false);
+  /** A host id a saved tab can be opened from now. */
+  const hasHost = (h: string) => !!localTarget(h) || index.get(h)?.folder === false;
+  const saveable = (h: string) => !quickHosts.has(h);
+  function openWorkspace(w: Workspace) {
+    tabs.openWorkspace(w, hasHost);
+  }
+  function saveAs(name: string) {
+    workspaceAsk = false;
+    const w = capture(name, tabs.list, tabs.groups, tabs.active, saveable);
+    const write = () => {
+      if (!w || !saveWorkspace(w)) return void (error = t('main.workspace.failed'));
+      spaces = workspaces();
+      say(t('main.workspace.saved', { name }));
+    };
+    if (!w && tabs.list.filter((x) => saveable(x.host)).length > MAX_TABS) error = t('main.workspace.tooMany', { n: MAX_TABS });
+    else if (spaces.some((x) => x.name === name)) ask = { title: t('main.workspace.replace.title'), text: name, ok: t('main.workspace.replace.ok'), action: write };
+    else write();
+  }
+  function askRemoveWorkspace(name: string) {
+    ask = {
+      title: t('main.workspace.remove.title'), text: name, ok: t('main.workspace.remove.ok'),
+      action: () => {
+        if (!removeWorkspace(name)) error = t('main.workspace.failed');
+        spaces = workspaces();
+      },
+    };
   }
   /** Hosts connected to lately that are still in the tree (start screen). */
   const recent = $derived(tabs.list.length ? [] : recentHosts().filter((r) => index.get(r.id)?.folder === false).slice(0, 6));
@@ -872,6 +905,12 @@
         { label: t('main.layout.columnItem'), help: t('main.layout.columnHelp'), keys: shortcuts.label('layoutColumn'), panes: [1, 2], checked: layoutKind === 'column', action: () => tabs.split('column'), disabled: full },
         { label: t('main.layout.gridItem'), help: t('main.layout.gridHelp'), keys: shortcuts.label('layoutGrid'), panes: [2, 2], checked: layoutKind === 'grid', action: () => tabs.grid(), disabled: tabs.list.length < 2 },
         'separator',
+        { label: t('main.workspace.save'), icon: 'plus', action: () => (workspaceAsk = true), disabled: !tabs.list.some((x) => saveable(x.host)) },
+        ...(spaces.length ? [
+          { label: t('main.workspace.open'), submenu: spaces.map((w) => ({ label: w.name, action: () => openWorkspace(w), disabled: !w.tabs.some(hasHost) })) },
+          { label: t('main.workspace.remove'), submenu: spaces.map((w) => ({ label: w.name, action: () => askRemoveWorkspace(w.name) })) },
+        ] : []),
+        'separator',
         { heading: t('main.layout.drag') },
       ],
     };
@@ -954,7 +993,7 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || ask || showConflict || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || ask || showConflict || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -1200,6 +1239,7 @@
         <StartScreen {recent} {reopen} host={(id) => index.get(id)!} {sidebarOpen} onsidebar={toggleSidebar}
           empty={!hostList.length} onnew={() => create(false)} onimport={() => (importing = true)}
           onconnect={(id) => tabs.connect(id)} onrestore={restoreTabs}
+          workspaces={spaces.filter((w) => w.tabs.some(hasHost))} onworkspace={openWorkspace}
           ondismiss={() => { restorable = []; rememberTabs([]); }} />
       {/each}
       {#each tabs.geo.dividers as d (d.path)}
@@ -1275,6 +1315,10 @@
 
 {#if serialAsk}
   <SerialDialog onclose={() => (serialAsk = false)} onconnect={(h) => { serialAsk = false; tabs.connect(h); }} />
+{/if}
+
+{#if workspaceAsk}
+  <WorkspaceDialog onclose={() => (workspaceAsk = false)} onsave={saveAs} />
 {/if}
 
 {#if ask}
