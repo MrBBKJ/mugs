@@ -9,17 +9,35 @@
 
   /** Whether new versions are looked for; `null` until the check is over. */
   let checked = $state<boolean | null>(null);
+  /** The setting itself: known before the check is over, so it can be switched off offline. */
+  let wanted = $state<boolean | null>(null);
   let error = $state('');
 
   onMount(async () => {
     try {
       const on = (await api.fileSettings()).updateCheck;
+      wanted = on;
       await update.check();
-      checked = on;
+      if (wanted === on) checked = on;
     } catch (e) {
       error = String(e);
     }
   });
+
+  /** config.json, like the rest of this computer's settings. */
+  async function updateCheck(on: boolean) {
+    error = '';
+    try {
+      await api.setUpdateCheck(on);
+      wanted = on;
+      checked = null;
+      if (!on) update.version = null;
+      await update.check();
+      if (wanted === on) checked = on;
+    } catch (e) {
+      error = String(e);
+    }
+  }
 
   const news = $derived(
     error ? error
@@ -46,6 +64,14 @@
       {#if checked && update.version}
         <button type="button" title={t('main.update.title')} onclick={() => api.updateOpen().catch((e) => (error = String(e)))}>{t('settings.about.open')}</button>
       {/if}
+    </div>
+    <div class="set-row">
+      <label class="name" for="about-update">{t('settings.update')}</label>
+      <select id="about-update" disabled={wanted === null} value={wanted ? 'on' : 'off'}
+        onchange={(e) => updateCheck(e.currentTarget.value === 'on')}>
+        <option value="on">{t('settings.update.on')}</option>
+        <option value="off">{t('settings.update.off')}</option>
+      </select>
     </div>
     <div class="set-row"><span class="name">{t('settings.about.author')}</span><span class="value">Bartosz Kosmowski</span></div>
     <div class="set-row"><span class="name">{t('settings.about.license')}</span><span class="value">{t('settings.about.licenses')}</span></div>

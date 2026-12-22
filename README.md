@@ -84,8 +84,8 @@ From 0.6 on, GitHub also confirms that a package was built from this repository.
 file you downloaded: `gh attestation verify <file> --repo MrBBKJ/mugs`.
 
 Mugs tells you about a new version: once a day it asks GitHub for the number of the newest release,
-sends nothing about you or your hosts, and installs nothing. To turn it off: Settings, Program and
-shortcuts, New versions.
+sends nothing about you or your hosts, and installs nothing. To turn it off: Settings, About, New
+versions.
 
 The packages are not code-signed, so the system warns on first start. On Windows choose
 "More info", then "Run anyway". On macOS try to open it once, then

@@ -2908,8 +2908,8 @@ pub async fn session_log_auto(
         .log_folder
         .filter(|d| d.is_dir())
         .ok_or(trs!(
-            "Ustaw folder zapisów: Ustawienia → Program i skróty.",
-            "Set the session log folder: Settings → Program and shortcuts."
+            "Ustaw folder zapisów: Ustawienia → Program.",
+            "Set the session log folder: Settings → Program."
         ))?;
     let name = crate::rdp_files::safe_name(&format!("{name}.log"))
         .ok_or(trs!("Zła nazwa zapisu.", "Bad session log name."))?;

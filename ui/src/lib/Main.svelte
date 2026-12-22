@@ -1076,7 +1076,7 @@
     {/if}
     {#if error}<p class="error tree-error" role="alert">{error}</p>{/if}
     <div class="side-foot">
-      <button class="icon" title={withKeys(t('main.settings'), 'settings')} aria-label={t('main.settings')} onclick={() => (settings = 'wyglad')}><Icon name="settings" /></button>
+      <button class="icon" title={withKeys(t('main.settings'), 'settings')} aria-label={t('main.settings')} onclick={() => (settings = 'program')}><Icon name="settings" /></button>
       <span class="spacer"></span>
       <button type="button" title={withKeys(t('main.lockFile'), 'lock', t('main.lockOutside'))} onclick={lock}><Icon name="lock" size={14} /> {t('main.lock')}</button>
     </div>

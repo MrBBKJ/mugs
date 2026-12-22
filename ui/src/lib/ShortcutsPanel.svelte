@@ -1,0 +1,108 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { ACTIONS, EVERYWHERE, actionLabel, comboOf, fixedKeys, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
+  import { t } from './i18n';
+
+  /** The action waiting for its new keys (the next combination pressed). */
+  let recording = $state<ActionId | null>(null);
+  let note = $state('');
+  const name = actionLabel;
+
+  function record(id: ActionId) {
+    recording = id;
+    note = t('settings.shortcuts.pressNew');
+  }
+
+  // Before anything else in the window (the program's own shortcuts, the dialog's Esc).
+  function capture(e: KeyboardEvent) {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey) {
+      recording = null;
+      note = '';
+      return;
+    }
+    const c = comboOf(e);
+    if (!c) return;
+    const bad = usable(c);
+    if (bad) {
+      note = t('settings.shortcuts.pressOther', { keys: shown(c), why: bad });
+      return;
+    }
+    const id = recording;
+    const other = shortcuts.usedBy(c);
+    if (other && other !== id) {
+      shortcuts.keys[other] = shortcuts.keys[other].filter((k) => k !== c);
+      shortcuts.set(other, shortcuts.keys[other][0] ?? null);
+    }
+    shortcuts.set(id, c);
+    recording = null;
+    note = other && other !== id
+      ? t('settings.shortcuts.taken', { action: name(id), keys: shown(c), other: name(other) })
+      : t('settings.shortcuts.set', { action: name(id), keys: shown(c) });
+  }
+  window.addEventListener('keydown', capture, true);
+  onDestroy(() => window.removeEventListener('keydown', capture, true));
+</script>
+
+<div class="cards">
+  <section class="set">
+    <h3>{t('settings.shortcuts')}</h3>
+    <table>
+      <thead><tr><th scope="col">{t('settings.shortcuts.action')}</th><th scope="col">{t('settings.shortcuts.keys')}</th><th scope="col"><span class="sr-only">{t('settings.shortcuts.changeCol')}</span></th></tr></thead>
+      <tbody>
+        {#each ACTIONS as a (a.id)}
+          <tr class={{ recording: recording === a.id }}>
+            <th scope="row">{name(a.id)}{#if EVERYWHERE.has(a.id)}<span class="also">{t('settings.shortcuts.inSession')}</span>{/if}</th>
+            <td>
+              {#if recording === a.id}<span class="wait">{t('settings.shortcuts.press')}</span>
+              {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">{t('settings.shortcuts.or')}</span>{/if}<kbd>{shown(c)}</kbd>{/each}
+              {:else}<span class="none">{t('settings.shortcuts.none')}</span>{/if}
+            </td>
+            <td class="actions"><div class="acts">
+              <button type="button" class="quiet" onclick={() => record(a.id)} aria-label={t('settings.shortcuts.changeOf', { action: name(a.id) })}>{t('settings.shortcuts.change')}</button>
+              <button type="button" class={['quiet', { ghost: !shortcuts.keys[a.id].length }]} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = t('settings.shortcuts.cleared', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.removeOf', { action: name(a.id) })}>{t('settings.shortcuts.remove')}</button>
+              <button type="button" class={['quiet', { ghost: shortcuts.isDefault(a.id) }]} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = t('settings.shortcuts.restored', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.defaultOf', { action: name(a.id) })}>{t('settings.shortcuts.default')}</button>
+            </div></td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+    <p class="status" role="status">{note}</p>
+    <div class="foot"><button type="button" onclick={() => { shortcuts.reset(); note = t('settings.shortcuts.resetAllDone'); }}>{t('settings.shortcuts.resetAll')}</button></div>
+  </section>
+
+  {#each fixedKeys() as g (g.where)}
+    <section class="set">
+      <h3>{g.where}</h3>
+      <table>
+        <tbody>
+          {#each g.items as [keys, what] (keys)}
+            <tr><th scope="row">{what}</th><td><kbd>{keys}</kbd></td></tr>
+          {/each}
+        </tbody>
+      </table>
+    </section>
+  {/each}
+</div>
+
+<style>
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: var(--space-2) var(--space-4); text-align: left; border-top: 1px solid var(--line); vertical-align: middle; }
+  thead th { font-size: var(--text-sm); color: var(--fg-muted); font-weight: 500; border-top: 0; }
+  tbody th { font-weight: 400; }
+  tr.recording { background: var(--selection); }
+  kbd { font: 500 12px var(--font-ui); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 1px 8px; white-space: nowrap; }
+  .or, .none, .wait { color: var(--fg-muted); font-size: var(--text-sm); margin: 0 var(--space-2); }
+  .none, .wait { margin: 0; }
+  .wait { color: var(--fg); font-weight: 600; }
+  .acts { display: grid; grid-template-columns: repeat(3, auto); justify-content: end; gap: var(--space-1); }
+  /* Same three slots in every row, so the buttons stay in their columns; an unused one is just not shown. */
+  .ghost { visibility: hidden; }
+  .actions button { padding: 0 var(--space-2); }
+  .status { margin: 0; padding: 0 var(--space-4); min-height: 1.4em; font-size: var(--text-help); }
+  .foot { padding: var(--space-2) var(--space-4) var(--space-4); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .also { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; }
+</style>

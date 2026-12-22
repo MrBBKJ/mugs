@@ -1,17 +1,18 @@
 <script lang="ts">
   import { notifyPrefs, setNotifyPrefs, QUIET_CHOICES, type NotifyPrefs } from './notify';
-  import { onDestroy, onMount } from 'svelte';
-  import { ACTIONS, EVERYWHERE, actionLabel, comboOf, fixedKeys, shortcuts, shown, usable, type ActionId } from './shortcuts.svelte';
+  import { onMount } from 'svelte';
   import { t } from './i18n';
   import { language, type LangPref } from './language.svelte';
   import { gpu } from './gpu.svelte';
   import { pasting } from './pasting.svelte';
-  import { update } from './update.svelte';
+  import { MAC } from './combo';
   import { api, type FileSettings, type GraphicsCard } from './api';
 
   /** Settings of this computer only (config.json, never in the hosts file). */
   let settings = $state<FileSettings | null>(null);
-  let error = $state('');
+  /** An error, shown under the section it belongs to. */
+  type Section = 'general' | 'rdp' | 'notify' | 'status' | 'folders';
+  let errors = $state<Partial<Record<Section, string>>>({});
   let busy = $state(false);
 
   let cards = $state<GraphicsCard[]>([]);
@@ -21,30 +22,56 @@
       await api.clipboardSet(command);
       copied = i;
     } catch (e) {
-      error = String(e);
+      errors.rdp = String(e);
     }
   }
 
   onMount(async () => {
     // Beside the settings: the first look at GStreamer's plugins takes a while.
-    api.rdpGraphicsCards().then((c) => (cards = c), (e) => (error = String(e)));
+    api.rdpGraphicsCards().then((c) => (cards = c), (e) => (errors.rdp = String(e)));
     try {
       settings = await api.fileSettings();
     } catch (e) {
-      error = String(e);
+      errors.general = String(e);
     }
   });
 
+  /** config.json only, never the hosts file: a synced, untrusted file must not switch on automatic download. */
+  async function setFiles(patch: Partial<Pick<FileSettings, 'rdpFilesClipboard' | 'rdpMaxFileGb' | 'rdpMaxTotalGb'>>) {
+    if (!settings) return false;
+    errors.rdp = '';
+    // Taken over before the call: a second change made meanwhile sends this one too.
+    const before = Object.fromEntries(Object.keys(patch).map((k) => [k, settings![k as keyof typeof patch]]));
+    Object.assign(settings, patch);
+    try {
+      await api.setRdpFiles(settings.rdpFilesClipboard, settings.rdpMaxFileGb, settings.rdpMaxTotalGb);
+      return true;
+    } catch (e) {
+      Object.assign(settings, before);
+      errors.rdp = String(e);
+      return false;
+    }
+  }
+  // Svelte does not set an input to the value it already holds, so a refused one is put back by hand.
+  async function filesMode(el: HTMLSelectElement) {
+    if (!(await setFiles({ rdpFilesClipboard: el.value === 'clip' }))) el.value = settings?.rdpFilesClipboard ? 'clip' : 'ask';
+  }
+  async function filesLimit(el: HTMLInputElement, key: 'rdpMaxFileGb' | 'rdpMaxTotalGb') {
+    const v = el.valueAsNumber;
+    const ok = Number.isInteger(v) ? await setFiles({ [key]: v }) : ((errors.rdp = t('host.files.limits')), false);
+    if (!ok && settings) el.value = String(settings[key]);
+  }
+
   async function folder(kind: 'log' | 'download', clear: boolean) {
     if (!settings) return;
-    error = '';
+    errors.folders = '';
     busy = true;
     try {
       const now = await api.settingsFolder(kind, clear);
       if (kind === 'log') settings.logFolder = now;
       else settings.downloadFolder = now;
     } catch (e) {
-      error = String(e);
+      errors.folders = String(e);
     } finally {
       busy = false;
     }
@@ -52,80 +79,25 @@
 
   async function confirmQuit(on: boolean) {
     if (!settings) return;
-    error = '';
+    errors.general = '';
     try {
       await api.setConfirmQuit(on);
       settings.confirmQuit = on;
     } catch (e) {
-      error = String(e);
-    }
-  }
-
-  async function updateCheck(on: boolean) {
-    if (!settings) return;
-    error = '';
-    try {
-      await api.setUpdateCheck(on);
-      settings.updateCheck = on;
-      if (!on) update.version = null;
-      update.check();
-    } catch (e) {
-      error = String(e);
+      errors.general = String(e);
     }
   }
 
   async function hostCheck(minutes: number) {
     if (!settings) return;
-    error = '';
+    errors.status = '';
     try {
       await api.setHostCheck(minutes);
       settings.hostCheckMinutes = minutes;
     } catch (e) {
-      error = String(e);
+      errors.status = String(e);
     }
   }
-
-  /** The action waiting for its new keys (the next combination pressed). */
-  let recording = $state<ActionId | null>(null);
-  let note = $state('');
-  const name = actionLabel;
-
-  function record(id: ActionId) {
-    recording = id;
-    note = t('settings.shortcuts.pressNew');
-  }
-
-  // Before anything else in the window (the program's own shortcuts, the dialog's Esc).
-  function capture(e: KeyboardEvent) {
-    if (!recording) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey) {
-      recording = null;
-      note = '';
-      return;
-    }
-    const c = comboOf(e);
-    if (!c) return;
-    const bad = usable(c);
-    if (bad) {
-      note = t('settings.shortcuts.pressOther', { keys: shown(c), why: bad });
-      return;
-    }
-    const id = recording;
-    const other = shortcuts.usedBy(c);
-    if (other && other !== id) {
-      shortcuts.keys[other] = shortcuts.keys[other].filter((k) => k !== c);
-      shortcuts.set(other, shortcuts.keys[other][0] ?? null);
-    }
-    shortcuts.set(id, c);
-    recording = null;
-    note = other && other !== id
-      ? t('settings.shortcuts.taken', { action: name(id), keys: shown(c), other: name(other) })
-      : t('settings.shortcuts.set', { action: name(id), keys: shown(c) });
-  }
-  window.addEventListener('keydown', capture, true);
-  onDestroy(() => window.removeEventListener('keydown', capture, true));
 
   let notify = $state(notifyPrefs());
   function setNotify(change: Partial<NotifyPrefs>) {
@@ -143,9 +115,13 @@
   </div>
 {/snippet}
 
+{#snippet failed(s: Section)}
+  {#if errors[s]}<p class="error" role="alert">{errors[s]}</p>{/if}
+{/snippet}
+
 <div class="cards">
   <section class="set">
-    <h3>{t('settings.general')}<span class="also">{t('settings.general.about')}</span></h3>
+    <h3>{t('settings.general')}</h3>
     <div class="set-row">
       <label class="name" for="pp-lang">{t('settings.language')}</label>
       <select id="pp-lang" value={language.pref} onchange={(e) => language.set(e.currentTarget.value as LangPref)}>
@@ -162,14 +138,11 @@
         <option value="now">{t('settings.quit.now')}</option>
       </select>
     </div>
-    <div class="set-row">
-      <label class="name" for="pp-update">{t('settings.update')}<span class="sub">{t('settings.update.about')}</span></label>
-      <select id="pp-update" disabled={!settings} value={settings?.updateCheck ? 'on' : 'off'}
-        onchange={(e) => updateCheck(e.currentTarget.value === 'on')}>
-        <option value="on">{t('settings.update.on')}</option>
-        <option value="off">{t('settings.update.off')}</option>
-      </select>
-    </div>
+    {@render failed('general')}
+  </section>
+
+  <section class="set">
+    <h3>Terminal</h3>
     <div class="set-row">
       <label class="name" for="pp-paste">{t('settings.paste')}</label>
       <select id="pp-paste" value={pasting.ask ? 'ask' : 'now'} onchange={(e) => pasting.set(e.currentTarget.value === 'ask')}>
@@ -177,16 +150,33 @@
         <option value="now">{t('settings.paste.now')}</option>
       </select>
     </div>
-  </section>
-
-  <section class="set">
-    <h3>{t('settings.gpu.card')}</h3>
     <div class="set-row">
       <label class="name" for="pp-gpu">{t('settings.gpu')}</label>
       <select id="pp-gpu" value={gpu.on ? 'on' : 'off'} onchange={(e) => gpu.set(e.currentTarget.value === 'on')}>
         <option value="on">{t('settings.gpu.on')}</option>
         <option value="off">{t('settings.gpu.off')}</option>
       </select>
+    </div>
+  </section>
+
+  <section class="set">
+    <h3>RDP</h3>
+    <div class="set-row">
+      <label class="name" for="pp-rdp-files">{t('host.files')}{#if settings?.rdpFilesClipboard}<span class="sub">{t('host.files.auto')}</span>{/if}</label>
+      <select id="pp-rdp-files" disabled={!settings} value={settings?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
+        <option value="ask">{t('host.files.ask')}</option>
+        <option value="clip">{t('host.files.clip', { keys: MAC ? '⌘V' : 'Ctrl V' })}</option>
+      </select>
+    </div>
+    <div class="set-row">
+      <label class="name" for="pp-rdp-max-file">{t('host.files.maxFile')}</label>
+      <input id="pp-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!settings} value={settings?.rdpMaxFileGb ?? 4}
+        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
+    </div>
+    <div class="set-row">
+      <label class="name" for="pp-rdp-max-total">{t('host.files.maxTotal')}</label>
+      <input id="pp-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!settings} value={settings?.rdpMaxTotalGb ?? 16}
+        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
     </div>
     {#each cards as c, i (i)}
       <div class="set-row">
@@ -199,6 +189,7 @@
         </div>
       {/if}
     {/each}
+    {@render failed('rdp')}
   </section>
 
   <section class="set">
@@ -214,22 +205,16 @@
     {/each}
     <div class="set-row">
       <label class="name" for="pp-notify-secs">{t('settings.notify.after')}</label>
-      <select id="pp-notify-secs" value={String(notify.quietSecs)} onchange={(e) => setNotify({ quietSecs: Number(e.currentTarget.value) })}>
+      <select id="pp-notify-secs" disabled={!notify.quiet} value={String(notify.quietSecs)} onchange={(e) => setNotify({ quietSecs: Number(e.currentTarget.value) })}>
         {#each QUIET_CHOICES as secs (secs)}<option value={String(secs)}>{secs} s</option>{/each}
       </select>
     </div>
     <div class="set-row">
       <span class="name">{t('settings.notify.test')}</span>
-      <button type="button" onclick={() => api.notifyTest().catch((e) => (error = String(e)))}>{t('settings.notify.send')}</button>
+      <button type="button" onclick={() => api.notifyTest().catch((e) => (errors.notify = String(e)))}>{t('settings.notify.send')}</button>
     </div>
+    {@render failed('notify')}
   </section>
-
-  <section class="set">
-    <h3>{t('settings.folders')}</h3>
-    {@render folderRow('log', t('settings.logs'), settings?.logFolder, t('settings.logs.none'))}
-    {@render folderRow('download', t('settings.downloads'), settings?.downloadFolder, t('settings.downloads.none'))}
-  </section>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
 
   <section class="set">
     <h3>{t('settings.hostStatus')}</h3>
@@ -241,65 +226,19 @@
         {#each [1, 5, 15] as m (m)}<option value={String(m)}>{m} min</option>{/each}
       </select>
     </div>
+    {@render failed('status')}
   </section>
 
   <section class="set">
-    <h3>{t('settings.shortcuts')}</h3>
-    <table>
-      <thead><tr><th scope="col">{t('settings.shortcuts.action')}</th><th scope="col">{t('settings.shortcuts.keys')}</th><th scope="col"><span class="sr-only">{t('settings.shortcuts.changeCol')}</span></th></tr></thead>
-      <tbody>
-        {#each ACTIONS as a (a.id)}
-          <tr class={{ recording: recording === a.id }}>
-            <th scope="row">{name(a.id)}{#if EVERYWHERE.has(a.id)}<span class="also">{t('settings.shortcuts.inSession')}</span>{/if}</th>
-            <td>
-              {#if recording === a.id}<span class="wait">{t('settings.shortcuts.press')}</span>
-              {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">{t('settings.shortcuts.or')}</span>{/if}<kbd>{shown(c)}</kbd>{/each}
-              {:else}<span class="none">{t('settings.shortcuts.none')}</span>{/if}
-            </td>
-            <td class="actions"><div class="acts">
-              <button type="button" class="quiet" onclick={() => record(a.id)} aria-label={t('settings.shortcuts.changeOf', { action: name(a.id) })}>{t('settings.shortcuts.change')}</button>
-              <button type="button" class={['quiet', { ghost: !shortcuts.keys[a.id].length }]} disabled={!shortcuts.keys[a.id].length} onclick={() => { shortcuts.set(a.id, null); note = t('settings.shortcuts.cleared', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.removeOf', { action: name(a.id) })}>{t('settings.shortcuts.remove')}</button>
-              <button type="button" class={['quiet', { ghost: shortcuts.isDefault(a.id) }]} disabled={shortcuts.isDefault(a.id)} onclick={() => { shortcuts.reset(a.id); note = t('settings.shortcuts.restored', { action: name(a.id) }); }} aria-label={t('settings.shortcuts.defaultOf', { action: name(a.id) })}>{t('settings.shortcuts.default')}</button>
-            </div></td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-    <p class="status" role="status">{note}</p>
-    <div class="foot"><button type="button" onclick={() => { shortcuts.reset(); note = t('settings.shortcuts.resetAllDone'); }}>{t('settings.shortcuts.resetAll')}</button></div>
+    <h3>{t('settings.folders')}</h3>
+    {@render folderRow('log', t('settings.logs'), settings?.logFolder, t('settings.logs.none'))}
+    {@render folderRow('download', t('settings.downloads'), settings?.downloadFolder, t('settings.downloads.none'))}
+    {@render failed('folders')}
   </section>
-
-  {#each fixedKeys() as g (g.where)}
-    <section class="set">
-      <h3>{g.where}</h3>
-      <table>
-        <tbody>
-          {#each g.items as [keys, what] (keys)}
-            <tr><th scope="row">{what}</th><td><kbd>{keys}</kbd></td></tr>
-          {/each}
-        </tbody>
-      </table>
-    </section>
-  {/each}
 </div>
 
 <style>
-  table { width: 100%; border-collapse: collapse; }
-  th, td { padding: var(--space-2) var(--space-4); text-align: left; border-top: 1px solid var(--line); vertical-align: middle; }
-  thead th { font-size: var(--text-sm); color: var(--fg-muted); font-weight: 500; border-top: 0; }
-  tbody th { font-weight: 400; }
-  tr.recording { background: var(--selection); }
-  kbd { font: 500 12px var(--font-ui); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 1px 8px; white-space: nowrap; }
-  .or, .none, .wait { color: var(--fg-muted); font-size: var(--text-sm); margin: 0 var(--space-2); }
-  .none, .wait { margin: 0; }
-  .wait { color: var(--fg); font-weight: 600; }
-  .acts { display: grid; grid-template-columns: repeat(3, auto); justify-content: end; gap: var(--space-1); }
-  /* Same three slots in every row, so the buttons stay in their columns; an unused one is just not shown. */
-  .ghost { visibility: hidden; }
-  .actions button { padding: 0 var(--space-2); }
   code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }
-  .status { margin: 0; padding: 0 var(--space-4); min-height: 1.4em; font-size: var(--text-help); }
-  .foot { padding: var(--space-2) var(--space-4) var(--space-4); }
-  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  .also { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; }
+  .set-row > input { width: 160px; }
+  .error { margin: 0; padding: var(--space-2) var(--space-4) var(--space-3); }
 </style>

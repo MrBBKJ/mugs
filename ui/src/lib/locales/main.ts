@@ -206,7 +206,7 @@ export const pl = {
   'main.file.otherVersion': 'Plik z hostami zapisała nowsza wersja programu. Zmiany są wstrzymane, a plik nie zostanie nadpisany: zaktualizuj program na tym komputerze.',
   'main.file.unreadable': 'Plik z hostami w folderze jest uszkodzony. Następna zmiana zapisze go od nowa z wersji otwartej tutaj (kopie zapasowe mają ostatnią wersję odczytaną na tym komputerze, nie uszkodzony plik).',
   'main.quit.title': 'Zamknąć program?',
-  'main.quit.text': 'Otwarte sesje ({n}) zostaną rozłączone. Pytanie wyłączysz w Ustawienia → Program i skróty.',
+  'main.quit.text': 'Otwarte sesje ({n}) zostaną rozłączone. Pytanie wyłączysz w Ustawienia → Program.',
   'main.quit.ok': 'Zamknij program',
   'main.locked': 'Plik zablokowany',
   // Pytanie o klienta RDP (Windows, RdpClientDialog)
@@ -414,7 +414,7 @@ export const en: Dict<typeof pl> = {
   'main.file.otherVersion': 'The hosts file was saved by a newer version of the program. Changes are paused and the file will not be overwritten: update the program on this computer.',
   'main.file.unreadable': 'The hosts file in the folder is damaged. The next change saves it anew from the version open here (the backups hold the last version read on this computer, not the damaged file).',
   'main.quit.title': 'Quit the program?',
-  'main.quit.text': 'Open sessions ({n}) will be disconnected. You can turn this question off in Settings → Program and shortcuts.',
+  'main.quit.text': 'Open sessions ({n}) will be disconnected. You can turn this question off in Settings → Program.',
   'main.quit.ok': 'Quit',
   'main.locked': 'File locked',
   'main.rdpClient.title': 'RDP client',

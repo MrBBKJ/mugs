@@ -321,8 +321,8 @@
 
 <svelte:window onkeydowncapture={onCaptureKey} />
 
-{#snippet actionEditor(h: { action: Action }, name: string)}
-  <span class="action">
+{#snippet actionEditor(h: { action: Action }, name: string, role?: 'cell')}
+  <span class="action" {role}>
     <select aria-label={t('settings.km.kindFor', { name })} value={h.action.kind}
       onchange={(e) => setKind(h, e.currentTarget.value as Action['kind'])}>
       {#each Object.entries(ACTIONS) as [k, label] (k)}<option value={k}>{label}</option>{/each}
@@ -382,7 +382,7 @@
 
       <div class="tabs" role="tablist" aria-label={t('settings.km.editor')}>
         {#each TABS as [id, label] (id)}
-          <button type="button" role="tab" id="km-tab-{id}" aria-selected={tab === id} aria-controls="km-panel-{id}" tabindex={tab === id ? 0 : -1}
+          <button type="button" role="tab" id="km-tab-{id}" aria-selected={tab === id} aria-controls={tab === id ? `km-panel-${id}` : undefined} tabindex={tab === id ? 0 : -1}
             onclick={() => (tab = id)}
             onkeydown={(e) => {
               const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
@@ -409,11 +409,11 @@
               {const fromTemplate = $derived(templateRows.some((x) => same(x, b)))}
               <div class="row" role="row">
                 <span class="key" role="cell">{keyLabel(b)}</span>
-                {@render actionEditor(b, keyLabel(b))}
+                {@render actionEditor(b, keyLabel(b), 'cell')}
                 <span class="src" role="cell">{fromTemplate ? t('settings.km.changed') : ''}</span>
-                <button type="button" class="quiet" aria-label="{t(fromTemplate ? 'settings.km.restoreTemplate' : 'settings.delete')}: {keyLabel(b)}" onclick={() => removeRow(draft!.bindings, i)}
+                <span role="cell"><button type="button" class="quiet" aria-label="{t(fromTemplate ? 'settings.km.restoreTemplate' : 'settings.delete')}: {keyLabel(b)}" onclick={() => removeRow(draft!.bindings, i)}
                   title={t(fromTemplate ? 'settings.km.restoreTemplate' : 'settings.delete')}>
-                  {t(fromTemplate ? 'settings.km.restore' : 'settings.delete')}</button>
+                  {t(fromTemplate ? 'settings.km.restore' : 'settings.delete')}</button></span>
               </div>
             {/each}
           </div>
@@ -427,7 +427,7 @@
               <div class="row inherited" role="row">
                 <span class="key" role="cell">{keyLabel(b)}</span>
                 <span class="action" role="cell">{actionLabel(b.action)}</span>
-                <button type="button" class="quiet" aria-label={t('settings.km.changeOf', { key: keyLabel(b) })} onclick={() => override(b)}>{t('settings.shortcuts.change')}</button>
+                <span role="cell"><button type="button" class="quiet" aria-label={t('settings.km.changeOf', { key: keyLabel(b) })} onclick={() => override(b)}>{t('settings.shortcuts.change')}</button></span>
               </div>
             {/each}
           </div>
@@ -541,7 +541,6 @@
           <p class="muted">{t('settings.km.noMap')}</p>
         {:else}
           <h3>{t('settings.km.noMaps')}</h3>
-          <p class="muted">{t('settings.km.noMaps.hint')}</p>
           <button type="button" class="primary" onclick={() => newMap()}><Icon name="plus" />{t('settings.km.newMap')}</button>
         {/if}
       </div>
@@ -636,10 +635,9 @@
   }
   .arrow { color: var(--fg-muted); display: inline-flex; }
   .muted { color: var(--fg-muted); margin: 0; }
-  /* Nothing to edit yet: what a map is and the one way in, in the middle of the empty pane. */
+  /* Nothing to edit yet: the one way in, in the middle of the empty pane. */
   .empty { display: grid; justify-items: center; align-content: center; gap: var(--space-3); min-height: 100%; text-align: center; }
   .empty h3 { margin: 0; font-size: var(--text-lg); font-weight: 500; }
-  .empty .muted { max-width: 44ch; }
   .empty button { display: inline-flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
   .table { display: grid; gap: 2px; }
   .row { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; padding: 2px 0; }

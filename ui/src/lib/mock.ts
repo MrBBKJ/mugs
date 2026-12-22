@@ -898,7 +898,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}): unknown {
     case 'session_log_auto':
       if (!unlocked) throw 'Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.';
       if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
-      if (!device.logFolder) throw 'Ustaw folder zapisów: Ustawienia → Program i skróty.';
+      if (!device.logFolder) throw 'Ustaw folder zapisów: Ustawienia → Program.';
       logStopped = a.stopped;
       return `${device.logFolder}/${a.name}.log`;
     case 'settings_auto_lock':

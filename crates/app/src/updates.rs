@@ -1,4 +1,4 @@
-//! A notice about a newer version, unless the user turned it off (Settings → Program). Asks only
+//! A notice about a newer version, unless the user turned it off (Settings → About). Asks only
 //! GitHub and sends nothing about this computer; nothing is downloaded or installed, the notice
 //! opens the release page in the browser.
 

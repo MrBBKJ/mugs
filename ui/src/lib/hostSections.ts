@@ -30,9 +30,30 @@ export const keepSection = (current: string, p: Protocol): SectionId =>
 export const groupOf = (p: Protocol): Group => (p === 'rdp' ? 'rdp' : 'terminal');
 
 /** Tabs of "Hosty: domyślnie": Terminal and SSH are saved together as the terminals' defaults. */
-export type DefaultsView = 'terminal' | 'ssh' | 'rdp';
+export type DefaultsView = 'terminal' | 'wyglad' | 'ssh' | 'rdp';
 export const DEFAULT_TABS: { id: DefaultsView; label: string }[] = [
   { id: 'terminal', label: 'Terminal' },
+  { id: 'wyglad', get label() { return t('common.section.wyglad'); } },
   { id: 'ssh', label: 'SSH' },
   { id: 'rdp', label: 'RDP' },
 ];
+
+/** What the SSH tab of the terminals' defaults shows. */
+const SSH_VIEW = ['sshKey', 'jump', 'sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands'];
+/** The tabs of the terminals' defaults whose values differ (the form's values, as the backend takes them). */
+export function changedViews(was: object, now: object): DefaultsView[] {
+  const parts = (o: object) => {
+    const { appearance = {}, ...rest } = o as { appearance?: Record<string, unknown> } & Record<string, unknown>;
+    // Scrollback is kept with the look, but shown on the Terminal tab.
+    const { scrollback, ...look } = appearance;
+    const all = Object.entries(rest);
+    return {
+      terminal: JSON.stringify([all.filter(([k]) => !SSH_VIEW.includes(k)), scrollback]),
+      wyglad: JSON.stringify(look),
+      ssh: JSON.stringify(all.filter(([k]) => SSH_VIEW.includes(k))),
+    };
+  };
+  const a = parts(was);
+  const b = parts(now);
+  return (['terminal', 'wyglad', 'ssh'] as const).filter((v) => a[v] !== b[v]);
+}

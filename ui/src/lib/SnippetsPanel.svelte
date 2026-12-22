@@ -7,10 +7,12 @@
   import { t } from './i18n';
 
   /** The library of saved commands (Ustawienia → Polecenia). */
-  let { targets, onchanged }: {
+  let { targets, onchanged, dirty = $bindable(false) }: {
     /** Hosts and folders a command can be limited to, in tree order. */
     targets: { id: string; name: string; folder: boolean }[];
     onchanged: () => void;
+    /** A command started and not saved (the settings window asks before closing). */
+    dirty?: boolean;
   } = $props();
 
   let list = $state<Snippet[]>([]);
@@ -19,6 +21,11 @@
   /** The command being edited (`id: null` = a new one), or none. */
   let edit = $state<(Omit<Snippet, 'id'> & { id: string | null }) | null>(null);
   let askDelete = $state<Snippet | null>(null);
+  /** The command as opened. */
+  let opened = $state('');
+  $effect(() => {
+    dirty = !!edit && JSON.stringify(edit) !== opened;
+  });
   let nameInput = $state<HTMLInputElement>();
 
   const load = async () => {
@@ -39,6 +46,7 @@
   async function start(s: Snippet | null) {
     error = done = '';
     edit = s ? { ...s } : { id: null, name: '', text: '', enter: true, target: null };
+    opened = JSON.stringify(edit);
     await Promise.resolve();
     nameInput?.focus();
   }

@@ -86,7 +86,7 @@ Od wersji 0.6 GitHub potwierdza też, że paczka powstała z tego repozytorium. 
 sprawdzisz tak: `gh attestation verify <plik> --repo MrBBKJ/mugs`.
 
 Mugs powiadamia o nowej wersji: raz dziennie pyta GitHuba o numer najnowszego wydania. Nie wysyła
-nic o Tobie ani o hostach i niczego nie instaluje. Wyłączysz to w Ustawieniach: Program i skróty,
+nic o Tobie ani o hostach i niczego nie instaluje. Wyłączysz to w Ustawieniach: O programie,
 Nowe wersje programu.
 
 Paczki nie są podpisane, więc przy pierwszym uruchomieniu system ostrzega. Na Windows wybierz

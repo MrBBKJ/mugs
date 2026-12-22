@@ -29,6 +29,8 @@
   let asking = $state<'change' | 'yubikey' | 'export' | null>(null);
   /** `'ask'`: about unsaved changes first. */
   let importing = $state<'ask' | 'open' | null>(null);
+  /** Asking about unsaved changes before another file is opened. */
+  let askOther = $state(false);
 
   async function load() {
     settings = await api.fileSettings();
@@ -99,7 +101,7 @@
       {#if settings && !settings.local}
         <button type="button" disabled={busy} onclick={() => act(() => api.moveVault(true), t('settings.file.movedLocal'))}>{t('settings.file.moveLocal')}</button>
       {/if}
-      <button type="button" disabled={busy} onclick={openOther}>{t('settings.file.openOther')}</button>
+      <button type="button" disabled={busy} onclick={() => (dirty ? (askOther = true) : openOther())}>{t('settings.file.openOther')}</button>
     </div>
   </section>
 
@@ -172,6 +174,11 @@
     onanswer={(yes) => (importing = yes ? 'open' : null)} />
 {:else if importing === 'open'}
   <ImportDialog mugs {folders} onclose={(_, message) => { importing = null; if (message) onimported(); }} />
+{/if}
+
+{#if askOther}
+  <ConfirmDialog title={t('settings.file.unsavedAsk')} ok={t('settings.file.openUnsavedOk')} text={t('settings.file.openUnsavedText')}
+    onanswer={(yes) => { askOther = false; if (yes) openOther(); }} />
 {/if}
 
 {#if removingOld}

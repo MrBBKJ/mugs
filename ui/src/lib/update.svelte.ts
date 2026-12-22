@@ -1,4 +1,4 @@
-// A newer version of the program, if the user wants to know (Settings → Program). The backend
+// A newer version of the program, if the user wants to know (Settings → About). The backend
 // asks GitHub, at most once a day.
 import { api } from './api';
 

@@ -1,9 +1,6 @@
 <script lang="ts">
   import { contrast, customVars, resetCustom, saveTheme, theme, THEMES } from './theme.svelte';
-  import HostForm from './HostForm.svelte';
   import { t } from './i18n';
-
-  let { dirty = $bindable(false), onsaved }: { dirty?: boolean; onsaved?: () => void } = $props();
 
   const COLORS = [['bg', 'settings.color.bg'], ['surface', 'settings.color.surface'], ['fg', 'settings.color.fg'], ['accent', 'settings.color.accent']] as const;
   /** Same rule for every tile: window background, side panel, text, accent (from the theme's variables). */
@@ -18,7 +15,6 @@
 <div class="look">
   <section class="set" aria-label={t('settings.theme')}>
     <h3>{t('settings.theme')}</h3>
-    <div class="set-row note"><span class="hint">{t('settings.theme.now')}</span></div>
     <div class="set-row">
       <div class="themes" role="radiogroup" aria-label={t('settings.theme')}>
         {#each THEMES as th (th.id)}
@@ -50,15 +46,10 @@
       </div>
     {/if}
   </section>
-
-  <HostForm mode={{ kind: 'defaults' }} group="terminal" part="look" hosts={[]} stay heading={false} bind:dirty ondone={(c) => c && onsaved?.()} />
 </div>
 
 <style>
-  /* As the panel of Hosty: domyślnie: the form's Zapisz bar sits flush at the bottom of the panel, outside the cards. */
-  .look { padding: var(--space-4) var(--space-5) 0; }
-  .hint { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
-  .note { min-height: 0; padding-top: 0; }
+  .look { padding: var(--space-4) var(--space-5) var(--space-6); }
   .themes { container-type: inline-size; flex: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
   @container (max-width: 400px) { .themes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .theme {

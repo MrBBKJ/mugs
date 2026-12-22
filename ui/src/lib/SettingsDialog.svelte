@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type SettingsTab = 'wyglad' | 'program' | 'hosty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery' | 'oprogramie';
+  export type SettingsTab = 'program' | 'wyglad' | 'hosty' | 'skroty' | 'klawisze' | 'polecenia' | 'plik' | 'serwery' | 'oprogramie';
 </script>
 
 <script lang="ts">
@@ -13,6 +13,7 @@
   import SnippetsPanel from './SnippetsPanel.svelte';
   import ProgramPanel from './ProgramPanel.svelte';
   import ThemePanel from './ThemePanel.svelte';
+  import ShortcutsPanel from './ShortcutsPanel.svelte';
   import AboutPanel from './AboutPanel.svelte';
   import { DEFAULT_TABS, type DefaultsView } from './hostSections';
   import { t } from './i18n';
@@ -37,13 +38,17 @@
   let terminalDirty = $state(false);
   let terminalViews = $state<DefaultsView[]>([]);
   let rdpDirty = $state(false);
-  /** The terminal look in Wygląd (the same defaults, its own Zapisz). */
-  let lookDirty = $state(false);
-  const defaultsDirty = $derived(terminalDirty || rdpDirty || lookDirty);
-  /** The tab of "Hosty: domyślnie": Terminal and SSH are one form, RDP another. */
+  const defaultsDirty = $derived(terminalDirty || rdpDirty);
+  let snippetDirty = $state(false);
+  const dirty = $derived(keymapDirty || defaultsDirty || snippetDirty);
+  /** The tab of "Hosty: domyślnie": Terminal, Wygląd and SSH are one form, RDP another. */
   let view = $state<DefaultsView>('terminal');
-  /** Closing was asked while a key map has unsaved changes. */
+  /** Closing was asked while something has unsaved changes. */
   let askClose = $state(false);
+  // Saved after the question: the next unsaved change is asked about again.
+  $effect(() => {
+    if (!dirty) askClose = false;
+  });
   /** Section list as a scrolling row above the panel (a narrow window). */
   let stacked = $state(false);
   let innerWidth = $state(1280);
@@ -51,16 +56,18 @@
   const compact = $derived(tab === 'klawisze' && innerWidth < 1232);
 
   const TABS = [
-    { id: 'wyglad', icon: 'palette' },
     { id: 'program', icon: 'settings' },
+    { id: 'wyglad', icon: 'palette' },
     { id: 'hosty', icon: 'sliders' },
+    { id: 'skroty', icon: 'command' },
     { id: 'klawisze', icon: 'keyboard' },
     { id: 'polecenia', icon: 'terminal' },
     { id: 'plik', icon: 'shield' },
     { id: 'serwery', icon: 'key' },
     { id: 'oprogramie', icon: 'logo' },
   ] as const;
-  const tabs = $derived(TABS.map((x) => ({ ...x, label: t(`settings.tab.${x.id}`), mark: (x.id === 'klawisze' && keymapDirty) || (x.id === 'hosty' && (terminalDirty || rdpDirty)) || (x.id === 'wyglad' && lookDirty) })));
+  const marked = $derived<Partial<Record<SettingsTab, boolean>>>({ hosty: defaultsDirty, klawisze: keymapDirty, polecenia: snippetDirty });
+  const tabs = $derived(TABS.map((x) => ({ ...x, label: t(`settings.tab.${x.id}`), mark: marked[x.id] })));
 
   onMount(() => dialog.showModal());
 
@@ -68,20 +75,24 @@
   /** Shows the found setting: its tab, its part of the defaults, the field itself. */
   async function goTo(id: string, el: HTMLElement) {
     tab = id;
-    const part = el.closest<HTMLElement>('[data-view]')?.dataset.view;
+    // A found subtab name is the tab button itself.
+    const part = el.closest<HTMLElement>('[data-view]')?.dataset.view ?? /^defaults-tab-(\w+)/.exec(el.id)?.[1];
     if (part) view = part as DefaultsView;
     await tick();
     for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true;
     el.scrollIntoView({ block: 'center' });
-    const field = el instanceof HTMLLabelElement ? (el.control as HTMLElement | null) : el.parentElement?.querySelector<HTMLElement>('select, input, button');
+    const field = el.getAttribute('role') === 'tab' ? el
+      : el instanceof HTMLLabelElement ? (el.control as HTMLElement | null)
+      // A group's caption inside a grid: the choices right after it, not the grid's first field.
+      : (el.matches('.label') ? el.nextElementSibling : el.parentElement)?.querySelector<HTMLElement>('select, input, button');
     field?.focus({ preventScroll: true });
     el.animate([{ background: 'var(--selection)' }, { background: 'var(--selection)', offset: 0.6 }, { background: 'transparent' }], 1600);
   }
 
   function close() {
-    if ((keymapDirty || defaultsDirty) && !askClose) {
+    if (dirty && !askClose) {
       askClose = true;
-      tab = terminalDirty || rdpDirty ? 'hosty' : lookDirty ? 'wyglad' : 'klawisze';
+      tab = defaultsDirty ? 'hosty' : keymapDirty ? 'klawisze' : 'polecenia';
       return;
     }
     onclose(changed);
@@ -100,48 +111,49 @@
   <nav class="side"><Tabs {tabs} bind:active={tab} prefix="settings" label={t('settings.title')} vertical below={700} bind:stacked {compact} /></nav>
 
   <!-- All panels stay mounted, so switching tabs keeps unsaved input. -->
-  <div class="panel" role="tabpanel" id="settings-panel-wyglad" aria-labelledby="settings-tab-wyglad" hidden={tab !== 'wyglad'}>
-    <ThemePanel bind:dirty={lookDirty} onsaved={() => (changed = true)} />
-  </div>
   <div class="panel" role="tabpanel" id="settings-panel-program" aria-labelledby="settings-tab-program" hidden={tab !== 'program'}>
     {#if tab === 'program' || query}<ProgramPanel />{/if}
   </div>
+  <div class="panel" role="tabpanel" id="settings-panel-wyglad" aria-labelledby="settings-tab-wyglad" hidden={tab !== 'wyglad'}>
+    <ThemePanel />
+  </div>
   <div class="panel" role="tabpanel" id="settings-panel-hosty" aria-labelledby="settings-tab-hosty" hidden={tab !== 'hosty'}>
     <div class="defaults">
-      <Tabs tabs={DEFAULT_TABS.map((t) => ({ ...t, mark: t.id === 'rdp' ? rdpDirty : terminalViews.includes(t.id) }))} bind:active={() => view, (v) => (view = v as DefaultsView)}
-        prefix="defaults" label={t('settings.tab.hosty')} />
-      <div role="tabpanel" id="defaults-panel-{view}" aria-labelledby="defaults-tab-{view}">
-        <!-- Both forms stay mounted, so switching tabs keeps unsaved input. -->
-        <div hidden={view === 'rdp'}>
-          <HostForm mode={{ kind: 'defaults' }} group="terminal" bind:view {hosts} stay heading={false} bind:dirty={terminalDirty} bind:dirtyViews={terminalViews} ondone={(c) => (changed ||= c)} />
-        </div>
-        <div hidden={view !== 'rdp'}>
-          <HostForm mode={{ kind: 'defaults' }} group="rdp" bind:view {hosts} stay heading={false} bind:dirty={rdpDirty} ondone={(c) => (changed ||= c)} />
-        </div>
+      <Tabs tabs={DEFAULT_TABS.map((v) => ({ id: v.id, label: v.label, mark: v.id === 'rdp' ? rdpDirty : terminalViews.includes(v.id) }))}
+        bind:active={() => view, (v) => (view = v as DefaultsView)} prefix="defaults" label={t('settings.tab.hosty')} />
+      <!-- Both forms stay mounted, so switching tabs keeps unsaved input; each holds the panels of its tabs. -->
+      <div hidden={view === 'rdp'}>
+        <HostForm mode={{ kind: 'defaults' }} group="terminal" bind:view {hosts} stay heading={false} bind:dirty={terminalDirty} bind:dirtyViews={terminalViews} ondone={(c) => (changed ||= c)} />
+      </div>
+      <div hidden={view !== 'rdp'}>
+        <HostForm mode={{ kind: 'defaults' }} group="rdp" bind:view {hosts} stay heading={false} bind:dirty={rdpDirty} ondone={(c) => (changed ||= c)} />
       </div>
     </div>
+  </div>
+  <div class="panel" role="tabpanel" id="settings-panel-skroty" aria-labelledby="settings-tab-skroty" hidden={tab !== 'skroty'}>
+    {#if tab === 'skroty' || query}<ShortcutsPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-klawisze" aria-labelledby="settings-tab-klawisze" hidden={tab !== 'klawisze'}>
     <KeymapPanel bind:dirty={keymapDirty} onchanged={() => { changed = true; askClose = false; }} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-polecenia" aria-labelledby="settings-tab-polecenia" hidden={tab !== 'polecenia'}>
-    <SnippetsPanel {targets} onchanged={() => (changed = true)} />
+    <SnippetsPanel {targets} bind:dirty={snippetDirty} onchanged={() => (changed = true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-plik" aria-labelledby="settings-tab-plik" hidden={tab !== 'plik'}>
     <FilePanel {onswitched} folders={targets.filter((x) => x.folder).map((x) => ({ id: x.id, label: x.name }))}
-      dirty={keymapDirty || defaultsDirty} onimported={() => onclose(true)} />
+      {dirty} onimported={() => onclose(true)} />
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
     {#if tab === 'serwery' || query}<KeysPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-oprogramie" aria-labelledby="settings-tab-oprogramie" hidden={tab !== 'oprogramie'}>
-    {#if tab === 'oprogramie'}<AboutPanel />{/if}
+    {#if tab === 'oprogramie' || query}<AboutPanel />{/if}
   </div>
   </div>
 
-  {#if askClose && (keymapDirty || defaultsDirty)}
+  {#if askClose && dirty}
     <div class="ask" role="alert">
-      {t(defaultsDirty && keymapDirty ? 'settings.unsaved.both' : defaultsDirty ? 'settings.unsaved.defaults' : 'settings.unsaved.keymap')}
+      {t('settings.unsaved', { what: tabs.filter((x) => x.mark).map((x) => x.label).join(', ') })}
       <span class="spacer"></span>
       <button type="button" onclick={() => (askClose = false)}>{t('settings.back')}</button>
       <button type="button" class="danger" onclick={() => onclose(changed)}>{t('settings.closeUnsaved')}</button>

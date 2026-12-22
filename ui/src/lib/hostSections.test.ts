@@ -1,7 +1,7 @@
 // Run with `npm run test:ui`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { groupOf, keepSection, sectionsFor } from './hostSections.ts';
+import { changedViews, groupOf, keepSection, sectionsFor } from './hostSections.ts';
 
 test('SSH and Telnet share sections; RDP has its own', () => {
   assert.deepEqual(sectionsFor('ssh').map((s) => s.id), ['ogolne', 'terminal', 'wyglad', 'zaawansowane']);
@@ -18,4 +18,12 @@ test('a section the new protocol lacks falls back to the first', () => {
 test('defaults groups: SSH and Telnet are one, RDP the other', () => {
   assert.equal(groupOf('telnet'), 'terminal');
   assert.equal(groupOf('rdp'), 'rdp');
+});
+
+test('each defaults tab is marked by its own fields; scrollback belongs to Terminal', () => {
+  const was = { bell: null, sshKey: null, appearance: { fontSize: null, scrollback: null } };
+  assert.deepEqual(changedViews(was, was), []);
+  assert.deepEqual(changedViews(was, { ...was, appearance: { fontSize: null, scrollback: 5000 } }), ['terminal']);
+  assert.deepEqual(changedViews(was, { ...was, appearance: { fontSize: 14, scrollback: null } }), ['wyglad']);
+  assert.deepEqual(changedViews(was, { ...was, sshKey: 'k' }), ['ssh']);
 });

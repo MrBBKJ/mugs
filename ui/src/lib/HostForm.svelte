@@ -13,13 +13,13 @@
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
     RDP_BACKENDS, RESIZE_MODES, SCREEN_LIMITS, screenText, type ResizeMode, TERMINAL_GROUPS, TERMINAL_TYPE_PATTERN, TERMINAL_TYPES, TERMINAL_UNSUPPORTED,
     type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs, type Protocol,
-    type Bell, type FileSettings, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
+    type Bell, type RdpBackend, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
   } from './api';
   import { BASE_FONT, fontInstalled, fontStack, palette, SCHEME_NAMES, TAB_COLORS } from './vt';
   import { loadFont } from './fonts';
   import { splitAddress } from './address';
   import { MAC, WINDOWS } from './combo';
-  import { groupOf, keepSection, sectionsFor, type DefaultsView } from './hostSections';
+  import { changedViews, groupOf, keepSection, sectionsFor, type DefaultsView } from './hostSections';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
@@ -27,7 +27,7 @@
   import { keepaliveRule, maxBytes, validate } from './validate';
   import { labels, rows, t } from './i18n';
 
-  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal'), part = 'all' }: {
+  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal') }: {
     mode: EditorMode;
     /** Candidates for the bastion field. */
     hosts: { id: string; name: string }[];
@@ -41,14 +41,12 @@
     heading?: boolean;
     /** Something typed that is not saved yet (for the window around the form). */
     dirty?: boolean;
-    /** Defaults only: the tabs (Terminal, SSH) whose fields hold that unsaved input, for their marks. */
+    /** Defaults only: the tabs (Terminal, Wygląd, SSH) whose fields hold that unsaved input, for their marks. */
     dirtyViews?: DefaultsView[];
     /** Defaults only: whose defaults this form holds (SSH and Telnet share the terminals'). */
     group?: Group;
-    /** Defaults only: the tab shown (Terminal and SSH are the same form). */
+    /** Defaults only: the tab shown (Terminal, Wygląd and SSH are the same form). */
     view?: DefaultsView;
-    /** Defaults only: `look` is the terminal's look alone (font, colours, cursor), shown in Settings → Wygląd. It saves just that. */
-    part?: 'all' | 'look';
   } = $props();
 
   const defaults = $derived(mode.kind === 'defaults');
@@ -306,8 +304,11 @@
   /** Attributes of a section's panel: a tab panel in the side list. */
   const panel = (id: string) =>
     sidenav ? { role: 'tabpanel', id: `host-panel-${id}`, 'aria-labelledby': `host-tab-${id}`, hidden: sec !== id } : {};
-  /** Defaults: a card of the tab `v`. */
-  const card = (v: DefaultsView) => (defaults ? { 'data-view': v, hidden: view !== v } : {});
+  /** Defaults: the panel of the tab `v`. */
+  const viewPanel = (v: DefaultsView) =>
+    ({ class: 'stack', role: 'tabpanel', id: `defaults-panel-${v}`, 'aria-labelledby': `defaults-tab-${v}`, 'data-view': v, hidden: view !== v });
+  /** Both defaults forms have the connection fields and the key map: the RDP one's ids are its own. */
+  const uid = (id: string) => (defaults && group === 'rdp' ? `${id}-rdp` : id);
   /** A folded card opened by hand: its fields slide into view (they open below the fold). */
   function shown(e: Event) {
     const d = e.currentTarget as HTMLDetailsElement;
@@ -329,37 +330,10 @@
     seen = protocol;
   }
 
-  /** Files copied in RDP: this computer's settings (config.json), not the hosts file: a synced, untrusted file must not switch on automatic download. Defaults form only. */
-  let dev = $state<FileSettings | null>(null);
-  let devError = $state('');
-  async function setFiles(patch: Partial<Pick<FileSettings, 'rdpFilesClipboard' | 'rdpMaxFileGb' | 'rdpMaxTotalGb'>>) {
-    if (!dev) return false;
-    devError = '';
-    const next = { ...dev, ...patch };
-    try {
-      await api.setRdpFiles(next.rdpFilesClipboard, next.rdpMaxFileGb, next.rdpMaxTotalGb);
-      dev = next;
-      return true;
-    } catch (e) {
-      devError = String(e);
-      return false;
-    }
-  }
-  // Svelte does not set an input to the value it already holds, so a refused one is put back by hand.
-  async function filesMode(el: HTMLSelectElement) {
-    if (!(await setFiles({ rdpFilesClipboard: el.value === 'clip' }))) el.value = dev?.rdpFilesClipboard ? 'clip' : 'ask';
-  }
-  async function filesLimit(el: HTMLInputElement, key: 'rdpMaxFileGb' | 'rdpMaxTotalGb') {
-    const v = el.valueAsNumber;
-    const ok = Number.isInteger(v) ? await setFiles({ [key]: v }) : ((devError = t('host.files.limits')), false);
-    if (!ok && dev) el.value = String(dev[key]);
-  }
-
   /** The document version the fields were loaded from (`Details.version`). */
   let version: number | undefined;
 
   onMount(async () => {
-    if (mode.kind === 'defaults') api.fileSettings().then((c) => (dev = c)).catch((e) => (devError = String(e)));
     api.keymaps().then((k) => (maps = k.maps)).catch(() => {});
     api.systemFonts().then((f) => (systemFonts = f)).catch(() => (systemFonts = []));
     try {
@@ -432,8 +406,7 @@
       }
       loaded = true;
       baseline = snapshot();
-      sshBaseline = sshPart();
-      restBaseline = restPart();
+      viewBaseline = JSON.stringify(input());
       await tick();
       nameInput?.focus();
     } catch (e) {
@@ -465,7 +438,7 @@
     busy = true;
     try {
       let id = mode.kind === 'edit' ? mode.id : '';
-      if (defaults) await api.saveDefaults(group, await withFreshLook(settings), version);
+      if (defaults) await api.saveDefaults(group, settings, version);
       else
         id = await api.save({
           id: mode.kind === 'edit' ? mode.id : null,
@@ -484,8 +457,7 @@
       clearPassword = false;
       name = shown;
       baseline = snapshot();
-      sshBaseline = sshPart();
-      restBaseline = restPart();
+      viewBaseline = JSON.stringify(input());
       done = t('host.saved');
       if (stay) {
         savedPulse = true;
@@ -500,21 +472,6 @@
     } finally {
       busy = false;
     }
-  }
-
-  /** The look is edited in two forms (Settings → Wygląd and "Hosty: domyślnie"), each loaded at its own time: before saving, take what the other form owns from the file, so neither overwrites the other with a stale copy. */
-  const LOOK_KEYS = ['fontFamily', 'fontSize', 'colors', 'cursorStyle', 'cursorBlink', 'scrollback', 'lineHeight', 'boldBright'] as const;
-  async function withFreshLook(mine: SettingsInput): Promise<SettingsInput> {
-    const { own } = await api.defaults(group);
-    const { hasPassword: _, ...stored } = own as typeof own & { hasPassword?: boolean };
-    const theirs = own.appearance ?? {};
-    if (part === 'look') {
-      // Only the look: the rest and the card colour stay as stored.
-      const look = Object.fromEntries(LOOK_KEYS.map((k) => [k, mine.appearance[k] ?? null]));
-      return { ...(stored as unknown as SettingsInput), password: { action: 'keep' }, appearance: { ...theirs, ...look } };
-    }
-    const keep = Object.fromEntries(LOOK_KEYS.map((k) => [k, theirs[k] ?? null]));
-    return { ...mine, appearance: { ...mine.appearance, ...keep } };
   }
 
   /** What the form says now, as the backend takes it. The defaults have no protocol, port, user or password. */
@@ -578,17 +535,11 @@
   let parent = $state<string | null>(untrack(() => at));
   const snapshot = () => JSON.stringify([name, address, notes, parent, input()]);
   const changed = $derived(loaded && snapshot() !== baseline);
-  /** Defaults: what the SSH tab shows; the rest of the terminals' form is on the Terminal tab. */
-  const SSH_VIEW: readonly string[] = ['sshKey', 'jump', 'sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands'];
-  const sshPart = () => JSON.stringify(Object.entries(input()).filter(([k]) => SSH_VIEW.includes(k)));
-  const restPart = () => JSON.stringify([name, address, notes, parent, Object.entries(input()).filter(([k]) => !SSH_VIEW.includes(k))]);
-  let sshBaseline = $state('');
-  let restBaseline = $state('');
+  /** The same values, for the marks of the defaults tabs. */
+  let viewBaseline = $state('');
   $effect(() => {
     dirty = changed;
-    const ssh = loaded && sshPart() !== sshBaseline;
-    const rest = loaded && restPart() !== restBaseline;
-    dirtyViews = [...(rest ? [group === 'rdp' ? 'rdp' : 'terminal'] : []), ...(ssh ? ['ssh'] : [])] as DefaultsView[];
+    dirtyViews = loaded && viewBaseline ? changedViews(JSON.parse(viewBaseline), JSON.parse(JSON.stringify(input()))) : [];
   });
 
   /** Cancel, Esc: asks first when something typed would be lost. */
@@ -599,7 +550,7 @@
 
   /** The backend refused field `id`: show it (its section) and put the cursor in it. */
   function showField(id: string) {
-    const el = form.querySelector<HTMLElement>(`#${id}`);
+    const el = form.querySelector<HTMLElement>(`#${uid(id)}, #${id}`);
     if (!el) return;
     reveal(el);
     tick().then(() => el.focus());
@@ -637,13 +588,13 @@
 {/snippet}
 
 {#snippet connection()}
-  <label for="f-connect-timeout">{t('host.connectTimeout')}</label>
-  <input id="f-connect-timeout" type="number" min="5" max="300" step="1" bind:value={connectTimeout}
+  <label for={uid('f-connect-timeout')}>{t('host.connectTimeout')}</label>
+  <input id={uid('f-connect-timeout')} type="number" min="5" max="300" step="1" bind:value={connectTimeout}
     placeholder={inh(`${inherited!.connectTimeout.value} s`)} />
-  {@render yn('f-reconnect', t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
+  {@render yn(uid('f-reconnect'), t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
     t('host.reconnect.on'), t('host.reconnect.off'))}
-  <label for="f-keepalive">{t('host.keepalive')}</label>
-  <input id="f-keepalive" type="number" min="0" max="3600" step="1" bind:value={keepalive} {@attach fromAction(validate, () => keepaliveRule)}
+  <label for={uid('f-keepalive')}>{t('host.keepalive')}</label>
+  <input id={uid('f-keepalive')} type="number" min="0" max="3600" step="1" bind:value={keepalive} {@attach fromAction(validate, () => keepaliveRule)}
     placeholder={inh(inherited!.keepalive.value ? t('host.keepalive.every', { n: inherited!.keepalive.value }) : t('host.keepalive.off'))} />
 {/snippet}
 
@@ -692,8 +643,8 @@
 <!-- RDP: only own maps that have RDP key swaps (the built-in terminal maps have none). -->
 {#snippet keymapField(rdp = false)}
   {const own = $derived(rdp ? maps.filter((m) => m.rdp?.length) : maps)}
-  <label for="f-keymap">{t(rdp ? 'host.keymap.rdp' : 'host.keymap')}</label>
-  <select id="f-keymap" bind:value={keymap}>
+  <label for={uid('f-keymap')}>{t(rdp ? 'host.keymap.rdp' : 'host.keymap')}</label>
+  <select id={uid('f-keymap')} bind:value={keymap}>
     <option value="">{rdp
       ? (typeof inherited!.keymap.value !== 'string' ? inh(keymapName(inherited!.keymap.value, maps)) : inh(t('host.none')))
       : inh(keymapName(inherited!.keymap.value, maps))}</option>
@@ -711,8 +662,7 @@
   </select>
 {/snippet}
 
-{#snippet terminalFields()}
-  {@render keymapField()}
+{#snippet screenFields()}
   <label for="f-encoding">{t('host.encoding')}</label>
   <select id="f-encoding" bind:value={encoding}>
     <option value="">{inh(inherited!.encoding.value)}</option>
@@ -781,11 +731,22 @@
     {/each}
   </select>
 
+  <label for="f-scrollback">{t('host.scrollback')}</label>
+  <input id="f-scrollback" type="number" min="0" max="100000" step="1000" bind:value={scrollback}
+    placeholder={`${inherited!.look.scrollback.value}`} />
+
   {@render pick('f-bell', t('host.bell'), () => bell, (v) => (bell = v as '' | Bell), BELLS, inherited!.bell.value)}
+{/snippet}
+
+{#snippet inputFields()}
+  {@render keymapField()}
   {@render yn('f-copy-select', t('host.copySelect'), () => copyOnSelect, (v) => (copyOnSelect = v), inherited!.copyOnSelect.value,
     t('host.copySelect.on'), t('host.copySelect.off', { keys: MAC ? '⌘C' : 'Ctrl Shift C' }))}
   {@render yn('f-right-paste', t('host.rightPaste'), () => rightClickPaste, (v) => (rightClickPaste = v), inherited!.rightClickPaste.value,
     t('host.rightPaste.on'), t('host.rightPaste.off'))}
+{/snippet}
+
+{#snippet logFields()}
   {@render yn('f-auto-log', t('host.autoLog'), () => autoLog, (v) => (autoLog = v), inherited!.autoLog.value,
     t('host.autoLog.on'), t('host.autoLog.off'))}
 {/snippet}
@@ -850,10 +811,6 @@
     </select>
   </div>
 
-  <label for="f-scrollback">{t('host.scrollback')}</label>
-  <input id="f-scrollback" type="number" min="0" max="100000" step="1000" bind:value={scrollback}
-    placeholder={`${inherited!.look.scrollback.value}`} />
-
   <label for="f-line-height">{t('host.lineHeight')}</label>
   <input id="f-line-height" type="number" min="100" max="200" step="5" bind:value={lineHeight}
     placeholder={`${inherited!.look.lineHeight.value}`} />
@@ -914,24 +871,15 @@
   {@render pick('f-rdp-speed', t('host.rdpSpeed'), () => rdpSpeed, (v) => (rdpSpeed = v as '' | RdpSpeed), SPEEDS, inherited!.rdpSpeed.value)}
 {/snippet}
 
+{#snippet terminalCards()}
+  <section class="card"><h3>{t('host.card.screen')}</h3><div class="grid">{@render screenFields()}</div></section>
+  <section class="card"><h3>{t('host.card.input')}</h3><div class="grid">{@render inputFields()}</div></section>
+  <section class="card"><h3>{t('host.card.log')}</h3><div class="grid">{@render logFields()}</div></section>
+{/snippet}
+
 {#snippet resourceFields()}
   {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
     t('host.clipboard.on'), t('host.clipboard.off'))}
-  {#if defaults && (fromTri(rdpClipboard) ?? inherited!.rdpClipboard.value)}
-    <label for="f-rdp-files">{t('host.files')}</label>
-    <select id="f-rdp-files" disabled={!dev} value={dev?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
-      <option value="ask">{t('host.files.ask')}</option>
-      <option value="clip">{t('host.files.clip', { keys: MAC ? '⌘V' : 'Ctrl V' })}</option>
-    </select>
-    <label for="f-rdp-max-file">{t('host.files.maxFile')}</label>
-    <input id="f-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!dev} value={dev?.rdpMaxFileGb ?? 4}
-      onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
-    <label for="f-rdp-max-total">{t('host.files.maxTotal')}</label>
-    <input id="f-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!dev} value={dev?.rdpMaxTotalGb ?? 16}
-      onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
-    <p class="hint">{t('host.files.hint')}{#if dev?.rdpFilesClipboard}{' '}{t('host.files.auto')}{/if}</p>
-    {#if devError}<p class="error wide" role="alert">{devError}</p>{/if}
-  {/if}
   <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); drives and
        printers reach the server only through Windows' own client: shown only where that client is used. -->
   {@render pick('f-rdp-sound', t('host.sound'), () => rdpSound, (v) => (rdpSound = v as '' | RdpSound), SOUNDS, inherited!.rdpSound.value)}
@@ -983,25 +931,32 @@
         <p class="hint" id="f-tab-color-hint">{t('host.folderColor.hint')}</p>
       </div>
     </div>
-  {:else if loaded && defaults && part === 'look'}
-    <section class="card"><h3>Terminal</h3><p class="hint">{t('host.look.hint')}</p><div class="grid">{@render lookFields()}</div></section>
   {:else if loaded && defaults}
-    <!-- The tabs (Terminal | SSH | RDP) are the dialog's; this form holds one group's cards. -->
+    <!-- The tabs (Terminal | Wygląd | SSH | RDP) are the dialog's; this form holds one group's panels. -->
     {#if group === 'terminal'}
-      <section class="card" {...card('terminal')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
-      <section class="card" {...card('terminal')}><h3>{t('host.card.screen')}</h3><div class="grid">{@render terminalFields()}</div></section>
-      <!-- Rarely changed: folded until asked for (open when it holds own values or a refused field). -->
-      <details class="card more" {...card('terminal')} bind:open={vtOpen} ontoggle={shown}>
-        <summary><h3>{t('host.card.vt')}</h3><span class="hint">{t('host.card.vt.hint')}</span></summary>
-        <div class="grid">{@render vtFields()}</div>
-      </details>
-      <section class="card" {...card('ssh')}><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
-      <section class="card" {...card('ssh')}><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
-      <section class="card" {...card('ssh')}><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
+      <div {...viewPanel('terminal')}>
+        <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
+        {@render terminalCards()}
+        <!-- Rarely changed: folded until asked for (open when it holds own values or a refused field). -->
+        <details class="card more" bind:open={vtOpen} ontoggle={shown}>
+          <summary><h3>{t('host.card.vt')}</h3><span class="hint">{t('host.card.vt.hint')}</span></summary>
+          <div class="grid">{@render vtFields()}</div>
+        </details>
+      </div>
+      <div {...viewPanel('wyglad')}>
+        <section class="card"><h3>Terminal</h3><div class="grid">{@render lookFields()}</div></section>
+      </div>
+      <div {...viewPanel('ssh')}>
+        <section class="card"><h3>{t('host.card.login')}</h3><div class="grid">{@render sshKeyField()}{@render jumpField()}</div></section>
+        <section class="card"><h3>{t('host.card.ssh')}</h3><div class="grid">{@render sshOptions()}</div></section>
+        <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
+      </div>
     {:else}
-      <section class="card" {...card('rdp')}><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
-      <section class="card" {...card('rdp')}><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}</div></section>
-      <section class="card" {...card('rdp')}><h3>{t('common.section.zasoby')}</h3><div class="grid">{@render resourceFields()}</div></section>
+      <div {...viewPanel('rdp')}>
+        <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}{@render rdpClient()}</div></section>
+        <section class="card"><h3>{t('common.section.pulpit')}</h3><div class="grid">{@render desktopFields()}{@render keymapField(true)}</div></section>
+        <section class="card"><h3>{t('common.section.zasoby')}</h3><div class="grid">{@render resourceFields()}</div></section>
+      </div>
     {/if}
   {:else if loaded}
     <!-- Protocol: the fields of the others stay hidden, their values are kept. -->
@@ -1060,7 +1015,7 @@
       {#if protocol !== 'rdp'}
         <div {...panel('terminal')}>
           <div class="stack">
-            <section class="card"><h3>{t('host.card.screen')}</h3><div class="grid">{@render terminalFields()}</div></section>
+            {@render terminalCards()}
             {#if protocol === 'ssh'}
               <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
             {/if}
@@ -1164,7 +1119,7 @@
     align-content: start; gap: var(--space-4) var(--space-6); padding-right: var(--space-1);
   }
   .panels > .secs { grid-row: 1 / span 6; position: sticky; top: 0; }
-  .panels [hidden], .card[hidden] { display: none; }
+  .panels [hidden], .stack[hidden] { display: none; }
   .panels.stacked { grid-template-columns: minmax(0, 1fr); }
   .panels.stacked > .secs { grid-row: auto; background: var(--surface); z-index: 1; }
   .panels.stacked > .secs :global(.tabs) { flex-wrap: nowrap; overflow-x: auto; }
