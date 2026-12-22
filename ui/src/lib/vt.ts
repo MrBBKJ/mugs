@@ -353,19 +353,15 @@ export const TAB_COLORS: Record<NonNullable<LookValues['tabColor']>, { label: st
 
 /** Only the Nerd Font icons (Arch: `ttf-nerd-fonts-symbols-mono`): icons work with any font. */
 const NERD_SYMBOLS = 'Symbols Nerd Font Mono';
-
-/** A Nerd Font installed here, for the icons where the symbols alone are not. */
-let installedNerd = '';
-export function useIconFont(families: string[]) {
-  installedNerd = families.find((f) => f.includes('Nerd Font') && !f.includes('"')) ?? '';
-}
+/** The same icons, shipped with the program (app.css). */
+const OWN_SYMBOLS = 'Mugs Symbols';
 
 /**
  * Font stack: the chosen font first, then the app's monospace fonts, then the Nerd Font
  * symbols for icons (lsd, starship) that the fonts before do not have.
  */
 export function fontStack(family: string | null, fallback: string): string {
-  return `${family ? `"${family}", ` : ''}${fallback}, "${NERD_SYMBOLS}"${installedNerd ? `, "${installedNerd}"` : ''}`;
+  return `${family ? `"${family}", ` : ''}${fallback}, "${NERD_SYMBOLS}", "${OWN_SYMBOLS}"`;
 }
 
 /**
