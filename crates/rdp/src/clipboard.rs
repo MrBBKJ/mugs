@@ -92,6 +92,8 @@ pub struct TextClipboard {
     pub local: Local,
     /// The format asked for last: a data response does not say which format it holds.
     pub pending: Option<ClipboardFormatId>,
+    /// The channel finished its initialization.
+    pub ready: bool,
     /// Which of our lists each lock of the server's holds: during a paste it goes on asking by
     /// the index on that list, also after something else was copied here.
     pub locks: HashMap<u32, u32>,
@@ -158,7 +160,13 @@ impl CliprdrBackend for TextClipboard {
             | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
     }
 
-    fn on_ready(&mut self) {}
+    fn on_ready(&mut self) {
+        self.ready = true;
+        // Copied on the server before our own list was accepted: fetched now.
+        if let Some(format) = self.pending {
+            self.send(ClipboardMessage::SendInitiatePaste(format));
+        }
+    }
 
     fn on_request_format_list(&mut self) {
         self.send(Self::advertise(&self.local));
@@ -187,7 +195,8 @@ impl CliprdrBackend for TextClipboard {
             None
         };
         self.pending = wanted;
-        if let Some(format) = wanted {
+        // The library refuses a paste before the channel is ready (`on_ready` asks then).
+        if let Some(format) = wanted.filter(|_| self.ready) {
             self.send(ClipboardMessage::SendInitiatePaste(format));
         }
     }
@@ -328,6 +337,7 @@ mod tests {
                 notes,
                 local: Local::default(),
                 pending: None,
+                ready: true,
                 locks: HashMap::new(),
             },
             rx,
@@ -492,5 +502,18 @@ mod tests {
             panic!()
         };
         assert_eq!(remote_text(&r).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_copy_before_the_channel_is_ready_is_fetched_once_it_is() {
+        let (mut clip, mut notes) = backend();
+        clip.ready = false;
+        clip.on_remote_copy(&[ClipboardFormat::new(TEXT)]);
+        assert!(notes.try_recv().is_err());
+        clip.on_ready();
+        assert!(matches!(
+            notes.try_recv(),
+            Ok(Note::Cliprdr(ClipboardMessage::SendInitiatePaste(TEXT)))
+        ));
     }
 }

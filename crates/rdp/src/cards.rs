@@ -13,6 +13,7 @@
 //! forgotten (one the server closed itself is left as the server asked).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -91,6 +92,8 @@ pub struct Cards {
     /// Held by every context's thread: `ended` disconnects when the last one is done.
     alive: Option<Sender<()>>,
     ended: Receiver<()>,
+    /// The hosts file is locked: every call is refused.
+    locked: Arc<AtomicBool>,
 }
 
 struct Open {
@@ -109,7 +112,7 @@ impl std::fmt::Debug for Cards {
 ironrdp_core::impl_as_any!(Cards);
 
 impl Cards {
-    fn new(service: Arc<dyn Service>, ready: Arc<Notify>) -> Self {
+    fn new(service: Arc<dyn Service>, ready: Arc<Notify>, locked: Arc<AtomicBool>) -> Self {
         let (alive, ended) = channel();
         Self {
             service,
@@ -123,7 +126,15 @@ impl Cards {
             started: None,
             alive: Some(alive),
             ended,
+            locked,
         }
+    }
+
+    /// The hosts file was locked: every context ends and its cards are reset (no PIN stays
+    /// verified behind the lock screen). Waits still open are answered as cancelled.
+    pub fn lock(&mut self) {
+        self.ending
+            .extend(self.contexts.drain().map(|(_, c)| c.thread));
     }
 
     fn establish(&mut self, req: Req, call: Call) {
@@ -204,7 +215,8 @@ impl Cards {
         let started = self.started.get_or_insert_with(|| {
             let (tx, requests) = sync_channel(MAX_CALLS);
             let (service, replies) = (Arc::clone(&self.service), self.replies.clone());
-            let _ = spawn(move || watch_start(&*service, &requests, &replies));
+            let locked = Arc::clone(&self.locked);
+            let _ = spawn(move || watch_start(&*service, &locked, &requests, &replies));
             tx
         });
         if let Err(TrySendError::Full(req) | TrySendError::Disconnected(req)) =
@@ -242,7 +254,12 @@ fn spawn(work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle
         .ok()
 }
 
-fn watch_start(service: &dyn Service, requests: &Receiver<Req>, replies: &Replies) {
+fn watch_start(
+    service: &dyn Service,
+    locked: &AtomicBool,
+    requests: &Receiver<Req>,
+    replies: &Replies,
+) {
     let mut waiting = Vec::new();
     loop {
         let next = if waiting.is_empty() {
@@ -255,7 +272,13 @@ fn watch_start(service: &dyn Service, requests: &Receiver<Req>, replies: &Replie
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let answer = match service.establish() {
+        // Locked counts as not running yet.
+        let established = if locked.load(Ordering::Acquire) {
+            Err(u32::from(Code::NoService))
+        } else {
+            service.establish()
+        };
+        let answer = match established {
             Ok(context) => {
                 service.release(context);
                 Code::Success
@@ -292,6 +315,14 @@ impl RdpdrBackend for Cards {
         if req.io_control_code == Io::ReleaseTartedEvent {
             let done = call.error_response(req, Code::Success);
             self.replies.send(done);
+            return Ok(Vec::new());
+        }
+        // "Tell me when PC/SC runs" is not refused but left waiting: answered early, the server
+        // would ask again and again (see `when_started`).
+        if self.locked.load(Ordering::Acquire) && !matches!(call, Call::AccessStartedEventCall(_)) {
+            let mut call = call;
+            wipe(&mut call);
+            self.replies.send(call.error_response(req, Code::NoService));
             return Ok(Vec::new());
         }
         let context = match &call {
@@ -391,7 +422,13 @@ impl Worker {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    for w in std::mem::take(&mut self.waits) {
+                        let cancelled = w.call.error_response(w.req, Code::Cancelled);
+                        self.replies.send(cancelled);
+                    }
+                    return;
+                }
             }
             if Instant::now() >= look {
                 for w in std::mem::take(&mut self.waits) {
@@ -866,9 +903,14 @@ pub struct SafeRdpdr(Rdpdr);
 
 impl SafeRdpdr {
     /// `ready` is notified when [`replies`] has something to send.
-    pub fn new(service: Arc<dyn Service>, ready: Arc<Notify>) -> Self {
-        let cards = Box::new(Cards::new(service, ready));
+    pub fn new(service: Arc<dyn Service>, ready: Arc<Notify>, locked: Arc<AtomicBool>) -> Self {
+        let cards = Box::new(Cards::new(service, ready, locked));
         Self(Rdpdr::new(cards, "mugs".into()).with_smartcard(DEVICE))
+    }
+
+    /// The smart card side, when this channel has one.
+    pub fn cards(&mut self) -> Option<&mut Cards> {
+        self.0.downcast_backend_mut::<Cards>()
     }
 
     /// Offers the server no device of this computer.
@@ -1044,7 +1086,7 @@ mod tests {
 
     fn cards() -> (Arc<Fake>, Cards) {
         let fake = Arc::new(Fake::default());
-        let cards = Cards::new(fake.clone(), Arc::default());
+        let cards = Cards::new(fake.clone(), Arc::default(), Arc::default());
         (fake, cards)
     }
 
@@ -1175,6 +1217,45 @@ mod tests {
         assert_eq!(code, u32::from(Code::InvalidParameter));
         let sent = fake.done.lock().unwrap().clone();
         assert_eq!(sent, ["connect", "transmit [00, a4, 04, 00]"]);
+    }
+
+    #[test]
+    fn a_locked_file_resets_the_cards_and_refuses_calls() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        // A wait with nothing to report yet: it is answered when the cards are let go.
+        let waiting = wait(context, YUBIKEY, PRESENT, u32::MAX);
+        cards
+            .handle_scard_call(req(Io::GetStatusChangeW), waiting)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        cards.locked.store(true, Ordering::Release);
+        cards.lock();
+        assert_eq!(reply(&mut cards).0, u32::from(Code::Cancelled));
+        let (code, _) = ask(&mut cards, Io::Transmit, transmit(handle, 258));
+        assert_eq!(code, u32::from(Code::NoService));
+        drop(cards);
+        let done = fake.done.lock().unwrap().clone();
+        assert!(
+            done.iter().any(|d| d.starts_with("disconnect")),
+            "reset: {done:?}"
+        );
+        assert!(!done.iter().any(|d| d.starts_with("transmit")), "{done:?}");
+    }
+
+    #[test]
+    fn a_wait_for_pcsc_is_answered_only_after_the_unlock() {
+        let (_, mut cards) = cards();
+        cards.locked.store(true, Ordering::Release);
+        let event = Call::AccessStartedEventCall(esc::ScardAccessStartedEventCall);
+        cards
+            .handle_scard_call(req(Io::AccessStartedEvent), event)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(cards.poll_deferred_messages().unwrap().is_empty());
+        cards.locked.store(false, Ordering::Release);
+        assert_eq!(reply(&mut cards).0, 0);
     }
 
     #[test]
@@ -1504,7 +1585,7 @@ mod tests {
     #[test]
     fn the_channel_offers_the_device_and_answers_calls_from_the_wire() {
         let fake = Arc::new(Fake::default());
-        let mut channel = SafeRdpdr::new(fake, Arc::default());
+        let mut channel = SafeRdpdr::new(fake, Arc::default(), Arc::default());
         let send = |channel: &mut SafeRdpdr, id: &[u8; 2], body: &[&[u8]]| {
             let pdu = [b"rD", &id[..], &body.concat()].concat();
             channel.process(&pdu).unwrap()

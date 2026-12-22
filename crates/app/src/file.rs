@@ -1177,6 +1177,8 @@ pub fn lock_now(store: &Store, sessions: &Sessions) {
     sessions.cancel_pending();
     sessions.locked();
     crate::embed::hide_all();
+    // A password waiting for mstsc does not stay behind the lock screen.
+    mstsc::forget_credentials();
 }
 
 /// Background work while the app runs: auto-lock (its own task, no file access, so a hung
@@ -1213,8 +1215,14 @@ pub fn start(app: AppHandle) {
 }
 
 pub(crate) fn auto_lock(store: &Store, sessions: &Sessions) {
-    if store.lock().is_none() {
-        return;
+    {
+        let open = store.lock();
+        if open.is_none() {
+            return;
+        }
+        // Unlocked by whichever way: sessions open since before the lock hear of it here.
+        // Under the store lock, so never after a lock that came meanwhile.
+        sessions.unlocked();
     }
     if let Some(minutes) = store.file.auto_lock_due() {
         lock_now(store, sessions);

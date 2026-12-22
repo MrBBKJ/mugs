@@ -147,6 +147,10 @@ pub enum Request {
     /// Windows: [`Event::SecurityKey`] with this number may go to the system, which asks the
     /// user and the key itself (it lets no other program talk to a key).
     SecurityKeyBySystem(u32),
+    /// The hosts file was locked (`true`) or unlocked: no smart card calls while locked.
+    Locked(bool),
+    /// The answer to [`Event::MayReconnect`].
+    Reconnect(bool),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -314,6 +318,9 @@ pub enum Event {
     /// The system is done with the request of [`Request::SecurityKeyBySystem`]; the server has
     /// its answer.
     SecurityKeyDone(u32),
+    /// A new connection to the server is needed (a resize): it waits for [`Request::Reconnect`],
+    /// as only the app knows whether the file is unlocked and the certificate still trusted.
+    MayReconnect,
 }
 
 /// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
@@ -372,7 +379,9 @@ impl Wipe for Request {
             | Request::Close
             | Request::ClipboardImage(_)
             | Request::SecurityKey { .. }
-            | Request::SecurityKeyBySystem(_) => true,
+            | Request::SecurityKeyBySystem(_)
+            | Request::Locked(_)
+            | Request::Reconnect(_) => true,
         }
     }
 }
@@ -397,7 +406,8 @@ impl Wipe for Event {
             | Event::ClipboardImage(_)
             | Event::SecurityKey(_)
             | Event::SecurityKeyStopped(_)
-            | Event::SecurityKeyDone(_) => true,
+            | Event::SecurityKeyDone(_)
+            | Event::MayReconnect => true,
         }
     }
 }

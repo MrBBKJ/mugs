@@ -159,7 +159,16 @@ impl Proc {
     async fn send(&mut self, r: Request) {
         rdp_proto::write(&mut self.stdin, &r).await.unwrap();
     }
+    /// The next event, saying yes to a reconnect as the app does when all is well.
     async fn next(&mut self) -> Event {
+        loop {
+            match self.raw().await {
+                Event::MayReconnect => self.send(Request::Reconnect(true)).await,
+                event => return event,
+            }
+        }
+    }
+    async fn raw(&mut self) -> Event {
         let event = tokio::time::timeout(
             Duration::from_secs(15),
             rdp_proto::read::<_, Event>(&mut self.stdout),
@@ -288,9 +297,9 @@ async fn certificate_is_pinned_then_screen_and_input_flow() {
     }
     for expected in [
         "Move { x: 100, y: 50 }",
-        "Pressed { code: 30, extended: false }",
-        "Pressed { code: 72, extended: true }",
-        "Released { code: 30, extended: false }",
+        "Pressed { code: 30, extended: false, extended1: false }",
+        "Pressed { code: 72, extended: true, extended1: false }",
+        "Released { code: 30, extended: false, extended1: false }",
     ] {
         assert!(
             got.iter().any(|g| g == expected),
@@ -756,6 +765,46 @@ async fn a_resize_before_display_control_reconnects_at_the_new_size() {
         }
     }
     panic!("the resize never took the reconnect path");
+}
+
+/// The app says no (the file locked, the host or its certificate changed): no new connection,
+/// so no password goes out again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reconnect_ends_the_session_without_connecting() {
+    let (srv, _seen) = server().await;
+    let port = srv.port;
+    let mut p = spawn();
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("unknown cert must be asked")
+    };
+    for _ in 0..10 {
+        let before = srv.accepted();
+        let mut p = spawn();
+        p.send(connect(port, "secret", None, Some(fingerprint.clone())))
+            .await;
+        // Before display control is up: the resize needs a new connection.
+        p.send(Request::Resize {
+            width: 1000,
+            height: 700,
+            scale: 100,
+        })
+        .await;
+        loop {
+            match p.raw().await {
+                Event::MayReconnect => {
+                    p.send(Request::Reconnect(false)).await;
+                    while !matches!(p.raw().await, Event::Closed { .. }) {}
+                    assert_eq!(srv.accepted() - before, 1);
+                    return;
+                }
+                // The channel won: the resize was live. Try again.
+                Event::Resized { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    panic!("the resize never needed a new connection");
 }
 
 /// Against a real server, by hand (never in CI):

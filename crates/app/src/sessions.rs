@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use model::{Protocol, RdpBackend, Screen};
 use serde::{Deserialize, Serialize};
-use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{Manager as _, State};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -41,6 +41,8 @@ pub struct Sessions {
     grab: std::sync::OnceLock<keygrab::Grab>,
     /// Connects in progress, by the UI's attempt number: firing one abandons that connect.
     pending: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// Set by a lock, until the file is unlocked again.
+    was_locked: AtomicBool,
     /// Files dropped on the window, not yet taken by a file panel.
     pub(crate) dropped: crate::sftp::Dropped,
 }
@@ -281,6 +283,7 @@ impl Sessions {
             grab_target: Arc::default(),
             grab: std::sync::OnceLock::new(),
             pending: Mutex::default(),
+            was_locked: AtomicBool::new(false),
             dropped: Default::default(),
         }
     }
@@ -432,9 +435,22 @@ impl Sessions {
         }
     }
 
+    /// The hosts file is open again after a lock.
+    pub fn unlocked(&self) {
+        if !self.was_locked.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for l in lock(&self.live).values() {
+            if let Some(files) = &l.files {
+                let _ = files.requests.send(rdp_proto::Request::Locked(false));
+            }
+        }
+    }
+
     /// The hosts file was locked: sessions go on, but session logs stop and offers of local
     /// files to RDP servers end (nothing more leaves or is saved without the password).
     pub fn locked(&self) {
+        self.was_locked.store(true, Ordering::Release);
         self.dropped.clear();
         // No session gets the captured system keys behind the lock screen (the canvas takes
         // them back on focus after unlocking).
@@ -452,6 +468,8 @@ impl Sessions {
             }
             if let Some(files) = &l.files {
                 files.end_offer_now();
+                // Built-in RDP: no smart card calls behind the lock screen.
+                let _ = files.requests.send(rdp_proto::Request::Locked(true));
             }
             // Its question is behind the lock screen now.
             if let Some(keys) = &l.security_keys {
@@ -562,6 +580,8 @@ enum Out {
         Arc<crate::rdp_files::RdpFiles>,
         Arc<crate::security_key::SecurityKeys>,
         Option<String>,
+        // Answers the process when it asks to connect again.
+        Box<dyn Fn() + Send + Sync>,
     ),
     /// No output; fires with the reason when Windows' own client has ended.
     External(oneshot::Receiver<String>, Option<String>),
@@ -575,8 +595,8 @@ impl Out {
         match self {
             Out::Ssh(o) => o.next().await,
             Out::Telnet(o) => o.next().await,
-            Out::Rdp(o, files, keys, reason) => {
-                rdp::next(o, (focused, seen), (files, keys), reason).await
+            Out::Rdp(o, files, keys, reason, reconnect) => {
+                rdp::next(o, (focused, seen), (files, keys), reconnect, reason).await
             }
             Out::Local(o) => o.next().await,
             Out::External(exited, reason) => {
@@ -589,7 +609,7 @@ impl Out {
     /// Why the session ended, when the client said (Windows' own client).
     fn reason(&mut self) -> Option<String> {
         match self {
-            Out::External(_, reason) | Out::Rdp(_, _, _, reason) => reason.take(),
+            Out::External(_, reason) | Out::Rdp(_, _, _, reason, _) => reason.take(),
             Out::Ssh(o) if o.dropped() => Some(dropped().into()),
             Out::Telnet(o) if o.dropped() => Some(dropped().into()),
             Out::Local(o) if o.dropped() => Some(dropped().into()),
@@ -1054,9 +1074,13 @@ pub async fn session_open<R: tauri::Runtime>(
     let sessions = sessions.inner();
     let (cancel_tx, cancelled) = oneshot::channel();
     let _pending = attempt.map(|a| Pending::new(sessions, a, cancel_tx));
+    let app = window.app_handle().clone();
+    let current: Current =
+        Arc::new(move |host| RdpHost::of(&app.state::<Store>().connection(host).ok()?));
     let window = crate::embed::Host::of(&window);
     let open = open(
         store.inner(),
+        current,
         sessions,
         &window,
         host,
@@ -1077,6 +1101,55 @@ pub async fn session_open<R: tauri::Runtime>(
         Ok(()) = cancelled => Err(OpenError::Cancelled),
     }
 }
+
+/// What of an RDP host a reconnect relies on, as the file has it.
+struct RdpHost {
+    address: String,
+    port: u16,
+    user: Option<String>,
+    password: Option<Zeroizing<String>>,
+    backend: RdpBackend,
+    clipboard: bool,
+    smart_cards: bool,
+    security_keys: bool,
+}
+
+impl RdpHost {
+    fn of(conn: &crate::store::Connection) -> Option<RdpHost> {
+        let target = conn.hops.last()?;
+        Some(RdpHost {
+            address: target.address.clone(),
+            port: target.port,
+            user: target.user.clone(),
+            password: target.password.clone(),
+            backend: conn.rdp_backend,
+            clipboard: conn.rdp_clipboard,
+            smart_cards: conn.rdp_smart_cards,
+            security_keys: conn.rdp_security_keys,
+        })
+    }
+
+    /// Whether the host is as it was at connect (`then`). A user name or password may also have
+    /// become the one the session used: typed at connect and saved after it.
+    fn still(
+        &self,
+        then: &RdpHost,
+        user: &Option<String>,
+        password: &Option<Zeroizing<String>>,
+    ) -> bool {
+        (self.user == then.user || self.user == *user)
+            && (self.password == then.password || self.password == *password)
+            && (&self.address, self.port, self.backend) == (&then.address, then.port, then.backend)
+            && (self.clipboard, self.smart_cards, self.security_keys)
+                == (then.clipboard, then.smart_cards, then.security_keys)
+    }
+}
+
+/// [`RdpHost::still`] for the host of a session, with what it connected with.
+type Unchanged = Box<dyn Fn(&Option<String>, &Option<Zeroizing<String>>) -> bool + Send + Sync>;
+
+/// [`RdpHost`] read anew; `None`: the file is locked or the host is gone.
+type Current = Arc<dyn Fn(Uuid) -> Option<RdpHost> + Send + Sync>;
 
 /// A terminal on this computer: no host in the file, nothing saved.
 #[derive(Deserialize)]
@@ -1224,6 +1297,8 @@ pub fn session_cancel(sessions: State<'_, Sessions>, attempt: u64) {
 #[allow(clippy::too_many_arguments)]
 async fn open(
     store: &Store,
+    // The host as it is in the file now, for a reconnect later.
+    current: Current,
     sessions: &Sessions,
     // The app window, for Windows' own client in the tab.
     window: &crate::embed::Host,
@@ -1418,8 +1493,23 @@ async fn open(
                 // passes them.
                 security_keys: conn.rdp_security_keys,
             };
-            let (conn_w, out, size) =
-                open_rdp(sessions, target, rdp, &output, (&rdp_files, &security_keys)).await?;
+            let then = RdpHost::of(&store.connection(host).map_err(failed)?);
+            let current = current.clone();
+            let unchanged: Unchanged = Box::new(move |user, password| {
+                matches!(
+                    (&then, current(host)),
+                    (Some(then), Some(now)) if now.still(then, user, password)
+                )
+            });
+            let (conn_w, out, size) = open_rdp(
+                sessions,
+                target,
+                rdp,
+                &output,
+                (&rdp_files, &security_keys),
+                unchanged,
+            )
+            .await?;
             desktop = Some(size);
             // NLA (always on): the server checked the password before the desktop came.
             used = vec![true];
@@ -1665,6 +1755,11 @@ async fn open_embedded(
 ) -> Result<(u64, Conn, Out), OpenError> {
     let user = target.user.clone().unwrap_or_default();
     let (domain, username) = split_domain(&user);
+    // Without a password of its own the control must not pick up one left for mstsc: it is
+    // kept by host name alone, so it may be for another server on another port.
+    if password.is_none() {
+        mstsc::forget_credential(&target.address);
+    }
     let settings = mstsc::embed::Settings {
         host: target.address.clone(),
         port: target.port,
@@ -1714,6 +1809,9 @@ async fn open_rdp(
         &Arc<crate::rdp_files::RdpFiles>,
         &Arc<crate::security_key::SecurityKeys>,
     ),
+    // Whether the host may still be connected to as with this user name and password
+    // (unlocked, not edited).
+    unchanged: Unchanged,
 ) -> Result<(Conn, Out, (u16, u16)), OpenError> {
     let (host, (cols, rows, scale)) = (rdp.host, rdp.size);
     let target_name = target.name.clone();
@@ -1742,6 +1840,7 @@ async fn open_rdp(
                 "Cannot read the remembered RDP keys: {e}"
             ))
         })?;
+    let used = (target.user.clone(), Some(password.clone()));
     let connect = rdp_proto::Connect {
         host: target.address.clone(),
         port: target.port,
@@ -1799,6 +1898,25 @@ async fn open_rdp(
                 height,
                 &[],
             )));
+            let certs = KnownCerts(sessions.rdp_certs.0.clone());
+            let (address, port) = (target.address.clone(), target.port);
+            let requests = rdp_files.requests.clone();
+            // A new connection sends the password again: only as long as nothing changed and
+            // this certificate is still the trusted one.
+            let check = Arc::new(move || {
+                let trusted = matches!(
+                    certs.lookup(&address, port),
+                    Ok(Some((_, known))) if known == fingerprint
+                );
+                let _ = requests.send(rdp_proto::Request::Reconnect(
+                    trusted && unchanged(&used.0, &used.1),
+                ));
+            });
+            // Off the async threads: it reads a file and waits for the store lock.
+            let reconnect = Box::new(move || {
+                let check = Arc::clone(&check);
+                drop(tauri::async_runtime::spawn_blocking(move || check()));
+            });
             Ok((
                 Conn::Rdp(proc.stdin, Box::new(proc.child)),
                 Out::Rdp(
@@ -1806,6 +1924,7 @@ async fn open_rdp(
                     Arc::clone(rdp_files),
                     Arc::clone(security_keys),
                     None,
+                    reconnect,
                 ),
                 (width, height),
             ))
@@ -2106,6 +2225,28 @@ mod approval_tests {
             Err(OpenError::ConfirmRun(c)) => Err(c),
             Err(e) => panic!("{}", serde_json::to_string(&e).unwrap()),
         }
+    }
+
+    #[test]
+    fn a_reconnect_needs_the_host_as_it_was() {
+        let mut doc = Document::new();
+        let id = add(&mut doc, "r", "10.0.0.2", Protocol::Rdp);
+        let of = |doc: &Document| super::RdpHost::of(&connection_in(doc, id, "f").unwrap());
+        let then = of(&doc).unwrap();
+        // Typed at connect.
+        let (user, password) = (
+            Some("me".to_string()),
+            Some(super::Zeroizing::new("pw".into())),
+        );
+        let still = |doc: &Document| of(doc).unwrap().still(&then, &user, &password);
+        assert!(still(&doc));
+        let save = |doc: &mut Document, p: &str| {
+            doc.node_mut(id).unwrap().settings.password = Some(model::Secret::new(p.into()));
+        };
+        save(&mut doc, "pw");
+        assert!(still(&doc), "the typed password, saved after the connect");
+        save(&mut doc, "new");
+        assert!(!still(&doc), "another password");
     }
 
     fn typing_map(doc: &mut Document, text: &str) -> Uuid {
@@ -2534,6 +2675,39 @@ mod log_tests {
     }
 
     #[test]
+    fn the_rdp_process_hears_of_a_lock_and_of_the_unlock_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let id = sessions.fake_session(false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut live = super::lock(&sessions.live);
+        let entry = Arc::into_inner(live.remove(&id).unwrap()).unwrap();
+        live.insert(
+            id,
+            Arc::new(super::Live {
+                files: Some(Arc::new(crate::rdp_files::RdpFiles::new(tx))),
+                ..entry
+            }),
+        );
+        drop(live);
+        sessions.unlocked();
+        assert!(rx.try_recv().is_err(), "nothing was locked");
+        sessions.locked();
+        let mut heard = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            heard.push(r);
+        }
+        assert!(
+            heard.contains(&rdp_proto::Request::Locked(true)),
+            "{heard:?}"
+        );
+        sessions.unlocked();
+        sessions.unlocked();
+        assert_eq!(rx.try_recv().unwrap(), rdp_proto::Request::Locked(false));
+        assert!(rx.try_recv().is_err(), "once");
+    }
+
+    #[test]
     fn a_log_never_replaces_the_vault_its_copies_or_app_data() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -2824,6 +2998,7 @@ pub fn clipboard_set(store: State<'_, Store>, text: String) -> Result<(), String
 
 #[tauri::command]
 pub fn session_resize(
+    store: State<'_, Store>,
     sessions: State<'_, Sessions>,
     id: u64,
     cols: u32,
@@ -2831,6 +3006,10 @@ pub fn session_resize(
     scale: Option<u32>,
 ) -> Result<(), String> {
     let scale = scale.unwrap_or(100).clamp(100, 500);
+    // Built-in RDP may connect again for a new size: not behind the lock screen.
+    if sessions.get(id)?.rdp && store.require_unlocked().is_err() {
+        return Ok(());
+    }
     sessions.send(id, Command::Resize(cols.max(1), rows.max(1), scale))
 }
 
@@ -3192,7 +3371,13 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
         return Err(trs!("Ponad 2 GB: użyj Zapisz…", "Over 2 GB: use Save…").into());
     }
     let shown: Vec<_> = list.iter().map(|(_, f)| f.clone()).collect();
-    let (text, held) = (crate::os_clipboard::text(), crate::os_clipboard::files());
+    // A copied picture (a screenshot) is neither text nor files.
+    let image = || crate::os_clipboard::image().map(|i| (i.width, i.height, i.pixels));
+    let (text, held, picture) = (
+        crate::os_clipboard::text(),
+        crate::os_clipboard::files(),
+        image(),
+    );
     if let Some(n) = crate::rdp_files::already_on_clipboard(&shown, &held) {
         return Ok(n);
     }
@@ -3214,7 +3399,10 @@ pub async fn rdp_clip_files<R: tauri::Runtime>(
     };
     let saved = match download(&files, &list, &dir, limits.auto(), claim).await {
         // The user copied something here meanwhile: theirs stays.
-        Ok(_) if (crate::os_clipboard::text(), crate::os_clipboard::files()) != (text, held) => {
+        Ok(_)
+            if (crate::os_clipboard::text(), crate::os_clipboard::files()) != (text, held)
+                || image() != picture =>
+        {
             Err(trs!(
                 "Schowek zmienił się w trakcie, użyj Zapisz…",
                 "The clipboard changed in the meantime, use Save…"

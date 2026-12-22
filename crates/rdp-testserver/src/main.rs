@@ -19,9 +19,9 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu as clip;
 use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat,
-    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent,
-    TlsIdentityCtx,
+    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent,
+    MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
+    RdpServerInputHandler, ServerEvent, ServerResult, TlsIdentityCtx,
 };
 use tokio::sync::mpsc;
 
@@ -79,7 +79,7 @@ struct OneUpdate(
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for OneUpdate {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         self.0 += 1;
         if self.0 == 2 {
             // 16x16 opaque red pointer, click point (3, 4).
@@ -128,7 +128,10 @@ impl RdpServerDisplay for Display {
         self.size = client_size;
         client_size
     }
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(
+        &mut self,
+        _: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(OneUpdate(0, self.resized.clone())))
     }
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
@@ -180,9 +183,10 @@ impl CliprdrBackend for ServerClip {
             | F::FILECLIP_NO_FILE_PATHS
             | F::CAN_LOCK_CLIPDATA
     }
-    fn on_ready(&mut self) {}
     fn on_request_format_list(&mut self) {}
-    fn on_process_negotiated_capabilities(&mut self, _: clip::ClipboardGeneralCapabilityFlags) {
+    fn on_process_negotiated_capabilities(&mut self, _: clip::ClipboardGeneralCapabilityFlags) {}
+    // Offered once the channel is ready: the library refuses a file list before that.
+    fn on_ready(&mut self) {
         if self.offer == Offer::Image {
             self.send(ClipboardMessage::SendInitiateCopy(vec![
                 clip::ClipboardFormat::new(clip::ClipboardFormatId::CF_DIB),
@@ -389,7 +393,11 @@ async fn main() -> anyhow::Result<()> {
         .with_hybrid(acceptor, identity.pub_key)
         .with_input_handler(Input)
         .with_display_handler(Display::new())
-        .with_honor_client_desktop_size(true)
+        // The protocol's largest desktop: the test chooses the size.
+        .with_honor_client_desktop_size(Some(DesktopSize {
+            width: 8192,
+            height: 8192,
+        }))
         .with_sound_factory(Some(Box::new(SoundFactory(None))))
         .with_cliprdr_factory(offer.map(|offer| {
             Box::new(ClipFactory {

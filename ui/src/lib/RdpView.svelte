@@ -20,7 +20,7 @@
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup }: {
+  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -34,6 +34,8 @@
     /** Cancel in a connect question: the parent closes the tab. */
     ongiveup?: () => void;
     onopened: (o: Opened) => void;
+    /** The lock screen covers this. */
+    locked?: boolean;
   } = $props();
 
   let box: HTMLDivElement;
@@ -263,8 +265,9 @@
   // tab that gets hidden loses focus without a blur event.
   let grabbing = false;
   function focused() {
-    // An mstsc tab has no desktop here: nothing to send keys or the clipboard to.
-    if (id === null || external || embed !== null) return;
+    // An mstsc tab has no desktop here: nothing to send keys or the clipboard to. Nor while a
+    // security key is asked about: what is typed then is for the key.
+    if (id === null || keyAsked || external || embed !== null) return;
     // A folder copied here that cannot be offered: said in the bar, next to the server's files if any.
     api.rdpClipboardSync(id).then(() => {
       offerNote = offerHidden = '';
@@ -298,7 +301,8 @@
     if (down && shortcuts.everywhere(e)) { kept.add(e.code); return; }
     if (!down && kept.delete(e.code)) return;
     const scancode = SCANCODES[remap.get(e.code) ?? e.code];
-    if (scancode === undefined) return;
+    // A PIN typed to the security key never goes to the server.
+    if (scancode === undefined || keyAsked) return;
     e.preventDefault();
     queue({ Key: { scancode, down } });
   }
@@ -319,9 +323,10 @@
       api.resize(id, w, h, scale());
     }
   }
-  // A window resized while this tab was hidden: the server follows once it is shown.
+  // A window resized while this tab was hidden, or behind the lock screen: the server follows
+  // once it is shown.
   $effect(() => {
-    if (active) untrack(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(follow, 400); });
+    if (active && !locked) untrack(() => { clearTimeout(resizeTimer); resizeTimer = setTimeout(follow, 400); });
   });
   onMount(() => {
     ctx = canvas.getContext('2d')!;
@@ -411,6 +416,7 @@
     <canvas
       bind:this={canvas}
       tabindex={external || embed !== null ? -1 : 0}
+      inert={keyAsked}
       aria-label={t('session.rdp.desktop')}
       style:width="{size.width}px"
       style:height="{size.height}px"

@@ -54,18 +54,39 @@ pub struct KnownCerts(pub PathBuf);
 
 impl KnownCerts {
     /// The recorded fingerprint and its 1-based line, if any. A file that exists but cannot
-    /// be read is an error, never "unknown host" (that would turn into a first-use prompt).
+    /// be read is an error, never "unknown host" (that would turn into a first-use prompt);
+    /// so are two different fingerprints for one server.
     pub fn lookup(&self, host: &str, port: u16) -> std::io::Result<Option<(usize, String)>> {
-        let key = format!("{host}:{port}");
+        let wanted = Some((canonical(host), port));
         let text = match std::fs::read_to_string(&self.0) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok(text.lines().enumerate().find_map(|(i, line)| {
-            let (k, fp) = line.split_once(' ')?;
-            (k == key).then(|| (i + 1, fp.trim().to_string()))
-        }))
+        let mut found: Option<(usize, String)> = None;
+        for (i, line) in text.lines().enumerate() {
+            let Some((key, fp)) = line.split_once(' ') else {
+                continue;
+            };
+            if server_key(key) != wanted {
+                continue;
+            }
+            match &found {
+                None => found = Some((i + 1, fp.trim().to_string())),
+                Some((first, known)) if known != fp.trim() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        tr!(
+                            "różne klucze tego serwera w wierszach {first} i {}: usuń błędny w Ustawieniach",
+                            "different keys for this server on lines {first} and {}: remove the wrong one in Settings",
+                            i + 1
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(found)
     }
 
     /// Adds `host:port fingerprint`. The host comes from a synced file and the fingerprint
@@ -84,6 +105,20 @@ impl KnownCerts {
         let _pin = ssh::known_hosts::PIN_FILES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Read again under the lock: two tabs may have asked about a new server at once.
+        if let Some((_, known)) = self.lookup(host, port)? {
+            return if known == fingerprint {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    trs!(
+                        "dla tego serwera zapisano już inny klucz",
+                        "another key is already saved for this server"
+                    ),
+                ))
+            };
+        }
         if let Some(dir) = self.0.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -104,6 +139,22 @@ impl KnownCerts {
         }
         let sep = if last[0] == b'\n' { "" } else { "\n" };
         writeln!(file, "{sep}{host}:{port} {fingerprint}")
+    }
+}
+
+/// `host:port` as compared: see [`canonical`].
+pub(crate) fn server_key(server: &str) -> Option<(String, u16)> {
+    let (host, port) = server.rsplit_once(':')?;
+    Some((canonical(host), port.parse().ok()?))
+}
+
+/// One spelling per server, so that another spelling in the (synced) hosts file cannot pass
+/// for a server not seen before.
+fn canonical(host: &str) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
     }
 }
 
@@ -324,6 +375,8 @@ pub async fn next(
         &crate::rdp_files::RdpFiles,
         &std::sync::Arc<crate::security_key::SecurityKeys>,
     ),
+    // Answers [`Event::MayReconnect`].
+    reconnect: &(dyn Fn() + Send + Sync),
     ended: &mut Option<String>,
 ) -> Option<Vec<u8>> {
     loop {
@@ -403,6 +456,7 @@ pub async fn next(
             Event::SecurityKey(request) => keys.asked(request, seen()),
             Event::SecurityKeyStopped(id) => keys.stopped(id),
             Event::SecurityKeyDone(id) => keys.done(id),
+            Event::MayReconnect => reconnect(),
             // An error comes first, then `Closed` with the general reason; both are shown.
             Event::Error { message } => *ended = Some(shown_reason(&message)),
             Event::Closed { reason } => {
@@ -551,6 +605,36 @@ mod tests {
             k.lookup("win", 3389).is_err(),
             "an unreadable file must not mean 'unknown'"
         );
+    }
+
+    #[test]
+    fn another_spelling_of_a_server_keeps_its_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = KnownCerts(dir.path().join("rdp_known_hosts"));
+        k.learn("Win01.Corp", 3389, ONE).unwrap();
+        for other in ["win01.corp", "WIN01.corp."] {
+            assert_eq!(
+                k.lookup(other, 3389).unwrap(),
+                Some((1, ONE.into())),
+                "{other}"
+            );
+        }
+        k.learn("fe80::A", 3389, ONE).unwrap();
+        assert_eq!(k.lookup("FE80:0::a", 3389).unwrap(), Some((2, ONE.into())));
+    }
+
+    #[test]
+    fn a_second_key_for_a_server_is_neither_saved_nor_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = KnownCerts(dir.path().join("rdp_known_hosts"));
+        k.learn("win", 3389, ONE).unwrap();
+        k.learn("win", 3389, ONE).unwrap();
+        assert!(k.learn("WIN", 3389, TWO).is_err());
+        let lines = std::fs::read_to_string(&k.0).unwrap();
+        assert_eq!(lines.lines().count(), 1, "{lines:?}");
+        // Two lines from before (or written by hand) that disagree: no first one wins.
+        std::fs::write(&k.0, format!("win:3389 {ONE}\nWin:3389 {TWO}\n")).unwrap();
+        assert!(k.lookup("win", 3389).is_err());
     }
 
     #[test]

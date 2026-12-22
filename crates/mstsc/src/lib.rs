@@ -315,6 +315,34 @@ pub fn forget_all() {
     }
 }
 
+/// A connection to `host` without a password of its own follows: removes the password
+/// [`prepare`] left for that host name. A no-op outside Windows.
+pub fn forget_credential(host: &str) {
+    #[cfg(windows)]
+    {
+        let target = format!("TERMSRV/{host}");
+        let mut ours = ours();
+        ours.0.remove(&target.to_lowercase());
+        win::forget(&target);
+    }
+    #[cfg(not(windows))]
+    let _ = host;
+}
+
+/// The hosts file was locked: removes what
+/// [`prepare`] left for mstsc (the stored passwords and `.rdp` files) without waiting for
+/// its time limit. Open windows stay. A no-op outside Windows.
+pub fn forget_credentials() {
+    #[cfg(windows)]
+    {
+        // Held over the deletion: no session stores one in between.
+        let mut ours = ours();
+        ours.0.clear();
+        win::forget_all();
+        sweep(&files_dir(), std::process::id(), FILE_KEPT);
+    }
+}
+
 /// Where the `.rdp` files go (only this program's files are there).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn files_dir() -> PathBuf {

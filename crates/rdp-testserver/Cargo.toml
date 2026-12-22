@@ -17,11 +17,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
-ironrdp-server = { version = "0.13", default-features = false, features = ["helper"] }
-ironrdp-cliprdr = "0.7"
-ironrdp-rdpsnd = "0.9"
-ironrdp-core = "0.2"
-ironrdp-displaycontrol = "0.8"
+ironrdp-server = { version = "0.15", default-features = false, features = ["helper"] }
+ironrdp-cliprdr = "0.10"
+ironrdp-rdpsnd = "0.12"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
 

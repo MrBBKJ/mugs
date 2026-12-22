@@ -15,6 +15,8 @@ mod sound;
 mod tls;
 mod webauthn;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -105,6 +107,8 @@ async fn run_main() {
         }
     });
     let (requests_tx, mut requests) = mpsc::unbounded_channel();
+    let locked = Arc::new(AtomicBool::new(false));
+    let lock_flag = Arc::clone(&locked);
     // A plain thread: the runtime does not wait for its read when the session is over.
     std::thread::spawn(move || {
         let mut stdin: Box<dyn std::io::Read> = match pipe(std::io::stdin()) {
@@ -114,6 +118,10 @@ async fn run_main() {
         loop {
             match rdp_proto::read_blocking::<_, Request>(&mut stdin) {
                 Ok(Some(r)) => {
+                    // Here, not in the session loop: it holds during a reconnect too.
+                    if let Request::Locked(on) = r {
+                        lock_flag.store(on, Ordering::Release);
+                    }
                     if requests_tx.send(r).is_err() {
                         break;
                     }
@@ -141,7 +149,7 @@ async fn run_main() {
         }
     };
 
-    let reason = run(connect, requests, &events).await;
+    let reason = run(connect, requests, locked, &events).await;
     let _ = events.send(Event::Closed { reason }).await;
     drop(events);
     let _ = writer.await;
@@ -162,6 +170,8 @@ fn pipe(s: impl std::os::windows::io::AsHandle) -> std::io::Result<std::fs::File
 async fn run(
     mut c: Connect,
     mut requests: mpsc::UnboundedReceiver<Request>,
+    // The hosts file is locked (set as soon as the app says so).
+    locked: Arc<AtomicBool>,
     events: &mpsc::Sender<Event>,
 ) -> String {
     let mut size = DesktopSize {
@@ -184,11 +194,12 @@ async fn run(
             notes: notes_tx.clone(),
             local: local.clone(),
             pending: None,
+            ready: false,
             locks: std::collections::HashMap::new(),
         };
-        let cards = cards
-            .clone()
-            .map(|service| cards::SafeRdpdr::new(service, cards_ready.clone()));
+        let cards = cards.clone().map(|service| {
+            cards::SafeRdpdr::new(service, cards_ready.clone(), Arc::clone(&locked))
+        });
         // The whole connect, not only TCP: a server that goes quiet after the TCP handshake
         // must not hang the tab (the app waits `connect_timeout` + 60 s).
         let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
@@ -276,6 +287,15 @@ async fn run(
                     height: h,
                 };
                 c.scale = scale;
+                let _ = events.send(Event::MayReconnect).await;
+                if !may_reconnect(&mut requests, &mut size, &mut c.scale).await {
+                    c.password.zeroize();
+                    return trs!(
+                        "Nie połączono ponownie: plik z hostami jest zablokowany albo zmieniły się ustawienia hosta lub klucz serwera.",
+                        "Not reconnected: the hosts file is locked, or the host's settings or the server's key changed."
+                    )
+                    .into();
+                }
             }
             Ok(Flow::Ended(reason)) => {
                 c.password.zeroize();
@@ -289,6 +309,33 @@ async fn run(
                     error_chain(&e)
                 );
             }
+        }
+    }
+}
+
+/// Waits for the app's answer to [`Event::MayReconnect`]. A later resize still counts; other
+/// input was for the connection that is gone.
+async fn may_reconnect(
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    size: &mut DesktopSize,
+    scale: &mut u32,
+) -> bool {
+    loop {
+        match requests.recv().await {
+            Some(Request::Reconnect(yes)) => return yes,
+            Some(Request::Resize {
+                width,
+                height,
+                scale: s,
+            }) => {
+                *size = DesktopSize {
+                    width: width.max(200),
+                    height: height.max(200),
+                };
+                *scale = s.clamp(100, 500);
+            }
+            Some(Request::Close) | None => return false,
+            Some(_) => {}
         }
     }
 }
@@ -325,6 +372,8 @@ fn dynamic_channels(
     graphics: bool,
 ) -> ironrdp_dvc::DrdynvcClient {
     let mut channels = ironrdp_dvc::DrdynvcClient::new()
+        // Before any channel: the limit applies to those added after it.
+        .with_max_message_size(MAX_DYNAMIC_MESSAGE)
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
     if graphics {
         // One only, opened again after it closes: each may hold 256 MiB of pictures.
@@ -357,7 +406,7 @@ impl NetworkClient for NoNetwork {
 fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, String> {
     let codecs = client_codecs_capabilities(&[]).map_err(|e| format!("codecs: {e}"))?;
     Ok(ironrdp_connector::Config {
-        // shortcut: ironrdp-connector 0.12 keeps `Credentials` (and sspi its copies)
+        // shortcut: ironrdp-connector 0.14 keeps `Credentials` (and sspi its copies)
         // in plain Strings it never wipes, so the password stays in this process's freed
         // memory for the session; upgrade when IronRDP zeroizes credentials.
         credentials: Credentials::UsernamePassword {
@@ -394,6 +443,8 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
             },
             lossy_compression: true,
             codecs,
+            // Off: nothing here renders drawing orders.
+            drawing_orders: false,
         }),
         client_build: 0,
         client_name: "mugs".into(),
@@ -404,7 +455,15 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         enable_server_pointer: true,
         autologon: false,
         // Off: the server is told not to play sound for this session at all.
+        #[expect(
+            deprecated,
+            reason = "the struct has no default, the field must be named"
+        )]
         enable_audio_playback: c.sound,
+        audio_playback_mode: None,
+        redirect_multiple_audio_devices: false,
+        dynamic_time_zone: None,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         enable_audio_capture: false,
         request_data: None,
         pointer_software_rendering: false,
@@ -576,15 +635,14 @@ enum Flow {
 const MAX_CHANNEL_MESSAGE: usize = clipboard::MAX_DIB_BYTES + 64 * 1024;
 /// Largest dynamic-channel message a server may announce: a part of the picture on the graphics
 /// channel, compressed (the largest desktop is 256 MB uncompressed).
-const MAX_DYNAMIC_MESSAGE: u32 = 32 * 1024 * 1024;
+const MAX_DYNAMIC_MESSAGE: usize = 32 * 1024 * 1024;
 
-/// What IronRDP holds while joining channel messages, counted before it sees each piece:
-/// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB), and
-/// `ironrdp-dvc` trusts the total a DataFirst announces, neither with a limit of its own.
+/// What IronRDP holds while joining static channel messages, counted before it sees each piece:
+/// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB). Dynamic
+/// channels are limited by `ironrdp-dvc` itself ([`MAX_DYNAMIC_MESSAGE`], after decompression).
 struct ChannelGuard {
     io: u16,
     message: Option<u16>,
-    drdynvc: Option<u16>,
     /// Per static channel: bytes since the last piece marked last; `None` while a message
     /// announced as too large is left out.
     held: std::collections::HashMap<u16, Option<usize>>,
@@ -621,8 +679,19 @@ impl ChannelGuard {
             return Ok(true); // too short for a header: IronRDP refuses it
         };
         let total = u32::from_le_bytes([total[0], total[1], total[2], total[3]]);
+        let first = flags[0] & 0x01 != 0; // CHANNEL_FLAG_FIRST
         let last = flags[0] & 0x02 != 0; // CHANNEL_FLAG_LAST
         let held = self.held.entry(channel).or_insert(Some(0));
+        // A new message, whatever came before it: its announced length is checked.
+        if first {
+            *held = Some(0);
+            if usize::try_from(total).map_or(true, |t| t > MAX_CHANNEL_MESSAGE) {
+                if !last {
+                    *held = None;
+                }
+                return Ok(false);
+            }
+        }
         match *held {
             None => {
                 if last {
@@ -630,17 +699,9 @@ impl ChannelGuard {
                 }
                 Ok(false)
             }
-            Some(0) if usize::try_from(total).map_or(true, |t| t > MAX_CHANNEL_MESSAGE) => {
-                if !last {
-                    *held = None;
-                }
-                Ok(false)
-            }
-            Some(0)
-                if Some(channel) == self.drdynvc && dvc_announced(data) > MAX_DYNAMIC_MESSAGE =>
-            {
-                Err("dynamic channel message from the server is too large")
-            }
+            // Neither first nor after a first: a whole message by itself (or one IronRDP
+            // refuses), nothing to count.
+            Some(0) if !first => Ok(true),
             Some(n) => {
                 let n = n + data.len();
                 if n > MAX_CHANNEL_MESSAGE {
@@ -651,24 +712,6 @@ impl ChannelGuard {
             }
         }
     }
-}
-
-/// The total a dynamic-channel DataFirst PDU announces (MS-RDPEDYC 2.2.3.1); 0 for others.
-/// A first piece too short to show it counts as too large: the rest of the header would come
-/// in later pieces, which are no longer checked (a server's first piece is ~1600 bytes).
-fn dvc_announced(pdu: &[u8]) -> u32 {
-    let Some(&h) = pdu.first() else {
-        return u32::MAX;
-    };
-    // DataFirst, DataFirstCompressed.
-    if !matches!(h >> 4, 0x2 | 0x6) {
-        return 0;
-    }
-    let width = |f: u8| [1, 2, 4, 4][usize::from(f & 3)];
-    let at = 1 + width(h);
-    pdu.get(at..at + width(h >> 2)).map_or(u32::MAX, |b| {
-        b.iter().rev().fold(0, |n, &x| n << 8 | u32::from(x))
-    })
 }
 
 /// One PDU of a deactivation-reactivation sequence, or channel data around it.
@@ -943,6 +986,11 @@ async fn session(
 ) -> ironrdp_session::SessionResult<Flow> {
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let size = result.desktop_size;
+    if !desktop_ok(size.width, size.height) {
+        return Err(ironrdp_session::general_err!(
+            "desktop size from the server is too large"
+        ));
+    }
     let mut image = DecodedImage::new(PixelFormat::RgbA32, size.width, size.height);
     // The size the app was told.
     let mut shown = (size.width, size.height);
@@ -955,17 +1003,9 @@ async fn session(
         result.enable_server_pointer,
         result.pointer_software_rendering,
     );
-    if !desktop_ok(size.width, size.height) {
-        return Err(ironrdp_session::general_err!(
-            "desktop size from the server is too large"
-        ));
-    }
     let mut guard = ChannelGuard {
         io: result.io_channel_id,
         message: result.message_channel_id,
-        drdynvc: result
-            .static_channels
-            .get_channel_id_by_type::<ironrdp_dvc::DrdynvcClient>(),
         held: std::collections::HashMap::new(),
     };
     let mut stage = ActiveStageBuilder {
@@ -1160,7 +1200,18 @@ async fn session(
                         keys.pass_on(id);
                         Vec::new()
                     }
-                    Request::Connect(_) => Vec::new(),
+                    // The stdin thread has set the flag already: here the open cards are let go.
+                    Request::Locked(on) => {
+                        if on
+                            && let Some(cards) = stage
+                                .get_svc_processor_mut::<cards::SafeRdpdr>()
+                                .and_then(cards::SafeRdpdr::cards)
+                        {
+                            cards.lock();
+                        }
+                        Vec::new()
+                    }
+                    Request::Connect(_) | Request::Reconnect(_) => Vec::new(),
                 },
                 // Never `None`: `keys` holds a sender.
                 Some((id, response)) = keys.done.recv() => {
@@ -1422,6 +1473,8 @@ async fn session(
                                 };
                                 send_rect(&image, &all, events).await;
                             }
+                            // Done: a later failure is not this resize's.
+                            asked = None;
                             break;
                         }
                     }
@@ -1509,6 +1562,7 @@ mod tests {
                 notes: mpsc::unbounded_channel().0,
                 local: Default::default(),
                 pending: None,
+                ready: false,
                 locks: std::collections::HashMap::new(),
             },
         )));
@@ -1535,7 +1589,6 @@ mod tests {
         let mut g = ChannelGuard {
             io: 1003,
             message: None,
-            drdynvc: Some(1005),
             held: std::collections::HashMap::new(),
         };
         // CHANNEL_PDU_HEADER: total length (as announced), flags; then the data.
@@ -1558,18 +1611,6 @@ mod tests {
             }
             assert_eq!(g.piece(1004, &piece(total, 0x02, &chunk)), Ok(true));
         }
-        // A dynamic-channel DataFirst whose length would only come in the next pieces (audit
-        // review: it got past the check) ends the session, as does an empty first piece.
-        for first in [&[0x28u8][..], &[0x28, 0x01], &[]] {
-            let mut g = ChannelGuard {
-                held: std::collections::HashMap::new(),
-                ..g
-            };
-            assert!(
-                g.piece(1005, &piece(4096, 0x01, first)).is_err(),
-                "{first:?}"
-            );
-        }
         // A larger copy, announced as such: left out whole, then the channel goes on.
         let big = MAX_CHANNEL_MESSAGE + 1;
         for flags in [0x01, 0, 0, 0x02] {
@@ -1579,7 +1620,9 @@ mod tests {
         // Announced small, but the pieces never end: stopped at the limit.
         let mut ended = None;
         for i in 0..=n + 1 {
-            if g.piece(1006, &piece(16, 0, &chunk)).is_err() {
+            if g.piece(1006, &piece(16, u32::from(i == 0), &chunk))
+                .is_err()
+            {
                 ended = Some(i);
                 break;
             }
@@ -1591,28 +1634,41 @@ mod tests {
             "too short: IronRDP refuses it"
         );
 
-        // Dynamic channels: DataFirst with 1-byte channel id and a 4-byte total.
-        let first = |total: u32| [&[0x28u8, 7][..], &total.to_le_bytes(), b"data"].concat();
-        assert_eq!(dvc_announced(&first(5000)), 5000);
-        assert_eq!(dvc_announced(&[0x34, 7, 1, 2]), 0, "Data, not DataFirst");
-        assert_eq!(
-            dvc_announced(&[0x28, 7, 1]),
-            u32::MAX,
-            "cut short: too large"
-        );
-        assert_eq!(
-            dvc_announced(&[0x25, 0x34, 0x12, 0x00, 0x10]),
-            0x1000,
-            "2-byte id, 2-byte total"
-        );
-        let dvc = |total| piece(10, 0x03, &first(total));
-        assert_eq!(g.piece(1005, &dvc(MAX_DYNAMIC_MESSAGE)), Ok(true));
+        // A new first piece over a message still open is checked like any first piece.
+        assert_eq!(g.piece(1008, &piece(16, 0x01, &chunk[..8])), Ok(true));
+        assert_eq!(g.piece(1008, &piece(big, 0x03, &chunk)), Ok(false));
+        // Whole messages with neither flag do not add up.
+        for _ in 0..=n + 1 {
+            assert_eq!(g.piece(1009, &piece(1600, 0, &chunk)), Ok(true));
+        }
+    }
+
+    #[test]
+    fn an_oversized_dynamic_channel_message_closes_its_channel() {
+        use ironrdp_svc::SvcProcessor as _;
+        let mut channels = dynamic_channels(None, true);
+        // Capabilities (version 3), then the server opens the graphics channel, id 7.
+        channels
+            .process(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let open = [&[0x10u8, 7][..], b"Microsoft::Windows::RDS::Graphics\0"].concat();
+        channels.process(&open).unwrap();
+        // DataFirst with a 4-byte total.
+        let first =
+            |total: usize| [&[0x28u8, 7][..], &(total as u32).to_le_bytes(), b"data"].concat();
         assert!(
-            g.piece(1005, &dvc(u32::MAX)).is_err(),
-            "a 4 GiB announcement"
+            channels
+                .process(&first(MAX_DYNAMIC_MESSAGE))
+                .unwrap()
+                .is_empty()
         );
-        // The same bytes on another channel are just data.
-        assert_eq!(g.piece(1004, &dvc(u32::MAX)), Ok(true));
+        assert!(
+            !channels
+                .process(&first(MAX_DYNAMIC_MESSAGE + 1))
+                .unwrap()
+                .is_empty(),
+            "refused: the client closes the channel"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! whether to trust the key the server shows: the UI asks first. The user's own
 //! `~/.ssh/known_hosts` is never written.
 
+use crate::rdp::server_key;
 use std::path::Path;
 
 use serde::Serialize;
@@ -107,17 +108,29 @@ fn without(
     host: &str,
     fingerprint: Option<&str>,
 ) -> Res<String> {
-    let shown = entries(kind, text)
-        .into_iter()
+    let all = entries(kind, text);
+    let shown = all
+        .iter()
         .find(|e| e.line == line)
         .filter(|e| e.host == host && e.fingerprint.as_deref() == fingerprint);
     if shown.is_none() {
         return Err(changed().into());
     }
+    // RDP: the same certificate under another spelling of the server (or twice) would stay
+    // trusted. A different one stays: it has its own row.
+    let same: Vec<usize> = all
+        .iter()
+        .filter(|e| {
+            kind == "rdp"
+                && server_key(&e.host).is_some_and(|k| Some(k) == server_key(host))
+                && e.fingerprint.as_deref() == fingerprint
+        })
+        .map(|e| e.line)
+        .collect();
     let mut out: String = text
         .lines()
         .enumerate()
-        .filter(|(i, _)| i + 1 != line)
+        .filter(|(i, _)| i + 1 != line && !same.contains(&(i + 1)))
         .map(|(_, l)| format!("{l}\n"))
         .collect();
     if out.trim().is_empty() {
@@ -194,7 +207,7 @@ fn rdp_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
         .filter_map(|c| {
             let h = c.hops.last()?;
             (h.protocol == model::Protocol::Rdp
-                && format!("{}:{}", h.address, h.port).eq_ignore_ascii_case(server))
+                && server_key(&format!("{}:{}", h.address, h.port)) == server_key(server))
             .then(|| c.ids.last().copied())?
         })
         .collect()
@@ -259,6 +272,15 @@ mod tests {
         /// Runs once between reading the file and replacing it (a `learn` meanwhile).
         pub(super) static MEANWHILE: std::cell::Cell<Option<fn(&Path)>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn removing_an_rdp_key_removes_its_other_spellings() {
+        let text = "win:3389 SHA256:a\nWIN.:3389 SHA256:a\nwin:3389 SHA256:b\nwin:3390 SHA256:a\n";
+        assert_eq!(
+            without("rdp", text, 1, "win:3389", Some("SHA256:a")).unwrap(),
+            "win:3389 SHA256:b\nwin:3390 SHA256:a\n"
+        );
     }
 
     #[test]
