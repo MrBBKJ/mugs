@@ -199,6 +199,8 @@
     if (tree.filter) endSearch();
   }
   const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
+  /** Said in the status bar while such a session is on the screen (every pane of a split). */
+  const shares = $derived(new Set(tabs.list.flatMap((t) => (t.status === 'open' && t.shares && tabs.shown.includes(t.key) ? [t.shares] : []))));
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
   let restorable = $state(lastTabs());
   const reopen = $derived(restorable.filter((h) => index.get(h)?.folder === false));
@@ -1223,7 +1225,7 @@
           <div class="pane-body">
           {#key tab.gen}
           {#if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; }} />
+            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0} keyboard={tab.key === tabs.active} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
@@ -1285,6 +1287,13 @@
         <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
       </span>
     {/if}
+    {#each shares as kind (kind)}
+      {const full = $derived(t(kind === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders'))}
+      <span class="shares" role="status" title={full}>
+        <Icon name="alert" size={14} /><span aria-hidden="true">{t(kind === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</span>
+        <span class="unseen">{full}</span>
+      </span>
+    {/each}
     {#if !sidebarOpen && conflictPending && !showConflict}
       <span class="notice">{t('main.conflict')}
         <button type="button" class="link" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button></span>
@@ -1496,4 +1505,10 @@
   .status .spacer { flex: 1 1 0; min-width: 0; }
   .mugs { display: flex; align-items: center; gap: 6px; }
   .mugs :global(svg) { color: var(--accent); }
+  .shares {
+    display: flex; align-items: center; gap: 6px; padding: 1px var(--space-2); border-radius: var(--radius-sm);
+    color: var(--warn-fg); background: var(--warn-bg); border: 1px solid var(--warn);
+  }
+  /* Read aloud, not shown. */
+  .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 </style>

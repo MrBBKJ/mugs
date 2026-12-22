@@ -1,0 +1,172 @@
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { RDP_SCALINGS, SPEEDS, type RdpCombo, type RdpScaling, type RdpSpeed } from './api';
+  import Icon from './Icon.svelte';
+  import { inZone } from './rdpZone';
+  import { t } from './i18n';
+
+  /** The desktop's area with a panel over its top edge: hidden until the mouse rests there. */
+  let { enabled, scaling, speed, slower, weakSeen = $bindable(), oncombo, onscaling, onspeed, onescape, children }: {
+    /** There is a desktop to act on; otherwise there is no handle at all. */
+    enabled: boolean;
+    scaling: RdpScaling;
+    speed: RdpSpeed | null;
+    /** The link is weak: the mode to offer. */
+    slower: RdpSpeed | null;
+    /** The panel was opened since: the warning does not come out by itself again. */
+    weakSeen: boolean;
+    oncombo: (c: RdpCombo) => void;
+    onscaling: (s: RdpScaling) => void;
+    onspeed: (s: RdpSpeed) => void;
+    /** Closed with Esc: the desktop gets the keyboard back. */
+    onescape: () => void;
+    children: Snippet;
+  } = $props();
+
+  const COMBOS: [RdpCombo, string][] = [['ctrlAltDel', 'Ctrl+Alt+Del'], ['win', 'Win'], ['altTab', 'Alt+Tab'], ['ctrlEsc', 'Ctrl+Esc'], ['printScreen', 'PrtSc']];
+
+  let open = $state(false);
+  /** The mouse rested at the top edge. */
+  let peek = $state(false);
+  const shown = $derived(open || peek || (slower !== null && !weakSeen));
+  let dwell: ReturnType<typeof setTimeout> | undefined;
+  function disarm() {
+    clearTimeout(dwell);
+    dwell = undefined;
+  }
+  function close() {
+    open = false;
+    peek = false;
+    disarm();
+  }
+  $effect(() => {
+    if (!enabled) close();
+  });
+  $effect(() => disarm);
+  $effect(() => {
+    if (open && slower) weakSeen = true;
+  });
+
+  // Watched from the area itself, with nothing laid over it: every event still reaches the desktop.
+  function move(e: MouseEvent & { currentTarget: HTMLElement }) {
+    if (!enabled) return;
+    // A drag (a remote window pulled to the top) brings nothing out.
+    if (e.buttons) return disarm();
+    const r = e.currentTarget.getBoundingClientRect();
+    const [x, y] = [e.clientX - r.left, e.clientY - r.top];
+    if (peek) peek = inZone(x, y, r.width, 40);
+    else if (!inZone(x, y, r.width, 8)) disarm();
+    else dwell ??= setTimeout(() => { peek = true; dwell = undefined; }, 280);
+  }
+  function down(e: MouseEvent) {
+    disarm();
+    if (!(e.target as Element).closest('.float')) close();
+  }
+
+  /** The Esc that closed the panel: neither its repeats nor its release go to the server. */
+  let ate = false;
+  function keydown(e: KeyboardEvent) {
+    // A release lost elsewhere (the window left while Esc was held) must not eat the next one.
+    if (e.key === 'Escape' && !e.repeat) ate = false;
+    if (e.key !== 'Escape' || !(open || (ate && e.repeat))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!open) return;
+    ate = true;
+    close();
+    onescape();
+  }
+  function keyup(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || !ate) return;
+    ate = false;
+    e.stopPropagation();
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="stage" onmousemove={move} onmouseleave={() => { disarm(); peek = false; }}
+  onmousedowncapture={down} onkeydowncapture={keydown} onkeyupcapture={keyup}>
+  <!-- Before the desktop: Tab is the server's once the canvas has the keyboard. -->
+  {#if enabled}
+    <div class="float">
+      <!-- `mousedown` is stopped so that the desktop keeps the keyboard. -->
+      <button type="button" class={['handle', { shown, weak: slower }]} aria-expanded={open} aria-label={t(slower ? 'session.rdp.weak' : 'session.rdp.bar')}
+        title={slower ? t('session.rdp.weakTo', { mode: SPEEDS[slower] }) : t('session.rdp.bar')}
+        onmousedown={(e) => e.preventDefault()} onclick={() => (open = !open)}>
+        <Icon name={slower ? 'alert' : 'keyboard'} />
+      </button>
+      {#if open}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div class="panel" role="group" aria-label={t('session.rdp.bar')} onmousedown={(e) => e.preventDefault()}>
+          {#if slower}
+            <button type="button" class="switch" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })}
+              onclick={() => { onspeed(slower); close(); }}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
+          {/if}
+          <div class="combos">
+            {#each COMBOS as [c, keys] (c)}
+              <button type="button" title={t('session.rdp.send', { keys })} onclick={() => { oncombo(c); close(); }}>{keys}</button>
+            {/each}
+          </div>
+          <div class="row">
+            <span class="what" title={t('session.rdp.scaling')}><Icon name="monitor" /></span>
+            <div class="seg" role="group" aria-label={t('session.rdp.scaling')}>
+              {#each Object.entries(RDP_SCALINGS) as [v, label] (v)}
+                <button type="button" aria-pressed={v === scaling} onclick={() => v !== scaling && onscaling(v as RdpScaling)}>{label}</button>
+              {/each}
+            </div>
+          </div>
+          {#if speed}
+            <div class="row">
+              <span class="what" title={t('session.rdp.quality')}><Icon name="gauge" /></span>
+              <div class="seg" role="group" aria-label={t('session.rdp.quality')}>
+                {#each Object.entries(SPEEDS) as [v, label] (v)}
+                  <button type="button" aria-pressed={v === speed} onclick={() => { if (v !== speed) { onspeed(v as RdpSpeed); close(); } }}>{label}</button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
+  {@render children()}
+</div>
+
+<style>
+  /* `isolation`: the panel stays under the session's overlays and questions. */
+  .stage { position: relative; isolation: isolate; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  /* Pinned to the area, not to the scrolled desktop; only what is seen takes the mouse. */
+  .float {
+    position: absolute; z-index: 1; top: 0; left: 50%; translate: -50% 0; width: min(300px, 100% - 16px); max-height: 100%;
+    display: flex; flex-direction: column; align-items: center; gap: var(--space-1); pointer-events: none;
+  }
+  /* `translate`, so that the pressed button's `transform` does not move it. */
+  .handle {
+    flex: none; width: 56px; height: 24px; padding: 0; display: grid; place-items: center;
+    border-top: 0; border-radius: 0 0 var(--radius) var(--radius); box-shadow: var(--shadow-pop);
+    opacity: 0; translate: 0 -100%;
+    transition: opacity var(--dur-fast) var(--ease), translate var(--dur-pop) var(--ease-move), background-color var(--dur-fast) var(--ease);
+  }
+  .handle.shown, .handle:focus-visible { opacity: 1; translate: 0 0; pointer-events: auto; }
+  .handle.weak, .switch { color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
+  .handle.weak:hover:not(:disabled), .switch:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
+  .panel {
+    width: 100%; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-2);
+    padding: var(--space-2); pointer-events: auto; font-size: var(--text-sm); color: var(--fg); background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-pop);
+    animation: drop var(--dur-pop) var(--ease-move);
+  }
+  @keyframes drop { from { opacity: 0; transform: translateY(-8px); } }
+  .panel button { flex: none; min-width: 0; height: 28px; padding: 0 var(--space-1); font-size: var(--text-sm); white-space: nowrap; }
+  .switch { display: flex; align-items: center; justify-content: center; gap: var(--space-2); }
+  .combos { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-1); }
+  .row { display: flex; align-items: center; gap: var(--space-2); }
+  .what { display: grid; color: var(--fg-muted); }
+  .seg { flex: 1; min-width: 0; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius); }
+  .panel .seg button {
+    flex: 1; height: 26px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-muted);
+    text-transform: capitalize;
+  }
+  .panel .seg button:hover { color: var(--fg); }
+  .panel .seg button[aria-pressed='true'] { background: var(--muted); color: var(--fg); }
+</style>

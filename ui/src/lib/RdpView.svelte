@@ -6,7 +6,7 @@
 <script lang="ts">
   import { typingElsewhere } from './focus';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { api, RDP_SCALINGS, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed } from './api';
+  import { api, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
@@ -15,6 +15,7 @@
   import { RdpAudio } from './rdpAudio';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
+  import RdpHandle from './RdpHandle.svelte';
   import { fileState } from './fileState.svelte';
   import SecurityKeyPrompt from './SecurityKeyPrompt.svelte';
   import { DEFAULT_LIMITS, barSummary, type ClipFile } from './fmt';
@@ -56,9 +57,6 @@
   let cursor = $state('default');
   /** mstsc runs the session in its own window; the tab only shows a note. */
   let external = $state(false);
-  /** This computer's drives are visible on the server (Windows' own client): said all the time. */
-  let drives = $state(false);
-  let foldersOnly = $state(false);
   /** Windows' own client draws the desktop in a native window over this tab (its handle). */
   let embed = $state<number | null>(null);
   /** The server's sound (only when the host plays it here; otherwise none arrives). */
@@ -129,11 +127,9 @@
     }
     id = o.id;
     seen = true;
-    drives = !!o.drives;
-    // The built-in client shares only chosen folders, not the drives.
-    foldersOnly = !o.external && o.embed === null;
     speed = o.rdpSpeed;
     weak = false;
+    weakSeen = false;
     // The size was asked before the host's scaling was known (the first time).
     const late = zoomOf(o.rdpScaling) !== zoom();
     scaling = o.rdpScaling ?? 'fit';
@@ -400,7 +396,6 @@
     }
   }
 
-  const COMBOS: [RdpCombo, string][] = [['ctrlAltDel', 'Ctrl+Alt+Del'], ['win', 'Win'], ['altTab', 'Alt+Tab'], ['ctrlEsc', 'Ctrl+Esc'], ['printScreen', 'PrtSc']];
   function combo(c: RdpCombo) {
     if (id === null) return;
     flush();
@@ -421,6 +416,7 @@
   let askSpeed = $state<RdpSpeed | null>(null);
   /** The server says the link is weak. */
   let weak = $state(false);
+  let weakSeen = $state(false);
   const slower = $derived<RdpSpeed | null>(speed === 'lan' ? 'broadband' : speed === 'broadband' ? 'modem' : null);
   async function answerSpeed(yes: boolean) {
     const want = askSpeed;
@@ -430,6 +426,7 @@
         await api.rdpQuality(id, want);
         speed = want;
         weak = false;
+        weakSeen = false;
       } catch (e) {
         fileState.notice = String(e);
       }
@@ -528,64 +525,39 @@
 </script>
 
 <div class={['session', { hidden: !active }]}>
-  {#if drives}
-    <div class="drives" role="status">{t(foldersOnly ? 'session.rdp.folders' : 'session.rdp.drives')}</div>
-  {/if}
-  <!-- There before connecting, so that the desktop is asked in the size it will have. -->
-  {#if !external && embed === null}
-    {const open = $derived(conn.stage === 'open')}
-    <div class="bar" role="group" aria-label={t('session.rdp.bar')}
-      onwheel={(e) => (e.currentTarget.scrollLeft += e.deltaY)}>
-      {#each COMBOS as [c, keys] (c)}
-        <!-- `mousedown` is stopped so that the desktop keeps the keyboard. -->
-        <button type="button" class="quiet" disabled={!open} title={t('session.rdp.send', { keys })}
-          onmousedown={(e) => e.preventDefault()} onclick={() => combo(c)}>{keys}</button>
-      {/each}
-      <span class="spacer"></span>
-      {#if weak && slower}
-        <button type="button" class="weak" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })} onclick={() => (askSpeed = slower)}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
+  <RdpHandle enabled={conn.stage === 'open' && active && !locked && !keyAsked && !external && embed === null}
+    {scaling} {speed} slower={weak ? slower : null} bind:weakSeen oncombo={combo} onscaling={setScaling}
+    onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()}>
+    <div class="screen" bind:this={box}>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <canvas
+        bind:this={canvas}
+        tabindex={external || embed !== null ? -1 : 0}
+        inert={keyAsked}
+        aria-label={t('session.rdp.desktop')}
+        class={{ pixels: zoom() > 1 }}
+        style:width="{desk.w * shown}px"
+        style:height="{desk.h * shown}px"
+        style:cursor={cursor}
+        onmousemove={(e) => queue({ MouseMove: pos(e) })}
+        onpointerdown={(e) => canvas.setPointerCapture(e.pointerId)}
+        onmousedown={(e) => { audio.wake(); canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
+        onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
+        oncontextmenu={(e) => e.preventDefault()}
+        onwheel={wheel}
+        onkeydown={(e) => { audio.wake(); key(e, true); }}
+        onkeyup={(e) => key(e, false)}
+        onblur={blurred}
+        onfocus={focused}
+      ></canvas>
+      {#if external}
+        <div class="external" role="status">
+          <p><strong>{t('session.rdp.external')}</strong> {t('session.rdp.externalOf')}</p>
+          <p>{t('session.rdp.externalCert')}</p>
+        </div>
       {/if}
-      {#if speed}
-        <label>{t('session.rdp.quality')}
-          <select disabled={!open} value={speed} onchange={(e) => { const want = e.currentTarget.value as RdpSpeed; e.currentTarget.value = speed!; askSpeed = want; }}>
-            {#each Object.entries(SPEEDS) as [v, label] (v)}<option value={v}>{label}</option>{/each}
-          </select></label>
-      {/if}
-      <label>{t('session.rdp.scaling')}
-        <select disabled={!open} value={scaling} onchange={(e) => setScaling(e.currentTarget.value as RdpScaling)}>
-          {#each Object.entries(RDP_SCALINGS) as [v, label] (v)}<option value={v}>{label}</option>{/each}
-        </select></label>
     </div>
-  {/if}
-  <div class="screen" bind:this={box}>
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <canvas
-      bind:this={canvas}
-      tabindex={external || embed !== null ? -1 : 0}
-      inert={keyAsked}
-      aria-label={t('session.rdp.desktop')}
-      class={{ pixels: zoom() > 1 }}
-      style:width="{desk.w * shown}px"
-      style:height="{desk.h * shown}px"
-      style:cursor={cursor}
-      onmousemove={(e) => queue({ MouseMove: pos(e) })}
-      onpointerdown={(e) => canvas.setPointerCapture(e.pointerId)}
-      onmousedown={(e) => { audio.wake(); canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
-      onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
-      oncontextmenu={(e) => e.preventDefault()}
-      onwheel={wheel}
-      onkeydown={(e) => { audio.wake(); key(e, true); }}
-      onkeyup={(e) => key(e, false)}
-      onblur={blurred}
-      onfocus={focused}
-    ></canvas>
-    {#if external}
-      <div class="external" role="status">
-        <p><strong>{t('session.rdp.external')}</strong> {t('session.rdp.externalOf')}</p>
-        <p>{t('session.rdp.externalCert')}</p>
-      </div>
-    {/if}
-  </div>
+  </RdpHandle>
   {#if remoteFiles || filesNote || offerNote}
     {#key remoteFiles}
       <RdpFilesBar files={remoteFiles} note={[filesNote, offerNote].filter(Boolean).join(' · ')} {saving} {limits} {auto} onsave={saveFiles}
@@ -615,19 +587,6 @@
   .screen { position: relative; flex: 1; min-height: 0; overflow: auto; }
   canvas { display: block; outline: none; cursor: default; }
   .pixels { image-rendering: pixelated; }
-  /* One line, so that a narrow pane does not change the desktop's height. */
-  .bar {
-    flex: none; display: flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2);
-    /* No scrollbar (it would take height from the desktop): the wheel and focus scroll it. */
-    overflow-x: auto; white-space: nowrap; scrollbar-width: none;
-    font-size: var(--text-sm); background: var(--surface); color: var(--fg); border-bottom: 1px solid var(--line);
-  }
-  .bar::-webkit-scrollbar { display: none; }
-  .bar > * { flex: none; }
-  .bar button, .bar select { height: 28px; font-size: var(--text-sm); }
-  .spacer { flex: 1 0 var(--space-3); }
-  .bar label { display: flex; align-items: center; gap: var(--space-2); margin-left: var(--space-2); color: var(--fg-muted); }
-  .bar .weak { display: flex; align-items: center; gap: var(--space-2); color: var(--warn-fg); background: var(--warn-bg); border-color: var(--warn); }
   /* Before the first picture: a quiet note (it waits a moment, so a quick desktop shows no flash). */
   .waiting {
     position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -640,8 +599,4 @@
   .external { position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px;
     background: var(--bg); color: var(--fg); text-align: center; }
   .external p { margin: 0; max-width: 46ch; }
-  .drives {
-    flex: none; padding: 5px 12px; font-size: var(--text-sm);
-    color: var(--warn-fg); background: var(--warn-bg); border-bottom: 1px solid var(--warn);
-  }
 </style>

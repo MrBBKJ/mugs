@@ -43,6 +43,8 @@ export interface Tab {
   pasteTrusted?: boolean;
   /** RDP in Windows' own client: its window takes the keyboard, the page cannot see where it is. */
   embedded?: boolean;
+  /** What of this computer the server sees: its drives (Windows' own client) or chosen folders. */
+  shares?: 'drives' | 'folders';
 }
 
 export type Side = Edge | 'center';
@@ -200,6 +202,7 @@ export class TabsState {
     t.write = t.log = t.files = undefined;
     t.via = [];
     t.embedded = undefined;
+    t.shares = undefined;
   }
 
   /** New tabs for `hosts` (up to 16) in an even grid; returns how many were opened. */
@@ -325,7 +328,7 @@ export class TabsState {
     if (other === undefined) {
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false, listen: undefined, embedded: undefined, termType: undefined, size: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, files: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));
