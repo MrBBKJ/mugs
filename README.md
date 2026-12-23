@@ -72,7 +72,7 @@ Themes for the program, and the default terminal look that hosts inherit.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/appearance-en-dark.webp">
-  <img src="docs/assets/img/appearance-en-light.webp" alt="Settings, Appearance: six program themes and the default terminal look">
+  <img src="docs/assets/img/appearance-en-light.webp" alt="Settings, Appearance: six program themes">
 </picture>
 
 ## Download

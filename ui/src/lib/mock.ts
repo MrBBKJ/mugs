@@ -128,19 +128,25 @@ const now = () => Math.floor(Date.now() / 1000);
 };
 let conflict: unknown = null;
 // `__demo()`: a host tree and shells with believable output, for the README screenshots.
-(window as any).__demo = () => {
+(window as any).__demo = (en = false, forwards = false) => {
   const host = (name: string, address: string, protocol: 'ssh' | 'telnet' | 'rdp', username?: string): N =>
-    ({ id: crypto.randomUUID(), name, folder: false, address, settings: { protocol, username }, children: [] });
+    ({ id: crypto.randomUUID(), name, folder: false, address, settings: { protocol, username, password: 'demo' }, children: [] });
   const folder = (name: string, children: N[]): N => ({ id: crypto.randomUUID(), name, folder: true, settings: {}, children });
   roots.length = 0;
   roots.push(
-    folder('Produkcja', [host('web-01', '10.20.1.11', 'ssh', 'deploy'), host('web-02', '10.20.1.12', 'ssh', 'deploy'), host('db-01', '10.20.2.21', 'ssh', 'postgres')]),
+    folder(en ? 'Production' : 'Produkcja', [host('web-01', '10.20.1.11', 'ssh', 'deploy'), host('web-02', '10.20.1.12', 'ssh', 'deploy'), host('db-01', '10.20.2.21', 'ssh', 'postgres')]),
     folder('AIX', [host('aix-erp-01', '10.30.0.5', 'ssh', 'root'), host('aix-erp-02', '10.30.0.6', 'ssh', 'root'), host('aix-old-41', '10.30.0.41', 'telnet', 'root')]),
     folder('Windows', [host('ts-01', '10.40.0.10', 'rdp', 'admin'), host('dc-01', '10.40.0.2', 'rdp', 'admin')]),
-    folder('Sieć', [host('core-sw-1', '10.0.0.2', 'ssh', 'netops')]),
+    folder(en ? 'Network' : 'Sieć', [host('core-sw-1', '10.0.0.2', 'ssh', 'netops')]),
     host('backup-nas', '10.50.0.8', 'ssh', 'admin'),
   );
+  if (forwards) roots[0].children[2].settings.sshForwards = '-L 5432:localhost:5432\n-R 8080:localhost:3000';
+  defaults.appearance = { fontSize: 12 };
   (window as any).__demoShell = true;
+  // The folder in the SFTP panel screenshot.
+  sftpFs['/var/log'] = [...['apt', 'journal', 'nginx', 'postgresql'].map((name) => ({ name, dir: true })),
+    ...([['auth.log', 48_000], ['cron.log', 9_000], ['dpkg.log', 210_000], ['kern.log', 129_000], ['syslog', 378_000], ['syslog.1', 1_100_000], ['syslog.2.gz', 97_000]] as const)
+      .map(([name, size]) => ({ name, size }))];
 };
 
 /** Believable output for the demo shell (`__demo()`): Linux by default, AIX for `aix-*` hosts. */
@@ -877,7 +883,7 @@ const containers = [
 export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: { headers: Record<string, string> }): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
-    case 'app_version': return '0.6.0-dev';
+    case 'app_version': return (window as any).__version ?? '0.6.0-dev';
     // `window.__fullscreenFail = 'text'` refuses; `window.__leaveFullscreen()`: the system's own exit.
     case 'window_is_fullscreen': return !!(window as any).__fullscreen;
     case 'window_set_fullscreen':

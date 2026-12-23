@@ -293,7 +293,9 @@ mod tests {
         let name = port.name().unwrap();
         // The pair's own end is opened exclusively.
         drop(port);
-        let mut s = serial(&name, 9600).unwrap();
+        // macOS refuses to set a speed on a pseudo terminal; 0 leaves it alone.
+        let baud = if cfg!(target_os = "macos") { 0 } else { 9600 };
+        let mut s = serial(&name, baud).unwrap();
         assert!(s.input.send(b"ping").await);
         device.set_timeout(Duration::from_secs(5)).unwrap();
         let mut got = [0u8; 4];

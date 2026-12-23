@@ -74,7 +74,7 @@ Motywy programu i domyślny wygląd terminala, który hosty dziedziczą.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/appearance-pl-dark.webp">
-  <img src="docs/assets/img/appearance-pl-light.webp" alt="Ustawienia, Wygląd: sześć motywów programu i domyślny wygląd terminala">
+  <img src="docs/assets/img/appearance-pl-light.webp" alt="Ustawienia, Wygląd: sześć motywów programu">
 </picture>
 
 ## Pobierz
