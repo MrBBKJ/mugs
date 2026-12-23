@@ -639,10 +639,18 @@ fn open_owner_mode(opts: &mut fs::OpenOptions, path: &Path) -> io::Result<fs::Fi
 /// that). Unix callers create it 0700 themselves. Best effort.
 pub fn narrow_dir(path: &Path) {
     #[cfg(windows)]
-    if let Ok(dir) = open_for_query(path, false)
-        && dir.metadata().is_ok_and(|m| m.is_dir())
     {
-        mstsc::files::only_this_user(&dir);
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // READ_CONTROL | WRITE_DAC: what changing the folder's permissions takes.
+        let dir = fs::OpenOptions::new()
+            .access_mode(0x0002_0000 | 0x0004_0000)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(path);
+        if let Ok(dir) = dir
+            && dir.metadata().is_ok_and(|m| m.is_dir())
+        {
+            mstsc::files::only_this_user(&dir);
+        }
     }
     #[cfg(not(windows))]
     let _ = path;

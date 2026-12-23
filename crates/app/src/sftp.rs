@@ -2411,7 +2411,9 @@ mod tests {
         for bad in [r"..\x", r"a\..\..\x", r"a\.."] {
             assert!(named(bad).is_err(), "{bad}");
         }
-        assert_eq!(named(r"a\b..c").unwrap(), [br"a\b..c".to_vec()]);
+        // A separator on Windows, a letter of the name elsewhere.
+        let kept: &[u8] = if cfg!(windows) { b"a/b..c" } else { br"a\b..c" };
+        assert_eq!(named(r"a\b..c").unwrap(), [kept.to_vec()]);
     }
 
     fn entry(path: &str, dir: bool, size: u64) -> Offered {

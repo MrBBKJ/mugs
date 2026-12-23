@@ -170,28 +170,34 @@ fn has(handle: HANDLE, acl: &[u32]) -> bool {
 /// Lets only this user (and SYSTEM) at an open file or folder, inherited rights removed.
 /// Best effort: a volume without ACLs (FAT) keeps the file as it is, and so do a share and a
 /// removable drive, where an account of this computer could lock the user and others out.
+///
+/// A folder's handle is used as it is, so it has to be opened with `READ_CONTROL | WRITE_DAC`:
+/// `ReOpenFile` refuses folders (error 5 on Windows 11).
 pub fn only_this_user(file: &File) {
     let Ok(folder) = file.metadata().map(|m| m.is_dir()) else {
         return;
     };
     // shortcut: set after the file is made, not with it (std takes no security descriptor);
     // a program opening it in that moment keeps its access. `CreateFileW` here if it matters.
-    // SAFETY: an open handle; the new one is owned at once.
-    let own = unsafe {
-        let h = ReOpenFile(
-            file.as_raw_handle(),
-            READ_CONTROL | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            if folder {
-                FILE_FLAG_BACKUP_SEMANTICS
-            } else {
-                0
-            },
-        );
-        if h == INVALID_HANDLE_VALUE {
+    let own = if folder {
+        let Ok(same) = file.try_clone() else {
             return;
+        };
+        OwnedHandle::from(same)
+    } else {
+        // SAFETY: an open handle; the new one is owned at once.
+        unsafe {
+            let h = ReOpenFile(
+                file.as_raw_handle(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return;
+            }
+            OwnedHandle::from_raw_handle(h)
         }
-        OwnedHandle::from_raw_handle(h)
     };
     let handle = own.as_raw_handle();
     if remote(handle) || removable(handle) {
@@ -240,7 +246,7 @@ mod tests {
         for (path, folder) in [(&file, false), (&dir, true)] {
             let query = || {
                 std::fs::OpenOptions::new()
-                    .access_mode(READ_CONTROL)
+                    .access_mode(READ_CONTROL | if folder { WRITE_DAC } else { 0 })
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                     .open(path)
                     .unwrap()
