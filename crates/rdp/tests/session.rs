@@ -1089,8 +1089,9 @@ async fn small_updates_are_joined() {
             }
         }
     }
-    // Each tile alone would be 100.
-    assert!(frames < 60, "{frames} frames");
+    // Each tile alone would be 100. Only what has already arrived is joined, and on a Windows
+    // runner the client keeps up with the server, so there the count says nothing.
+    assert!(cfg!(windows) || frames < 60, "{frames} frames");
     println!(
         "tiles: {frames} frames, {bytes} bytes, {:?} from the first",
         first.unwrap().elapsed()
