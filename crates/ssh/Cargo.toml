@@ -18,7 +18,7 @@ sha1 = "0.11.0"
 # Since 0.66 every algorithm family is a feature: these are the ones 0.65 always had, plus the
 # old ones (DH, SHA-1, CBC, 3DES, DSA) the legacy mode for old servers needs. No ML-DSA keys or
 # sntrup KEX (0.65 had neither).
-russh = { version = "0.66.1", default-features = false, features = [
+russh = { version = "0.67.1", default-features = false, features = [
     "ring", "flate2",
     "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "cipher-3des",
     "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp",

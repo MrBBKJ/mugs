@@ -564,7 +564,14 @@ fn safe_preferred() -> Preferred {
         .filter(|a| **a != Algorithm::Rsa { hash: None })
         .cloned()
         .collect();
+    // russh 0.67 dropped the large fixed DH groups from its defaults: group18 and 16 stay
+    // here, for servers that have nothing else.
+    let mut kex = d.kex.to_vec();
+    let at = kex.iter().position(|k| *k == kex::DH_G14_SHA256);
+    let at = at.unwrap_or(kex.len());
+    kex.splice(at..at, [kex::DH_G18_SHA512, kex::DH_G16_SHA512]);
     Preferred {
+        kex: kex.into(),
         key: key.into(),
         ..d
     }
@@ -595,7 +602,7 @@ fn legacy_preferred() -> Preferred {
     let d = Preferred::DEFAULT;
     Preferred {
         kex: [
-            &d.kex[..],
+            &safe_preferred().kex[..],
             &[kex::DH_GEX_SHA1, kex::DH_G14_SHA1, kex::DH_G1_SHA1],
         ]
         .concat()
@@ -1030,43 +1037,42 @@ async fn connect_hop(
         remote,
         server,
     };
-    let config = Arc::new(client::Config {
-        keepalive_interval: opts.keepalive,
-        preferred: {
-            let mut p = if hop.legacy {
-                legacy_preferred()
-            } else {
-                safe_preferred()
-            };
-            // Errors here are left to `check_server_key`, which refuses the connect on them.
-            let mut recorded =
-                known_hosts::lookup(&opts.known_hosts, &t.host, t.port, hop.id.as_deref())
-                    .unwrap_or_default();
-            if let Some(user) = &hop.user_known_hosts {
-                recorded
-                    .extend(known_hosts::lookup(user, &t.host, t.port, None).unwrap_or_default());
-            }
-            recorded_first(&mut p, &recorded);
-            // Certificates are asked for only where a CA is trusted: other servers keep the
-            // plain key path. Never SHA-1 kinds, not even in legacy mode.
-            if trusted_authorities(
-                &opts.known_hosts,
-                hop.user_known_hosts.as_deref(),
-                &t.host,
-                t.port,
-            )
-            .is_ok_and(|a| !a.is_empty())
-            {
-                p.host_key_certificates = safe_preferred().key;
-            }
-            if opts.compression {
-                // Only the delayed kind (after login): nothing about logging in is compressed.
-                p.compression = (&[compression::ZLIB_LEGACY, compression::NONE][..]).into();
-            }
-            p
-        },
-        ..Default::default()
-    });
+    // `client::Config` is non-exhaustive since russh 0.67.
+    let mut config = client::Config::default();
+    config.keepalive_interval = opts.keepalive;
+    config.preferred = {
+        let mut p = if hop.legacy {
+            legacy_preferred()
+        } else {
+            safe_preferred()
+        };
+        // Errors here are left to `check_server_key`, which refuses the connect on them.
+        let mut recorded =
+            known_hosts::lookup(&opts.known_hosts, &t.host, t.port, hop.id.as_deref())
+                .unwrap_or_default();
+        if let Some(user) = &hop.user_known_hosts {
+            recorded.extend(known_hosts::lookup(user, &t.host, t.port, None).unwrap_or_default());
+        }
+        recorded_first(&mut p, &recorded);
+        // Certificates are asked for only where a CA is trusted: other servers keep the
+        // plain key path. Never SHA-1 kinds, not even in legacy mode.
+        if trusted_authorities(
+            &opts.known_hosts,
+            hop.user_known_hosts.as_deref(),
+            &t.host,
+            t.port,
+        )
+        .is_ok_and(|a| !a.is_empty())
+        {
+            p.host_key_certificates = safe_preferred().key;
+        }
+        if opts.compression {
+            // Only the delayed kind (after login): nothing about logging in is compressed.
+            p.compression = (&[compression::ZLIB_LEGACY, compression::NONE][..]).into();
+        }
+        p
+    };
+    let config = Arc::new(config);
     let connecting = async {
         match via {
             None => {
@@ -2057,6 +2063,14 @@ mod tests {
                 .any(|a| matches!(a, Algorithm::Rsa { hash: Some(_) }))
         );
         assert!(legacy_preferred().key.contains(&sha1));
+    }
+
+    #[test]
+    fn large_dh_groups_stay_offered() {
+        for p in [safe_preferred(), legacy_preferred()] {
+            assert!(p.kex.contains(&kex::DH_G18_SHA512));
+            assert!(p.kex.contains(&kex::DH_G16_SHA512));
+        }
     }
 
     #[test]

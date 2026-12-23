@@ -365,23 +365,16 @@ async fn server_with_keys(
     preferred: Preferred,
     open_interactive: bool,
 ) -> u16 {
-    serve(
-        server::Config {
-            keys,
-            preferred,
-            ..Default::default()
-        },
-        open_interactive,
-    )
-    .await
+    let mut config = server::Config::default();
+    config.keys = keys;
+    config.preferred = preferred;
+    serve(config, open_interactive).await
 }
 
-async fn serve(config: server::Config, open_interactive: bool) -> u16 {
-    let config = Arc::new(server::Config {
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..config
-    });
+async fn serve(mut config: server::Config, open_interactive: bool) -> u16 {
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -1420,15 +1413,10 @@ fn host_certificate(
 }
 
 async fn cert_server(cert: Certificate) -> u16 {
-    serve(
-        server::Config {
-            keys: vec![host_key("host_b")],
-            certificates: vec![cert],
-            ..Default::default()
-        },
-        false,
-    )
-    .await
+    let mut config = server::Config::default();
+    config.keys = vec![host_key("host_b")];
+    config.certificates = vec![cert];
+    serve(config, false).await
 }
 
 fn public(name: &str) -> String {
