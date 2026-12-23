@@ -85,7 +85,7 @@ Paczki każdej wersji są na stronie [Releases](../../releases), razem z sumami 
   liczyła karta graficzna, doinstaluj `gstreamer1.0-plugins-bad` (gdy go brakuje, Mugs poda nazwę
   pakietu); bez tego liczy go procesor. Drukarki na serwerze RDP wymagają `lp` z CUPS
 - **Windows:** instalator `.exe`
-- **macOS:** `.dmg` dla Apple Silicon i Intel
+- **macOS:** `.dmg` dla Apple Silicon (M1 i nowsze)
 
 Od wersji 0.6 GitHub potwierdza też, że paczka powstała z tego repozytorium. Pobrany plik
 sprawdzisz tak: `gh attestation verify <plik> --repo MrBBKJ/mugs`.
@@ -134,7 +134,7 @@ Na macOS najpierw aplikacja, potem obraz dysku przez
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
 ```
 
-`.github/workflows/package.yml` buduje paczki dla Linuksa, Windows i macOS (Apple Silicon i Intel)
+`.github/workflows/package.yml` buduje paczki dla Linuksa, Windows i macOS (Apple Silicon)
 ręcznie, a po tagu `v*` publikuje je też z sumami kontrolnymi jako wydanie na GitHubie.
 
 ### Sprawdzenie (to samo co w CI)

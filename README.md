@@ -83,7 +83,7 @@ Packages for each version are on the [Releases](../../releases) page, with SHA-2
   on the graphics card install `gstreamer1.0-plugins-bad` (Mugs names the package if it is missing);
   without it the processor does the work. Printers on an RDP server need CUPS' `lp`
 - **Windows:** installer `.exe`
-- **macOS:** `.dmg` for Apple Silicon and Intel
+- **macOS:** `.dmg` for Apple Silicon (M1 and newer)
 
 From 0.6 on, GitHub also confirms that a package was built from this repository. To check a
 file you downloaded: `gh attestation verify <file> --repo MrBBKJ/mugs`.
@@ -132,8 +132,8 @@ On macOS build the app, then the disk image with
 npm run package -- --bundles app && packaging/macos/build-dmg.sh
 ```
 
-`.github/workflows/package.yml` builds packages for Linux, Windows and macOS (Apple Silicon and
-Intel) by hand, and on a `v*` tag also publishes them with checksums as a GitHub release.
+`.github/workflows/package.yml` builds packages for Linux, Windows and macOS (Apple Silicon)
+by hand, and on a `v*` tag also publishes them with checksums as a GitHub release.
 
 ### Checks (the same as CI)
 

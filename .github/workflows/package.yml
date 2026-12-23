@@ -52,7 +52,6 @@ jobs:
           | System | File |
           |---|---|
           | macOS, Apple Silicon (M1 and newer) | `Mugs_*_aarch64.dmg` |
-          | macOS, Intel | `Mugs_*_x64.dmg` |
           | Windows 10/11 | `Mugs_*_x64-setup.exe` |
           | Linux (Debian, Ubuntu) | `mugs_*_amd64.deb` |
           | Linux (any) | `mugs_*_amd64.AppImage` |
@@ -89,10 +88,6 @@ jobs:
           - name: macos-aarch64
             os: macos-latest
             bundles: app
-          - name: macos-x64
-            os: macos-latest
-            bundles: app
-            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
