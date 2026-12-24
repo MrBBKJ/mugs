@@ -1,5 +1,19 @@
 import { SvelteSet } from 'svelte/reactivity';
-import type { TreeNode } from './api';
+import type { ProxmoxVm, TreeNode } from './api';
+
+/** What stands under a host with a Proxmox: its machines, or why they are not listed. */
+export type Machines =
+  | { vms: ProxmoxVm[] }
+  | { note: 'approve' | 'unknownCert' | 'changedCert' | 'failed'; message: string };
+
+function readShut(): string[] {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem('proxmoxShut') ?? '[]');
+    return Array.isArray(ids) ? ids.filter((i) => typeof i === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Where a dragged node would land: into `parent`, before `before` (`null` = at the end). */
 export interface DropPlace {
@@ -34,6 +48,27 @@ export class TreeState {
     /** Whether `id` lies somewhere inside folder `folder`. */
     readonly inside: (id: string, folder: string) => boolean = () => false,
   ) {}
+
+  /** Machines by the id of their Proxmox host. Never part of the hosts file. */
+  machines = $state<Record<string, Machines>>({});
+  /** Proxmox hosts closed by the user (the others are open). Remembered per device. */
+  shut = new SvelteSet<string>(readShut());
+  /** Set by the program: a machine's console or menu, and its host's Proxmox window. */
+  pve!: {
+    open: (host: string, v: ProxmoxVm) => void;
+    menu: (e: MouseEvent | KeyboardEvent, host: string, v: ProxmoxVm) => void;
+    window: (host: string) => void;
+  };
+
+  showMachines(id: string, open: boolean) {
+    if (open) this.shut.delete(id);
+    else this.shut.add(id);
+    try {
+      localStorage.setItem('proxmoxShut', JSON.stringify([...this.shut]));
+    } catch {
+      // Not remembered.
+    }
+  }
 
   toggle(id: string) {
     if (!this.expanded.delete(id)) this.expanded.add(id);

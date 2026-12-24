@@ -40,3 +40,11 @@ test('highlight marks the words found, accents ignored', () => {
   assert.deepEqual(highlight('Łódź-1', 'lodz'), [{ text: 'Łódź', hit: true }, { text: '-1', hit: false }]);
   assert.deepEqual(highlight('web', ''), [{ text: 'web', hit: false }]);
 });
+
+test('a Proxmox host stays for its machines that match, naming them', () => {
+  const pve = { id: 'p', name: 'pve', folder: false, address: '10.0.0.9', proxmox: true, children: [] } as unknown as TreeNode;
+  const vms = () => [{ vm: 100, name: 'web' }, { vm: 101, name: 'db' }];
+  assert.deepEqual(filterTree([pve], 'pve web', vms).map((n) => n.only), [[100]]);
+  assert.equal(filterTree([pve], 'pve', vms)[0].only, undefined);
+  assert.deepEqual(filterTree([pve], 'mail', vms), []);
+});

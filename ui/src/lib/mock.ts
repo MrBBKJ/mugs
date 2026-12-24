@@ -3,22 +3,22 @@
 import type { ClipFile } from './fmt';
 import { fontInstalled } from './vt';
 import { WINDOWS } from './combo';
+import { PARAM } from './addons';
 import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
-import { type ConnectionNote, MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP } from './api';
+import { type ConnectionNote, MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP, PROTOCOLS } from './api';
 import type {
-  Addon, AddonFrom,
+  Addon, AddonAction, AddonFrom, AddonPreview, AddonViewDef, Label,
   ExportPick,
   Appearance, Bell, Binding, EffectiveView, Group, Inherits, KeyMap, KeyMapDef, LookValues, NodeInput, Nrcs, Protocol, RdpBackend, RdpSound, RdpSpeed, Resolved,
-  Screen, SettingsInput, Snippet, TabColor, Template, TreeNode,
-} from './api';
+  Screen, SettingsInput, Snippet, TabColor, Template, TreeNode, ProxmoxVm } from './api';
 
 interface S {
   protocol?: Protocol; port?: number; username?: string; password?: string;
   encoding?: string; keymap?: KeyMap; legacySsh?: boolean; userKnownHosts?: boolean; sshKey?: string; sshCert?: string; kerberos?: boolean; kerberosRealm?: string; kerberosKdc?: string; kerberosName?: string; kerberosDelegate?: boolean; kerberosFallback?: boolean; jump?: string; rdpBackend?: RdpBackend; rdpClipboard?: boolean; keepalive?: number;
   autoReconnect?: boolean; connectTimeout?: number; sshCompression?: boolean; loginCommands?: string; sshForwards?: string; bell?: Bell;
   copyOnSelect?: boolean; rightClickPaste?: boolean; autoLog?: boolean; rdpSound?: RdpSound; rdpDrives?: boolean;
-  rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpSecurityKeys?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
+  rdpPrinters?: boolean; rdpSmartCards?: boolean; rdpSecurityKeys?: boolean; rdpWithoutNla?: boolean; rdpColors?: number; rdpSpeed?: RdpSpeed;
   terminalType?: string; screen?: Screen; columnSwitch?: boolean;
   appearance?: Appearance; udk?: boolean; nrcs?: Nrcs; answerback?: string;
 }
@@ -140,7 +140,7 @@ let conflict: unknown = null;
     folder(en ? 'Network' : 'Sieć', [host('core-sw-1', '10.0.0.2', 'ssh', 'netops')]),
     host('backup-nas', '10.50.0.8', 'ssh', 'admin'),
   );
-  if (forwards) roots[0].children[2].settings.sshForwards = '-L 5432:localhost:5432\n-R 8080:localhost:3000';
+  if (forwards) roots[0].children[2].settings.sshForwards = '-L 5432:localhost:5432\n-R 8080:localhost:3000\n-D 1080';
   defaults.appearance = { fontSize: 12 };
   (window as any).__demoShell = true;
   // The folder in the SFTP panel screenshot.
@@ -214,7 +214,16 @@ function demoShell(name: string, user: string): { banner: string; prompt: string
     older, olderDate: false, copy: null,
     ours: { savedBy: 'ten-laptop', savedAt: now() - 120, hosts: 3 },
     theirs: { savedBy: 'biuro-pc', savedAt: now() - 60, hosts: 4 },
-    onlyOurs: ['DC/web-nowy'], onlyTheirs: ['DC/db-02', 'AIX/aix07'], changed: ['DC/web'], more: false,
+    seen: 'mock',
+    hosts: [
+      { id: '1', ours: 'DC/web-nowy', theirs: null, changes: [] },
+      { id: '2', ours: null, theirs: 'AIX/aix07', changes: [] },
+      { id: '3', ours: 'DC/web', theirs: 'DC/web', changes: [
+        { section: 'terminal', field: 'address', from: '10.0.0.5', to: '10.0.0.50' },
+        { section: 'terminal', field: 'password', from: true, to: true },
+      ] },
+    ],
+    rest: ['Polecenia'], restChanges: [], folders: [], more: false,
   };
   fileEvents?.onmessage({ kind: 'conflict' });
 };
@@ -285,7 +294,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     kerberosDelegate: val('kerberosDelegate', false) as { value: boolean },
     kerberosFallback: val('kerberosFallback', true) as { value: boolean },
     rdpBackend: val('rdpBackend', 'builtin') as { value: RdpBackend },
-    rdpClipboard: val('rdpClipboard', true) as { value: boolean },
+    rdpClipboard: val('rdpClipboard', protocol.value !== 'vnc') as { value: boolean },
     keepalive: val('keepalive', 30) as { value: number },
     autoReconnect: val('autoReconnect', false),
     connectTimeout: val('connectTimeout', 20),
@@ -301,6 +310,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     rdpPrinters: val('rdpPrinters', false),
     rdpSmartCards: val('rdpSmartCards', false),
     rdpSecurityKeys: val('rdpSecurityKeys', true),
+    rdpWithoutNla: val('rdpWithoutNla', false),
     rdpColors: val('rdpColors', 32),
     rdpSpeed: val('rdpSpeed', 'lan'),
     terminalType: pick('terminalType') ? val('terminalType', '') as { value: string } : null,
@@ -320,7 +330,7 @@ function effective(id: string | null, skipOwn: boolean, group: Group = 'terminal
     })(),
     jump: jump ? { value: { id: jump[1].jump!, name: path(jump[1].jump!)?.at(-1)?.name ?? '?' } } : null,
     protocol,
-    port: { value: port ? port[1].port! : { ssh: 22, telnet: 23, rdp: 3389 }[protocol.value] },
+    port: { value: port ? port[1].port! : PROTOCOLS[protocol.value].port },
     portBuiltin: !port,
     username: user ? { value: user[1].username! } : null,
   };
@@ -398,7 +408,7 @@ function apply(s: S, i: SettingsInput) {
     const rules = parseForwards(i.sshForwards);
     const key = (r: Rule) => `${r.remote}:${listenPort(r.src)}`;
     const bad = rules.findIndex((r, n) => r.raw || n >= MAX_FORWARDS || rules.slice(0, n).some((o) => key(o) === key(r)));
-    if (bad >= 0) throw { message: `Przekierowanie portów, wiersz ${bad + 1}: zapisz jako -L [adres:]port:host:port albo -R [adres:]port:host:port (najwyżej 16 reguł).`, field: 'f-forwards' };
+    if (bad >= 0) throw { message: `Przekierowanie portów, wiersz ${bad + 1}: zapisz jako -L [adres:]port:host:port, -R [adres:]port:host:port albo -D [adres:]port (-D tylko na tym komputerze; najwyżej 16 reguł).`, field: 'f-forwards' };
   }
   const key = i.sshKey?.trim();
   if (key && ([...key].length > 1024 || /\p{Cc}/u.test(key))) {
@@ -416,6 +426,7 @@ function apply(s: S, i: SettingsInput) {
   s.rdpPrinters = i.rdpPrinters ?? undefined;
   s.rdpSmartCards = i.rdpSmartCards ?? undefined;
   s.rdpSecurityKeys = i.rdpSecurityKeys ?? undefined;
+  s.rdpWithoutNla = i.rdpWithoutNla ?? undefined;
   s.rdpColors = i.rdpColors ?? undefined;
   s.rdpSpeed = i.rdpSpeed ?? undefined;
   const t = i.terminalType?.trim().toLowerCase();
@@ -429,6 +440,37 @@ function apply(s: S, i: SettingsInput) {
   s.columnSwitch = i.columnSwitch ?? undefined;
 }
 
+/** Proxmox settings by host, kept apart from the tree (`node_save` must not drop them).
+ *  Switches for the preview: `__proxmoxError` = 'changedCert' | 'failed', `__proxmoxRefuse` (the
+ *  system window answered with no), `__proxmoxSynced` (a saved address still asks, as one from sync). */
+const proxmox = new Map<string, { url: string | null; token: boolean; proxmoxHost: string | null; vm: number | null; approved: boolean }>();
+const proxmoxOf = (id: string) => proxmox.get(id) ?? { url: null, token: false, proxmoxHost: null, vm: null, approved: false };
+const PVE_FINGERPRINT = 'SHA256:mockpve';
+const machines: ProxmoxVm[] = [
+  { vm: 100, name: 'web', type: 'qemu', node: 'pve', status: 'running' },
+  { vm: 101, name: 'db', type: 'qemu', node: 'pve', status: 'stopped' },
+  { vm: 200, name: '', type: 'lxc', node: 'pve2', status: 'unknown' },
+];
+/** The questions before the token goes out, as the backend asks them. */
+function proxmoxConnect(a: any) {
+  const s = proxmoxOf(a.host);
+  const name = path(a.host)?.at(-1)?.name ?? '';
+  if (!s.url) throw { kind: 'failed', message: 'Ten host nie ma adresu Proxmoxa.' };
+  if (!s.token) throw { kind: 'failed', message: 'Ten host nie ma tokenu API.' };
+  const server = s.url.replace('https://', '');
+  if (!s.approved) {
+    if (a.approve !== 'pve:' + s.url) throw { kind: 'approve', host: name, url: s.url, server, digest: 'pve:' + s.url };
+    s.approved = true;
+  }
+  const what = (window as any).__proxmoxError;
+  if (what === 'changedCert') throw { kind: 'changedCert', server, fingerprint: 'SHA256:other', hex: 'CD:EF:01' };
+  if (what === 'failed') throw { kind: 'failed', message: 'Proxmox odrzucił token.' };
+  if (!knownKeys.some((k) => k.kind === 'proxmox' && k.host === server)) {
+    if (a.trust !== PVE_FINGERPRINT) throw { kind: 'unknownCert', server, fingerprint: PVE_FINGERPRINT, hex: 'AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89' };
+    knownKeys.push({ kind: 'proxmox', host: server, fingerprint: PVE_FINGERPRINT, name, revoked: false });
+  }
+}
+
 function view(nodes: N[], above?: TabColor): TreeNode[] {
   return nodes
     .map((n) => ({
@@ -438,6 +480,7 @@ function view(nodes: N[], above?: TabColor): TreeNode[] {
         : ((c) => (c && c !== 'none' ? c : null))(n.settings.appearance?.tabColor ?? above),
       legacySsh: !n.folder && (n.settings.protocol ?? 'ssh') === 'ssh' && (n.settings.legacySsh ?? defaultsOf('terminal').legacySsh ?? false),
       hasNotes: !!n.notes,
+      proxmox: !n.folder && !!proxmox.get(n.id)?.url,
       children: view(n.children, (n.color !== 'none' ? n.color : undefined) ?? above),
     }));
 }
@@ -454,7 +497,7 @@ const inherits = (builtinOnly: boolean): Inherits => ({
 const ownView = (s: S) => ({
   protocol: s.protocol ?? null, port: s.port ?? null, username: s.username ?? null, hasPassword: !!s.password,
   encoding: s.encoding ?? null, keymap: s.keymap ?? null, legacySsh: s.legacySsh ?? null, userKnownHosts: s.userKnownHosts ?? null, sshKey: s.sshKey ?? null, sshCert: s.sshCert ?? null, kerberos: s.kerberos ?? null, kerberosRealm: s.kerberosRealm ?? null, kerberosKdc: s.kerberosKdc ?? null, kerberosName: s.kerberosName ?? null, kerberosDelegate: s.kerberosDelegate ?? null, kerberosFallback: s.kerberosFallback ?? null, jump: s.jump ?? null,
-  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpSecurityKeys: s.rdpSecurityKeys ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
+  rdpBackend: s.rdpBackend ?? null, rdpClipboard: s.rdpClipboard ?? null, keepalive: s.keepalive ?? null, autoReconnect: s.autoReconnect ?? null, connectTimeout: s.connectTimeout ?? null, sshCompression: s.sshCompression ?? null, loginCommands: s.loginCommands ?? null, sshForwards: s.sshForwards ?? null, bell: s.bell ?? null, copyOnSelect: s.copyOnSelect ?? null, rightClickPaste: s.rightClickPaste ?? null, autoLog: s.autoLog ?? null, rdpSound: s.rdpSound ?? null, rdpDrives: s.rdpDrives ?? null, rdpPrinters: s.rdpPrinters ?? null, rdpSmartCards: s.rdpSmartCards ?? null, rdpSecurityKeys: s.rdpSecurityKeys ?? null, rdpWithoutNla: s.rdpWithoutNla ?? null, rdpColors: s.rdpColors ?? null, rdpSpeed: s.rdpSpeed ?? null,
   terminalType: s.terminalType ?? null, screen: s.screen ?? null, columnSwitch: s.columnSwitch ?? null,
   appearance: s.appearance ?? {}, udk: s.udk ?? null, nrcs: s.nrcs ?? null, answerback: s.answerback ?? null,
 });
@@ -536,6 +579,11 @@ function importRows(source: string): ImportRow[] {
   const rows: Partial<ImportRow>[] = source === 'mremoteng'
     ? [{ depth: 0, name: 'Produkcja', folder: true }, { depth: 1, name: 'win01', address: 'win01.corp', protocol: 'rdp', user: 'CORP\\admin', hasPassword: true, hasNotes: true },
       { depth: 1, name: 'aix01', address: '10.0.0.7', protocol: 'telnet', user: 'root', hasPassword: true }]
+    : source === 'putty'
+    ? [{ depth: 0, name: 'router', address: '10.0.0.1', protocol: 'telnet', port: 23 },
+      { depth: 0, name: 'web', address: '10.0.0.5', protocol: 'ssh', port: 22, user: 'deploy' }]
+    : source === 'rdcman'
+    ? [{ depth: 0, name: 'Serwery', folder: true }, { depth: 1, name: 'dc01', address: 'dc01.corp', protocol: 'rdp', port: 3389, user: 'CORP\\admin' }]
     : [{ depth: 0, name: 'bastion', address: 'bastion.example.com', protocol: 'ssh', port: 2222 },
       { depth: 0, name: 'web', address: '10.0.0.5', protocol: 'ssh', user: 'deploy', via: 'bastion' }];
   return rows.map((r) => ({ depth: 0, name: '', address: null, protocol: null, port: null, user: null, hasPassword: false, hasNotes: false, via: null, folder: false, ...r }));
@@ -556,6 +604,17 @@ function openLocal(a: Record<string, any>): unknown {
     bell: 'none', copyOnSelect: false, rightClickPaste: false, autoLog: false, drives: false, passwordUsed: [],
     connectedAt: now(), certValidUntil: null,
   };
+}
+
+/** A machine's console: QEMU the fake desktop, a container the fake shell. */
+function proxmoxConsole(a: Record<string, any>, type: 'qemu' | 'lxc'): unknown {
+  const opened = openLocal({ ...a, target: { kind: 'shell' }, output: type === 'lxc' ? a.output : { onmessage: () => {} } }) as { id: number };
+  if (type === 'lxc') return { ...opened, protocol: 'proxmox' };
+  shells.delete(opened.id);
+  const d: Desk = { out: (b) => a.output.onmessage(b.buffer), w: 800, h: 600, mouse: { x: 0, y: 0 } };
+  desks.set(opened.id, d);
+  setTimeout(() => { d.out(msg(1, 0, 0, d.w, d.h)); paint(d); }, 30);
+  return { ...opened, protocol: 'vnc', terminalType: null, width: d.w, height: d.h };
 }
 
 /** What of Kerberos and certificates the hops of a connection use, for the consent question. */
@@ -584,6 +643,7 @@ function openSession(a: Record<string, any>): unknown {
   const host = path(a.host)?.at(-1);
   if (!host || host.folder) throw { kind: 'failed', message: 'Połączyć można się tylko z hostem.' };
   const e = effective(a.host, false);
+  if (e.protocol.value === 'vnc') return openVnc(a, host, e);
   if (e.protocol.value === 'rdp') return openRdp(a, host, e);
   // As the backend: forwarding rules and login commands run once approved, asked before connecting.
   const rules = e.protocol.value === 'ssh' ? (host.settings.sshForwards ?? '').split('\n').map((l: string) => l.trim()).filter(Boolean) : [];
@@ -708,7 +768,9 @@ function rdpExtras(e: EffectiveView) {
 }
 
 // Fake RDP desktop: a gradient, and a red square where the mouse button goes down.
-interface Desk { out: (b: Uint8Array) => void; w: number; h: number; mouse: { x: number; y: number } }
+interface Desk { out: (b: Uint8Array) => void; w: number; h: number; mouse: { x: number; y: number };
+  /** The tab's receiver while the picture is in a window of its own. */
+  tab?: (b: Uint8Array) => void }
 /** Scaling remembered per host; speed changes and key combinations asked for. */
 const rdpScalings = new Map<string, string>();
 (window as any).__combos = [] as unknown[];
@@ -737,6 +799,11 @@ const externals = new Map<number, { onmessage: (r: string) => void }>();
 let serverList: ClipFile[] = [];
 /** Counts the server's lists; a download of an older one ends (as `set_remote` does). */
 let serverGen = 0;
+let listShown: ClipFile[] = [];
+/** The server's list to a session (kind 5); `again` = 1: told a second time, to a new receiver. */
+function tellFiles(d: Desk, again: 0 | 1) {
+  if (!again || listShown.length) d.out(msg(5, again, 0, 0, 0, new TextEncoder().encode(JSON.stringify(listShown))));
+}
 let downloading = false;
 /** A download of the server's files: one at a time, ends with an error if the server copies something new. */
 function mockDownload<T>(result: T): Promise<T> {
@@ -758,7 +825,8 @@ function mockDownload<T>(result: T): Promise<T> {
   // Like the app: a hidden name from a server is not kept hidden (`incoming_name`).
   const top = (n: string) => n.replace(/^\./, '_');
   const shown = files.map((f) => ({ ...f, name: f.folder.length ? f.name : top(f.name), folder: f.folder.map((n, i) => (i ? n : top(n))) }));
-  for (const d of desks.values()) d.out(msg(5, 0, 0, 0, 0, new TextEncoder().encode(JSON.stringify(shown))));
+  listShown = shown;
+  for (const d of desks.values()) tellFiles(d, 0);
 };
 (window as any).__rdpInputs = [] as unknown[];
 /** The server plays a tone (44.1 kHz mono, 0.1 s) in session `id`, or in all. */
@@ -844,6 +912,31 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], drives: folders.length > 0 && a.approve !== 'skip', rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
 }
 
+/** VNC: as RDP's fake desktop. A bastion logs in by itself. An address with "mac" wants a user
+ *  name (Apple's login); a saved name is approved once unless inside SSH. */
+function openVnc(a: Record<string, any>, host: N, e: EffectiveView): unknown {
+  const address = addressPort(host.address!, e.port.value);
+  const jump = e.jump && e.jump.value.id !== a.host ? e.jump.value.id : null;
+  const user = e.username?.value ?? a.users?.[a.host]?.trim();
+  if (!user && host.address!.includes('mac')) throw { kind: 'needUser', host: host.name, hostId: a.host, address };
+  if (e.username && !jump && a.approve !== 'skip') {
+    const digest = JSON.stringify([address, 'vnc-account']);
+    if (a.approve === digest) approvals.set(a.host, digest);
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources: ['vnc-account'], digest };
+  }
+  if (!host.settings.password && a.passwords[a.host] !== 'test') {
+    throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null, note: null };
+  }
+  const id = nextSession++;
+  const d: Desk = { out: (b) => a.output.onmessage(b.buffer), w: 800, h: 600, mouse: { x: 0, y: 0 } };
+  desks.set(id, d);
+  // The size first, as the backend does.
+  setTimeout(() => { d.out(msg(1, 0, 0, d.w, d.h)); paint(d); }, (window as any).__rdpPaintDelay ?? 30);
+  return { id, protocol: 'vnc', legacySsh: false, via: jump ? [path(jump)!.at(-1)!.name] : [], width: d.w, height: d.h, external: false, embed: null,
+    terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], rdpSpeed: null, rdpScaling: null };
+}
+(window as any).__vncInputs = [] as unknown[];
+
 function rdpInput(id: number, input: any[]) {
   const d = desks.get(id);
   if (!d) throw 'Sesja jest już zamknięta.';
@@ -857,21 +950,45 @@ function rdpInput(id: number, input: any[]) {
   }
 }
 
-/** Addons: the built-in two and repositories on a pretend GitHub. `window.__addonFail = 'text'`:
- *  fetching and reading fail; `window.__addonNewer = true`: `ktos/dysk` has a new commit. */
+/** Addons: the official two and repositories on a pretend GitHub. `window.__addonFail = 'text'`:
+ *  fetching and reading fail; `window.__addonNewer = true`: `ktos/dysk` has a new commit;
+ *  `__addonRequires = ['docker']` / `__addonDenied = true`: what a view answers;
+ *  `__addonConfirm = true`: a terminal asks for consent first; `__addonSlow = ms`: a text comes late. `__addonTerminals` counts opened ones. */
 const L = (pl: string, en: string) => ({ pl, en });
-type AddonDef = Pick<Addon, 'name' | 'source' | 'verified' | 'version' | 'commit' | 'interval' | 'meters' | 'columns' | 'actions'>;
+type AddonDef = Pick<Addon, 'name' | 'source' | 'verified' | 'version' | 'commit' | 'interval' | 'views'>;
+const act = (id: string, label: Label, extra: Partial<AddonAction> = {}): AddonAction => ({ id, label, row: true, output: null, params: [], ...extra });
 const addonDef = (from: AddonFrom): AddonDef => {
-  const base = { verified: true, version: '1', commit: null, meters: [], columns: [], actions: [] };
+  const base = { verified: true, version: '2', commit: null };
+  const view = (id: string, label: Label, extra: Partial<AddonViewDef> = {}): AddonViewDef => ({ id, label, meters: [], columns: [], actions: [], ...extra });
   const kind = from.kind === 'installed' ? addonList.find((a) => a.id === from.id)?.source : from.kind === 'builtin' ? from.name : from.repo;
-  if (kind === 'monitor') return { ...base, source: kind, name: L('Monitor zasobów', 'Resource monitor'), interval: 5, meters: [{ id: 'cpu', label: L('Procesor', 'CPU') }, { id: 'ram', label: L('Pamięć', 'Memory') }, { id: 'disk', label: L('Dysk', 'Disk') }] };
-  if (kind === 'docker') return { ...base, source: kind, name: L('Docker', 'Docker'), interval: 10, columns: [L('Nazwa', 'Name'), L('Obraz', 'Image'), L('Stan', 'Status')],
-    actions: [{ id: 'start', label: L('Uruchom', 'Start') }, { id: 'stop', label: L('Zatrzymaj', 'Stop') }, { id: 'restart', label: L('Restart', 'Restart') }] };
+  if (kind === 'monitor') return { ...base, source: kind, name: L('Monitor zasobów', 'Resource monitor'), interval: 5, views: [view('resources', L('Zasoby', 'Resources'), {
+    meters: [{ id: 'cpu', label: L('Procesor', 'CPU') }, { id: 'ram', label: L('Pamięć', 'Memory') }, { id: 'disk', label: L('Dysk', 'Disk') }] })] };
+  if (kind === 'docker') return { ...base, source: kind, name: L('Docker', 'Docker'), interval: 10, views: [
+    view('containers', L('Kontenery', 'Containers'), { columns: [L('Nazwa', 'Name'), L('Obraz', 'Image'), L('Stan', 'Status')], actions: [
+      act('start', L('Uruchom', 'Start')), act('stop', L('Zatrzymaj', 'Stop')),
+      act('logs', L('Logi', 'Logs'), { output: 'text', params: [{ id: 'lines', label: L('Linie', 'Lines'), options: ['100', '1000'], default: null }, { id: 'since', label: L('Od', 'Since'), options: null, default: '1h' }] }),
+      act('shell', L('Powłoka', 'Shell'), { output: 'terminal' }),
+      act('prune', L('Sprzątnij', 'Prune'), { row: false }),
+    ] }),
+    view('images', L('Obrazy', 'Images'), { columns: [L('Obraz', 'Image')] }),
+  ] };
   const repo = String(kind).replace(/^https:\/\/github\.com\//, '');
   if (!/^[\w-]+\/[\w.-]+$/.test(repo)) throw 'Podaj repozytorium jako właściciel/nazwa.';
   const newer = !!(window as any).__addonNewer;
-  return { ...base, name: L('Miejsce na dysku', 'Disk space'), source: repo, verified: false, version: newer ? '2' : '1', commit: (newer ? 'b' : 'a').repeat(40), interval: 30, meters: [{ id: 'disk', label: L('Dysk /', 'Disk /') }] };
+  return { ...base, name: L('Miejsce na dysku', 'Disk space'), source: repo, verified: false, version: newer ? '2' : '1', commit: (newer ? 'b' : 'a').repeat(40), interval: 30,
+    views: [view('main', L('Miejsce na dysku', 'Disk space'), { meters: [{ id: 'disk', label: L('Dysk /', 'Disk /') }] })] };
 };
+/** As the backend: what the page names must be in the approved add-on. */
+function addonTarget(a: Record<string, any>, terminal: boolean) {
+  const x = addonList.find((y) => y.id === a.id);
+  if (!x || x.state !== 'ready') throw 'Dodatek czeka na zatwierdzenie.';
+  const view = x.views.find((v) => v.id === (a.view ?? x.views[0].id));
+  const action = view?.actions.find((y) => y.id === a.action);
+  if (!action || !x.control || (action.output === 'terminal') !== terminal || action.row !== (a.row != null)) throw 'Tej akcji nie wolno wykonać.';
+  const params: string[] = a.params ?? [];
+  if (params.length !== action.params.length || !action.params.every((p, i) => new RegExp(`^(?:${PARAM})$`, 'v').test(params[i]) && (!p.options || p.options.includes(params[i])))) throw 'Nieprawidłowy parametr.';
+  return action;
+}
 let addonList: Addon[] = [];
 let addonAsked: { digest: string; def: AddonDef } | null = null;
 const containers = [
@@ -883,6 +1000,7 @@ const containers = [
 export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: { headers: Record<string, string> }): unknown {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
+    case 'diagnostics_report': return 'Mugs 0.0.0\n1 ssh.network\n';
     case 'app_version': return (window as any).__version ?? '0.6.0-dev';
     // `window.__fullscreenFail = 'text'` refuses; `window.__leaveFullscreen()`: the system's own exit.
     case 'window_is_fullscreen': return !!(window as any).__fullscreen;
@@ -959,7 +1077,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     }
     case 'quick_host': {
       const id = `quick-${a.user ?? ''}@${a.address}:${a.port ?? ''}`;
-      quick.set(id, { id, name: a.address, folder: false, address: a.address, children: [], settings: { protocol: a.protocol, port: a.port ?? (a.protocol === 'ssh' ? 22 : 23), username: a.user } });
+      quick.set(id, { id, name: a.address, folder: false, address: a.address, children: [], settings: { protocol: a.protocol, port: a.port ?? (a.protocol === 'ssh' ? 22 : a.protocol === 'rdp' ? 3389 : 23), username: a.user } });
       return id;
     }
     case 'serial_ports': return ['/dev/ttyUSB0'];
@@ -973,7 +1091,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     case 'session_resize': {
       ((window as any).__sizes ??= []).push([a.cols, a.rows]);
       const d = desks.get(a.id);
-      if (d) { d.w = a.cols; d.h = a.rows; d.out(msg(1, 0, 0, d.w, d.h)); paint(d); }
+      // As the backend: the tab of a desktop in its own window does not size it.
+      if (d && !d.tab) { d.w = a.cols; d.h = a.rows; d.out(msg(1, 0, 0, d.w, d.h)); paint(d); }
       return;
     }
     case 'session_ack': return;
@@ -981,6 +1100,14 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     case 'rdp_input': {
       const input = unlocked ? a.input : (a.input as unknown[]).filter((i) => i === 'ReleaseAll');
       if (!input.length) need();
+      return rdpInput(a.id, input);
+    }
+    // Locked: only letting go, as the backend.
+    case 'vnc_input': {
+      const releases = (i: any) => i === 'ReleaseAll' || i.Key?.down === false || i.MouseButton?.down === false;
+      const input = unlocked ? a.input : (a.input as unknown[]).filter(releases);
+      if (!input.length) need();
+      (window as any).__vncInputs.push(...input);
       return rdpInput(a.id, input);
     }
     case 'rdp_save_files':
@@ -1000,6 +1127,57 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       else if (a.reply.pin) (window as any).__key(a.reply.pin === '1234' ? { step: 'touch' } : { step: 'pin', left: 7, wrong: true });
       else (window as any).__key({ step: 'touch' });
       return;
+    case 'rdp_window_open': {
+      need();
+      const d = desks.get(a.id);
+      if (!d) throw 'To działa tylko we wbudowanym kliencie pulpitu zdalnego.';
+      if (!d.tab) {
+        // No second window in a browser: the picture just leaves the tab (frame 11).
+        const tab = (d.tab = d.out);
+        d.out = () => {};
+        tab(msg(11, 1, 0, 0, 0));
+      }
+      return;
+    }
+    case 'rdp_window_attach': {
+      need();
+      const [id, d] = [...desks].filter(([, x]) => x.tab).at(-1) ?? [];
+      if (!d) throw 'To okno nie ma sesji.';
+      d.out = (b) => a.output.onmessage(b.buffer);
+      d.out(msg(1, 0, 0, d.w, d.h));
+      paint(d);
+      tellFiles(d, 1);
+      return { id, title: 'ts-01', host: '', rdp: [], rdpSpeed: 'lan', rdpScaling: null, filesClipboard: device.rdpFilesClipboard,
+        drives: false, maxFileGb: device.rdpMaxFileGb, maxTotalGb: device.rdpMaxTotalGb };
+    }
+    // `window.__monitors = true | false`: two monitors, and what is remembered for the host.
+    case 'rdp_monitors': need(); return (window as any).__monitors ?? null;
+    case 'settings_rdp_monitors': need(); (window as any).__monitors = a.all; return;
+    case 'rdp_monitors_open': {
+      need();
+      const d = desks.get(a.id);
+      if (d && !d.tab) {
+        const tab = (d.tab = d.out);
+        d.out = () => {};
+        tab(msg(11, 1, 0, 0, 0));
+      }
+      return;
+    }
+    // A browser has no second window: nothing to save for it, nor to mute in it.
+    case 'rdp_window_scaling':
+    case 'rdp_muted': need(); return;
+    case 'rdp_window_close': {
+      const d = desks.get(a.id);
+      if (d?.tab) {
+        d.out = d.tab;
+        delete d.tab;
+        d.out(msg(11, 0, 0, 0, 0));
+        d.out(msg(1, 0, 0, d.w, d.h));
+        paint(d);
+        tellFiles(d, 1);
+      }
+      return;
+    }
     case 'rdp_keygrab': (window as any).__keygrab.push(a.id); return;
     case 'rdp_visible': {
       ((window as any).__visible ??= []).push([a.id, a.visible]);
@@ -1149,7 +1327,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       exported = { pick: a.pick, ui: a.ui };
       return true;
     }
-    case 'import_pick': if (a.source === 'mugs') return '/home/ja/mugs-export.mugs'; return a.source === 'mremoteng' ? 'C:\\Users\\ja\\AppData\\Roaming\\mRemoteNG\\confCons.xml' : '/home/ja/.ssh/config.d/praca';
+    case 'import_pick': if (a.source === 'mugs') return '/home/ja/mugs-export.mugs'; if (a.source === 'putty') return '/home/ja/putty.reg'; if (a.source === 'rdcman') return '/home/ja/serwery.rdg'; return a.source === 'mremoteng' ? 'C:\\Users\\ja\\AppData\\Roaming\\mRemoteNG\\confCons.xml' : '/home/ja/.ssh/config.d/praca';
     case 'import_preview': {
       need();
       if (a.source === 'mugs') {
@@ -1193,8 +1371,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
         hash: 'h1', more: false, hosts: rows.filter((r) => !r.folder).length, folders: rows.filter((r) => r.folder).length,
         rows: rows.map(({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via }) =>
           ({ depth, name, folder, address, protocol, port, user, hasPassword, hasNotes, via, exists: false })),
-        skipped: a.source === 'mremoteng' ? [{ name: 'vnc01', why: 'protokół VNC nie jest obsługiwany' }] : [{ name: 'Match', why: 'pominięte bloki Match: 1' }],
-        passwords: a.source === 'mremoteng' ? 'read' : 'none',
+        skipped: a.source === 'mremoteng' ? [{ name: 'vnc01', why: 'protokół VNC nie jest obsługiwany' }]
+          : a.source === 'putty' ? [{ name: 'web', why: 'proxy pominięte (host łączy się bez niego)' }]
+          : a.source === 'rdcman' ? [{ name: 'dc01', why: 'pominięta brama usług pulpitu zdalnego' }]
+          : [{ name: 'Match', why: 'pominięte bloki Match: 1' }],
+        passwords: a.source === 'mremoteng' ? 'read' : a.source === 'rdcman' ? 'unsupported' : 'none',
       };
     }
     case 'import_apply': {
@@ -1232,7 +1413,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       const [nodes] = build(0, 0);
       // Imported addons come without their text or any consent.
       if (a.source === 'mugs' && a.take?.program && !addonList.some((x) => x.source === 'ktos/dysk')) {
-        addonList.push({ id: crypto.randomUUID(), name: null, source: 'ktos/dysk', verified: false, version: null, commit: 'a'.repeat(40), state: 'needsApproval', control: false, interval: 30, meters: [], columns: [], actions: [] });
+        addonList.push({ id: crypto.randomUUID(), name: null, source: 'ktos/dysk', verified: false, version: null, commit: 'a'.repeat(40), state: 'needsApproval', control: false, interval: 30, views: [] });
       }
       if (a.source === 'mugs' && a.take?.snippets) snippets.push({ id: crypto.randomUUID(), name: 'df', text: 'df -g\nerrpt -a', enter: true });
       // A bastion that was left out: no bastion set.
@@ -1349,12 +1530,16 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       const key = def.source;
       const old = addonList.find((x) => x.source === key);
       addonAsked = { digest: crypto.randomUUID(), def };
-      const view = key === 'monitor' ? ['LC_ALL=C; export LC_ALL', "c() { awk '/^cpu /{…}' /proc/stat; }", "awk '/^MemTotal:/{t=$2} …' /proc/meminfo", "df -kP / | awk 'NR==2{…}'"]
-        : key === 'docker' ? ["docker ps -a --format 'row\\t{{.ID}}\\t{{.Names}}\\t{{.Image}}\\t{{.Status}}'"] : ["df -kP / | awk 'NR==2{…}'"];
+      const shown = (label: Label | null, lines: string[], extra: Partial<AddonPreview['commands'][number]> = {}) => ({ label, lines, requires: null, output: null, params: [], ...extra });
       return {
         digest: addonAsked.digest, name: def.name, owner: def.verified ? 'Mugs' : def.source.split('/')[0], source: def.source, verified: def.verified,
         version: def.version, commit: def.commit, sha256: (def.commit?.[0] ?? '7').repeat(64), unchanged: !!old && old.commit === def.commit,
-        commands: [{ label: null, lines: view }, ...def.actions.map((x) => ({ label: x.label, lines: [`docker ${x.id} "$1"`] }))], hasActions: !!def.actions.length,
+        commands: def.views.flatMap((v) => [
+          shown(v.label, key === 'docker' ? [`docker ps -a --format 'row\\t{{.ID}}\\t{{.Names}}'`] : ["df -kP / | awk 'NR==2{…}'"],
+            { requires: key === 'docker' ? { Darwin: ['docker'], Linux: ['docker'] } : { Linux: ['awk', 'df'] } }),
+          ...v.actions.map((x) => shown(x.label, [`docker ${x.id} "$1"`], { output: x.output, params: x.params })),
+        ]),
+        hasActions: def.views.some((v) => v.actions.length),
       };
     }
     case 'addon_install': {
@@ -1362,7 +1547,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       if (!addonAsked || addonAsked.digest !== a.digest) throw 'Ten podgląd jest już nieaktualny.';
       const { def } = addonAsked;
       addonAsked = null;
-      const got: Addon = { ...def, id: addonList.find((x) => x.source === def.source)?.id ?? crypto.randomUUID(), state: 'ready', control: !!a.control && !!def.actions.length };
+      const got: Addon = { ...def, id: addonList.find((x) => x.source === def.source)?.id ?? crypto.randomUUID(), state: 'ready', control: !!a.control && def.views.some((v) => v.actions.length) };
       addonList = [...addonList.filter((x) => x.source !== def.source), got];
       return structuredClone(got);
     }
@@ -1371,23 +1556,46 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       need();
       if (!shells.has(a.session)) throw 'Sesja jest już zamknięta.';
       const x = addonList.find((y) => y.id === a.id);
-      if (!x || x.state !== 'ready') throw 'Dodatek wymaga zatwierdzenia.';
+      if (!x || x.state !== 'ready') throw 'Dodatek czeka na zatwierdzenie.';
+      const w = window as any;
       if (cmd === 'addon_action') {
-        if (!x.control) throw 'Ten dodatek nie ma zgody na sterowanie.';
+        const action = addonTarget(a, false);
+        (w.__addonActions ??= []).push({ view: a.view, action: a.action, row: a.row, params: a.params });
+        if (action.output === 'text' && (w.__addonSlow ?? 0)) return new Promise((r) => setTimeout(() => r('slow'), w.__addonSlow));
+        if (action.output === 'text') return `<b>${a.action}</b> ${a.params.join(' ')}\nGET /  200\n`;
         const c = containers.find((y) => y.id === a.row);
-        if (!c) throw 'Error: No such container';
-        c.up = a.action !== 'stop';
-        return;
+        if (c) c.up = a.action !== 'stop';
+        return null;
       }
-      ((window as any).__addonReads ??= []).push(x.source);
-      if ((window as any).__addonFail) throw (window as any).__addonFail;
+      (w.__addonReads ??= []).push(x.source);
+      if (w.__addonFail) throw w.__addonFail;
+      const view = x.views.find((v) => v.id === a.view);
+      if (!view) throw 'Tej akcji nie wolno wykonać.';
+      const none = { requires: null, denied: false, meters: [], rows: [], more: false };
+      if (w.__addonRequires) return { ...none, requires: w.__addonRequires };
+      if (w.__addonDenied) return { ...none, denied: true };
       const GB = 1024 ** 3;
       return {
-        more: false,
-        meters: x.meters.map((m) => m.id === 'cpu' ? { id: m.id, value: (window as any).__cpu ?? 12 + (Date.now() / 1000 % 30 | 0), max: 100, unit: '%' }
+        ...none,
+        meters: view.meters.map((m) => m.id === 'cpu' ? { id: m.id, value: w.__cpu ?? 12 + (Date.now() / 1000 % 30 | 0), max: 100, unit: '%' }
           : m.id === 'ram' ? { id: m.id, value: 5.4 * GB, max: 16 * GB, unit: 'B' } : { id: m.id, value: 71 * GB, max: 98 * GB, unit: 'B' }),
-        rows: x.columns.length ? containers.map((c) => ({ id: c.id, cells: [c.name, c.image, c.up ? 'Up 3 hours' : 'Exited (0) 2 days ago'] })) : [],
+        rows: !view.columns.length ? [] : view.id === 'images' ? containers.map((c) => ({ id: c.id, state: 'off', cells: [c.image] }))
+          : containers.map((c, i) => ({ id: c.id, state: !c.up ? 'off' : i ? 'warn' : 'ok', cells: [c.name, c.image, c.up ? 'Up 3 hours' : 'Exited (0) 2 days ago'] })),
       };
+    }
+    case 'addon_terminal': {
+      need();
+      if (!shells.has(a.session)) throw { kind: 'failed', message: 'Sesja jest już zamknięta.' };
+      try { addonTarget(a, true); } catch (e) { throw { kind: 'failed', message: String(e) }; }
+      const w = window as any;
+      if (w.__addonConfirm && !a.approve) {
+        throw { kind: 'confirmRun', host: 'Terminal dodatku', hostId: '', address: '', rules: [], commands: null, keys: [{ on: 'F1', text: 'ls\r' }], resources: [], digest: 'addon-keys' };
+      }
+      w.__addonTerminals = (w.__addonTerminals ?? 0) + 1;
+      // A shell like this computer's, told as the add-on's.
+      const opened = openLocal({ target: { kind: 'shell' }, output: a.output }) as { id: number };
+      ends.set(opened.id, () => setTimeout(() => a.closed.onmessage('Sesja zamknięta.'), 200));
+      return { ...opened, protocol: 'addon' };
     }
     case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
     case 'snippets_get': need(); return snippets.map((s) => ({ ...s, approved: snippetApproved(s), digest: snippetDigest(s) }));
@@ -1473,6 +1681,51 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       if (shells.delete(a.id)) ends.get(a.id)?.();
       ends.delete(a.id); desks.delete(a.id); externals.delete(a.id); return;
     case 'tree': need(); return view(roots);
+    case 'proxmox_settings': {
+      need();
+      const s = proxmoxOf(a.host);
+      return { version: 1, url: s.url, hasToken: s.token, proxmoxHost: s.proxmoxHost, vm: s.vm };
+    }
+    case 'proxmox_settings_save': {
+      need();
+      const url = a.url?.trim().replace(/\/+$/, '') || null;
+      if (url && !/^https:\/\/(\[[0-9a-fA-F:]+\]|[^\s/:@?#]+)(:\d{1,5})?$/.test(url)) throw 'Adres Proxmoxa musi mieć postać https://host:port.';
+      if (a.token.action === 'set' && !/^[^!\s]+@[^!\s]+![^=\s]+=\S+$/.test(a.token.value)) throw 'Token API musi mieć postać użytkownik@realm!nazwa=sekret.';
+      if (a.vm != null && !(a.vm >= 100 && a.vm <= 999999999)) throw 'Numer maszyny to liczba od 100 do 999999999.';
+      // Saved here: the address is approved on this computer.
+      proxmox.set(a.host, { url, token: a.token.action === 'set' || (a.token.action === 'keep' && proxmoxOf(a.host).token), proxmoxHost: a.proxmoxHost, vm: a.vm, approved: !(window as any).__proxmoxSynced });
+      return;
+    }
+    case 'proxmox_vms': need(); proxmoxConnect(a); return machines.map((v) => ({ ...v }));
+    // `window.__proxmoxAddresses = { addresses, reason }` for another answer.
+    case 'proxmox_addresses': {
+      need();
+      proxmoxConnect(a);
+      if (machines.find((m) => m.vm === a.vm)?.status === 'stopped') return { addresses: [], reason: 'notRunning' };
+      return (window as any).__proxmoxAddresses ?? { addresses: ['10.0.0.5', '192.168.1.5', 'fd00::5'], reason: null };
+    }
+    // `window.__proxmoxSlow`: the console takes 30 s, unless cancelled.
+    case 'proxmox_console': {
+      need();
+      proxmoxConnect(a);
+      const v = machines.find((m) => m.vm === a.vm);
+      if (!v) throw { kind: 'failed', message: `Proxmox nie pokazuje maszyny nr ${a.vm}.` };
+      if (v.status === 'stopped') throw { kind: 'failed', message: 'Maszyna jest wyłączona.' };
+      if (!(window as any).__proxmoxSlow) return proxmoxConsole(a, v.type);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { pendingOpens.delete(a.attempt); resolve(proxmoxConsole(a, v.type)); }, 30000);
+        pendingOpens.set(a.attempt, () => { clearTimeout(timer); reject({ kind: 'cancelled' }); });
+      });
+    }
+    case 'proxmox_power': {
+      need();
+      proxmoxConnect(a);
+      if ((window as any).__proxmoxRefuse) return false;
+      const v = machines.find((m) => m.vm === a.vm);
+      if (!v) throw { kind: 'failed', message: `Proxmox nie pokazuje maszyny nr ${a.vm}.` };
+      v.status = a.action === 'start' ? 'running' : 'stopped';
+      return true;
+    }
     case 'node_details': {
       need();
       const n = path(a.id)?.at(-1);
@@ -1593,7 +1846,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       need();
       const keyOf: Record<string, (n: N) => string> = {
         name: (n) => n.name.toLowerCase(), 'name-desc': (n) => n.name.toLowerCase(),
-        address: (n) => (n.address ?? '').toLowerCase(), protocol: (n) => String(['ssh', 'telnet', 'rdp'].indexOf(effective(n.id, false).protocol.value)),
+        address: (n) => (n.address ?? '').toLowerCase(), protocol: (n) => String(['ssh', 'telnet', 'rdp', 'vnc'].indexOf(effective(n.id, false).protocol.value)),
       };
       if (!keyOf[a.by]) throw 'Nieznany sposób sortowania.';
       // Numbers by value (srv2 < srv10), like `model::natural_cmp`.

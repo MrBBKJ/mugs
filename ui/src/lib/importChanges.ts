@@ -1,6 +1,6 @@
 // The import preview's "old → new" lines, in the words the settings themselves use.
 import {
-  AUTO_LOCK_CHOICES, BELLS, CURSOR_STYLES, ENCODINGS, KEYMAPS, NO_JUMP, NRCS, RDP_BACKENDS, RDP_COLORS, SOUNDS, SPEEDS, TERMINAL_TYPES, screenText,
+  AUTO_LOCK_CHOICES, BELLS, CURSOR_STYLES, ENCODINGS, KEYMAPS, NO_JUMP, NRCS, PROTOCOLS, RDP_BACKENDS, RDP_COLORS, SOUNDS, SPEEDS, TERMINAL_TYPES, screenText,
   type ImportChange,
 } from './api';
 import { MAC } from './combo';
@@ -8,12 +8,16 @@ import { t, type Key } from './i18n';
 import type { PrefChange } from './prefKeys';
 import { actionLabel, shown, type ActionId } from './shortcuts.svelte';
 import { THEMES } from './theme.svelte';
-import { SCHEME_NAMES } from './vt';
+import { SCHEME_NAMES, TAB_COLORS } from './vt';
 
 export interface Line { section?: ImportChange['section']; name: string; from: string; to: string }
 
 /** Field → its label (a message key). A field not listed shows under its own name. */
 const LABELS: Record<string, Key> = {
+  // Only a hosts file conflict lists these: an import never changes a host.
+  name: 'host.name', address: 'host.address', folder: 'host.folder', notes: 'host.notes', connection_notes: 'vault.conflict.connectionNotes',
+  protocol: 'host.protocol', port: 'vault.conflict.port', username: 'host.user', ssh_forwards: 'host.forwards', 'appearance.tabColor': 'host.tabColor',
+  proxmox_url: 'main.proxmox.url', proxmox_token: 'vault.conflict.proxmoxToken', proxmox_host: 'vault.conflict.proxmoxHost', proxmox_vm: 'vault.conflict.proxmoxVm',
   password: 'host.password', encoding: 'host.encoding', keymap: 'host.keymap', legacy_ssh: 'host.legacy',
   user_known_hosts: 'host.knownHosts', ssh_key: 'host.sshKey', ssh_cert: 'host.sshCert', kerberos: 'host.kerberos', kerberos_realm: 'host.krbRealm',
   kerberos_kdc: 'host.krbKdc', kerberos_name: 'host.krbName', kerberos_delegate: 'host.krbDelegate', kerberos_fallback: 'host.krbFallback', jump: 'host.jump', rdp_backend: 'host.rdpClient',
@@ -21,7 +25,7 @@ const LABELS: Record<string, Key> = {
   connect_timeout: 'host.connectTimeout', ssh_compression: 'host.compression', login_commands: 'host.loginCommands',
   bell: 'host.bell', copy_on_select: 'host.copySelect', right_click_paste: 'host.rightPaste', auto_log: 'host.autoLog',
   rdp_sound: 'host.sound', rdp_drives: 'host.drives', rdp_printers: 'host.printers', rdp_smart_cards: 'host.smartCards',
-  rdp_security_keys: 'host.securityKeys', rdp_colors: 'host.rdpColors', rdp_speed: 'host.rdpSpeed',
+  rdp_security_keys: 'host.securityKeys', rdp_without_nla: 'host.withoutNla', rdp_colors: 'host.rdpColors', rdp_speed: 'host.rdpSpeed',
   terminal_type: 'host.term', screen: 'host.resize', column_switch: 'host.colSwitch', udk: 'host.udk', nrcs: 'host.nrcs',
   'appearance.fontFamily': 'host.font', 'appearance.fontSize': 'host.fontSize', 'appearance.colors': 'host.colors',
   'appearance.cursorStyle': 'host.cursor', 'appearance.cursorBlink': 'host.blink', 'appearance.scrollback': 'host.scrollback',
@@ -34,7 +38,7 @@ const LABELS: Record<string, Key> = {
 const own = <T>(table: Record<string, T>, k: string): T | undefined => (Object.hasOwn(table, k) ? table[k] : undefined);
 
 /** Unset means "yes" for these (`model::effective`, `look::resolve`). */
-const ON_BY_DEFAULT = new Set(['rdp_clipboard', 'rdp_security_keys', 'column_switch', 'kerberos_fallback', 'appearance.cursorBlink', 'appearance.boldBright']);
+const ON_BY_DEFAULT = new Set(['rdp_security_keys', 'column_switch', 'kerberos_fallback', 'appearance.cursorBlink', 'appearance.boldBright']);
 
 function value(field: string, v: any): string {
   if (v === null || v === undefined) {
@@ -49,6 +53,8 @@ function value(field: string, v: any): string {
   const table = own(tables, field);
   if (table) return own(table, String(v)) ?? String(v);
   switch (field) {
+    case 'protocol': return own(PROTOCOLS as Record<string, { label: string }>, String(v))?.label ?? String(v);
+    case 'appearance.tabColor': return own(TAB_COLORS as Record<string, { label: string }>, String(v))?.label ?? String(v);
     case 'encoding': return ENCODINGS.flatMap((g) => g.items).find(([e]) => e === v)?.[1] ?? String(v);
     case 'jump': return v === NO_JUMP ? t('host.jump.direct') : String(v);
     case 'terminal_type': return TERMINAL_TYPES.find(([id]) => id === v)?.[1] ?? String(v);

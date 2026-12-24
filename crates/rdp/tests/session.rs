@@ -218,11 +218,59 @@ fn connect(port: u16, password: &str, known: Option<String>, trust: Option<Strin
         // Offered in every test: the test server has no such channel and must not mind.
         smart_cards: true,
         security_keys: true,
+        without_nla: false,
         drives: Vec::new(),
         write_limit: 0,
         printers: Vec::new(),
         kerberos: None,
     })
+}
+
+/// A server without NLA (TLS only): refused unless the host allows it, the certificate still
+/// comes first, and the server gets the password only in the Client Info PDU.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_nla_only_when_allowed_and_after_the_certificate() {
+    let (srv, ..) = start(Some("tls")).await;
+    let port = srv.port;
+    let allowed = |password, known, trust| {
+        let Request::Connect(mut c) = connect(port, password, known, trust) else {
+            unreachable!()
+        };
+        c.without_nla = true;
+        Request::Connect(c)
+    };
+
+    let mut p = spawn();
+    p.send(connect(port, "secret", None, None)).await;
+    let Event::Error { message } = p.next().await else {
+        panic!("not refused");
+    };
+    assert!(message.contains("NLA"), "{message}");
+
+    let mut p = spawn();
+    p.send(allowed("secret", None, None)).await;
+    let Event::UnknownCertificate { fingerprint } = p.next().await else {
+        panic!("no certificate question");
+    };
+
+    let mut p = spawn();
+    p.send(allowed("secret", Some("SHA256:other".into()), None))
+        .await;
+    let e = p.next().await;
+    assert!(matches!(e, Event::CertificateChanged { .. }), "{e:?}");
+
+    let mut p = spawn();
+    p.send(allowed("wrong", None, Some(fingerprint.clone())))
+        .await;
+    let e = p.next().await;
+    assert!(matches!(e, Event::Error { .. }), "{e:?}");
+
+    let mut p = spawn();
+    p.send(allowed("secret", None, Some(fingerprint))).await;
+    let e = p.next().await;
+    assert!(matches!(e, Event::Connected { .. }), "{e:?}");
+    let e = p.next().await;
+    assert!(!matches!(e, Event::Error { .. }), "{e:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -690,6 +738,22 @@ async fn connected(port: u16) -> Proc {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_goes_away_is_said_to_be_dropped() {
+    let (srv, _seen) = server().await;
+    let mut p = connected(srv.port).await;
+    // Kills the server: the process finds its connection gone.
+    drop(srv);
+    loop {
+        match p.next().await {
+            Event::Dropped => break,
+            Event::Closed { reason } => panic!("not said to be dropped: {reason}"),
+            _ => {}
+        }
+    }
+    assert!(matches!(p.next().await, Event::Closed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_print_job_for_a_queue_that_is_not_there_is_reported() {
     let (srv, _seen, _said) = start(Some("printer")).await;
     let port = srv.port;
@@ -874,6 +938,68 @@ async fn the_desktop_follows_the_window_size() {
     loop {
         if let Event::Closed { .. } = p.next().await {
             break;
+        }
+    }
+}
+
+/// Two monitors, the second left of the primary and lower: live where the server has display
+/// control, else at a new connection; kept over a reconnect, gone with the next resize.
+#[tokio::test(flavor = "multi_thread")]
+async fn monitors_are_asked_for_and_kept() {
+    let monitors = || {
+        let at = |left, top, primary| rdp_proto::Monitor {
+            left,
+            top,
+            width: 800,
+            height: 600,
+            scale: 100,
+            primary,
+        };
+        Request::Monitors(vec![at(0, 0, true), at(-800, 120, false)])
+    };
+    let asked = "800x600@0,0 800x600@-800,120";
+    let next = |display: &std::sync::mpsc::Receiver<String>| loop {
+        let line = display.recv_timeout(Duration::from_secs(10)).unwrap();
+        if line.starts_with("display layout ") || line.starts_with("display connect ") {
+            return line;
+        }
+    };
+    for mode in [None, Some("fixed")] {
+        let (srv, mut seen, display) = start(mode).await;
+        let mut p = connected(srv.port).await;
+        // Display control is up once the picture came.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        p.send(monitors()).await;
+        if mode.is_some() {
+            while !matches!(p.raw().await, Event::MayReconnect) {}
+            p.send(Request::Reconnect(true)).await;
+            assert_eq!(next(&display), format!("display connect {asked}"));
+        } else {
+            assert_eq!(next(&display), format!("display layout {asked}"));
+        }
+        resized_and_alive(&mut p, &mut seen, 1600, 720).await;
+        // The picture of the second half comes too.
+        while !matches!(p.next().await, Event::Frame { x, .. } if x >= 800) {}
+        // One was for the certificate question.
+        assert_eq!(srv.accepted(), if mode.is_some() { 3 } else { 2 });
+        if mode.is_none() {
+            // Another speed mode connects again: with the same monitors.
+            p.send(Request::Quality(Quality {
+                performance_flags: 0x180,
+                ..Quality::default()
+            }))
+            .await;
+            while !matches!(p.raw().await, Event::MayReconnect) {}
+            p.send(Request::Reconnect(true)).await;
+            assert_eq!(next(&display), format!("display connect {asked}"));
+            resized_and_alive(&mut p, &mut seen, 1600, 720).await;
+            p.send(Request::Resize {
+                width: 1024,
+                height: 768,
+                scale: 100,
+            })
+            .await;
+            resized_and_alive(&mut p, &mut seen, 1024, 768).await;
         }
     }
 }

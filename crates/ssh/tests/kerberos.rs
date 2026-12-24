@@ -127,6 +127,7 @@ async fn client_side() {
         timeout: Duration::from_secs(15),
         compression: false,
         forwards: Vec::new(),
+        ask: None,
     };
     let first = ssh::connect(&[hop("server.test.local", None)], &opts).await;
     let Err(Error::UnknownHostKey { fingerprint, .. }) = first.map(|_| ()).map_err(|e| e.error)

@@ -1,10 +1,21 @@
 import type { Offered } from './drop';
 import { localTarget } from './localHost';
+import { consoleTarget } from './proxmox';
+import { isAddonHost, openOnce } from './addons';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { labels, locale, rows, t } from './i18n';
 
-export type Protocol = 'ssh' | 'telnet' | 'rdp';
+export type Protocol = 'ssh' | 'telnet' | 'rdp' | 'vnc';
+/** A remote desktop, not a terminal. */
+export const isDesktop = (p: string | null | undefined) => p === 'rdp' || p === 'vnc';
+/** Keyboard and mouse for a VNC session, in desktop pixels (`vnc::Input`). */
+export type VncInput =
+  | { MouseMove: { x: number; y: number } }
+  | { MouseButton: { button: number; down: boolean } }
+  | { Wheel: { units: number; horizontal: boolean } }
+  | { Key: { code: string; key: string; down: boolean } }
+  | 'ReleaseAll';
 /** Which defaults a host takes: the terminals' (SSH, Telnet) or RDP's. */
 export type Group = 'terminal' | 'rdp';
 /** Built-in key maps, or one of the file's own (`{ custom: id }`). */
@@ -102,6 +113,7 @@ export interface EffectiveView {
   rdpPrinters: Val<boolean>;
   rdpSmartCards: Val<boolean>;
   rdpSecurityKeys: Val<boolean>;
+  rdpWithoutNla: Val<boolean>;
   rdpColors: Val<number>;
   rdpSpeed: Val<RdpSpeed>;
   /** `null`: the protocol's default (SSH xterm-256color, Telnet XTERM). */
@@ -118,10 +130,32 @@ export interface CopyView { which: string; savedBy: string; savedAt: number; hos
 /** A remembered server key; `fingerprint` null: the line cannot be read. */
 export interface KnownKey {
   /** `ca`: a trusted certificate authority (`host`: its pattern). */
-  kind: 'ssh' | 'rdp' | 'ca'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
+  kind: 'ssh' | 'rdp' | 'proxmox' | 'ca'; line: number; host: string; fingerprint: string | null; name: string | null; revoked: boolean;
 }
 /** A YubiKey added for unlocking; `current`: made for the file's current password. */
 export interface YubiKeyView { serial: number; added: number; current: boolean }
+export interface ProxmoxSettings {
+  version: number;
+  url: string | null;
+  /** The token itself never comes to the page. */
+  hasToken: boolean;
+  /** The Proxmox entry whose machine this host is, and its number there. */
+  proxmoxHost: string | null;
+  vm: number | null;
+}
+export interface ProxmoxVm { vm: number; name: string; type: 'qemu' | 'lxc'; node: string; status: 'running' | 'stopped' | 'unknown' }
+export type ProxmoxAction = 'start' | 'shutdown' | 'stop';
+/** The user's yes to a question of the last call (`ProxmoxError`). */
+export interface ProxmoxAnswers { trust?: string; approve?: string }
+export type ProxmoxError =
+  | { kind: 'approve'; host: string; url: string; server: string; digest: string }
+  | { kind: 'unknownCert'; server: string; fingerprint: string; hex: string }
+  | { kind: 'changedCert'; server: string; fingerprint: string; hex: string }
+  | { kind: 'failed'; message: string }
+  /** The console: `cancelOpen` came first. */
+  | { kind: 'cancelled' };
+/** `reason`: why the addresses could not be read. */
+export interface ProxmoxAddresses { addresses: string[]; reason: 'noPermission' | 'noAgent' | 'notRunning' | null }
 export interface Status {
   path: string; exists: boolean; backups: boolean; unlocked: boolean; inAppFolder: boolean;
   /** Copying the previous version's data failed at this start. */
@@ -138,6 +172,8 @@ export interface TreeNode {
   /** SSH host with old algorithms on (own, else the defaults'): the weak-crypto mark. */
   legacySsh: boolean;
   hasNotes: boolean;
+  /** Has a Proxmox API address: its machines can be listed. */
+  proxmox: boolean;
   children: TreeNode[];
 }
 /** What empty fields fall back to, for each group (the editor follows the protocol picked).
@@ -185,6 +221,7 @@ export interface Details extends Inherits {
     rdpPrinters: boolean | null;
     rdpSmartCards: boolean | null;
     rdpSecurityKeys: boolean | null;
+    rdpWithoutNla: boolean | null;
     rdpColors: number | null;
     rdpSpeed: RdpSpeed | null;
     terminalType: string | null;
@@ -230,7 +267,7 @@ export interface SettingsInput {
   connectTimeout?: number | null;
   sshCompression?: boolean | null;
   loginCommands?: string | null;
-  /** SSH port forwarding, one `-L`/`-R` rule per line. */
+  /** SSH port forwarding, one `-L`/`-R`/`-D` rule per line. */
   sshForwards?: string | null;
   bell?: Bell | null;
   copyOnSelect?: boolean | null;
@@ -241,6 +278,7 @@ export interface SettingsInput {
   rdpPrinters?: boolean | null;
   rdpSmartCards?: boolean | null;
   rdpSecurityKeys?: boolean | null;
+  rdpWithoutNla?: boolean | null;
   rdpColors?: number | null;
   rdpSpeed?: RdpSpeed | null;
   terminalType: string | null;
@@ -281,7 +319,7 @@ export interface Snippet {
 export interface ExportPick {
   nodes: string[] | null; passwords: boolean; defaults: boolean; keymaps: boolean; snippets: boolean; program: boolean;
 }
-export type ImportSource = 'ssh-config' | 'mremoteng' | 'mugs';
+export type ImportSource = 'ssh-config' | 'mremoteng' | 'mugs' | 'putty' | 'rdcman';
 /** `field`: the serde name in `model::Settings` ("appearance.<field>") or of a program setting.
  *  `null`: not set; both `null`: only that it changes (the password).
  *  `keymap`: a built-in's id, or `{ custom: name }`. */
@@ -315,24 +353,35 @@ export interface ImportPreview {
 }
 
 /** An addon, asked for by where it comes from; the commands stay in the backend. */
-export type AddonFrom = { kind: 'builtin'; name: 'monitor' | 'docker' } | { kind: 'github'; repo: string } | { kind: 'installed'; id: string };
+export type AddonFrom = { kind: 'builtin'; name: string } | { kind: 'github'; repo: string } | { kind: 'installed'; id: string };
 export type Label = { pl: string; en: string };
+/** Picked from `options`, or typed into a field that starts with `default`. */
+export interface AddonParam { id: string; label: Label; options: string[] | null; default: string | null }
+export type AddonOutput = 'text' | 'terminal' | null;
+/** `row`: run on a row of the table, else on the view. */
+export interface AddonAction { id: string; label: Label; row: boolean; output: AddonOutput; params: AddonParam[] }
+export interface AddonViewDef { id: string; label: Label; meters: { id: string; label: Label }[]; columns: Label[]; actions: AddonAction[] }
 export interface Addon {
   id: string; name: Label | null; source: string; verified: boolean; version: string | null; commit: string | null;
-  state: 'ready' | 'needsApproval'; control: boolean; interval: number;
-  meters: { id: string; label: Label }[]; columns: Label[]; actions: { id: string; label: Label }[];
+  state: 'ready' | 'needsApproval'; control: boolean; interval: number; views: AddonViewDef[];
 }
 /** What the user is asked to allow (`addon_install` takes only this, by `digest`). */
 export interface AddonPreview {
   digest: string; name: Label; owner: string; source: string; verified: boolean; version: string; commit: string | null;
-  sha256: string; unchanged: boolean; commands: { label: Label | null; lines: string[] }[]; hasActions: boolean;
+  sha256: string; unchanged: boolean; hasActions: boolean;
+  /** `requires`: of a view's command (system to programs); `output`, `params`: of an action's. */
+  commands: { label: Label | null; lines: string[]; requires: Record<string, string[]> | null; output: AddonOutput; params: AddonParam[] }[];
 }
 export interface AddonData {
+  /** What the server lacks: programs, or the systems the view works on. */
+  requires: string[] | null;
+  /** The user may not read it. */
+  denied: boolean;
   meters: { id: string; value: number; max: number; unit: '%' | 'B' }[];
-  rows: { id: string; cells: string[] }[];
+  rows: { id: string; state: 'ok' | 'warn' | 'bad' | 'off' | null; cells: string[] }[];
   more: boolean;
 }
-export interface Addons { installed: Addon[]; builtin: { name: 'monitor' | 'docker'; label: Label }[] }
+export interface Addons { installed: Addon[]; builtin: { name: string; label: Label }[] }
 
 /** A server folder in the file panel (`sftp::Listing`); `raw`/`path`: the server's bytes, base64. */
 export interface SftpListing {
@@ -355,7 +404,7 @@ export const MAX_SNIPPET_TEXT = 4096;
 /** Windows' own client and what of this computer an RDP server gets, approved like port forwarding. */
 /** A graphics card and the GStreamer plugin it needs for video in RDP (Linux only). */
 export interface GraphicsCard { name: string; plugin: string; present: boolean; package: string; command: string | null }
-export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers';
+export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers' | 'vnc-account' | 'rdp-without-nla';
 /** A folder of this computer the built-in RDP client shows the server as a drive. */
 export interface RdpFolder { name: string; path: string; write: boolean }
 
@@ -367,7 +416,8 @@ export type OpenError =
   | { kind: 'hostKeyChanged'; host: string; fingerprint: string; line: number; userFile?: boolean }
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean; note?: string | null }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
-  | { kind: 'needUser'; host: string; hostId: string }
+  /** `address` (`address:port`): a VNC server, so the login goes unencrypted to a server nobody checked. */
+  | { kind: 'needUser'; host: string; hostId: string; address?: string | null }
   /** `~/.ssh` has several keys and none is chosen: ask, `sshDefaultKeySet`, open again. */
   | { kind: 'chooseKey'; host: string; hostId: string; keys: string[] }
   /** Something the hosts file makes this computer do is not approved here: show it, then open
@@ -404,6 +454,20 @@ export interface OpenOptions {
   scale?: number;
   /** Number of this connect, for `cancelOpen`. */
   attempt?: number;
+  /** SSH: the server asks something at login; answered with `answerLogin`. */
+  ask?: (q: LoginQuestion) => void;
+}
+
+/** A server's keyboard-interactive round. All its texts but `host` and `address` are the
+ * server's: untrusted, shown as plain text only. */
+export interface LoginQuestion {
+  turn: number;
+  host: string;
+  /** `user@address:port` */
+  address: string;
+  name: string;
+  instructions: string;
+  prompts: { text: string; echo: boolean }[];
 }
 
 export interface Opened {
@@ -411,7 +475,8 @@ export interface Opened {
   /** SSH: the server's OpenSSH version, when it is older than 8.0. */
   oldOpenssh?: string | null;
   /** `local` / `serial`: a terminal on this computer. */
-  protocol: Protocol | 'local' | 'serial';
+  /** `proxmox`: the console of a container, a terminal. */
+  protocol: Protocol | 'local' | 'serial' | 'proxmox' | 'addon';
   keys: Resolved;
   look: LookValues;
   /** The server may program keys (DECUDK). */
@@ -457,6 +522,16 @@ export interface Opened {
   certValidUntil: number | null;
 }
 
+/** What a desktop's own window is told about its session. */
+export interface RdpWindowInfo {
+  id: number; title: string; host: string; rdp: RdpRemap[]; rdpSpeed: RdpSpeed | null;
+  rdpScaling: Exclude<RdpScaling, 'fit'> | null; filesClipboard: boolean;
+  /** The host's folders are shared with the server. */
+  drives: boolean; maxFileGb: number; maxTotalGb: number;
+  /** A monitor's window of a desktop over several: where its part begins, and the whole size. */
+  monitor?: { x: number; y: number; deskWidth: number; deskHeight: number };
+}
+
 /** A note about a connection to a host (times in Unix seconds). */
 export interface ConnectionNote { id: string; text: string; at: number; connectedAt: number | null }
 export interface CertStatus { path: string; validUntil: number | null; state: 'ok' | 'expired' | 'notYet' | 'mismatch' | 'unreadable' }
@@ -487,11 +562,21 @@ export interface ConflictView {
   copy: string | null;
   ours: VersionView;
   theirs: VersionView;
-  onlyOurs: string[];
-  onlyTheirs: string[];
-  changed: string[];
+  /** Both versions' ids, handed back with the pick. */
+  seen: string;
+  /** Every differing host, each picked on its own. */
+  hosts: HostConflict[];
+  /** What is not a host (picked as one), by name, and how the default settings differ. */
+  rest: string[];
+  restChanges: ImportChange[];
+  /** The folders whose settings differ (part of the rest, picked with it). */
+  folders: HostConflict[];
   more: boolean;
 }
+/** A host's path in each version (`null`: not there). Passwords: only whether one is set. */
+export interface HostConflict { id: string; ours: string | null; theirs: string | null; changes: ImportChange[] }
+export type Side = 'ours' | 'theirs';
+export type Keep = Side | { each: { hosts: Record<string, Side>; rest: Side | null } };
 export interface FileSettings {
   vaultPath: string; local: boolean; autoLockMinutes: number;
   /** This computer: session logs, files from servers, asking before closing. */
@@ -534,6 +619,7 @@ export type RdpInput =
   | { MouseButton: { button: number; down: boolean } }
   | { Wheel: { units: number; horizontal: boolean } }
   | { Key: { scancode: number; down: boolean } }
+  | { Locks: { caps: boolean; num: boolean; scroll: boolean } }
   | 'ReleaseAll';
 
 const inTauri = '__TAURI_INTERNALS__' in window;
@@ -554,6 +640,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown> | Uint8Array,
 
 export const api = {
   version: () => call<string>('app_version'),
+  /** The text for "Copy diagnostics": version, system and error codes only. */
+  diagnostics: () => call<string>('diagnostics_report'),
   isFullscreen: () => (inTauri ? getCurrentWindow().isFullscreen() : call<boolean>('window_is_fullscreen')),
   setFullscreen: (on: boolean) => (inTauri ? getCurrentWindow().setFullscreen(on) : call<void>('window_set_fullscreen', { on })),
   status: () => call<Status>('vault_status'),
@@ -578,6 +666,15 @@ export const api = {
   unlockYubikey: () => call<void>('vault_unlock_yubikey'),
   lock: () => call<void>('vault_lock'),
   tree: () => call<TreeNode[]>('tree'),
+  proxmoxSettings: (host: string) => call<ProxmoxSettings>('proxmox_settings', { host }),
+  /** Every field at once. */
+  proxmoxSave: (s: { host: string; version: number; url: string | null; token: PasswordChange; proxmoxHost: string | null; vm: number | null }) =>
+    call<void>('proxmox_settings_save', s),
+  proxmoxVms: (host: string, answers: ProxmoxAnswers) => call<ProxmoxVm[]>('proxmox_vms', { host, ...answers }),
+  proxmoxAddresses: (host: string, vm: number, answers: ProxmoxAnswers) => call<ProxmoxAddresses>('proxmox_addresses', { host, vm, ...answers }),
+  /** `false`: the system window was answered with no. */
+  proxmoxPower: (host: string, vm: number, action: ProxmoxAction, answers: ProxmoxAnswers) =>
+    call<boolean>('proxmox_power', { host, vm, action, ...answers }),
   details: (id: string) => call<Details>('node_details', { id }),
   /** One group's defaults (`own`; never a protocol, port, user or password). */
   defaults: (group: Group) => call<Details>('defaults_get', { group }),
@@ -624,19 +721,40 @@ export const api = {
     const channel = <T,>(f: (m: T) => void) => (inTauri ? new Channel<T>(f) : { onmessage: f });
     const output = channel<ArrayBuffer | number[]>((m) => onData(bytes(m)));
     const closed = channel<string>(onClosed);
+    // A terminal of an add-on's action: run once, never again by itself.
+    if (isAddonHost(host)) {
+      return openOnce(host, (r) => call<Opened>('addon_terminal', {
+        session: r.session, id: r.id, view: r.view, action: r.action, row: r.row, params: r.params,
+        approve: o.approve ?? null, cols: o.cols, rows: o.rows, output, closed,
+      }), t('addons.once'));
+    }
+    const console = consoleTarget(host);
+    // No questions here: the Proxmox window listed the machines first, which approved the
+    // address and pinned the certificate.
+    if (console) {
+      return call<Opened>('proxmox_console', {
+        host: console.host, vm: console.vm, cols: o.cols, rows: o.rows, attempt: o.attempt ?? null, output, closed,
+      // Over the pinned TLS of the server: said as `proxmox`, so no "unencrypted VNC" warning.
+      }).then((s): Opened => ({ ...s, protocol: 'proxmox' }), (e: ProxmoxError) => {
+        if (e?.kind === 'approve' || e?.kind === 'unknownCert') throw { kind: 'failed', message: t('main.proxmox.unconfirmed') };
+        if (e?.kind === 'changedCert') throw { kind: 'failed', message: t('main.proxmox.changed', { server: e.server, hex: e.hex }) };
+        throw e;
+      });
+    }
     const local = localTarget(host);
     if (local) return call<Opened>('session_open_local', { target: local, approve: o.approve ?? null, cols: o.cols, rows: o.rows, output, closed });
     return call<Opened>('session_open', {
-      host, ...o, passphrases: o.passphrases ?? {}, users: o.users ?? {}, approve: o.approve ?? null, scale: o.scale ?? null, attempt: o.attempt ?? null,
+      host, ...o, ask: channel<LoginQuestion>(o.ask ?? (() => {})), passphrases: o.passphrases ?? {}, users: o.users ?? {}, approve: o.approve ?? null, scale: o.scale ?? null, attempt: o.attempt ?? null,
       output, closed,
     });
   },
   serialPorts: () => call<string[]>('serial_ports'),
   /** A host typed into the quick connect field (kept in memory only): the id to connect to. */
-  quickHost: (protocol: 'ssh' | 'telnet', user: string | null, address: string, port: number | null) =>
+  quickHost: (protocol: 'ssh' | 'telnet' | 'rdp', user: string | null, address: string, port: number | null) =>
     call<string>('quick_host', { protocol, user, address, port }),
   /** Abandons a connect in progress: its sockets close, `openSession` rejects with `cancelled`. */
   cancelOpen: (attempt: number) => call<void>('session_cancel', { attempt }),
+  answerLogin: (turn: number, answers: string[]) => call<void>('session_answer', { turn, answers }),
   write: (id: number, data: string) => {
     // A line entered, however it was (typed, saved command, broadcast): the file panel
     // may have a new folder to follow.
@@ -707,8 +825,10 @@ export const api = {
   addonPreview: (from: AddonFrom) => call<AddonPreview>('addon_preview', { from }),
   addonInstall: (digest: string, control: boolean) => call<Addon>('addon_install', { digest, control }),
   addonRemove: (id: string) => call<void>('addon_remove', { id }),
-  addonView: (session: number, id: string) => call<AddonData>('addon_view', { session, id }),
-  addonAction: (session: number, id: string, action: string, row: string) => call<void>('addon_action', { session, id, action, row }),
+  addonView: (session: number, id: string, view: string) => call<AddonData>('addon_view', { session, id, view }),
+  /** The action's text, if its output is text. */
+  addonAction: (session: number, id: string, view: string, action: string, row: string | null, params: string[]) =>
+    call<string | null>('addon_action', { session, id, view, action, row, params }),
   snippets: () => call<Snippet[]>('snippets_get'),
   snippetSave: (snippet: Omit<Snippet, 'id' | 'approved' | 'digest'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
   snippetApprove: (id: string, digest: string) => call<void>('snippet_approve', { id, digest }),
@@ -726,7 +846,8 @@ export const api = {
   /** `null`: no file was chosen. */
   rdpImport: (parent: string | null) => call<RdpImported | null>('rdp_import', { parent }),
   rdpInput: (id: number, input: RdpInput[]) => call<void>('rdp_input', { id, input }).catch(() => {}),
-  /** Offer the local clipboard to the RDP server (on focus). */
+  vncInput: (id: number, input: VncInput[]) => call<void>('vnc_input', { id, input }).catch(() => {}),
+  /** Offer the local clipboard to the RDP or VNC server (on focus). */
   rdpClipboardSync: (id: number) => call<void>('rdp_clipboard_sync', { id }),
   /** The user's answer to the question about a security key (`turn` of its prompt). */
   rdpSecurityKey: (id: number, turn: number, reply: KeyReply) => call<void>('rdp_security_key', { id, turn, reply }),
@@ -735,6 +856,23 @@ export const api = {
   setRdpFiles: (clipboard: boolean, maxFileGb: number, maxTotalGb: number) => call<void>('settings_rdp_files', { clipboard, maxFileGb, maxTotalGb }),
   /** Saves the files the server copied into a folder the user picks; `null`: cancelled. */
   rdpSaveFiles: (id: number) => call<{ count: number; folder: string } | null>('rdp_save_files', { id }),
+  /** The built-in client's desktop in a window of its own (brought to the front if it has one). */
+  rdpWindowOpen: (id: number) => call<void>('rdp_window_open', { id }),
+  rdpWindowClose: (id: number) => call<void>('rdp_window_close', { id }),
+  /** Whether the host's desktop takes every monitor of this computer; `null`: there is one. */
+  rdpMonitors: (host: string) => call<boolean | null>('rdp_monitors', { host }),
+  setRdpMonitors: (host: string, all: boolean) => call<void>('settings_rdp_monitors', { host, all }),
+  /** The desktop over every monitor, a full screen window on each (`rdpWindowClose` ends it). */
+  rdpMonitorsOpen: (id: number) => call<void>('rdp_monitors_open', { id }),
+  /** Called by that window: the session's picture comes to `onData` from now on. */
+  rdpWindowAttach(onData: (b: Uint8Array) => void) {
+    const receive = (m: ArrayBuffer | number[]) => onData(bytes(m));
+    return call<RdpWindowInfo>('rdp_window_attach', { output: inTauri ? new Channel<ArrayBuffer | number[]>(receive) : { onmessage: receive } });
+  },
+  /** Called by that window: how its host's desktop is scaled, remembered on this computer. */
+  rdpWindowScaling: (mode: RdpScaling) => call<void>('rdp_window_scaling', { mode }),
+  /** The tab's mute, for its window. */
+  rdpMuted: (id: number, muted: boolean) => call<void>('rdp_muted', { id, muted }),
   /** The RDP session with keyboard focus gets Win, Alt+Tab etc. (Windows); `null` = none. */
   rdpKeygrab: (id: number | null) => call<void>('rdp_keygrab', { id }),
   rdpVisible: (id: number, visible: boolean) => call<void>('rdp_visible', { id, visible }),
@@ -751,7 +889,7 @@ export const api = {
   },
   activity: () => call<void>('vault_activity'),
   conflict: () => call<ConflictView | null>('vault_conflict'),
-  resolve: (keep: 'ours' | 'theirs') => call<void>('vault_resolve', { keep }),
+  resolve: (keep: Keep, seen: string) => call<void>('vault_resolve', { keep, seen }),
   fileSettings: () => call<FileSettings>('settings_get'),
   setAutoLock: (minutes: number) => call<void>('settings_auto_lock', { minutes }),
   /** Picks (or with `clear` forgets) a folder of this computer; returns what is set now. */
@@ -808,6 +946,7 @@ export const PROTOCOLS: Record<Protocol, { label: string; port: number }> = {
   ssh: { label: 'SSH', port: 22 },
   telnet: { label: 'Telnet', port: 23 },
   rdp: { label: 'RDP', port: 3389 },
+  vnc: { label: 'VNC', port: 5900 },
 };
 
 export const KEYMAPS = labels<BuiltInKeyMap>({

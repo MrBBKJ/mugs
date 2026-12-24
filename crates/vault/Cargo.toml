@@ -12,7 +12,7 @@ workspace = true
 argon2 = { version = "0.6.0", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 getrandom = "0.4.3"
-lang = { version = "0.7.0", path = "../lang" }
+lang = { version = "0.7.1", path = "../lang" }
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
@@ -20,7 +20,7 @@ libc = "0.2.191"
 
 # File identity and ACLs need FFI, which this crate forbids.
 [target.'cfg(windows)'.dependencies]
-mstsc = { version = "0.7.0", path = "../mstsc" }
+mstsc = { version = "0.7.1", path = "../mstsc" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -39,6 +39,18 @@
     }
   }
 
+  let copied = $state(false);
+  async function copyDiagnostics() {
+    error = '';
+    try {
+      await api.clipboardSet(await api.diagnostics());
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   const news = $derived(
     error ? error
     : checked === null ? t('settings.about.checking')
@@ -72,6 +84,10 @@
         <option value="on">{t('settings.update.on')}</option>
         <option value="off">{t('settings.update.off')}</option>
       </select>
+    </div>
+    <div class="set-row">
+      <span class="name">{t('settings.about.diagnostics')}</span>
+      <button type="button" aria-live="polite" onclick={copyDiagnostics}>{t(copied ? 'settings.about.diagnostics.copied' : 'settings.about.diagnostics.copy')}</button>
     </div>
     <div class="set-row"><span class="name">{t('settings.about.author')}</span><span class="value">Bartosz Kosmowski</span></div>
     <div class="set-row"><span class="name">{t('settings.about.license')}</span><span class="value">{t('settings.about.licenses')}</span></div>

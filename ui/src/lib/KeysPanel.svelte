@@ -15,6 +15,8 @@
     }
   }
 
+  const kindLabel = (k: KnownKey) => (k.kind === 'proxmox' ? 'Proxmox' : k.kind.toUpperCase());
+
   let keys = $state<KnownKey[] | null>(null);
   let error = $state('');
   let done = $state('');
@@ -77,7 +79,7 @@
         {#each shownKeys as k (`${k.kind}${k.line}`)}
           <tr>
             <td>{k.host}{#if k.name}<span class="name">({k.name})</span>{/if}</td>
-            <td>{k.kind.toUpperCase()}{k.revoked ? t('settings.keys.revoked') : ''}</td>
+            <td>{kindLabel(k)}{k.revoked ? t('settings.keys.revoked') : ''}</td>
             <td class="fp">
               {#if k.fingerprint}
                 {k.fingerprint}
@@ -107,7 +109,7 @@
 {#if ask}
   {const ca = $derived(ask?.kind === 'ca')}
   <ConfirmDialog title={t(ca ? 'settings.keys.caAsk' : 'settings.keys.ask')} ok={t(ca ? 'settings.keys.caAskOk' : 'settings.keys.askOk')} onanswer={remove}
-    text={t(ca ? 'settings.keys.caAskText' : 'settings.keys.askText', { host: ask.host, kind: ask.kind.toUpperCase() })} />
+    text={t(ca ? 'settings.keys.caAskText' : 'settings.keys.askText', { host: ask.host, kind: kindLabel(ask) })} />
 {/if}
 
 <style>

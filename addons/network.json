@@ -1,0 +1,73 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Sieć",
+    "en": "Network"
+  },
+  "version": "1",
+  "interval": 15,
+  "views": [
+    {
+      "id": "addresses",
+      "label": {
+        "pl": "Adresy",
+        "en": "Addresses"
+      },
+      "requires": {
+        "Linux": [
+          "ip",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(ip -o addr show) || exit 1\nprintf '%s\\n' \"$o\" | awk '$3 ~ /^inet6?$/ {\n  d=$2; sub(/@.*/, \"\", d); st=\"\"; f=\"/sys/class/net/\" d \"/operstate\"\n  if (d !~ /\\// && (getline st < f) > 0) close(f)\n  s=\"ok\"; if (st==\"down\") s=\"off\"\n  if (++n<=201) printf \"row\\ta:%d\\t%s\\t%s\\t%s\\t%s\\n\", n, s, d, $4, st\n}' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Interfejs",
+          "en": "Interface"
+        },
+        {
+          "pl": "Adres",
+          "en": "Address"
+        },
+        {
+          "pl": "Stan",
+          "en": "Status"
+        }
+      ]
+    },
+    {
+      "id": "ports",
+      "label": {
+        "pl": "Otwarte porty",
+        "en": "Open ports"
+      },
+      "requires": {
+        "Linux": [
+          "ss",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(ss -H -tulnp) || exit 1\nprintf '%s\\n' \"$o\" | awk 'NF>=6 {\n  p=$5; sub(/^.*:/, \"\", p); addr=substr($5, 1, length($5)-length(p)-1)\n  name=\"\"; i=index($0, \"users:((\\\"\"); if (i) { name=substr($0, i+9); j=index(name, \"\\\",pid=\"); name=substr(name, 1, j-1); gsub(/\\t/, \" \", name) }\n  if (seen[$1, $5]++) next\n  s=\"ok\"; if (addr ~ /^127\\./ || addr ~ /^\\[::1\\]/) s=\"off\"\n  if (++n<=201) printf \"row\\tp:%d\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", n, s, $1, addr, p, name\n}' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Protokół",
+          "en": "Protocol"
+        },
+        {
+          "pl": "Adres",
+          "en": "Address"
+        },
+        {
+          "pl": "Port",
+          "en": "Port"
+        },
+        {
+          "pl": "Proces",
+          "en": "Process"
+        }
+      ]
+    }
+  ]
+}

@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 
 use model::Protocol;
 
-use super::{Host, Item, ItemKind, Jump, MAX_ITEMS, Parsed, Passwords, clean_name, clean_user};
+use super::{
+    Host, Item, ItemKind, Jump, MAX_ITEMS, Parsed, Passwords, bad_name, clean_name, clean_user,
+};
 
 struct Block {
     patterns: Vec<String>,
@@ -281,13 +283,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             continue;
         }
         let Some(name) = clean_name(alias) else {
-            out.skip(
-                alias,
-                trs!(
-                    "nazwa nie nadaje się do drzewa",
-                    "the name cannot be used in the tree"
-                ),
-            );
+            out.skip(alias, bad_name());
             continue;
         };
         let chars: Vec<char> = alias.chars().collect();

@@ -1,7 +1,10 @@
 <script lang="ts" module>
+  import type { Protocol, ProxmoxAddresses } from './api';
+  /** A new host for a Proxmox machine: what is known of it, and the link to save with it. */
+  export type HostPreset = ProxmoxAddresses & { name: string; protocol: Protocol; proxmoxHost: string; vm: number };
   export type EditorMode =
     | { kind: 'edit'; id: string }
-    | { kind: 'new'; folder: boolean; parent: string | null }
+    | { kind: 'new'; folder: boolean; parent: string | null; preset?: HostPreset }
     | { kind: 'defaults' };
 </script>
 
@@ -12,7 +15,7 @@
   import { BELLS, RDP_COLORS as COLORS, SOUNDS, SPEEDS,
     api, CURSOR_STYLES, MAX_NOTES, NO_JUMP, ENCODINGS, KEYMAPS, keymapFrom, keymapName, keymapValue, NRCS, PROTOCOLS,
     RDP_BACKENDS, RESIZE_MODES, SCREEN_LIMITS, screenText, type ResizeMode, TERMINAL_GROUPS, TERMINAL_TYPE_PATTERN, TERMINAL_TYPES, TERMINAL_UNSUPPORTED,
-    type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs, type Protocol,
+    type Appearance, type Colors, type CursorStyle, type EffectiveView, type Group, type Inherits, type KeyMapDef, type Nrcs,
     type Bell, type CertStatus, type RdpBackend, when, type RdpSound, type RdpSpeed, type Scheme, type Screen, type SettingsInput, type TabColor,
   } from './api';
   import { BASE_FONT, fontInstalled, fontStack, palette, SCHEME_NAMES, TAB_COLORS } from './vt';
@@ -228,6 +231,7 @@
   let rdpPrinters = $state<Tri>('');
   let rdpSmartCards = $state<Tri>('');
   let rdpSecurityKeys = $state<Tri>('');
+  let rdpWithoutNla = $state<Tri>('');
   let rdpColors = $state<'' | '16' | '24' | '32'>('');
   let rdpSpeed = $state<'' | RdpSpeed>('');
   /** A number field: a number, or `null` to inherit. */
@@ -242,6 +246,8 @@
   let screenCols = $state(80);
   let screenRows = $state(24);
   let columnSwitch = $state<Tri>('');
+
+  const preset = untrack(() => (mode.kind === 'new' ? mode.preset : undefined));
 
   const selfId = $derived(mode.kind === 'edit' ? mode.id : null);
   /** Editing the defaults: an inherited value is the program's own. It is shown plainly, and
@@ -262,7 +268,8 @@
     if (same(legacy, i.legacySsh.value)) legacy = '';
     if (same(userKnownHosts, i.userKnownHosts.value)) userKnownHosts = '';
     if (same(rdpBackend, i.rdpBackend.value)) rdpBackend = '';
-    if (same(rdpClipboard, i.rdpClipboard.value)) rdpClipboard = '';
+    // Terminal defaults keep an explicit choice: VNC hosts inherit it, and theirs is off otherwise.
+    if (group === 'rdp' && same(rdpClipboard, i.rdpClipboard.value)) rdpClipboard = '';
     if (same(autoReconnect, i.autoReconnect.value)) autoReconnect = '';
     if (same(sshCompression, i.sshCompression.value)) sshCompression = '';
     if (same(bell, i.bell.value)) bell = '';
@@ -274,6 +281,7 @@
     if (same(rdpPrinters, i.rdpPrinters.value)) rdpPrinters = '';
     if (same(rdpSmartCards, i.rdpSmartCards.value)) rdpSmartCards = '';
     if (same(rdpSecurityKeys, i.rdpSecurityKeys.value)) rdpSecurityKeys = '';
+    if (same(rdpWithoutNla, i.rdpWithoutNla.value)) rdpWithoutNla = '';
     if (same(rdpColors, i.rdpColors.value)) rdpColors = '';
     if (same(rdpSpeed, i.rdpSpeed.value)) rdpSpeed = '';
     if (same(keymap, keymapValue(i.keymap.value))) keymap = '';
@@ -387,6 +395,11 @@
     try {
       if (mode.kind === 'new') {
         folder = mode.folder;
+        if (preset) {
+          name = preset.name;
+          protocol = seen = preset.protocol;
+          address = preset.addresses[0] ?? '';
+        }
         inheritedBy = await api.inheritedForNew(mode.parent);
       } else {
         const d = mode.kind === 'edit' ? await api.details(mode.id) : await api.defaults(group);
@@ -450,6 +463,7 @@
         rdpPrinters = tri(d.own.rdpPrinters);
         rdpSmartCards = tri(d.own.rdpSmartCards);
         rdpSecurityKeys = tri(d.own.rdpSecurityKeys);
+        rdpWithoutNla = tri(d.own.rdpWithoutNla);
         rdpColors = d.own.rdpColors ? (String(d.own.rdpColors) as '16' | '24' | '32') : '';
         rdpSpeed = d.own.rdpSpeed ?? '';
         userKnownHosts = tri(d.own.userKnownHosts);
@@ -510,6 +524,16 @@
           settings,
           version,
         });
+      // The host is saved by now: a link that fails is said, the form must not add it twice.
+      let unlinked = '';
+      if (preset) {
+        try {
+          const { version } = await api.proxmoxSettings(id);
+          await api.proxmoxSave({ host: id, version, url: null, token: { action: 'keep' }, proxmoxHost: preset.proxmoxHost, vm: preset.vm });
+        } catch (err) {
+          unlinked = t('host.proxmox.unlinked', { why: String((err as { message?: string })?.message ?? err) });
+        }
+      }
       // An existing item goes to another folder only after its settings are saved.
       if (mode.kind === 'edit' && parent !== at) await api.move(mode.id, parent, null);
       if (newPassword || clearPassword) ownPassword = !!newPassword;
@@ -523,7 +547,7 @@
         savedPulse = true;
         setTimeout(() => (savedPulse = false), 800);
       }
-      ondone(true, t(folder ? 'host.saved.folder' : 'host.saved.host', { name: shown }), connect && !folder ? id : undefined);
+      ondone(true, unlinked || t(folder ? 'host.saved.folder' : 'host.saved.host', { name: shown }), connect && !folder ? id : undefined);
     } catch (err) {
       // A refused value comes with the id of its field (`SaveError`); other errors are text.
       const e = err as { message?: string; field?: string | null };
@@ -572,6 +596,7 @@
       rdpPrinters: fromTri(rdpPrinters),
       rdpSmartCards: fromTri(rdpSmartCards),
       rdpSecurityKeys: fromTri(rdpSecurityKeys),
+      rdpWithoutNla: defaults ? null : fromTri(rdpWithoutNla),
       rdpColors: rdpColors ? Number(rdpColors) : null,
       rdpSpeed: rdpSpeed || null,
       userKnownHosts: fromTri(userKnownHosts),
@@ -658,8 +683,11 @@
   <label for={uid('f-connect-timeout')}>{t('host.connectTimeout')}</label>
   <input id={uid('f-connect-timeout')} type="number" min="5" max="300" step="1" bind:value={connectTimeout}
     placeholder={inh(`${inherited!.connectTimeout.value} s`)} />
-  {@render yn(uid('f-reconnect'), t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
-    t('host.reconnect.on'), t('host.reconnect.off'))}
+  <!-- VNC and Windows' own clients never reconnect by themselves. -->
+  {#if defaults || protocol !== 'vnc' && (protocol !== 'rdp' || builtinClient)}
+    {@render yn(uid('f-reconnect'), t('host.reconnect'), () => autoReconnect, (v) => (autoReconnect = v), inherited!.autoReconnect.value,
+      t('host.reconnect.on'), t('host.reconnect.off'))}
+  {/if}
   <label for={uid('f-keepalive')}>{t('host.keepalive')}</label>
   <input id={uid('f-keepalive')} type="number" min="0" max="3600" step="1" bind:value={keepalive} {@attach fromAction(validate, () => keepaliveRule)}
     placeholder={inh(inherited!.keepalive.value ? t('host.keepalive.every', { n: inherited!.keepalive.value }) : t('host.keepalive.off'))} />
@@ -1003,9 +1031,17 @@
   <section class="card"><h3>{t('host.card.log')}</h3><div class="grid">{@render logFields()}</div></section>
 {/snippet}
 
-{#snippet resourceFields()}
-  {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), inherited!.rdpClipboard.value,
+{#snippet clipboardField(builtin: boolean)}
+  {@render yn('f-rdp-clipboard', t('host.clipboard'), () => rdpClipboard, (v) => (rdpClipboard = v), builtin,
     t('host.clipboard.on'), t('host.clipboard.off'))}
+{/snippet}
+
+{#snippet resourceFields()}
+  <!-- A host's own, never a default: the password goes to a server that proved only its certificate. -->
+  {#if !defaults && builtinClient}
+    {@render yn('f-rdp-without-nla', t('host.withoutNla'), () => rdpWithoutNla, (v) => (rdpWithoutNla = v), inherited!.rdpWithoutNla.value, t('host.withoutNla.on'), t('host.withoutNla.off'))}
+  {/if}
+  {@render clipboardField(inherited!.rdpClipboard.value)}
   <!-- Sound, smart cards and security keys in every client (the built-in one plays sound here or not at all); whole drives
        only through Windows' own client, chosen folders only through the built-in one; printers through
        Windows' own client, or outside Windows through the built-in one. -->
@@ -1116,7 +1152,12 @@
           <label for="f-address">{t('host.address')}</label>
           <div class="row">
             <input id="f-address" class="grow" bind:value={address} required maxlength="255" spellcheck="false"
-              placeholder={t('host.address.placeholder')} onchange={splitTyped} />
+              placeholder={preset && !preset.addresses.length ? t(`host.proxmox.${preset.reason ?? 'none'}`) : t('host.address.placeholder')} onchange={splitTyped} />
+            {#if preset && preset.addresses.length > 1}
+              <select class="found" aria-label={t('host.proxmox.addresses')} bind:value={address}>
+                {#each preset.addresses as a (a)}<option value={a}>{a}</option>{/each}
+              </select>
+            {/if}
             <input id="f-port" class="port" type="number" min="1" max="65535" bind:value={port} aria-label="Port"
               placeholder={`${PROTOCOLS[protocol].port}`} />
           </div>
@@ -1142,7 +1183,7 @@
         </div></div>
       </div>
 
-      {#if protocol !== 'rdp'}
+      {#if protocol === 'ssh' || protocol === 'telnet'}
         <div {...panel('terminal')}>
           <div class="stack">
             {@render terminalCards()}
@@ -1158,6 +1199,11 @@
             <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
           </div>
         </div>
+      {:else if protocol === 'vnc'}
+        <!-- VNC is off unless the host itself turns it on, whatever the defaults say. -->
+        <div {...panel('zasoby')}><div class="card"><div class="grid">
+          {@render clipboardField(false)}
+        </div></div></div>
       {:else}
         <div {...panel('pulpit')}><div class="card"><div class="grid">{@render desktopFields()}</div></div></div>
         <div {...panel('zasoby')}><div class="card"><div class="grid">{@render resourceFields()}</div></div></div>
@@ -1174,11 +1220,11 @@
           {#if protocol === 'rdp' && builtinClient}{@render kerberosCard(true)}{/if}
           {#if protocol === 'rdp'}
             <section class="card"><h3>{t('host.card.keys')}</h3><div class="grid">{@render keymapField(true)}</div></section>
-          {:else}
+          {:else if protocol !== 'vnc'}
             <section class="card"><h3>{t('host.card.vtTerminal')}</h3><div class="grid">{@render vtFields()}</div></section>
           {/if}
-          {#if protocol === 'rdp'}
-            <!-- RDP has no Appearance section: its tab colour stays here. -->
+          {#if protocol === 'rdp' || protocol === 'vnc'}
+            <!-- Desktops have no Appearance section: their tab colour stays here. -->
             <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
           {/if}
         </div>
@@ -1187,6 +1233,9 @@
     <!-- Below the sections, so switching the protocol never moves what is above (the list, the fields). -->
     {#if protocol === 'telnet'}
       <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.telnet.chip')}</span>{t('host.telnet.warn')}</p>
+    {/if}
+    {#if protocol === 'vnc'}
+      <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.telnet.chip')}</span>{t('host.vnc.unchecked')}</p>
     {/if}
     {#if protocol === 'ssh' && effLegacy}
       <p class="warn" role="note"><span class="chip"><Icon name="lockOpen" size={13} />{t('host.legacy.chip')}</span>{t('host.legacy.warn')}</p>
@@ -1338,6 +1387,7 @@
   @container (max-width: 560px) { .grid > input.other, .grid > .hint { grid-column: 1; } }
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0; }
   .row select, .row input.grow { flex: 1; min-width: 0; }
+  .row select.found { flex: 0 1 40%; }
   .row input:not(.grow, .port) { width: 5.5em; }
   .row input.port { width: 6em; flex: none; }
   .palette { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }

@@ -5,102 +5,70 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.7.0-3cc8b4" alt="version 0.7.0">
+<img src="https://img.shields.io/badge/version-0.7.1-3cc8b4" alt="version 0.7.1">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
-<img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP-5b6b7d" alt="protocols SSH, Telnet, RDP">
+<img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP%20%7C%20VNC-5b6b7d" alt="protocols SSH, Telnet, RDP, VNC">
 
-SSH, Telnet and RDP session manager for administrators who work with many servers, old ones
-included (IBM AIX, for example). Hosts sit in a folder tree on the left, sessions open as tabs on
-the right. Built with Rust, Tauri 2 and Svelte 5.
+SSH, Telnet, RDP and VNC in one window, for administrators who look after many servers, old ones
+included (IBM AIX, for example). Hosts sit in a folder tree, sessions open in tabs, and passwords
+stay in one encrypted file. Runs on Linux, Windows and macOS, in English and Polish.
 
-The interface is in English and Polish: it follows the system language and can be switched in
-Settings. [Polski opis](README.pl.md)
+[Website](https://mrbbkj.github.io/mugs/) | [Download](#download) | [Polski](README.pl.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/main-en-dark.webp">
-  <img src="docs/assets/img/main-en-light.webp" alt="Mugs with the host tree on the left and two SSH sessions side by side: AIX on the left, Debian on the right">
-</picture>
-
-## Features
-
-- **SSH:** key file, SSH agent, password, SSH certificates (with their validity on the host and a
-  warning before they end) or Kerberos (experimental); trusted certificate authorities; jump hosts; an opt-in mode with legacy algorithms
-  for old servers; SFTP file panel next to the session (on Linux files and folders can be dragged onto it); port forwarding per host, local (`-L`)
-  and remote (`-R`); automatic reconnect.
-- **Telnet:** own RFC 854 client with terminal type and window size negotiation, shown with a
-  warning.
-- **RDP:** built-in client (IronRDP) in a separate process, with the server's sound, text, image
-  and file clipboard (whole folders too), and resizing with the window. Files copied on the server
-  go straight to this computer's clipboard or wait until you save them. A host can be allowed to use
-  this computer's smart cards and YubiKey (PIV), once you allow it on this computer; a browser on
-  the server can sign in with a FIDO2 key plugged in here, asking each time. Folders and printers
-  of this computer can be shared with the server (folders read-only or writable); full screen,
-  scaling per host and a low-bandwidth mode. Sign-in with Kerberos (experimental). On Windows also the
-  system client (`mstsc`), standalone or inside a tab.
-- **Terminal:** xterm.js; search in the output; key maps for VT100, VT220, VT320, aixterm and SCO
-  with a visual editor; user-defined keys (UDK); character sets such as ISO-8859-2, CP852 and
-  CP1250.
-- **Working with many sessions:** split a tab side by side or one under the other, or put up to
-  16 sessions in a grid; save the layout under a name; notes for every connection; type into several at once; saved commands; a notice when a long command
-  finishes; session logs to a folder.
-- **Host file:** one file encrypted with a master password (Argon2id + XChaCha20-Poly1305),
-  automatic lock, optional unlock with a YubiKey.
-- **Sync:** the host file can live in a shared folder; when two copies differ you pick a version.
-- **Import and export:** from mRemoteNG (with passwords), `~/.ssh/config` and `.rdp` files; hosts,
-  folders and settings you pick can be exported to a file and imported on another computer.
-- **Look and keys:** light, dark and custom themes, the terminal's own look per host, a tab
-  colour per host or folder, and shortcuts you can change. Moving between tabs and panes works
-  inside a session too. macOS shows its own keys (⌘ ⌥ ⇧).
-
-What a host does by itself after login (its commands and port forwarding), and what an RDP server
-gets from this computer (smart cards and, on Linux and macOS, folders and printers; with the Windows client also
-drives and printers), works on a computer only after you allow it there, and Mugs asks again when any
-of it changes.
-
-Passwords never reach the interface or the logs. Data from servers (RDP clipboard, Telnet, synced
-files) is treated as untrusted and size-limited.
-
-The key map editor shows which PC key sends which VT220 key.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/keymap-en-dark.webp">
-  <img src="docs/assets/img/keymap-en-light.webp" alt="Key map editor: the VT220 keyboard above the PC keyboard, F1 mapped to PF1">
-</picture>
-
-Themes for the program, and the default terminal look that hosts inherit.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/appearance-en-dark.webp">
-  <img src="docs/assets/img/appearance-en-light.webp" alt="Settings, Appearance: six program themes">
+  <img src="docs/assets/img/main-en-light.webp" alt="Mugs with the host tree on the left and two SSH sessions side by side: AIX and Debian">
 </picture>
 
 ## Download
 
-Packages for each version are on the [Releases](../../releases) page, with SHA-256 checksums:
+Packages are on the [Releases](../../releases) page, with SHA-256 checksums.
 
-- **Linux:** `.deb` and `.AppImage` (an Arch Linux `PKGBUILD` is in `packaging/arch`). For RDP video
-  on the graphics card install `gstreamer1.0-plugins-bad` (Mugs names the package if it is missing);
-  without it the processor does the work. Printers on an RDP server need CUPS' `lp`
-- **Windows:** installer `.exe`
-- **macOS:** `.dmg` for Apple Silicon (M1 and newer)
+| System | Package | First start |
+|---|---|---|
+| Linux, x86-64 | `.deb` or `.AppImage`; `PKGBUILD` for Arch Linux in `packaging/arch` | |
+| Windows 10 and 11, x86-64 | `.exe` installer | "More info", then "Run anyway" |
+| macOS, Apple Silicon (M1 and newer) | `.dmg` | Try to open Mugs once, then "Open Anyway" in System Settings, Privacy & Security. Allow Local Network access when asked |
 
-From 0.6 on, GitHub also confirms that a package was built from this repository. To check a
-file you downloaded: `gh attestation verify <file> --repo MrBBKJ/mugs`.
+The system warns on first start because the packages are not code-signed.
 
-Mugs tells you about a new version: once a day it asks GitHub for the number of the newest release,
-sends nothing about you or your hosts, and installs nothing. To turn it off: Settings, About, New
-versions.
+**Updating to 0.7.1:** the hosts file gets a new format, and older versions cannot open it
+afterwards. Update every computer that shares the file.
 
-The packages are not code-signed, so the system warns on first start. On Windows choose
-"More info", then "Run anyway". On macOS try to open it once, then
-choose "Open Anyway" in System Settings, Privacy & Security.
+**How far it is tested:** Mugs is developed on Linux. Automated tests run on all three systems, but
+the Windows and macOS builds have not been tested by hand yet.
 
-## Status
+## Features
 
-Version 0.7.0. Linux, Windows and macOS are supported alike.
+- **SSH:** keys, SSH agent, passwords, certificates, one-time codes (2FA), jump hosts, port
+  forwarding (`-L`, `-R`, `-D`)
+- **SFTP:** files next to the terminal; download whole folders, drag files in to upload
+- **RDP:** sound, clipboard with files, several monitors, shared folders, printers and smart cards
+- **VNC and Telnet:** built-in clients, clearly marked as not encrypted
+- **Many sessions at once:** split tabs, a grid of up to 16, typing into several together, saved
+  commands and workspaces
+- **Old systems:** key maps for VT100, VT220, VT320, aixterm and SCO, older character sets, legacy
+  SSH algorithms when you turn them on
+- **Proxmox VE:** virtual machines and containers in the host tree, with console, start and shutdown
+- **Add-ons:** resource monitor, services and logs, Docker, disks, network, updates, security
+- **Import:** mRemoteNG with passwords, PuTTY, RDCMan, `~/.ssh/config`, `.rdp` files
+- **Also:** local terminal, serial port, notes, session logs, themes, your own shortcuts
 
-Found a security problem? Please report it privately, see [SECURITY.md](SECURITY.md).
+More about each in [Details](#details).
+
+## Security
+
+- The hosts file is encrypted with your master password (Argon2id, XChaCha20-Poly1305). It can lock
+  itself, and a YubiKey can open it.
+- Saved passwords never reach the interface or the error log.
+- What a hosts file would make a computer do (port forwarding, commands after login, sharing
+  folders or smart cards, RDP without NLA) waits until you allow it on that computer. After a change
+  Mugs asks again.
+- Data from servers and synced files is treated as untrusted and limited in size.
+- Telnet and VNC are not encrypted, and a VNC server is not checked.
+
+Found a security problem? Report it privately, see [SECURITY.md](SECURITY.md).
 
 ## Building
 
@@ -135,6 +103,88 @@ npm run package -- --bundles app && packaging/macos/build-dmg.sh
 `.github/workflows/package.yml` builds packages for Linux, Windows and macOS (Apple Silicon)
 by hand, and on a `v*` tag also publishes them with checksums as a GitHub release.
 
+## Details
+
+### SSH and SFTP
+
+- Login with a key file, the SSH agent, a password, a certificate or Kerberos (experimental).
+  Certificates show how long they are valid and Mugs warns before they end. You can trust
+  certificate authorities.
+- Questions from the server work: one-time codes, and a new password when the server demands one.
+- Port forwarding is set per host. The SOCKS5 tunnel (`-D`) listens on this computer only.
+- The SFTP panel can follow the folder of the terminal. Mugs asks before it replaces a file on the
+  server.
+- SSH, Telnet and RDP hosts can be set to reconnect after a drop.
+
+### RDP
+
+- The built-in client (IronRDP) runs in a separate process. The desktop resizes with the window,
+  goes full screen, moves to a window of its own or spreads over several monitors. There is scaling
+  per host and a mode for slow links.
+- The clipboard carries text, images, files and whole folders. Files copied on the server go to this
+  computer's clipboard at once or wait until you save them.
+- Shared folders are read-only or writable. Printers are shared on Linux (needs `lp` from CUPS) and
+  macOS; on Windows through the system client.
+- Smart cards and a YubiKey (PIV) of this computer can be used on the server. A browser there can
+  sign in with a FIDO2 key plugged in here; you are asked each time.
+- On Windows the system client (`mstsc`) works too, on its own or inside a tab.
+- Sign-in with Kerberos is experimental.
+- A server without NLA is refused unless the host has "Allow without NLA" turned on. The password
+  then goes to the server inside TLS, checked only by its certificate.
+- KDE's remote desktop server needs that option, and H.264 on the server (on Fedora, for example,
+  the full ffmpeg from RPM Fusion).
+- On Linux, install `gstreamer1.0-plugins-bad` to decode RDP video on the graphics card. Mugs names
+  the right package if it is missing; without it the processor does the work.
+
+### VNC and Telnet
+
+- VNC signs in with a password, or with the account of macOS screen sharing, and has a text
+  clipboard.
+- Telnet is Mugs' own RFC 854 client. It negotiates the terminal type and window size.
+
+### Terminal and keys
+
+- Search in the output, keys programmed by the server (UDK), character sets such as ISO-8859-2,
+  CP852 and CP1250.
+- The key map editor shows which PC key sends which VT220 key:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/keymap-en-dark.webp">
+  <img src="docs/assets/img/keymap-en-light.webp" alt="Key map editor: the VT220 keyboard above the PC keyboard, F1 mapped to PF1">
+</picture>
+
+### Sessions and look
+
+- Quick connect takes `user@host`, `host:port`, `telnet://host` or `rdp://host` and does not save the
+  host.
+- Mugs can notify you when a long command finishes and write sessions to a folder.
+- Themes are light, dark or your own. A host can have its own terminal look, a host or folder its own
+  tab colour.
+
+### Proxmox VE and add-ons
+
+- With an API token, the machines of a Proxmox VE server appear under it. Open the screen of a virtual
+  machine or the terminal of a container, connect by SSH, RDP or VNC, start, shut down or power off.
+- Add-ons run on the server of an SSH session. The official ones are made for Linux servers; Docker
+  also works on macOS.
+- An add-on is downloaded from a repository, shows its commands and runs only after you approve it on
+  this computer. The seven official ones are in `addons/` and are checked against SHA-256 sums built
+  into the program. Others come from a GitHub repository with a `mugs-addon.json` file.
+
+### Hosts file
+
+- The file can live in a shared folder. When two copies differ, you pick the version host by host.
+- Hosts, folders and settings you choose can be exported to a file and imported on another computer.
+
+### Updates, error log and package origin
+
+- Once a day Mugs asks GitHub for the number of the newest release. It sends nothing about you or
+  your hosts and installs nothing. To turn it off: Settings, About, New versions.
+- The error log stays on your computer and holds only fixed codes and numbers. Copy it from Settings,
+  About for a bug report.
+- To check that a package was built on GitHub from this repository:
+  `gh attestation verify <file> --repo MrBBKJ/mugs`.
+
 ### Checks (the same as CI)
 
 ```bash
@@ -152,7 +202,7 @@ cargo fmt --manifest-path crates/rdp-testserver/Cargo.toml --check && cargo clip
 
 CI also runs `cargo deny check`, `cargo audit` and `npm audit` (see `.github/workflows/ci.yml`).
 
-## Layout
+### Layout
 
 | Path | What it is |
 |---|---|
@@ -160,6 +210,7 @@ CI also runs `cargo deny check`, `cargo audit` and `npm audit` (see `.github/wor
 | `crates/vault` | encrypted host file |
 | `crates/model` | host tree, inheritance, key maps |
 | `crates/ssh`, `crates/telnet` | protocol clients |
+| `crates/local` | the local terminal and the serial port |
 | `crates/tcp` | connecting, shared by SSH, Telnet and RDP |
 | `crates/rdp`, `crates/rdp-proto` | RDP process and its protocol |
 | `crates/rdp-testserver` | RDP server for the RDP tests (not shipped) |
@@ -171,6 +222,8 @@ CI also runs `cargo deny check`, `cargo audit` and `npm audit` (see `.github/wor
 | `crates/gss` | Kerberos sign-in with the system's ticket (GSS-API, SSPI) |
 | `crates/lang` | Polish and English texts of the backend |
 | `ui/` | Svelte frontend |
+| `addons/` | the official add-ons |
+| `vendor/` | changed copy of the VNC library |
 | `packaging/` | Linux (deb, AppImage, Arch Linux) and macOS disk image packaging |
 
 ## License

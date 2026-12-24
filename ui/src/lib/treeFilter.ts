@@ -15,16 +15,24 @@ export function words(query: string): string[] {
  * The tree pruned to what matches: a host stays when every word is in its name, its address
  * or the name of a folder above it ("prod web" finds the web hosts in a folder "prod"). A folder
  * whose own path matches keeps everything inside. Order is kept. No words: the whole tree.
+ * `machines`: a Proxmox host also stays for its machines that match, `only` naming them.
  */
-export function filterTree(nodes: TreeNode[], query: string): TreeNode[] {
+export function filterTree(
+  nodes: TreeNode[], query: string, machines: (id: string) => { vm: number; name: string }[] = () => [],
+): (TreeNode & { only?: number[] })[] {
   const ws = words(query);
   if (!ws.length) return nodes;
-  const walk = (list: TreeNode[], above: string): TreeNode[] =>
+  const walk = (list: TreeNode[], above: string): (TreeNode & { only?: number[] })[] =>
     list.flatMap((n) => {
       const own = fold(n.name) + ' ' + (n.address ? fold(n.address) : '');
       const text = above + ' ' + own;
       if (ws.every((w) => text.includes(w))) return [n];
-      if (!n.folder) return [];
+      if (!n.folder) {
+        const only = n.proxmox
+          ? machines(n.id).filter((v) => ws.every((w) => `${text} ${fold(v.name || String(v.vm))}`.includes(w))).map((v) => v.vm)
+          : [];
+        return only.length ? [{ ...n, only }] : [];
+      }
       const children = walk(n.children, above + ' ' + fold(n.name));
       return children.length ? [{ ...n, children }] : [];
     });
@@ -32,8 +40,8 @@ export function filterTree(nodes: TreeNode[], query: string): TreeNode[] {
 }
 
 /** Hosts in a (filtered) tree, in order: Enter in the search box opens the first. */
-export function hostsOf(nodes: TreeNode[]): TreeNode[] {
-  return nodes.flatMap((n) => (n.folder ? hostsOf(n.children) : [n]));
+export function hostsOf<T extends TreeNode>(nodes: T[]): T[] {
+  return nodes.flatMap((n) => (n.folder ? hostsOf(n.children as T[]) : [n]));
 }
 
 /** Parts of `text` with the places where a query word occurs marked, for highlighting. */

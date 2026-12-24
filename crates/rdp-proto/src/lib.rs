@@ -158,6 +158,24 @@ pub enum Request {
     /// Another speed mode: the server takes it only at a connect, so the process connects again
     /// (with the password it has) after the usual [`Event::MayReconnect`]. Last, as above.
     Quality(Quality),
+    /// One desktop over several monitors (at least two, exactly one primary, at 0,0; the others
+    /// may be left of or above it). A [`Request::Resize`] goes back to one. Last, as above.
+    Monitors(Vec<Monitor>),
+}
+
+/// Most monitors of one desktop (the protocol's limit).
+pub const MAX_MONITORS: usize = 16;
+
+/// One monitor of [`Request::Monitors`], in pixels.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: u16,
+    pub height: u16,
+    /// Desktop scale factor in percent.
+    pub scale: u32,
+    pub primary: bool,
 }
 
 /// What a speed mode changes.
@@ -200,6 +218,9 @@ pub struct Connect {
     /// Colour depth (16, 24 or 32 bits).
     pub colors: u8,
     pub quality: Quality,
+    /// The host allows a server without NLA (TLS only): the password then goes to it in the
+    /// Client Info PDU, after the certificate check.
+    pub without_nla: bool,
     /// Play the server's sound here (the RDPSND channel); `false`: the channel is not offered
     /// and the server plays nothing for this session.
     pub sound: bool,
@@ -284,6 +305,13 @@ pub enum Input {
     },
     /// Release every pressed key and button (window lost focus).
     ReleaseAll,
+    /// This computer's lock keys, once the desktop has the keyboard. The server takes every key
+    /// as up with it, so the RDP process drops it while one is held.
+    Locks {
+        caps: bool,
+        num: bool,
+        scroll: bool,
+    },
 }
 
 /// RDP process -> app.
@@ -375,6 +403,8 @@ pub enum Event {
     WeakLink(bool),
     /// A document the server printed here did not reach the queue of this name. Last, as above.
     PrintFailed(String),
+    /// The connection went away by itself; `Closed` with the words follows. Last, as above.
+    Dropped,
 }
 
 /// Largest sound block passed on (about a second of 48 kHz stereo); larger ones are dropped.
@@ -437,7 +467,8 @@ impl Wipe for Request {
             | Request::Locked(_)
             | Request::Reconnect(_)
             | Request::Visible(_)
-            | Request::Quality(_) => true,
+            | Request::Quality(_)
+            | Request::Monitors(_) => true,
         }
     }
 }
@@ -464,6 +495,7 @@ impl Wipe for Event {
             | Event::SecurityKeyStopped(_)
             | Event::SecurityKeyDone(_)
             | Event::MayReconnect
+            | Event::Dropped
             | Event::WeakLink(_)
             | Event::PrintFailed(_) => true,
         }
@@ -619,6 +651,7 @@ mod tests {
             sound: true,
             smart_cards: false,
             security_keys: false,
+            without_nla: false,
             drives: Vec::new(),
             write_limit: 0,
             printers: Vec::new(),
@@ -760,6 +793,7 @@ mod tests {
             sound: false,
             smart_cards: false,
             security_keys: false,
+            without_nla: false,
             drives: Vec::new(),
             write_limit: 0,
             printers: Vec::new(),

@@ -1,15 +1,15 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
-  import { api, PROTOCOLS, type ImportPreview, type ImportSource, type RdpImported } from './api';
+  import { isDesktop, api, PROTOCOLS, type ImportPreview, type ImportSource, type RdpImported } from './api';
   import Icon from './Icon.svelte';
   import { dash, selectAll, state as pickState, toggleRow } from './importSelect';
   import { t } from './i18n';
   import { applyPrefs, changedPrefs } from './prefs';
   import { fileLine, prefLine, type Line } from './importChanges';
-  import { ADDONS_ENABLED } from './addons';
+  import { WINDOWS } from './combo';
 
-  /** Hosts from OpenSSH's ~/.ssh/config or an mRemoteNG file, into a new top-level folder or an existing one.
+  /** Hosts from OpenSSH, mRemoteNG, PuTTY or RDCMan, into a new top-level folder or an existing one.
    *  `mugs`: an export file of Mugs (also the top level, and what it holds beside hosts). */
   let { folders, onclose, mugs = false }: {
     /** Straight to an export file of Mugs (from Settings): no other sources, cancelling the file closes. */
@@ -26,7 +26,7 @@
 
   let source = $state<ImportSource | null>(null);
   const bundle = $derived(source === 'mugs' || mugs);
-  /** `null`: OpenSSH's own ~/.ssh/config. */
+  /** `null`: OpenSSH's own ~/.ssh/config or PuTTY's ~/.putty/sessions. */
   let path = $state<string | null>(null);
   let preview = $state<ImportPreview | null>(null);
   /** mRemoteNG's file password (when the user set one there). Sent only to the backend. */
@@ -101,7 +101,7 @@
       preview = await api.importPreview(s, p !== null, password || null);
       picked = selectAll(preview.rows);
       takeDefaults = takeProgram = takeUi = takeSnippets = false;
-      folder ||= t('host.import.from', { source: { mremoteng: 'mRemoteNG', 'ssh-config': '~/.ssh/config', mugs: 'Mugs' }[s] });
+      folder ||= t('host.import.from', { source: { mremoteng: 'mRemoteNG', 'ssh-config': '~/.ssh/config', mugs: 'Mugs', putty: 'PuTTY', rdcman: 'RDCMan' }[s] });
       if (preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword') {
         await tick();
         passwordInput?.focus();
@@ -191,6 +191,14 @@
         {t('host.import.otherFile')}<small>{source === 'ssh-config' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.pickFile')}</small></button>
       <button type="button" role="radio" aria-checked={source === 'mremoteng'} class="src" disabled={busy} onclick={() => pick('mremoteng')}>
         mRemoteNG…<small>{source === 'mremoteng' && preview?.hosts ? hostsN(preview.hosts) : 'confCons.xml'}</small></button>
+      <button type="button" role="radio" aria-checked={source === 'putty' && !!path} class="src" disabled={busy} onclick={() => pick('putty')}>
+        PuTTY…<small>{source === 'putty' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.puttyReg')}</small></button>
+      {#if !WINDOWS}
+        <button type="button" role="radio" aria-checked={source === 'putty' && !path} class="src" disabled={busy} onclick={() => start('putty', null)}>
+          ~/.putty/sessions<small>{source === 'putty' && !path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.puttySessions')}</small></button>
+      {/if}
+      <button type="button" role="radio" aria-checked={source === 'rdcman'} class="src" disabled={busy} onclick={() => pick('rdcman')}>
+        RDCMan…<small>{source === 'rdcman' && preview?.hosts ? hostsN(preview.hosts) : '.rdg'}</small></button>
       <button type="button" role="radio" aria-checked={source === 'mugs'} class="src" disabled={busy} onclick={() => pick('mugs')}>
         Mugs…<small>{source === 'mugs' && preview?.hosts ? hostsN(preview.hosts) : t('host.import.exportFile')}</small></button>
       <button type="button" role="radio" aria-checked={rdp} class="src" disabled={busy} onclick={rdpSource}>
@@ -234,7 +242,7 @@
                 <tr class={{ folder: r.folder, off: st === false }}>
                   <td class="cb"><input type="checkbox" {@attach fromAction(dash, () => st)} checked={st === true} aria-label={r.name} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} /></td>
                   <td style:padding-left="{8 + r.depth * 16}px">
-                    <span class="nm"><Icon name={r.folder ? 'folder' : r.protocol === 'rdp' ? 'monitor' : 'terminal'} size={14} />{r.name}
+                    <span class="nm"><Icon name={r.folder ? 'folder' : isDesktop(r.protocol) ? 'monitor' : 'terminal'} size={14} />{r.name}
                       {#if r.exists}<span class="dup">{t('host.import.exists')}</span>{/if}
                       {#if r.hasNotes}<span class="muted" title={t('host.import.hasNote')}><Icon name="notes" size={12} /></span>{/if}</span>
                   </td>
@@ -253,7 +261,7 @@
 
       {#if preview.mugs}
         {const x = $derived(preview.mugs)}
-        {const addons = $derived(ADDONS_ENABLED ? x.addons : [])}
+        {const addons = $derived(x.addons)}
         {#if x.keymaps.length}
           <details>
             <summary>{t('host.import.keymaps', { n: x.keymaps.length })}{#if x.keymaps.some((i) => i.exists)} <span class="dup">{t('host.import.exists')}</span>{/if}</summary>
@@ -344,7 +352,7 @@
   .body { flex: 1 1 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
   .hint { margin: 0; }
   .pad { padding: var(--space-2) var(--space-3); }
-  .sources { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-3); }
+  .sources { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
   .src {
     height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden;
   }

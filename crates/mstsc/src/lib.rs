@@ -27,6 +27,8 @@ pub struct Launch<'a> {
     pub height: u16,
     /// Share the clipboard with the server (`redirectclipboard`).
     pub clipboard: bool,
+    /// Full screen on every monitor of this computer (`use multimon`).
+    pub multimon: bool,
     pub extras: Extras,
 }
 
@@ -99,7 +101,7 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
          prompt for credentials:i:{prompt}\r\n\
          enablecredsspsupport:i:1\r\n\
          authentication level:i:2\r\n\
-         screen mode id:i:1\r\n\
+         screen mode id:i:{mode}\r\n\
          desktopwidth:i:{w}\r\n\
          desktopheight:i:{h}\r\n\
          dynamic resolution:i:1\r\n\
@@ -116,7 +118,14 @@ pub fn rdp_file(l: &Launch<'_>) -> Result<String, String> {
          disable menu anims:i:{noanim}\r\n\
          disable themes:i:{nothemes}\r\n\
          allow font smoothing:i:{smooth}\r\n\
-         allow desktop composition:i:{compose}\r\n",
+         allow desktop composition:i:{compose}\r\n{multimon}",
+        // It takes the monitors only in full screen (mode 2).
+        mode = if l.multimon { 2 } else { 1 },
+        multimon = if l.multimon {
+            "use multimon:i:1\r\n"
+        } else {
+            ""
+        },
         clip = u8::from(l.clipboard),
         sound = l.extras.sound.min(2),
         drives = u8::from(l.extras.drives),
@@ -858,6 +867,7 @@ mod tests {
             width: 1280,
             height: 720,
             clipboard: true,
+            multimon: false,
             extras: Extras::default(),
         }
     }
@@ -894,6 +904,19 @@ mod tests {
         assert!(!own.exists() && !stale.exists());
         assert!(other.exists() && foreign.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rdp_file_takes_every_monitor_only_when_asked() {
+        let one = rdp_file(&launch("win01", "admin", None)).unwrap();
+        assert!(one.contains("screen mode id:i:1\r\n") && !one.contains("multimon"));
+        let all = rdp_file(&Launch {
+            multimon: true,
+            ..launch("win01", "admin", None)
+        })
+        .unwrap();
+        assert!(all.contains("screen mode id:i:2\r\n"));
+        assert!(all.ends_with("\r\nuse multimon:i:1\r\n"));
     }
 
     #[test]

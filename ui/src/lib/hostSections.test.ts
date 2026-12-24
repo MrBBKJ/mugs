@@ -27,3 +27,8 @@ test('each defaults tab is marked by its own fields; scrollback belongs to Termi
   assert.deepEqual(changedViews(was, { ...was, appearance: { fontSize: 14, scrollback: null } }), ['wyglad']);
   assert.deepEqual(changedViews(was, { ...was, sshKey: 'k' }), ['ssh']);
 });
+
+test('VNC has the clipboard in Resources', () => {
+  assert.deepEqual(sectionsFor('vnc').map((s) => s.id), ['ogolne', 'zasoby', 'zaawansowane']);
+  assert.equal(groupOf('vnc'), 'terminal');
+});

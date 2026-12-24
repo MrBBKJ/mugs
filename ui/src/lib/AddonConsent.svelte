@@ -39,7 +39,7 @@
     {#if preview.verified}<span class="badge">{t('addons.verified')}</span>{/if}</h2>
   <dl>
     <dt>{t('addons.author')}</dt><dd><bdi>{preview.owner}</bdi></dd>
-    <dt>{t('addons.source')}</dt><dd><bdi>{preview.verified ? t('addons.builtin') : preview.source}</bdi></dd>
+    <dt>{t('addons.source')}</dt><dd><bdi>{preview.verified ? 'github.com/MrBBKJ/mugs' : preview.source}</bdi></dd>
     <dt>{t('addons.version')}</dt><dd><bdi>{preview.version}</bdi></dd>
     {#if preview.commit}<dt>{t('addons.commit')}</dt><dd class="mono">{preview.commit}</dd>{/if}
     <dt>SHA-256</dt><dd class="mono">{preview.sha256}</dd>
@@ -49,6 +49,15 @@
   <div class="what" tabindex="0" role="region" aria-labelledby="addon-commands" {@attach whole}>
     {#each preview.commands as c, i (i)}
       {#if c.label}<h4>{c.label[language.lang]}</h4>{/if}
+      {#if c.requires || c.output || c.params.length}
+        <ul class="meta">
+          {#if c.requires}<li>{t('addons.requires', { what: Object.entries(c.requires).map(([os, programs]) => programs.length ? `${os}: ${programs.join(', ')}` : os).join('; ') })}</li>{/if}
+          {#if c.output}<li>{t('addons.output')}: {t(`addons.output.${c.output}`)}</li>{/if}
+          {#each c.params as p (p.id)}
+            <li>{t('addons.params')}: <bdi>{p.label[language.lang]}</bdi> = <bdi class="mono">{p.options ? p.options.join(' | ') : t('addons.default', { value: p.default ?? '' })}</bdi></li>
+          {/each}
+        </ul>
+      {/if}
       <ol dir="ltr">
         {#each commandRows(c.lines.join('\n')) as r (r.from)}
           <li>
@@ -94,6 +103,7 @@
   code { min-width: 0; padding: 0; border: 0; background: none; color: var(--fg); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; }
   .n { flex: none; min-width: 2ch; text-align: right; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
   .blank { font-size: var(--text-sm); }
+  .meta { list-style: none; margin: 0; padding: 0; font-size: var(--text-sm); color: var(--fg-muted); overflow-wrap: anywhere; }
   .odd { color: var(--warn); background: var(--muted); border-radius: 2px; }
   .gap { color: var(--fg-muted); background: var(--muted); border-radius: 2px; }
   .scroll { margin: var(--space-1) 0 0; text-align: center; }

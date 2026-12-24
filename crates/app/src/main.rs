@@ -12,6 +12,7 @@ mod charsets;
 mod codec;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
+mod diagnostics;
 mod embed;
 mod export;
 mod file;
@@ -20,9 +21,11 @@ mod import;
 mod known_keys;
 mod migrate;
 mod os_clipboard;
+mod proxmox;
 mod rdp;
 mod rdp_files;
 mod rdp_import;
+mod rdp_window;
 mod security_key;
 mod sessions;
 mod sftp;
@@ -31,6 +34,8 @@ mod ssh_keys;
 mod status;
 mod store;
 mod updates;
+mod vnc;
+mod window_state;
 mod yubikey;
 
 use std::sync::{Mutex, PoisonError};
@@ -116,6 +121,160 @@ fn is_app_url(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
     }
 }
 
+/// A page loaded anew (F5 in WebView2, a renderer crash) has no tabs: the sessions it showed
+/// would go on unseen, with their forwards and RDP processes. Only the main page has tabs.
+fn page_started(window: &str, sessions: &sessions::Sessions) {
+    if window == "main" {
+        sessions.close_all();
+    }
+}
+
+/// Every command of the app; which page may call which is in [`rdp_window::guarded_commands`].
+fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        app_version,
+        diagnostics::diagnostics_report,
+        set_language,
+        window_attention,
+        window_notify,
+        window_notify_test,
+        store::vault_status,
+        store::vault_create,
+        store::vault_unlock,
+        store::vault_lock,
+        store::tree,
+        store::node_details,
+        store::inherited_for_new,
+        store::node_save,
+        store::defaults_get,
+        store::defaults_save,
+        store::defaults_set_rdp_backend,
+        store::node_save_login,
+        store::node_delete,
+        store::node_move,
+        store::node_sort,
+        store::node_duplicate,
+        proxmox::proxmox_settings,
+        proxmox::proxmox_settings_save,
+        proxmox::proxmox_vms,
+        proxmox::proxmox_addresses,
+        proxmox::console::proxmox_console,
+        proxmox::proxmox_power,
+        fonts::system_fonts,
+        fonts::font_faces,
+        fonts::font_face_data,
+        sessions::pick_ssh_key,
+        sessions::pick_ssh_cert,
+        sessions::ssh_cert_status,
+        ssh_keys::settings_ssh_default_key,
+        ssh_keys::settings_ssh_default_key_set,
+        sessions::session_open,
+        sessions::session_answer,
+        sessions::session_open_local,
+        store::quick_host,
+        sessions::serial_ports,
+        sessions::session_write,
+        sessions::clipboard_text,
+        sessions::clipboard_set,
+        sessions::session_resize,
+        sessions::session_ack,
+        sessions::session_close,
+        sessions::session_cancel,
+        known_keys::known_keys_list,
+        known_keys::known_keys_remove,
+        known_keys::host_ca_add,
+        yubikey::yubikey_list,
+        yubikey::yubikey_add,
+        yubikey::yubikey_remove,
+        yubikey::vault_unlock_yubikey,
+        file::vault_copies,
+        file::vault_restore,
+        sessions::session_log,
+        store::keymaps_get,
+        store::keymap_save,
+        store::keymap_delete,
+        store::snippets_get,
+        store::snippet_save,
+        store::snippet_delete,
+        store::snippet_approve,
+        store::connection_notes_get,
+        store::connection_note_add,
+        store::connection_note_delete,
+        import::import_pick,
+        import::import_preview,
+        import::import_apply,
+        export::export_save,
+        sftp::sftp_list,
+        sftp::sftp_cwd,
+        sftp::sftp_pick_download,
+        sftp::sftp_download,
+        sftp::sftp_pick_upload,
+        sftp::sftp_upload,
+        sftp::sftp_take_drop,
+        sftp::sftp_offer,
+        sftp::sftp_chunk,
+        sftp::sftp_forget,
+        sftp::sftp_cancel,
+        store::session_look,
+        sessions::rdp_input,
+        sessions::vnc_input,
+        sessions::rdp_combo,
+        sessions::rdp_quality,
+        sessions::rdp_clipboard_sync,
+        sessions::rdp_save_files,
+        sessions::rdp_clip_files,
+        sessions::rdp_security_key,
+        sessions::rdp_keygrab,
+        sessions::rdp_visible,
+        sessions::rdp_muted,
+        rdp::rdp_graphics_cards,
+        embed::rdp_embed_place,
+        file::vault_events,
+        file::vault_activity,
+        file::vault_conflict,
+        file::vault_resolve,
+        file::settings_get,
+        file::settings_auto_lock,
+        file::settings_folder,
+        file::settings_confirm_quit,
+        file::settings_update_check,
+        status::host_status,
+        status::settings_host_check,
+        updates::update_check,
+        updates::update_open,
+        addons::addons_list,
+        addons::addon_preview,
+        addons::addon_install,
+        addons::addon_remove,
+        addons::addon_view,
+        addons::addon_action,
+        addons::addon_terminal,
+        file::settings_rdp_files,
+        file::settings_rdp_scaling,
+        shared_folders::rdp_folders,
+        shared_folders::rdp_folder_add,
+        shared_folders::rdp_folder_set,
+        shared_folders::rdp_folder_remove,
+        rdp_import::rdp_import,
+        rdp_window::rdp_window_open,
+        rdp_window::rdp_window_attach,
+        rdp_window::rdp_window_close,
+        rdp_window::rdp_window_scaling,
+        rdp_window::rdp_monitors,
+        rdp_window::rdp_monitors_open,
+        file::settings_rdp_monitors,
+        file::app_quit,
+        sessions::session_log_auto,
+        file::vault_move,
+        file::vault_open_other,
+        file::vault_start_over,
+        file::vault_new_location,
+        file::old_data_remove,
+        file::vault_change_password,
+        file::vault_change_password_yubikey,
+    ]
+}
+
 /// Commands the frontend may call and the navigation guard (shared with the IPC test).
 fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     let guard = tauri::plugin::Builder::<R>::new("navigation-guard")
@@ -123,139 +282,14 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .build();
     builder
         .plugin(guard)
-        // A page loaded anew (F5 in WebView2, a renderer crash) has no tabs: the sessions it
-        // showed would go on unseen, with their forwards and RDP processes.
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started
                 && let Some(s) = webview.try_state::<sessions::Sessions>()
             {
-                s.close_all();
+                page_started(webview.label(), &s);
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            app_version,
-            set_language,
-            window_attention,
-            window_notify,
-            window_notify_test,
-            store::vault_status,
-            store::vault_create,
-            store::vault_unlock,
-            store::vault_lock,
-            store::tree,
-            store::node_details,
-            store::inherited_for_new,
-            store::node_save,
-            store::defaults_get,
-            store::defaults_save,
-            store::defaults_set_rdp_backend,
-            store::node_save_login,
-            store::node_delete,
-            store::node_move,
-            store::node_sort,
-            store::node_duplicate,
-            fonts::system_fonts,
-            fonts::font_faces,
-            fonts::font_face_data,
-            sessions::pick_ssh_key,
-            sessions::pick_ssh_cert,
-            sessions::ssh_cert_status,
-            ssh_keys::settings_ssh_default_key,
-            ssh_keys::settings_ssh_default_key_set,
-            sessions::session_open,
-            sessions::session_open_local,
-            store::quick_host,
-            sessions::serial_ports,
-            sessions::session_write,
-            sessions::clipboard_text,
-            sessions::clipboard_set,
-            sessions::session_resize,
-            sessions::session_ack,
-            sessions::session_close,
-            sessions::session_cancel,
-            known_keys::known_keys_list,
-            known_keys::known_keys_remove,
-            known_keys::host_ca_add,
-            yubikey::yubikey_list,
-            yubikey::yubikey_add,
-            yubikey::yubikey_remove,
-            yubikey::vault_unlock_yubikey,
-            file::vault_copies,
-            file::vault_restore,
-            sessions::session_log,
-            store::keymaps_get,
-            store::keymap_save,
-            store::keymap_delete,
-            store::snippets_get,
-            store::snippet_save,
-            store::snippet_delete,
-            store::snippet_approve,
-            store::connection_notes_get,
-            store::connection_note_add,
-            store::connection_note_delete,
-            import::import_pick,
-            import::import_preview,
-            import::import_apply,
-            export::export_save,
-            sftp::sftp_list,
-            sftp::sftp_cwd,
-            sftp::sftp_pick_download,
-            sftp::sftp_download,
-            sftp::sftp_pick_upload,
-            sftp::sftp_upload,
-            sftp::sftp_take_drop,
-            sftp::sftp_offer,
-            sftp::sftp_chunk,
-            sftp::sftp_forget,
-            sftp::sftp_cancel,
-            store::session_look,
-            sessions::rdp_input,
-            sessions::rdp_combo,
-            sessions::rdp_quality,
-            sessions::rdp_clipboard_sync,
-            sessions::rdp_save_files,
-            sessions::rdp_clip_files,
-            sessions::rdp_security_key,
-            sessions::rdp_keygrab,
-            sessions::rdp_visible,
-            rdp::rdp_graphics_cards,
-            embed::rdp_embed_place,
-            file::vault_events,
-            file::vault_activity,
-            file::vault_conflict,
-            file::vault_resolve,
-            file::settings_get,
-            file::settings_auto_lock,
-            file::settings_folder,
-            file::settings_confirm_quit,
-            file::settings_update_check,
-            status::host_status,
-            status::settings_host_check,
-            updates::update_check,
-            updates::update_open,
-            addons::addons_list,
-            addons::addon_preview,
-            addons::addon_install,
-            addons::addon_remove,
-            addons::addon_view,
-            addons::addon_action,
-            file::settings_rdp_files,
-            file::settings_rdp_scaling,
-            shared_folders::rdp_folders,
-            shared_folders::rdp_folder_add,
-            shared_folders::rdp_folder_set,
-            shared_folders::rdp_folder_remove,
-            rdp_import::rdp_import,
-            file::app_quit,
-            sessions::session_log_auto,
-            file::vault_move,
-            file::vault_open_other,
-            file::vault_start_over,
-            file::vault_new_location,
-            file::old_data_remove,
-            file::vault_change_password,
-            file::vault_change_password_yubikey,
-        ])
+        .invoke_handler(rdp_window::guarded_commands(commands()))
 }
 
 /// The AppImage starter points GStreamer at plugins inside the image, and there are none: no
@@ -312,6 +346,7 @@ fn host_gstreamer() {
 fn main() {
     #[cfg(target_os = "linux")]
     host_gstreamer();
+    diagnostics::log_panics();
     with_commands(tauri::Builder::default())
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())
@@ -342,13 +377,22 @@ fn main() {
             // Files dropped from the file manager, with their paths. On Windows and macOS this
             // takes every drag from the page too (tabs, the tree), so only on Linux.
             window.drag_drop_enabled = cfg!(target_os = "linux");
-            let main = tauri::WebviewWindowBuilder::from_config(app.handle(), &window)?
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                // WebView2 "Suggestions" would keep what is typed in fields (a password shown
-                // as text included) and ignores autocomplete=off. Password autosave is off by
-                // default in WebView2 and wry never turns it on. Ignored by other engines.
-                .general_autofill_enabled(false)
-                .build()?;
+            let data = app.path().app_data_dir()?;
+            let monitors: Vec<(f64, f64)> = app
+                .available_monitors()
+                .unwrap_or_default()
+                .iter()
+                .map(|m| {
+                    let size = m.size().to_logical(m.scale_factor());
+                    (size.width, size.height)
+                })
+                .collect();
+            app.manage(window_state::restore(&data, &mut window, &monitors));
+            let main = rdp_window::harden(tauri::WebviewWindowBuilder::from_config(
+                app.handle(),
+                &window,
+            )?)
+            .build()?;
             // Closing with sessions open: the page asks first (when the user wants that).
             let handle = app.handle().clone();
             #[cfg(target_os = "linux")]
@@ -356,6 +400,15 @@ fn main() {
             #[cfg(not(target_os = "linux"))]
             let own_drag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             main.on_window_event(move |event| {
+                // The desktops' own windows go with it.
+                if let tauri::WindowEvent::Destroyed = event {
+                    for (label, own) in handle.webview_windows() {
+                        if label != "main" {
+                            let _ = own.destroy();
+                        }
+                    }
+                    return;
+                }
                 if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
                     paths,
                     position,
@@ -367,9 +420,17 @@ fn main() {
                     }
                     return;
                 }
+                if let tauri::WindowEvent::Resized(_) = event
+                    && let Some(main) = handle.get_webview_window("main")
+                {
+                    window_state::track(&main);
+                }
                 let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                     return;
                 };
+                if let Ok(dir) = handle.path().app_data_dir() {
+                    window_state::save(&handle, &dir);
+                }
                 let open = handle.state::<sessions::Sessions>().count();
                 let store = handle.state::<store::Store>();
                 if open > 0
@@ -384,6 +445,7 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             // The webview may have created it already with default permissions.
             let _ = file::private_dir(&dir);
+            diagnostics::init(&dir);
             app.manage(store::Store::new(dir.clone()));
             let sessions = sessions::Sessions::new(dir.join("known_hosts"));
             sessions.start_keygrab();
@@ -399,6 +461,10 @@ fn main() {
         // The process exits right after this event: session tasks never get to clean up.
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                // Quit without a close of the window (Cmd+Q).
+                if let Ok(dir) = app.path().app_data_dir() {
+                    window_state::save(app, &dir);
+                }
                 app.state::<sessions::Sessions>().remove_partial_downloads();
                 mstsc::forget_all();
                 if let Some(root) = sessions::staging_root(app) {
@@ -495,6 +561,81 @@ mod ipc_tests {
             invoke_key: INVOKE_KEY.into(),
         };
         get_ipc_response(w, request).map(|b| b.deserialize::<Value>().unwrap())
+    }
+
+    #[test]
+    fn a_desktop_window_gets_its_own_session_and_nothing_else() {
+        use tauri::Manager as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, w) = app(dir.path());
+        let password = json!({ "password": "Master password 123!" });
+        call(&w, "vault_create", password.clone()).unwrap();
+        let sessions = app.state::<super::sessions::Sessions>();
+        let (id, _requests) = sessions.fake_rdp();
+        let other = sessions.fake_session(false);
+        let refused = call(&w, "rdp_window_open", json!({ "id": other }));
+        assert!(refused.is_err(), "only the built-in client");
+        call(&w, "rdp_window_open", json!({ "id": id })).unwrap();
+        let own = app.get_webview_window(&format!("rdp-{id}")).unwrap();
+
+        let attach = json!({ "output": "__CHANNEL__:1" });
+        assert!(call(&w, "rdp_window_attach", attach.clone()).is_err());
+        assert_eq!(call(&own, "rdp_window_attach", attach).unwrap()["id"], id);
+        let host = json!(uuid::Uuid::new_v4());
+        sessions.set_info(id, json!({ "host": host }));
+        call(&own, "rdp_window_scaling", json!({ "mode": "2x" })).unwrap();
+        assert!(call(&own, "rdp_window_scaling", json!({ "mode": "9x" })).is_err());
+        let saved = super::file::Config::load(dir.path());
+        assert_eq!(
+            saved.rdp_scaling(host.as_str().unwrap().parse().unwrap()),
+            Some("2x".into())
+        );
+        call(&own, "vault_activity", json!({})).unwrap();
+        call(&own, "rdp_visible", json!({ "id": id, "visible": true })).unwrap();
+        call(&own, "rdp_keygrab", json!({ "id": null })).unwrap();
+
+        let denied = |cmd: &str, args: Value| {
+            let err = call(&own, cmd, args).unwrap_err();
+            let err = err.as_str().unwrap_or_default().to_owned();
+            assert!(
+                err.contains("access") || err.contains("dostępu"),
+                "{cmd}: {err}"
+            );
+        };
+        denied("tree", json!({}));
+        denied("vault_unlock", password);
+        denied("vault_events", json!({ "events": "__CHANNEL__:2" }));
+        denied("session_close", json!({ "id": id }));
+        denied("rdp_window_open", json!({ "id": id }));
+        denied("rdp_monitors_open", json!({ "id": id }));
+        denied("rdp_monitors", json!({ "host": host }));
+        denied(
+            "settings_rdp_monitors",
+            json!({ "host": host, "all": true }),
+        );
+        denied(
+            "settings_rdp_scaling",
+            json!({ "host": host, "mode": "fit" }),
+        );
+        denied("rdp_muted", json!({ "id": id, "muted": true }));
+        denied("rdp_keygrab", json!({ "id": other }));
+        denied("rdp_input", json!({ "id": other, "input": [] }));
+        denied("session_write", json!({ "id": id, "data": "x" }));
+        assert!(call(&w, "tree", json!({})).is_ok(), "the main window may");
+
+        super::page_started(&format!("rdp-{id}"), &sessions);
+        assert_eq!(sessions.count(), 2, "its load closes nothing");
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(
+            call(
+                &own,
+                "rdp_window_attach",
+                json!({ "output": "__CHANNEL__:3" })
+            )
+            .is_err()
+        );
+        super::page_started("main", &sessions);
+        assert_eq!(sessions.count(), 0);
     }
 
     #[test]
@@ -652,7 +793,7 @@ mod ipc_tests {
             "session_open",
             json!({
             "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
         )
         .unwrap();
         assert_eq!(opened["terminalType"], "VT220");
@@ -715,7 +856,7 @@ mod ipc_tests {
                 "f-login-commands",
             ),
             (
-                json!({ "sshForwards": "-L 8080:db:5432\n-D 1080" }),
+                json!({ "sshForwards": "-L 8080:db:5432\n-D 0.0.0.0:1080" }),
                 "f-forwards",
             ),
         ] {
@@ -785,6 +926,11 @@ mod ipc_tests {
             (
                 "addon_action",
                 json!({ "session": id, "id": "", "action": "", "row": "" }),
+            ),
+            (
+                "addon_terminal",
+                json!({ "session": id, "id": "", "action": "", "cols": 80, "rows": 24,
+                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
             ),
             ("sftp_take_drop", json!({ "id": id, "token": 1 })),
             ("sftp_offer", json!({ "id": id, "entries": [] })),
@@ -1074,6 +1220,57 @@ mod ipc_tests {
             assert!(own["protocol"].is_string(), "{own}");
         }
         assert_eq!([defaults("terminal"), defaults("rdp")], before);
+    }
+
+    #[test]
+    fn imported_forwards_from_putty_and_rdcman_files_approve_nothing() {
+        let _one = super::import::PICK_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let import = |source: &str, as_source, name: &str, bytes: &[u8]| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            super::import::pick_for_test(as_source, file);
+            let p = call(
+                &w,
+                "import_preview",
+                json!({ "source": source, "picked": true, "password": null }),
+            )
+            .unwrap();
+            call(
+                &w,
+                "import_apply",
+                json!({ "source": source, "picked": true, "password": null,
+                "hash": p["hash"], "withPasswords": false, "folder": name }),
+            )
+            .unwrap()
+        };
+        let reg = b"REGEDIT4\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\fw]\n\
+            \"HostName\"=\"ala@10.0.0.1\"\n\"PortForwardings\"=\"R9000=localhost:3000\"\n\
+            \"PublicKeyFile\"=\"/nie/ma/klucza\"\n";
+        let folder = import("putty", super::import::Source::Putty, "a.reg", reg);
+        let rdg = include_bytes!("import/fixtures/rdcman.rdg");
+        import("rdcman", super::import::Source::Rdcman, "a.rdg", rdg);
+        let tree = call(&w, "tree", json!({})).unwrap();
+        let top = tree.as_array().unwrap().iter().find(|n| n["id"] == folder);
+        let host = &top.unwrap()["children"][0]["id"];
+        let asked = call(
+            &w,
+            "session_open",
+            json!({ "host": host, "trust": {}, "passwords": {}, "approve": null,
+                "cols": 80, "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10", "ask": "__CHANNEL__:99" }),
+        )
+        .unwrap_err();
+        assert_eq!(asked["kind"], "confirmRun", "{asked}");
+        assert_eq!(asked["rules"], json!(["-R 9000:localhost:3000"]));
     }
 
     #[test]
@@ -1386,7 +1583,7 @@ mod ipc_tests {
             &w,
             "session_open",
             json!({ "host": k, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-                "output": "__CHANNEL__:7", "closed": "__CHANNEL__:8" }),
+                "output": "__CHANNEL__:7", "closed": "__CHANNEL__:8", "ask": "__CHANNEL__:99" }),
         )
         .unwrap_err();
         assert!(e.to_string().contains("klucz SSH"), "{e}");
@@ -1398,7 +1595,7 @@ mod ipc_tests {
                 &w,
                 "session_open",
                 json!({ "host": nu, "trust": {}, "passwords": {}, "users": users, "cols": 80,
-                    "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10" }),
+                    "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10", "ask": "__CHANNEL__:99" }),
             )
             .unwrap_err()
             .to_string()
@@ -1420,7 +1617,7 @@ mod ipc_tests {
                 &w,
                 "session_open",
                 json!({ "host": fw, "trust": {}, "passwords": {}, "approve": answer,
-                    "cols": 80, "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10" }),
+                    "cols": 80, "rows": 24, "output": "__CHANNEL__:9", "closed": "__CHANNEL__:10", "ask": "__CHANNEL__:99" }),
             )
             .unwrap_err()
         };
@@ -1629,6 +1826,7 @@ mod ipc_tests {
             ),
             ("rdp_combo", json!({ "id": 1, "combo": "ctrlAltDel" })),
             ("rdp_quality", json!({ "id": 1, "speed": "modem" })),
+            ("rdp_muted", json!({ "id": 1, "muted": true })),
             ("rdp_import", json!({ "parent": null })),
             (
                 "settings_rdp_files",
@@ -1728,6 +1926,19 @@ mod ipc_tests {
         )
         .unwrap();
         quick("root", "10.0.0.5; rm").expect_err("not an address");
+        let other = |protocol: &str| {
+            call(
+                &w,
+                "quick_host",
+                json!({ "protocol": protocol, "user": null, "address": "win", "port": null }),
+            )
+        };
+        other("vnc").expect_err("not for VNC");
+        let rdp = other("rdp").unwrap();
+        let rdp = tauri::Manager::state::<crate::store::Store>(&app)
+            .connection(serde_json::from_value(rdp).unwrap())
+            .unwrap();
+        assert_eq!(rdp.hops[0].port, 3389);
         let id = quick("root", "10.0.0.5").unwrap();
         assert_eq!(quick("root", "10.0.0.5").unwrap(), id);
         assert_ne!(quick("admin", "10.0.0.5").unwrap(), id);
@@ -1775,7 +1986,7 @@ mod ipc_tests {
                 &w,
                 "session_open_local",
                 json!({ "target": { "kind": "shell" }, "cols": 80, "rows": 24,
-                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
             )
         };
         open().expect_err("not without the hosts file");
@@ -1804,7 +2015,7 @@ mod ipc_tests {
             &w,
             "session_open_local",
             json!({ "target": { "kind": "shell" }, "approve": asked["digest"], "cols": 80,
-                "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+                "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
         )
         .unwrap();
         assert_eq!(opened["protocol"], "local");
@@ -1835,7 +2046,7 @@ mod ipc_tests {
             &w,
             "session_open_local",
             json!({ "target": { "kind": "serial", "port": "/dev/no-such-port", "baud": 9600 },
-                    "cols": 80, "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+                    "cols": 80, "rows": 24, "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
         )
         .expect_err("a missing port");
         println!("serial ports: {:?}", local::serial_ports());
@@ -1863,7 +2074,7 @@ mod ipc_tests {
                 "session_open",
                 json!({
                 "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
             )
             .unwrap()["id"]
                 .clone()
@@ -1915,6 +2126,70 @@ mod ipc_tests {
             Ok(true),
             "closed after the lock, it hangs up"
         );
+    }
+
+    #[test]
+    fn a_vnc_host_opens_as_a_desktop_and_takes_input() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let (_app, w) = app(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // RFB 3.8 without a password, a 640x480 screen, 32-bit pixels, no name.
+            s.write_all(b"RFB 003.008\n\x01\x01\0\0\0\0").unwrap();
+            s.write_all(&[2, 128, 1, 224]).unwrap();
+            s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0])
+                .unwrap();
+            s.write_all(&[0; 4]).unwrap();
+            let mut buf = [0u8; 256];
+            let mut all = Vec::new();
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                all.extend_from_slice(&buf[..n]);
+                // The press of Enter.
+                if all.windows(8).any(|w| w == [4, 1, 0, 0, 0, 0, 0xff, 0x0d]) {
+                    let _ = got_tx.send(());
+                }
+            }
+        });
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        let host = call(
+            &w,
+            "node_save",
+            json!({ "input": {
+            "id": null, "parent": null, "folder": false, "name": "v", "address": "127.0.0.1",
+            "settings": { "protocol": "vnc", "port": port, "username": null, "password": { "action": "keep" },
+                          "encoding": null, "keymap": null, "legacySsh": null, "jump": null } } }),
+        )
+        .unwrap();
+        let opened = call(
+            &w,
+            "session_open",
+            json!({
+            "host": host, "trust": {}, "passwords": {}, "cols": 800, "rows": 600,
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
+        )
+        .unwrap();
+        assert_eq!(
+            (&opened["protocol"], &opened["width"], &opened["height"]),
+            (&json!("vnc"), &json!(640), &json!(480))
+        );
+        assert!(opened["terminalType"].is_null() && opened["passwordUsed"] == json!([]));
+        let id = &opened["id"];
+        // The server's clipboard only reaches the focused session.
+        call(&w, "rdp_keygrab", json!({ "id": id })).unwrap();
+        let enter =
+            json!([{ "Key": { "code": "Enter", "key": "Enter", "down": true } }, "ReleaseAll"]);
+        call(&w, "vnc_input", json!({ "id": id, "input": enter })).unwrap();
+        got.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        call(&w, "session_close", json!({ "id": id })).unwrap();
     }
 
     #[test]
@@ -1975,7 +2250,7 @@ mod ipc_tests {
             "session_open",
             json!({
             "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
         )
         .unwrap();
         // Nobody types: IAC NOP comes anyway, every 5 s as the host says.
@@ -2025,7 +2300,7 @@ mod ipc_tests {
             "session_open",
             json!({
             "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+            "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
         )
         .unwrap()["id"]
             .clone();
@@ -2077,7 +2352,7 @@ mod ipc_tests {
                     &w,
                     "session_open",
                     json!({ "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "attempt": attempt }),
+                        "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99", "attempt": attempt }),
                 )
             })
         };
@@ -2533,7 +2808,7 @@ mod ipc_tests {
                 "session_open",
                 json!({
                 "host": host, "trust": {}, "passwords": {}, "cols": 80, "rows": 24,
-                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2" }),
+                "output": "__CHANNEL__:1", "closed": "__CHANNEL__:2", "ask": "__CHANNEL__:99" }),
             )
         };
         // No user name set: asked for (like PuTTY's "login as:"), nothing is connected.

@@ -1,0 +1,9 @@
+# TigerVNC server for the VNC tests (crates/app/src/vnc.rs). Test only, never shipped.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools \
+ && rm -rf /var/lib/apt/lists/*
+# Run: podman build --pull=never -t mugs-vnc-test crates/app/tests-data/vnc
+#      podman run -d -p 127.0.0.1::5900 [-e VNC_PASSWORD=...] mugs-vnc-test
+# VNC_PASSWORD unset: no authentication. X on TCP 6000 (no access control: publish it only on
+# 127.0.0.1) for looking at the desktop from the host.
+CMD ["sh", "-c", "if [ -n \"$VNC_PASSWORD\" ]; then printf '%s\\n' \"$VNC_PASSWORD\" | vncpasswd -f > /tmp/pw; s='-SecurityTypes VncAuth -PasswordFile /tmp/pw'; else s='-SecurityTypes None'; fi; exec Xtigervnc :0 -geometry 1024x768 -depth 24 -localhost=0 -listen tcp -ac -rfbport 5900 $s"]

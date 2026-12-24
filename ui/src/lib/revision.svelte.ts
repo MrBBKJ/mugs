@@ -7,3 +7,6 @@ export const settingsRevision = $state({ n: 0 });
  * tabs drop what the user typed or agreed to (`Connection.forget`). */
 export const answersRevision = $state({ n: 0 });
 export const forgetAnswers = () => untrack(() => answersRevision.n++);
+
+/** Set by the main window while the hosts file is locked. */
+export const appLock = { on: false };

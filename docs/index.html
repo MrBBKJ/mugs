@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mugs: SSH, Telnet and RDP session manager</title>
-  <meta name="description" content="Open source SSH, Telnet and RDP session manager for Linux, Windows and macOS, for administrators who work with many servers, old ones included.">
-  <meta property="og:title" content="Mugs: SSH, Telnet and RDP session manager">
-  <meta property="og:description" content="Open source SSH, Telnet and RDP session manager for Linux, Windows and macOS, for administrators who work with many servers, old ones included.">
+  <title>Mugs: SSH, Telnet, RDP and VNC session manager</title>
+  <meta name="description" content="Open source SSH, Telnet, RDP and VNC session manager for Linux, Windows and macOS, for administrators who look after many servers, old ones included.">
+  <meta property="og:title" content="Mugs: SSH, Telnet, RDP and VNC session manager">
+  <meta property="og:description" content="Open source SSH, Telnet, RDP and VNC session manager for Linux, Windows and macOS, for administrators who look after many servers, old ones included.">
   <meta property="og:type" content="website">
   <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f151c" media="(prefers-color-scheme: dark)">
@@ -24,8 +24,8 @@
       <button type="button" class="menu-button" popovertarget="menu">Menu</button>
       <div id="menu" class="links" popover>
         <a href="#protocols">Protocols</a>
-        <a href="#files">Files</a>
         <a href="#sessions">Sessions</a>
+        <a href="#servers">Proxmox and add-ons</a>
         <a href="#keys">Keys</a>
         <a href="#security">Security</a>
         <a href="#download">Download</a>
@@ -39,13 +39,13 @@
     <div class="hero wrap">
       <div class="hero-top">
         <div class="hero-text">
-          <h1>Every server on one table</h1>
-          <p class="lead">Mugs is an SSH, Telnet and RDP session manager for administrators who work with many servers, old ones included. Hosts sit in a folder tree on the left, sessions open as tabs on the right.</p>
+          <h1>SSH, Telnet, RDP and VNC in one window</h1>
+          <p class="lead">Mugs is a session manager for administrators who look after many servers, old ones included. Hosts sit in a folder tree, sessions open in tabs, and passwords stay in one encrypted file.</p>
           <div class="actions">
             <a class="button primary" href="#download">Download Mugs</a>
-            <a class="button" href="https://github.com/MrBBKJ/mugs" data-repo="">View the Source</a>
+            <a class="button" href="https://github.com/MrBBKJ/mugs" data-repo="">View the source</a>
           </div>
-          <p class="fine">For Linux, Windows and macOS. Open source under MIT or Apache-2.0.</p>
+          <p class="fine">For Linux, Windows and macOS. Open source, MIT or Apache-2.0.</p>
         </div>
         <svg class="mug" viewBox="230 130 615 660" width="290" height="311" aria-hidden="true">
           <path class="steam" d="M410 300c-46-42 46-78 0-128"/>
@@ -56,60 +56,76 @@
       </div>
       <div class="shot">
         <picture>
-          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/main-m-en-dark.webp" width="1180" height="1040">
-          <source media="(max-width: 640px)" srcset="assets/img/main-m-en-light.webp" width="1180" height="1040">
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/main-m-en-dark.webp" width="1440" height="1268">
+          <source media="(max-width: 640px)" srcset="assets/img/main-m-en-light.webp" width="1440" height="1268">
           <source media="(prefers-color-scheme: dark)" srcset="assets/img/main-en-dark.webp">
-          <img src="assets/img/main-en-light.webp" width="2400" height="1150" alt="Mugs with the host tree on the left and two SSH sessions side by side: AIX on the left, Debian on the right" fetchpriority="high">
+          <img src="assets/img/main-en-light.webp" width="2400" height="1150" alt="Mugs with the host tree on the left and two SSH sessions side by side: AIX and Debian" fetchpriority="high">
         </picture>
       </div>
     </div>
 
     <section id="protocols" class="wrap">
-      <h2>Three protocols in one window</h2>
+      <h2>Four protocols</h2>
       <dl class="rows">
-        <div><dt>SSH</dt><dd><p>Log in with a key file, the SSH agent, a password, an SSH certificate or Kerberos (experimental), through jump hosts when you need them. SFTP files open next to the session, ports forward both ways (<code>-L</code> and <code>-R</code>), and a dropped session reconnects by itself.</p><p>Legacy algorithms for old servers are there, but only when you turn them on.</p></dd></div>
-        <div><dt>Telnet</dt><dd><p>A built-in RFC 854 client that negotiates the terminal type and window size.</p><p>Every Telnet session shows a warning.</p></dd></div>
-        <div><dt>RDP</dt><dd><p>A built-in client (IronRDP) with sound and a desktop that resizes with the window. Text, images and files go through the clipboard; files copied on the server wait there until you save them, or land on this computer at once.</p><p>Folders and printers of this computer can be shared with the server. Full screen, scaling per host and a mode for slow links.</p><p>On Windows you can also use the system client, on its own or inside a tab.</p></dd></div>
+        <div><dt>SSH</dt><dd><p>Keys, the SSH agent, passwords, certificates and one-time codes (2FA), through jump hosts if you need them.</p><p>Port forwarding both ways (<code>-L</code>, <code>-R</code>) and a SOCKS tunnel (<code>-D</code>). Legacy algorithms for old servers stay off until you turn them on.</p></dd></div>
+        <div><dt>Telnet</dt><dd><p>A client of its own that negotiates the terminal type and window size.</p><p>Telnet is not encrypted, and every session says so.</p></dd></div>
+        <div><dt>RDP</dt><dd><p>Sound, full screen, several monitors and a clipboard for text, images and files.</p><p>A server can use chosen folders, printers and smart cards of your computer. On Windows, printers need the system client, which also works inside a tab.</p></dd></div>
+        <div><dt>VNC</dt><dd><p>Password or macOS screen sharing account, with a text clipboard.</p><p>The connection is not encrypted and the server is not checked. Mugs says so.</p></dd></div>
       </dl>
+      <p class="also">There is also a local terminal and a serial port. SSH, Telnet and RDP hosts can be set to reconnect after a drop.</p>
     </section>
 
-    <section id="files" class="wrap look flip">
+    <section id="sessions" class="wrap">
+      <h2>Type once, run it on all of them</h2>
+      <p class="intro">Put up to 16 sessions in a grid and type into several at once. The panes that take part are marked.</p>
+      <div class="shot">
+        <picture>
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/grid-m-en-dark.webp" width="1552" height="1156">
+          <source media="(max-width: 640px)" srcset="assets/img/grid-m-en-light.webp" width="1552" height="1156">
+          <source media="(prefers-color-scheme: dark)" srcset="assets/img/grid-en-dark.webp">
+          <img src="assets/img/grid-en-light.webp" width="2000" height="903" alt="Four SSH sessions in a grid; the same commands typed into all four at once" loading="lazy">
+        </picture>
+      </div>
+      <div class="facts">
+        <div><h3>Saved commands</h3><p>Keep the ones you run often and send them to a session.</p></div>
+        <div><h3>Quick connect</h3><p>Type <code>user@host</code>, <code>telnet://host</code> or <code>rdp://host</code>. The host is not saved.</p></div>
+        <div><h3>Workspaces and notes</h3><p>Save a set of tabs and panes under a name. Keep notes next to a session.</p></div>
+        <div><h3>Logs and notices</h3><p>Write sessions to a folder. Get a notice when a long command finishes.</p></div>
+      </div>
+    </section>
+
+    <section class="wrap look flip">
       <div>
         <h2>Files next to the terminal</h2>
         <div class="facts">
-          <div><h3>Browse</h3><p>An SFTP panel opens beside the SSH session and uses the same connection, jump hosts included. Go into folders and back up.</p></div>
-          <div><h3>Download</h3><p>Pick one file or several and save them to a folder you choose.</p></div>
-          <div><h3>Upload</h3><p>Send files from this computer to the open folder. Mugs asks before it replaces anything on the server.</p></div>
+          <div><h3>One connection</h3><p>The SFTP panel uses the SSH session it stands next to, jump hosts included, and can follow the folder you are in.</p></div>
+          <div><h3>Both ways</h3><p>Download files or whole folders. Drag files from your computer onto the panel to upload them. Mugs asks before it replaces anything on the server.</p></div>
         </div>
       </div>
       <div class="shot">
         <picture>
-          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/files-m-en-dark.webp" width="678" height="968">
-          <source media="(max-width: 640px)" srcset="assets/img/files-m-en-light.webp" width="678" height="968">
+          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/files-m-en-dark.webp" width="680" height="968">
+          <source media="(max-width: 640px)" srcset="assets/img/files-m-en-light.webp" width="680" height="968">
           <source media="(prefers-color-scheme: dark)" srcset="assets/img/files-en-dark.webp">
           <img src="assets/img/files-en-light.webp" width="1800" height="900" alt="An SSH session on web-01 with the /var/log folder in the SFTP panel on the right; two files are picked for download" loading="lazy">
         </picture>
       </div>
     </section>
 
-    <section id="sessions" class="wrap">
-      <h2>Type once, run it on all of them</h2>
-      <p class="intro">Split a tab side by side or one under the other, or put up to 16 sessions in a grid. Then type into several at once: the panes that take part are marked.</p>
+    <section id="servers" class="wrap look tree">
+      <div>
+        <h2>Proxmox and add-ons</h2>
+        <div class="facts">
+          <div><h3>Machines under their server</h3><p>Give Mugs an API token, and the virtual machines and containers of Proxmox VE appear in the host tree. Open the console, connect by SSH, RDP or VNC, start them or shut them down.</p></div>
+          <div><h3>Add-ons for the server you are on</h3><p>Resource monitor, services and logs, Docker, disks, network, updates and security. They are made for Linux servers; Docker also works on macOS.</p></div>
+          <div><h3>You see what will run</h3><p>An add-on shows its commands first and runs only after you approve it. The seven official ones are checked by SHA-256. You can add others from GitHub.</p></div>
+        </div>
+      </div>
       <div class="shot">
         <picture>
-          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/grid-m-en-dark.webp" width="1144" height="1158">
-          <source media="(max-width: 640px)" srcset="assets/img/grid-m-en-light.webp" width="1144" height="1158">
-          <source media="(prefers-color-scheme: dark)" srcset="assets/img/grid-en-dark.webp">
-          <img src="assets/img/grid-en-light.webp" width="2000" height="903" alt="Four SSH sessions in a grid; the same commands typed into all four at once" loading="lazy">
+          <source media="(prefers-color-scheme: dark)" srcset="assets/img/proxmox-en-dark.webp">
+          <img src="assets/img/proxmox-en-light.webp" width="542" height="632" alt="Host tree with the Proxmox server pve-01 open: one container and two virtual machines under it" loading="lazy">
         </picture>
-      </div>
-      <div class="facts">
-          <div><h3>Saved commands</h3><p>Keep the ones you run often and send them to a session.</p></div>
-          <div><h3>Search in the terminal</h3><p>Find text in the output of an SSH or Telnet session.</p></div>
-          <div><h3>A notice when it’s done</h3><p>Mugs tells you when a long command finishes.</p></div>
-          <div><h3>Session logs</h3><p>Write sessions to a folder you choose.</p></div>
-          <div><h3>Saved layouts</h3><p>Keep a set of tabs and panes under a name and open it again.</p></div>
-          <div><h3>Connection notes</h3><p>Write down what matters about a server, next to its session.</p></div>
       </div>
     </section>
 
@@ -153,89 +169,69 @@
           </table>
           <p class="visually-hidden" role="status" aria-atomic="true" data-say="{key} sends {vt} on a VT220, {aix} on aixterm and {sco} on SCO"></p>
         </div>
-        <div class="after">
-          <h3>Change any of them</h3>
-          <p class="intro">The editor shows which PC key sends which VT220 key. Keys programmed by the server (UDK) work too, and so do older character sets such as <span class="nb">ISO-8859-2</span>, CP852 and CP1250.</p>
-        </div>
-        <div class="shot" style="margin-top: 32px">
-        <picture>
-          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/keymap-m-en-dark.webp" width="950" height="556">
-          <source media="(max-width: 640px)" srcset="assets/img/keymap-m-en-light.webp" width="950" height="556">
-          <source media="(prefers-color-scheme: dark)" srcset="assets/img/keymap-en-dark.webp">
-          <img src="assets/img/keymap-en-light.webp" width="2000" height="1163" alt="Key map editor: the VT220 keyboard above the PC keyboard, F1 mapped to PF1" loading="lazy">
-        </picture>
-        </div>
+        <p class="intro after">You can change any key in an editor drawn as a keyboard. Keys programmed by the server (UDK) and older character sets such as <span class="nb">ISO-8859-2</span>, CP852 and CP1250 work too.</p>
       </div>
     </div>
 
-    <section id="security" class="wrap">
-      <h2>One hosts file, locked</h2>
-      <div class="split">
+    <section id="security" class="wrap split">
+      <div>
+        <h2>One hosts file, encrypted</h2>
         <div class="facts">
-          <div><h3>Encrypted with your master password</h3><p>Argon2id and XChaCha20-Poly1305. The file locks itself, and a YubiKey can unlock it if you set one up.</p></div>
-          <div><h3>Synced your way</h3><p>Keep the file in a shared folder. When two copies differ, you pick the version.</p></div>
-          <div><h3>Ports open only with your consent</h3><p>Port forwarding rules need your approval once on each computer, and again after any change.</p></div>
-          <div><h3>Passwords stay inside</h3><p>They never reach the interface or the logs. Data from servers and synced files is treated as untrusted and limited in size.</p></div>
+          <div><h3>Your master password</h3><p>Argon2id and XChaCha20-Poly1305. The file can lock itself when you are away, and a YubiKey can open it.</p></div>
+          <div><h3>Your own sync</h3><p>Keep the file in a shared folder. When two copies differ, you choose host by host.</p></div>
+          <div><h3>Consent on each computer</h3><p>Port forwarding, commands run after login and devices shared with an RDP server wait until you allow them on this computer. After a change Mugs asks again.</p></div>
+          <div><h3>Saved passwords stay inside</h3><p>They never reach the interface or the error log.</p></div>
         </div>
-        <div class="dialog">
-          <div class="shot">
+      </div>
+      <div class="dialog">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/img/forwards-en-dark.webp">
-          <img src="assets/img/forwards-en-light.webp" width="960" height="732" alt="Dialog asking to allow two port forwarding rules for db-01, with the buttons Cancel, Connect without this, and Allow" loading="lazy">
+          <img src="assets/img/forwards-en-light.webp" width="960" height="653" alt="Mugs asks whether to allow three port forwarding rules for db-01. Buttons: Cancel, Connect without this, Allow" loading="lazy">
         </picture>
-          </div>
-        </div>
       </div>
     </section>
 
     <section class="wrap look">
       <div>
-        <h2>Bring your hosts, pick your look</h2>
+        <h2>Bring your hosts with you</h2>
         <div class="facts">
-          <div><h3>Import</h3><p>From mRemoteNG, passwords included, from <code>~/.ssh/config</code> and <code>.rdp</code> files. Export the hosts you pick to another computer.</p></div>
-          <div><h3>Themes</h3><p>Light, dark or your own. Each host can have its own terminal look, each host or folder its own tab colour.</p></div>
-          <div><h3>Shortcuts</h3><p>Change them as you like. Moving between tabs and panes works inside a session too.</p></div>
+          <div><h3>Import</h3><p>From mRemoteNG with passwords, PuTTY, RDCMan, <code>~/.ssh/config</code> and <code>.rdp</code> files.</p></div>
+          <div><h3>Look</h3><p>Light, dark or your own theme. A host can have its own terminal look, a host or folder its own tab colour. The interface is in English and Polish.</p></div>
         </div>
       </div>
       <div class="shot">
         <picture>
-          <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="assets/img/appearance-m-en-dark.webp" width="1356" height="470">
-          <source media="(max-width: 640px)" srcset="assets/img/appearance-m-en-light.webp" width="1356" height="470">
           <source media="(prefers-color-scheme: dark)" srcset="assets/img/appearance-en-dark.webp">
-          <img src="assets/img/appearance-en-light.webp" width="1600" height="1308" alt="Settings, Appearance: six program themes" loading="lazy">
+          <img src="assets/img/appearance-en-light.webp" width="1356" height="418" alt="Program themes in Settings: as in the system, Dark, Light, Dracula, Graphite and Custom" loading="lazy">
         </picture>
       </div>
     </section>
 
     <section id="download" class="wrap download">
       <h2>Download</h2>
-      <p class="intro">Each release on GitHub has packages for all three systems and their <span class="nb">SHA-256</span> checksums. The interface is in English and Polish. The packages are not <span class="nb">code-signed</span>, so the system warns you the first time.</p>
+      <p class="intro">Mugs is developed on Linux. Automated tests run on all three systems, but the Windows and macOS builds have not been tested by hand yet.</p>
       <dl class="rows">
-        <div data-os="linux"><dt>Linux<span class="yours" hidden>Your system</span></dt><dd><p><code>.deb</code> and <code>.AppImage</code></p><p>A <code>PKGBUILD</code> for Arch Linux is in <code>packaging/arch</code>.</p></dd></div>
-        <div data-os="windows"><dt>Windows<span class="yours" hidden>Your system</span></dt><dd><p>Installer, <code>.exe</code></p><p>On first start choose “More info”, then “Run anyway”.</p></dd></div>
-        <div data-os="mac"><dt>macOS<span class="yours" hidden>Your system</span></dt><dd><p><code>.dmg</code> for Apple Silicon (M1 and newer)</p><p>On first start try to open Mugs once, then choose “Open Anyway” in System Settings, Privacy &amp; Security.</p></dd></div>
+        <div data-os="linux"><dt>Linux<span class="yours" hidden>Your system</span></dt><dd><p><code>.deb</code> or <code>.AppImage</code>, x86-64</p><p>For Arch Linux there is a <code>PKGBUILD</code> in <code>packaging/arch</code>.</p></dd></div>
+        <div data-os="windows"><dt>Windows<span class="yours" hidden>Your system</span></dt><dd><p><code>.exe</code> installer, x86-64, Windows 10 and 11</p><p>On first start choose “More info”, then “Run anyway”.</p></dd></div>
+        <div data-os="mac"><dt>macOS<span class="yours" hidden>Your system</span></dt><dd><p><code>.dmg</code> for Apple Silicon (M1 and newer)</p><p>Try to open Mugs once, then choose “Open Anyway” in System Settings, Privacy &amp; Security. Allow Local Network access when asked.</p></dd></div>
       </dl>
-      <div class="actions"><a class="button primary" href="https://github.com/MrBBKJ/mugs/releases/latest" data-repo="/releases/latest">Open Releases</a></div>
+      <div class="notes">
+        <p><b>Updating from an older version?</b> Version 0.7.1 changes the format of the hosts file, and older versions cannot open it afterwards. Update every computer that shares the file.</p>
+        <p>The system warns on first start because the packages are not code-signed. Checksums (<span class="nb">SHA-256</span>) are with each release.</p>
+      </div>
+      <div class="actions"><a class="button primary" href="https://github.com/MrBBKJ/mugs/releases/latest" data-repo="/releases/latest">Open releases</a></div>
 
       <div class="build">
-        <h3>Build it yourself</h3>
-        <div class="build-grid">
-          <div>
-            <p>Mugs is written in Rust, Tauri 2 and Svelte 5. You need stable Rust, Node.js 22 or newer with npm, and:</p>
-            <ul>
-              <li><b>Linux:</b> <code>webkit2gtk-4.1</code>, <code>libsoup-3.0</code>, <code>gtk3</code>, <code>librsvg</code>, a C compiler and <code>pkg-config</code></li><li><b>Windows:</b> Visual Studio Build Tools with “Desktop development with C++”; WebView2 is already in Windows 10 and 11</li><li><b>macOS:</b> Xcode Command Line Tools</li>
-            </ul>
-          </div>
-          <div>
-            <div class="code">
-              <pre tabindex="0"><code>git clone <span data-repo-text>https://github.com/MrBBKJ/mugs</span> mugs
+        <div>
+          <h3>Build it yourself</h3>
+          <p>You need stable Rust and Node.js 22 or newer. The <a href="https://github.com/MrBBKJ/mugs#building" data-repo="#building">README</a> lists the system libraries, packaging and tests.</p>
+        </div>
+        <div class="code">
+          <pre tabindex="0"><code>git clone <span data-repo-text>https://github.com/MrBBKJ/mugs</span> mugs
 cd mugs
 npm ci
 npm run tauri dev</code></pre>
-              <button type="button" class="copy" data-done="Copied" hidden>Copy</button>
-            </div>
-            <p class="fine">Packaging and tests are described in the <a href="https://github.com/MrBBKJ/mugs#building" data-repo="#building">README</a>.</p>
-          </div>
+          <button type="button" class="copy" data-done="Copied" hidden>Copy</button>
         </div>
       </div>
     </section>

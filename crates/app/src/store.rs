@@ -283,7 +283,7 @@ pub(crate) fn tree_error(e: TreeError) -> String {
 impl Store {
     /// [`Store::change_with`] for an edit the user made here: the approvals follow it (see
     /// [`crate::approvals::Approved::record`]). Never for what came from another file.
-    fn change_here<T>(
+    pub(crate) fn change_here<T>(
         &self,
         approved: &crate::approvals::Approved,
         // The [`Store::version`] the edited form was loaded from; `None`: no form of saved values.
@@ -521,6 +521,7 @@ pub struct Connection {
     /// file ([`connection_in`] leaves it empty).
     pub rdp_folders: Vec<crate::shared_folders::Folder>,
     pub rdp_security_keys: bool,
+    pub rdp_without_nla: bool,
     pub rdp_colors: u8,
     pub rdp_speed: model::RdpSpeed,
     /// Checked again here: the file may come from another device. `None`: protocol default.
@@ -547,7 +548,7 @@ fn quick_id(text: &str) -> Uuid {
     Uuid::from_u128(hash)
 }
 
-/// A terminal host from the quick connect field; returns the id to connect to.
+/// A host from the quick connect field; returns the id to connect to.
 #[tauri::command]
 pub fn quick_host(
     store: State<'_, Store>,
@@ -557,10 +558,10 @@ pub fn quick_host(
     port: Option<u16>,
 ) -> Res<Uuid> {
     store.require_unlocked()?;
-    if protocol == Protocol::Rdp {
+    if protocol == Protocol::Vnc {
         return Err(trs!(
-            "Szybkie łączenie działa dla SSH i Telnet.",
-            "Quick connect works for SSH and Telnet."
+            "Szybkie łączenie działa dla SSH, Telnet i RDP.",
+            "Quick connect works for SSH, Telnet and RDP."
         )
         .into());
     }
@@ -718,7 +719,9 @@ pub fn connection_in(doc: &Document, id: Uuid, file: &str) -> Res<Connection> {
         nrcs: e.nrcs.map(|n| n.value),
         answerback: e.answerback.map(|a| a.value.to_string()),
         rdp_backend: e.rdp_backend.value,
-        rdp_clipboard: e.rdp_clipboard.value,
+        // VNC (nothing checked or encrypted): only a host's own switch turns it on.
+        rdp_clipboard: e.rdp_clipboard.value
+            && (e.protocol.value != Protocol::Vnc || e.rdp_clipboard.from == model::Source::Own),
         keepalive: e.keepalive.value,
         auto_reconnect: e.auto_reconnect.value,
         connect_timeout: e.connect_timeout.value,
@@ -735,6 +738,7 @@ pub fn connection_in(doc: &Document, id: Uuid, file: &str) -> Res<Connection> {
         rdp_smart_cards: e.rdp_smart_cards.value,
         rdp_folders: Vec::new(),
         rdp_security_keys: e.rdp_security_keys.value,
+        rdp_without_nla: e.rdp_without_nla.value,
         rdp_colors: e.rdp_colors.value,
         rdp_speed: e.rdp_speed.value,
         terminal_type: e
@@ -775,7 +779,9 @@ fn hop(doc: &Document, id: Uuid) -> Res<Hop> {
         ssh_key: e.ssh_key.map(|k| k.value.to_string()),
         ssh_cert: e.ssh_cert.map(|k| k.value.to_string()),
         no_cert: false,
-        kerberos: (e.kerberos.value && e.protocol.value != Protocol::Telnet).then(|| Kerberos {
+        kerberos: (e.kerberos.value
+            && !matches!(e.protocol.value, Protocol::Telnet | Protocol::Vnc))
+        .then(|| Kerberos {
             realm: e.kerberos_realm.map(|v| v.value.to_string()),
             kdc: e.kerberos_kdc.map(|v| v.value.to_string()),
             name: e.kerberos_name.map(|v| v.value.to_string()),
@@ -803,6 +809,8 @@ pub struct TreeNode {
     /// SSH host with old algorithms on (own, else the defaults'): the weak-crypto mark.
     legacy_ssh: bool,
     has_notes: bool,
+    /// Has a Proxmox API address: its machines can be listed.
+    proxmox: bool,
     children: Vec<TreeNode>,
 }
 
@@ -823,6 +831,7 @@ fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) ->
                     tab_color: own,
                     legacy_ssh: false,
                     has_notes: !n.notes.is_empty(),
+                    proxmox: false,
                     children: tree_nodes(children, doc, own.or(above)),
                 }
             }
@@ -848,6 +857,7 @@ fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) ->
                     tab_color,
                     legacy_ssh,
                     has_notes: !n.notes.is_empty(),
+                    proxmox: n.settings.proxmox_url.is_some(),
                     children: vec![],
                 }
             }
@@ -914,6 +924,7 @@ pub struct EffectiveView {
     rdp_printers: Val<bool>,
     rdp_smart_cards: Val<bool>,
     rdp_security_keys: Val<bool>,
+    rdp_without_nla: Val<bool>,
     rdp_colors: Val<u8>,
     rdp_speed: Val<model::RdpSpeed>,
     /// `None`: the protocol's default (SSH xterm-256color, Telnet XTERM).
@@ -1036,6 +1047,7 @@ fn view(doc: &Document, e: Effective<'_>) -> EffectiveView {
         rdp_printers: val(e.rdp_printers),
         rdp_smart_cards: val(e.rdp_smart_cards),
         rdp_security_keys: val(e.rdp_security_keys),
+        rdp_without_nla: val(e.rdp_without_nla),
         rdp_colors: val(e.rdp_colors),
         rdp_speed: val(e.rdp_speed),
         terminal_type: e.terminal_type.map(|t| Val {
@@ -1112,6 +1124,7 @@ pub struct OwnSettings {
     rdp_printers: Option<bool>,
     rdp_smart_cards: Option<bool>,
     rdp_security_keys: Option<bool>,
+    rdp_without_nla: Option<bool>,
     rdp_colors: Option<u8>,
     rdp_speed: Option<model::RdpSpeed>,
     terminal_type: Option<String>,
@@ -1250,6 +1263,7 @@ fn own_settings(settings: &Settings) -> OwnSettings {
         rdp_printers: settings.rdp_printers,
         rdp_smart_cards: settings.rdp_smart_cards,
         rdp_security_keys: settings.rdp_security_keys,
+        rdp_without_nla: settings.rdp_without_nla,
         rdp_colors: settings.rdp_colors,
         rdp_speed: settings.rdp_speed,
         terminal_type: settings.terminal_type.clone(),
@@ -1348,6 +1362,8 @@ pub struct SettingsInput {
     #[serde(default)]
     rdp_security_keys: Option<bool>,
     #[serde(default)]
+    rdp_without_nla: Option<bool>,
+    #[serde(default)]
     rdp_colors: Option<u8>,
     #[serde(default)]
     rdp_speed: Option<model::RdpSpeed>,
@@ -1399,6 +1415,7 @@ pub(crate) fn saved_defaults(s: &Settings) -> Result<Settings, String> {
         rdp_printers: s.rdp_printers,
         rdp_smart_cards: s.rdp_smart_cards,
         rdp_security_keys: s.rdp_security_keys,
+        rdp_without_nla: s.rdp_without_nla,
         rdp_colors: s.rdp_colors,
         rdp_speed: s.rdp_speed,
         terminal_type: s.terminal_type.clone(),
@@ -1576,8 +1593,8 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
         return Err(SaveError::at(
             "f-forwards",
             tr!(
-                "Przekierowanie portów, wiersz {}: zapisz jako -L [adres:]port:host:port albo -R [adres:]port:host:port (najwyżej {} reguł).",
-                "Port forwarding, line {}: write it as -L [address:]port:host:port or -R [address:]port:host:port (at most {} rules).",
+                "Przekierowanie portów, wiersz {}: zapisz jako -L [adres:]port:host:port, -R [adres:]port:host:port albo -D [adres:]port (-D tylko na tym komputerze; najwyżej {} reguł).",
+                "Port forwarding, line {}: write it as -L [address:]port:host:port, -R [address:]port:host:port or -D [address:]port (-D on this computer only; at most {} rules).",
                 line,
                 model::MAX_FORWARDS
             ),
@@ -1809,6 +1826,7 @@ fn apply(s: &mut Settings, input: SettingsInput) {
     s.rdp_printers = input.rdp_printers;
     s.rdp_smart_cards = input.rdp_smart_cards;
     s.rdp_security_keys = input.rdp_security_keys;
+    s.rdp_without_nla = input.rdp_without_nla;
     s.rdp_colors = input.rdp_colors;
     s.rdp_speed = input.rdp_speed;
     s.terminal_type = terminal_type(input.terminal_type.as_deref());
@@ -2640,6 +2658,7 @@ mod tests {
             rdp_printers: None,
             rdp_smart_cards: None,
             rdp_security_keys: None,
+            rdp_without_nla: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,
@@ -2704,6 +2723,7 @@ mod tests {
             rdp_printers: None,
             rdp_smart_cards: None,
             rdp_security_keys: None,
+            rdp_without_nla: None,
             rdp_colors: None,
             rdp_speed: None,
             terminal_type: None,

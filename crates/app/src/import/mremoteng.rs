@@ -24,8 +24,8 @@ use model::Protocol;
 use zeroize::Zeroizing;
 
 use super::{
-    Host, Item, ItemKind, MAX_ITEMS, MAX_LEVELS, Parsed, Passwords, Skipped, clean_name,
-    clean_user, skip_into,
+    Host, Item, ItemKind, MAX_ITEMS, MAX_LEVELS, Parsed, Passwords, Skipped, bad_address, bad_name,
+    clean_name, clean_user, skip_into,
 };
 
 /// mRemoteNG's password when the user set none.
@@ -288,15 +288,7 @@ fn nodes(
             continue;
         }
         let Some(name) = clean_name(raw_name) else {
-            skip(
-                skipped,
-                raw_name,
-                trs!(
-                    "nazwa nie nadaje się do drzewa",
-                    "the name cannot be used in the tree"
-                )
-                .into(),
-            );
+            skip(skipped, raw_name, bad_name().into());
             continue;
         };
         let inherit = |what: &str| {
@@ -384,14 +376,7 @@ fn nodes(
         };
         let address = n.attribute("Hostname").unwrap_or("").trim();
         let Ok(address) = model::check_address(address).map(str::to_string) else {
-            skip(
-                skipped,
-                &name,
-                tr!(
-                    "niepoprawny albo pusty adres „{address}”",
-                    "invalid or empty address “{address}”"
-                ),
-            );
+            skip(skipped, &name, bad_address(address));
             continue;
         };
         let user = match (protocol, here.user.trim(), here.domain.trim()) {
@@ -445,6 +430,7 @@ fn nodes(
                 password,
                 ssh_key: None,
                 jump: None,
+                forwards: None,
             })),
         });
     }

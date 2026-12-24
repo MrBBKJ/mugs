@@ -36,33 +36,41 @@ jobs:
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
               --title "Mugs ${TAG#v}" --notes-file - <<'EOF'
-          SSH, Telnet and RDP session manager. The interface is in English and Polish.
+          SSH, Telnet, RDP and VNC session manager for Linux, Windows and macOS, in English and Polish.
+
+          **Before you update:** the hosts file gets a new format (10), and older versions cannot open it after 0.7.1 has saved it. Update every computer that shares the file.
 
           **What's new**
 
-          - RDP: share folders and printers of this computer (Linux, macOS), full screen, scale per host, low-bandwidth mode
-          - SSH certificates and trusted authorities; Kerberos (experimental)
-          - Saved layouts, connection notes, host status, import of `.rdp` files, export with a choice
-          - Rebuilt settings, smaller programs
-          - Security fixes after an audit; saved commands ask once for your approval on each computer
+          - **VNC:** built-in client. The connection is not encrypted and the server is not checked
+          - **Proxmox VE:** virtual machines and containers in the host tree, with console, SSH, RDP, VNC, start and shutdown
+          - **Add-ons:** seven official ones for Linux servers (resource monitor, services and logs, Docker, disks, network, updates, security); each shows its commands and runs only after you approve it
+          - **SSH:** SOCKS tunnel (`-D`), one-time codes (2FA), new password when the server demands one
+          - **RDP:** a window of its own, several monitors, reconnect, `rdp://` in quick connect, servers without NLA
+          - **SFTP:** download whole folders
+          - **Import:** PuTTY and RDCMan
+          - **Sync:** conflicts resolved host by host
+          - **Program:** local error log, the window size is remembered
 
-          The hosts file changes format: versions before 0.7.0 cannot open it after 0.7.0 has saved it.
-          Update all computers that share the file.
+          KDE's remote desktop server needs the host option "Allow without NLA", and H.264 on the server (on Fedora, for example, the full ffmpeg from RPM Fusion).
+
+          **Download**
 
           | System | File |
           |---|---|
           | macOS, Apple Silicon (M1 and newer) | `Mugs_*_aarch64.dmg` |
-          | Windows 10/11 | `Mugs_*_x64-setup.exe` |
-          | Linux (Debian, Ubuntu) | `mugs_*_amd64.deb` |
-          | Linux (any) | `mugs_*_amd64.AppImage` |
+          | Windows 10 and 11, x86-64 | `Mugs_*_x64-setup.exe` |
+          | Linux, x86-64 (Debian, Ubuntu) | `mugs_*_amd64.deb` |
+          | Linux, x86-64 (others) | `mugs_*_amd64.AppImage` |
 
-          The packages are not code-signed. **macOS:** drag Mugs to Applications and try to open it
-          once, then choose *Open Anyway* in System Settings, Privacy & Security. Allow *Local Network* access when asked, or
-          SSH to machines on your network fails with "No route to host". **Windows:**
-          SmartScreen: *More info* → *Run anyway*.
+          The packages are not code-signed, so the system warns on first start.
 
-          `SHA256SUMS` lists the checksums of all files. `gh attestation verify <file> --repo MrBBKJ/mugs`
-          shows that a file was built on GitHub from this repository.
+          - **Windows:** in SmartScreen choose *More info*, then *Run anyway*
+          - **macOS:** drag Mugs to Applications and try to open it once, then choose *Open Anyway* in System Settings, Privacy & Security. Allow *Local Network* access when asked, or SSH to machines on your network fails with "No route to host"
+
+          Automated tests run on all three systems. The Windows and macOS builds have not been tested by hand yet.
+
+          `SHA256SUMS` lists the checksums of all files. `gh attestation verify <file> --repo MrBBKJ/mugs` shows that a file was built on GitHub from this repository.
           EOF
           fi
 
@@ -94,7 +102,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -104,7 +112,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
           cache: npm
@@ -145,7 +153,7 @@ jobs:
           ls -l dist
           [ -n "$(ls dist)" ]
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mugs-${{ matrix.name }}
           path: dist/*
@@ -161,7 +169,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mugs-*
           path: dist
@@ -181,7 +189,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mugs-*
           path: dist

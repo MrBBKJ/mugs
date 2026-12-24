@@ -24,9 +24,10 @@
   import WarningBar from './WarningBar.svelte';
   import FilesPanel from './FilesPanel.svelte';
   import AddonView from './AddonView.svelte';
+  import { addonHost, isAddonHost, type AddonRun } from './addons';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, addons = [], onaddons, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, addons = [], onaddons, onrun, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -55,6 +56,8 @@
     /** Allowed addons (SSH), and their panel for the tab bar. */
     addons?: Addon[];
     onaddons?: (panel: { session: number; open: boolean; toggle: () => void }) => void;
+    /** An add-on's action wants a terminal of its own: the host id of its tab. */
+    onrun?: (host: string) => void;
     /** Columns × rows now (for the pane header). */
     onsize?: (cols: number, rows: number) => void;
     /** The host's name, for the automatic log file. */
@@ -70,6 +73,10 @@
   let side = $state<'files' | 'addons' | null>(null);
   // The last addon removed: the panel goes and does not come back by itself.
   $effect(() => { if (!addons.length && untrack(() => side) === 'addons') side = null; });
+
+  /** An add-on's terminal: its command ran once, nothing connects it again. */
+  const once = $derived(isAddonHost(host));
+  const runTerminal = (run: Omit<AddonRun, 'address'>) => onrun?.(addonHost({ ...run, address: name }));
 
   let box: HTMLDivElement;
   let view: HTMLDivElement;
@@ -163,7 +170,7 @@
     term.options.windowOptions = { ...term.options.windowOptions, setWinLines: false };
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: term.cols, rows: term.rows },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, ask: conn.asker(), cols: term.cols, rows: term.rows },
       (bytes) => {
         if (mine !== turn) return;
         // ENQ: the server asks for the answerback message.
@@ -718,17 +725,17 @@
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     <!-- Not of a lost session; a new one reads its folder afresh. -->
     {#if side === 'files' && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
-    {#if side === 'addons' && addons.length && opened && conn.stage === 'open'}{#key opened.id}<AddonView session={opened.id} {addons} {active} {locked} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
+    {#if side === 'addons' && addons.length && opened && conn.stage === 'open'}{#key opened.id}<AddonView session={opened.id} {addons} {active} {locked} onterminal={runTerminal} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
   </div>
   {#if review}
     <div class="review" role="status">
       <span class="why">{conn.stage === 'connecting' ? t('session.connecting') : conn.stage === 'retry' ? t('session.retry.text', { message: conn.message, s: conn.countdown, try: conn.retries }) : conn.message}</span>
       <button type="button" onclick={() => (reviewing = false)}>{t('session.review.back')}</button>
       {#if conn.stage === 'connecting'}<button type="button" onclick={() => conn.cancel()}>{t('session.stop')}</button>
-      {:else}<button type="button" onclick={reconnectNow}>{t(conn.stage === 'retry' ? 'session.retry.now' : 'session.reconnect')}</button>{/if}
+      {:else if !once}<button type="button" onclick={reconnectNow}>{t(conn.stage === 'retry' ? 'session.retry.now' : 'session.reconnect')}</button>{/if}
     </div>
   {:else}
-    <SessionOverlay {conn} {ongiveup} keyboard={active && keyboard}
+    <SessionOverlay {conn} {ongiveup} {once} keyboard={active && keyboard}
       onreview={opened ? () => { reviewing = true; term.focus(); } : undefined} />
   {/if}
   {#if pasteAsk}

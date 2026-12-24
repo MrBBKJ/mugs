@@ -17,6 +17,7 @@ const BY_PROTOCOL: Record<Protocol, SectionId[]> = {
   ssh: ['ogolne', 'terminal', 'wyglad', 'zaawansowane'],
   telnet: ['ogolne', 'terminal', 'wyglad', 'zaawansowane'],
   rdp: ['ogolne', 'pulpit', 'zasoby', 'zaawansowane'],
+  vnc: ['ogolne', 'zasoby', 'zaawansowane'],
 };
 
 /** The sections of a host's editor for its protocol (the fields of the others stay hidden, not erased). */

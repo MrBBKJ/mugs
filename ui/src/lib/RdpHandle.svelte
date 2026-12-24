@@ -27,18 +27,19 @@
   import { t } from './i18n';
 
   /** The desktop's area with a panel over its top edge: hidden until the mouse rests there. */
-  let { enabled, scaling, speed, slower, weakSeen = $bindable(), oncombo, onscaling, onspeed, onescape, full = false, shares, onfull, children }: {
+  let { enabled, scaling, speed = null, slower = null, weakSeen = $bindable(), oncombo, onscaling, onspeed, onescape, full = false, shares, onfull, onback, onmonitors, spread = false, children }: {
     /** There is a desktop to act on; otherwise there is no handle at all. */
     enabled: boolean;
-    scaling: RdpScaling;
-    speed: RdpSpeed | null;
+    /** Without it (VNC) there is no scaling row; without `speed`, no quality row. */
+    scaling?: RdpScaling;
+    speed?: RdpSpeed | null;
     /** The link is weak: the mode to offer. */
-    slower: RdpSpeed | null;
+    slower?: RdpSpeed | null;
     /** The panel was opened since: the warning does not come out by itself again. */
-    weakSeen: boolean;
+    weakSeen?: boolean;
     oncombo: (c: RdpCombo) => void;
-    onscaling: (s: RdpScaling) => void;
-    onspeed: (s: RdpSpeed) => void;
+    onscaling?: (s: RdpScaling) => void;
+    onspeed?: (s: RdpSpeed) => void;
     /** Closed with Esc: the desktop gets the keyboard back. */
     onescape: () => void;
     /** The desktop fills the screen. */
@@ -46,6 +47,12 @@
     /** What the server has of this computer's disks: said here while the status bar is away. */
     shares?: 'drives' | 'folders';
     onfull: (on: boolean) => void;
+    /** This is a desktop's own window: back to its tab. */
+    onback?: () => void;
+    /** Takes the desktop over every monitor. */
+    onmonitors?: () => void;
+    /** A monitor's window of such a desktop: full screen, at its own size. */
+    spread?: boolean;
     children: Snippet;
   } = $props();
 
@@ -137,33 +144,45 @@
           {#if warned}
             <div class="switch note" title={warned}><Icon name="alert" size={14} />{t(shares === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</div>
           {/if}
-          <button type="button" class="switch plain" onclick={() => { onfull(!full); close(); }}>
-            <Icon name={full ? 'minimize' : 'maximize'} size={14} />{t(full ? 'session.rdp.unfull' : 'session.rdp.full')}</button>
+          {#if !spread}
+            <button type="button" class="switch plain" onclick={() => { onfull(!full); close(); }}>
+              <Icon name={full ? 'minimize' : 'maximize'} size={14} />{t(full ? 'session.rdp.unfull' : 'session.rdp.full')}</button>
+          {/if}
+          {#if onmonitors}
+            <button type="button" class="switch plain" onclick={() => { close(); onmonitors(); }}>
+              <Icon name="monitor" size={14} />{t('session.rdp.allMonitors')}</button>
+          {/if}
+          {#if onback}
+            <button type="button" class="switch plain" onclick={() => { close(); onback(); }}>
+              <Icon name="popIn" size={14} />{t('session.rdp.back')}</button>
+          {/if}
           <button type="button" class="switch plain" onclick={() => pin(!pinned)}>
             <Icon name="pin" size={14} />{t(pinned ? 'session.rdp.unpin' : 'session.rdp.pin')}</button>
           {#if slower}
             <button type="button" class="switch" title={t('session.rdp.weakTo', { mode: SPEEDS[slower] })}
-              onclick={() => { onspeed(slower); close(); }}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
+              onclick={() => { onspeed?.(slower); close(); }}><Icon name="alert" size={14} />{t('session.rdp.weak')}</button>
           {/if}
           <div class="combos">
             {#each COMBOS as [c, keys] (c)}
               <button type="button" title={t('session.rdp.send', { keys })} onclick={() => { oncombo(c); close(); }}>{keys}</button>
             {/each}
           </div>
-          <div class="row">
-            <span class="what" title={t('session.rdp.scaling')}><Icon name="monitor" /></span>
-            <div class="seg" role="group" aria-label={t('session.rdp.scaling')}>
-              {#each Object.entries(RDP_SCALINGS) as [v, label] (v)}
-                <button type="button" aria-pressed={v === scaling} onclick={() => v !== scaling && onscaling(v as RdpScaling)}>{label}</button>
-              {/each}
+          {#if !spread && scaling}
+            <div class="row">
+              <span class="what" title={t('session.rdp.scaling')}><Icon name="monitor" /></span>
+              <div class="seg" role="group" aria-label={t('session.rdp.scaling')}>
+                {#each Object.entries(RDP_SCALINGS) as [v, label] (v)}
+                  <button type="button" aria-pressed={v === scaling} onclick={() => v !== scaling && onscaling?.(v as RdpScaling)}>{label}</button>
+                {/each}
+              </div>
             </div>
-          </div>
+          {/if}
           {#if speed}
             <div class="row">
               <span class="what" title={t('session.rdp.quality')}><Icon name="gauge" /></span>
               <div class="seg" role="group" aria-label={t('session.rdp.quality')}>
                 {#each Object.entries(SPEEDS) as [v, label] (v)}
-                  <button type="button" aria-pressed={v === speed} onclick={() => { if (v !== speed) { onspeed(v as RdpSpeed); close(); } }}>{label}</button>
+                  <button type="button" aria-pressed={v === speed} onclick={() => { if (v !== speed) { onspeed?.(v as RdpSpeed); close(); } }}>{label}</button>
                 {/each}
               </div>
             </div>

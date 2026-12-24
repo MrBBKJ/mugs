@@ -21,7 +21,7 @@
   let error = $state('');
   /** Reading a folder (transfers run beside it). */
   let busy = $state(false);
-  /** Files picked for download (by their raw names). */
+  /** Files and folders picked for download (by their raw names). */
   let picked = $state<Set<string>>(new Set());
   /** Lives beside the panel: closing it does not drop what waits. */
   const queue = untrack(() => transfers(id));
@@ -237,10 +237,12 @@
 
   <div class="list" role="list">
     {#each listing?.entries ?? [] as e, i (i)}
-      <div role="listitem">
+      <div role="listitem" class={{ row: e.dir }}>
         {#if e.dir}
-          <button type="button" class="f" disabled={busy} onclick={() => load(listing!.path, e.raw)}
-            title={t('session.sftp.open', { name: e.name })}><span class="ic dir"><Icon name="folder" size={16} /></span><span class="n">{e.name}</span></button>
+          <button type="button" class={['pickdir', { on: picked.has(e.raw) }]} aria-pressed={picked.has(e.raw)} onclick={() => toggle(e.raw)}
+            title={t('session.sftp.pick', { name: e.name })} aria-label={t('session.sftp.pick', { name: e.name })}><Icon name={picked.has(e.raw) ? 'check' : 'folder'} size={16} /></button>
+          <button type="button" class={['f', { on: picked.has(e.raw) }]} disabled={busy} onclick={() => load(listing!.path, e.raw)}
+            title={t('session.sftp.open', { name: e.name })}><span class="n">{e.name}</span></button>
         {:else}
           <button type="button" class={['f', { on: picked.has(e.raw) }]} aria-pressed={picked.has(e.raw)} onclick={() => toggle(e.raw)}
             title={date(e.modified)}><span class="ic"><Icon name={picked.has(e.raw) ? 'check' : 'file'} size={16} /></span><span class="n">{e.name}</span><span class="m">{e.size === null ? '' : bytes(e.size)}</span></button>
@@ -305,7 +307,14 @@
   }
   .f:hover:not(:disabled), .f.on { background: var(--muted); }
   .ic { display: grid; flex: none; color: var(--fg-muted); }
-  .ic.dir, .f.on .ic { color: var(--accent); }
+  .f.on .ic { color: var(--accent); }
+  .row { display: flex; }
+  .row .f { flex: 1; min-width: 0; }
+  .pickdir {
+    flex: none; width: var(--control-h); height: var(--control-h); display: grid; place-items: center; padding: 0;
+    border: 0; border-radius: var(--radius-sm); background: none; color: var(--accent);
+  }
+  .pickdir:hover, .pickdir.on { background: var(--muted); }
   .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .m { flex: none; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
   .hint { margin: var(--space-2); }

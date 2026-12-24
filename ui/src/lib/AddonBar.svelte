@@ -15,20 +15,23 @@
 
   let own = $state<AddonData | null>(null);
   let visible = $state(document.visibilityState === 'visible');
-  // The panel showing this addon reads it already.
-  const covered = $derived(feed.panel[session]?.id === addon.id);
+  /** The first view with meters is the bar's. */
+  const shown = $derived(addon.views.find((v) => v.meters.length));
+  const view = $derived(shown?.id ?? '');
+  // The panel showing this view reads it already.
+  const covered = $derived(feed.panel[session]?.id === addon.id && feed.panel[session]?.view === view);
   const id = $derived(addon.id);
   const every = $derived(addon.interval);
   $effect(() => {
-    void [session, id, every];
+    void [session, id, view, every];
     // Never old numbers: they go whenever reading starts or stops.
     own = null;
-    if (covered || locked || !visible) return;
-    return untrack(() => poll(session, id, every, (got) => (own = got)));
+    if (!view || covered || locked || !visible) return;
+    return untrack(() => poll(session, id, view, every, (got) => (own = got)));
   });
   const meters = $derived(((covered ? feed.panel[session]?.got : own)?.meters ?? []).map((m) => ({
     id: m.id,
-    label: addon.meters.find((x) => x.id === m.id)?.label[language.lang] ?? m.id,
+    label: shown?.meters.find((x) => x.id === m.id)?.label[language.lang] ?? m.id,
     ...reading(m.value, m.max, m.unit),
   })));
 </script>

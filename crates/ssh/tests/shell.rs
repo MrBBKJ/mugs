@@ -10,7 +10,7 @@ use russh::keys::{Certificate, PrivateKey, decode_secret_key};
 use russh::server::{
     self, Auth, ChannelOpenHandle, Msg, Session as ServerSession, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, Preferred, cipher, kex, mac};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred, cipher, kex, mac};
 use ssh::{
     Cert, CertState, Error, ExecError, Forward, Hop, HopError, KeyFile, Options, Output, Session,
     Target, cert_info, known_hosts,
@@ -29,8 +29,72 @@ struct EchoShell {
     channels: std::collections::HashMap<ChannelId, Channel<Msg>>,
     /// Keyboard-interactive lets anyone in after one round with no questions.
     open_interactive: bool,
+    /// Logins that need more than one step, and how far this connection got.
+    mfa: Option<Mfa>,
+    step: u32,
     /// Tunnel opens to [`STALL`] kept unanswered (a bastion that never replies).
     stalled: Vec<ChannelOpenHandle>,
+}
+
+/// The password of every server here is "secret", the one-time code "123456".
+#[derive(Clone, Copy, PartialEq)]
+enum Mfa {
+    PasswordThenCode,
+    KeyThenCode,
+    /// The second step looks like the password again, and shows what is typed.
+    PasswordThenPassword,
+    /// As PAM with an expired password, all of it over keyboard-interactive.
+    Change,
+}
+
+fn partial() -> Auth {
+    Auth::Reject {
+        proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])),
+        partial_success: true,
+    }
+}
+
+fn ask(instructions: &'static str, prompts: &[&'static str]) -> Auth {
+    Auth::Partial {
+        name: "".into(),
+        instructions: instructions.into(),
+        prompts: prompts.iter().map(|p| ((*p).into(), false)).collect(),
+    }
+}
+
+impl EchoShell {
+    fn interactive(&mut self, mfa: Mfa, answers: Vec<String>) -> Auth {
+        self.step += 1;
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        match (mfa, self.step, &answers[..]) {
+            (Mfa::PasswordThenCode, 1, _) => ask("", &["Verification code:"]),
+            // A code the server lets the user see.
+            (Mfa::KeyThenCode, 1, _) => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Verification code:".into(), true)].into(),
+            },
+            (Mfa::PasswordThenCode | Mfa::KeyThenCode, 2, ["123456"]) => Auth::Accept,
+            (Mfa::PasswordThenPassword, 1, _) => ask("", &["Password:"]),
+            (Mfa::PasswordThenPassword, 2, ["123456"]) => Auth::Accept,
+            (Mfa::Change, 1, _) => ask("", &["Password:"]),
+            (Mfa::Change, 2, ["secret"]) => ask("Change your password\x1b[31m\u{202e} now.", &[]),
+            (Mfa::Change, 3, []) => ask("", &["Current password:"]),
+            (Mfa::Change, 4, ["secret"]) => ask("", &["New password:", "Retype new password:"]),
+            (Mfa::Change, 5, ["n3w-pass", "n3w-pass"]) => Auth::Accept,
+            _ => Auth::reject(),
+        }
+    }
+}
+
+async fn server_mfa(mfa: Mfa) -> u16 {
+    let mut config = server::Config::default();
+    config.keys = vec![host_key("host_a")];
+    serve_with(config, move || EchoShell {
+        mfa: Some(mfa),
+        ..Default::default()
+    })
+    .await
 }
 
 /// What the client said when this server opened a forwarded-tcpip channel on a port nobody
@@ -64,11 +128,19 @@ impl server::Handler for EchoShell {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        Ok(if user == "admin" && password == "secret" {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        Ok(
+            if matches!(
+                self.mfa,
+                Some(Mfa::PasswordThenCode | Mfa::PasswordThenPassword)
+            ) && password == "secret"
+            {
+                partial()
+            } else if self.mfa.is_none() && user == "admin" && password == "secret" {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            },
+        )
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -77,6 +149,14 @@ impl server::Handler for EchoShell {
         _submethods: &str,
         response: Option<server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
+        if let Some(mfa) = self.mfa {
+            let answers = response
+                .into_iter()
+                .flatten()
+                .map(|a| String::from_utf8_lossy(&a).into_owned())
+                .collect();
+            return Ok(self.interactive(mfa, answers));
+        }
         Ok(match (self.open_interactive, response) {
             (false, _) => Auth::reject(),
             (true, None) => Auth::Partial {
@@ -99,6 +179,9 @@ impl server::Handler for EchoShell {
             include_str!("fixtures/client_ed25519_enc.pub"),
         ]
         .map(|k| russh::keys::PublicKey::from_openssh(k.trim()).unwrap());
+        if self.mfa == Some(Mfa::KeyThenCode) {
+            return Ok(partial());
+        }
         Ok(
             if user == "admin"
                 && allowed
@@ -156,6 +239,11 @@ impl server::Handler for EchoShell {
             self.stalled.push(reply);
             return Ok(());
         }
+        // Names only this server knows: the client must not resolve them itself.
+        let host = match host {
+            "only-on-server.test" | "2001:db8::1" => "127.0.0.1",
+            other => other,
+        };
         let Ok(mut tcp) = tokio::net::TcpStream::connect((host, port as u16)).await else {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
@@ -252,6 +340,9 @@ impl server::Handler for EchoShell {
         if data.starts_with(b"echo") {
             self.echo.insert(channel, data.to_vec());
             return session.channel_success(channel);
+        }
+        if data == b"term" {
+            self.shells.insert(channel);
         }
         match data {
             b"no" => return session.channel_failure(channel),
@@ -371,7 +462,18 @@ async fn server_with_keys(
     serve(config, open_interactive).await
 }
 
-async fn serve(mut config: server::Config, open_interactive: bool) -> u16 {
+async fn serve(config: server::Config, open_interactive: bool) -> u16 {
+    serve_with(config, move || EchoShell {
+        open_interactive,
+        ..Default::default()
+    })
+    .await
+}
+
+async fn serve_with(
+    mut config: server::Config,
+    handler: impl Fn() -> EchoShell + Send + 'static,
+) -> u16 {
     config.auth_rejection_time = Duration::ZERO;
     config.auth_rejection_time_initial = Some(Duration::ZERO);
     let config = Arc::new(config);
@@ -380,17 +482,9 @@ async fn serve(mut config: server::Config, open_interactive: bool) -> u16 {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let config = config.clone();
+            let handler = handler();
             tokio::spawn(async move {
-                if let Ok(running) = server::run_stream(
-                    config,
-                    stream,
-                    EchoShell {
-                        open_interactive,
-                        ..Default::default()
-                    },
-                )
-                .await
-                {
+                if let Ok(running) = server::run_stream(config, stream, handler).await {
                     let _ = running.await;
                 }
             });
@@ -434,6 +528,7 @@ fn opts(known_hosts: &std::path::Path) -> Options {
         rows: 24,
         term: ssh::DEFAULT_TERM.into(),
         forwards: Vec::new(),
+        ask: None,
     }
 }
 
@@ -779,6 +874,39 @@ async fn trust_given_for_the_bastion_does_not_cover_the_host_behind_it() {
     t.trust = Some(fa);
     let r = connect(vec![b, t], opts(&kh)).await;
     assert_eq!(r.err(), err(1, unknown(fb)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_terminal_runs_beside_the_shell_and_closes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let Some(HopError {
+        error: Error::UnknownHostKey { fingerprint, .. },
+        ..
+    }) = connect(vec![hop(port, Some("secret"))], opts(&kh))
+        .await
+        .err()
+    else {
+        panic!("first use asks for the key")
+    };
+    let h = trusting(hop(port, Some("secret")), &fingerprint);
+    let mut s = connect(vec![h], opts(&kh)).await.unwrap();
+    let refused = s.input.terminal("no".into(), "xterm", 80, 24).await;
+    assert_eq!(refused.err(), Some(ssh::ExecError::Refused));
+    let (term, mut out) = s
+        .input
+        .terminal("term".into(), "xterm", 80, 24)
+        .await
+        .unwrap();
+    term.send(b"typed").await.unwrap();
+    read_until(&mut out, "typed").await;
+    term.resize(100, 30).await.unwrap();
+    read_until(&mut out, "size 100x30").await;
+    term.close().await;
+    s.input.send(b"still here").await.unwrap();
+    read_until(&mut s.output, "still here").await;
+    s.input.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1179,11 +1307,11 @@ async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
         remote,
         bind: None,
         bind_port,
-        host: "127.0.0.1".into(),
-        port: echo,
+        target: Some(("127.0.0.1".into(), echo)),
     };
     let o = Options {
         forwards: vec![rule(false, local), rule(true, remote), rule(false, busy)],
+        ask: None,
         ..opts(&kh)
     };
     let mut s = connect(vec![trusting(hop(port, Some("secret")), &fp)], o)
@@ -1226,6 +1354,181 @@ async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .is_err()
+    );
+}
+
+/// Sends `bytes` to the proxy and returns all it answers until it closes the connection.
+async fn socks_answer(port: u16, bytes: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(bytes).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut answer))
+        .await
+        .expect("the proxy did not close")
+        .unwrap();
+    answer
+}
+
+/// Greets the proxy and asks for CONNECT to `address` (type byte and address); returns the
+/// connection and the reply code.
+async fn socks_connect(port: u16, address: &[u8], to: u16) -> (tokio::net::TcpStream, u8) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(&[5, 2, 2, 0]).await.unwrap();
+    let mut chosen = [0u8; 2];
+    s.read_exact(&mut chosen).await.unwrap();
+    assert_eq!(chosen, [5, 0]);
+    let request = [&[5, 1, 0], address, &to.to_be_bytes()].concat();
+    s.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut reply))
+        .await
+        .expect("no reply")
+        .unwrap();
+    (s, reply[1])
+}
+
+/// The proxy drops the connection (a clean end or a reset).
+async fn closed(s: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let read = tokio::time::timeout(Duration::from_secs(15), s.read(&mut [0u8; 8]))
+        .await
+        .expect("still open");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_forward_connects_refuses_the_rest_and_ends_with_the_session() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let key = host_key("host_a");
+    let port = server(key.clone()).await;
+    learn_known_hosts_path("127.0.0.1", port, key.public_key(), &kh).unwrap();
+    let echo = echo_server().await;
+    let (socks, open) = (free_port(), free_port());
+    let rule = |bind: Option<&str>, bind_port| Forward {
+        remote: false,
+        bind: bind.map(Into::into),
+        bind_port,
+        target: None,
+    };
+    let o = Options {
+        forwards: vec![rule(None, socks), rule(Some("0.0.0.0"), open)],
+        ask: None,
+        ..opts(&kh)
+    };
+    let mut session = connect(vec![hop(port, Some("secret"))], o).await.unwrap();
+    let notes = read_until(&mut session.output, &format!("-D 0.0.0.0:{open} ")).await;
+    assert!(notes.contains(&format!("-D 127.0.0.1:{socks}]")), "{notes}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", open)).is_err());
+
+    // By name (resolved by the server), by IPv4 and by IPv6.
+    let name = [&[3, 19], b"only-on-server.test".as_slice()].concat();
+    let ipv4 = [1, 127, 0, 0, 1];
+    let mut ipv6 = vec![4];
+    ipv6.extend(
+        "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    let mut tunnels = Vec::new();
+    for address in [name.as_slice(), &ipv4, &ipv6] {
+        let (mut s, code) = socks_connect(socks, address, echo).await;
+        assert_eq!(code, 0, "{address:?}");
+        s.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        tunnels.push(s);
+    }
+    let (_, code) = socks_connect(socks, &ipv4, free_port()).await;
+    assert_eq!(code, 1, "nothing listens there");
+
+    let refused = |code: u8| vec![5, 0, 5, code, 0, 1, 0, 0, 0, 0, 0, 0];
+    let ask = |request: &[u8]| [&[5, 1, 0], request].concat();
+    // BIND, UDP ASSOCIATE, an unknown address type, an empty name, a control character, port 0.
+    for (request, code) in [
+        (&[5, 2, 0, 1, 127, 0, 0, 1, 0, 80][..], 7),
+        (&[5, 3, 0, 1, 127, 0, 0, 1, 0, 80], 7),
+        (&[5, 1, 0, 9], 8),
+        (&[5, 1, 0, 3, 0, 0, 80], 1),
+        (&[5, 1, 0, 3, 2, b'a', 0, 0, 80], 1),
+        (&[5, 1, 0, 1, 127, 0, 0, 1, 0, 0], 1),
+    ] {
+        assert_eq!(
+            socks_answer(socks, &ask(request)).await,
+            refused(code),
+            "{request:?}"
+        );
+    }
+    assert_eq!(socks_answer(socks, &[5, 1, 2]).await, [5, 0xff]);
+    assert_eq!(socks_answer(socks, &[5, 0]).await, [5, 0xff]);
+    // Not SOCKS5, and input cut short at every stage.
+    assert_eq!(socks_answer(socks, &[4, 1]).await, []);
+    assert_eq!(socks_answer(socks, &[]).await, []);
+    assert_eq!(socks_answer(socks, &[5]).await, []);
+    assert_eq!(socks_answer(socks, &[5, 2, 0]).await, []);
+    assert_eq!(socks_answer(socks, &ask(&[5, 1])).await, [5, 0]);
+    assert_eq!(
+        socks_answer(socks, &ask(&[5, 1, 0, 3, 200, b'a'])).await,
+        [5, 0]
+    );
+
+    // A client that says nothing is dropped.
+    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", socks))
+        .await
+        .unwrap();
+    closed(&mut silent).await;
+
+    // A half-done greeting, left open until the session closes.
+    let mut half = tokio::net::TcpStream::connect(("127.0.0.1", socks))
+        .await
+        .unwrap();
+    half.write_all(&[5]).await.unwrap();
+
+    // Over the limit: closed at once. Linux only: macOS allows 256 descriptors by default.
+    if cfg!(target_os = "linux") {
+        let mut waiting = Vec::new();
+        for _ in 0..ssh::MAX_SOCKS - tunnels.len() - 1 {
+            waiting.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", socks))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut extra = tokio::net::TcpStream::connect(("127.0.0.1", socks))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), closed(&mut extra))
+            .await
+            .expect("over the limit, yet kept");
+    }
+
+    // Closing the session ends open tunnels, half-done greetings and the listener.
+    session.input.close().await;
+    drop(session);
+    // Well within the greeting's own time limit.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        closed(&mut half).await;
+        for mut s in tunnels {
+            closed(&mut s).await;
+        }
+    })
+    .await
+    .expect("still open after the session closed");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", socks))
             .await
             .is_err()
     );
@@ -1600,4 +1903,156 @@ async fn a_failed_kerberos_sign_in_falls_back_only_when_allowed() {
         panic!("a failed login with the reason");
     };
     assert!(n.contains("certif") || n.contains("certyf"), "{n}");
+}
+
+// Keyboard-interactive questions: one-time codes, partial success, a forced password change.
+
+type Seen = Arc<std::sync::Mutex<Vec<ssh::Question>>>;
+
+/// Answers each round with the next of `rounds` (`None`: gives up), after `wait`.
+fn answering(seen: &Seen, rounds: &[Option<&[&str]>], wait: Duration) -> ssh::Ask {
+    let seen = seen.clone();
+    let rounds: std::collections::VecDeque<Option<Vec<String>>> = rounds
+        .iter()
+        .map(|r| r.map(|r| r.iter().map(|a| a.to_string()).collect()))
+        .collect();
+    let rounds = std::sync::Mutex::new(rounds);
+    Arc::new(move |q| {
+        seen.lock().unwrap().push(q);
+        let answer = rounds.lock().unwrap().pop_front().flatten();
+        Box::pin(async move {
+            tokio::time::sleep(wait).await;
+            answer.map(|a| a.into_iter().map(Zeroizing::new).collect())
+        })
+    })
+}
+
+/// Trusts the server's key, then connects with `ask`.
+async fn connect_asking(mut h: Hop, ask: ssh::Ask, timeout: Duration) -> Result<Session, HopError> {
+    let dir = tempfile::tempdir().unwrap();
+    h.trust = Some(
+        host_key("host_a")
+            .public_key()
+            .fingerprint(Default::default())
+            .to_string(),
+    );
+    let mut o = opts(&dir.path().join("known_hosts"));
+    o.ask = Some(ask);
+    o.timeout = timeout;
+    ssh::connect(&[h], &o).await
+}
+
+const LONG: Duration = Duration::from_secs(15);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_after_the_password_is_asked_and_the_password_is_not_sent_to_it() {
+    let port = server_mfa(Mfa::PasswordThenCode).await;
+    let seen = Seen::default();
+    let ask = answering(&seen, &[Some(&["123456"])], Duration::ZERO);
+    let s = connect_asking(hop(port, Some("secret")), ask, LONG)
+        .await
+        .unwrap();
+    assert_eq!(s.password_used, [true]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].prompts[0].text, "Verification code:");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_after_a_key_is_asked_and_the_wait_is_not_a_timeout() {
+    let port = server_mfa(Mfa::KeyThenCode).await;
+    let seen = Seen::default();
+    let ask = answering(&seen, &[Some(&["123456"])], Duration::from_millis(2500));
+    let h = with_key(hop(port, None), "client_ed25519", None);
+    let s = connect_asking(h, ask, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(s.password_used, [false]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].prompts[0].echo);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_up_on_a_question_cancels_and_a_wrong_code_fails() {
+    let port = server_mfa(Mfa::PasswordThenCode).await;
+    let ask = answering(&Seen::default(), &[None], Duration::ZERO);
+    let r = connect_asking(hop(port, Some("secret")), ask, LONG).await;
+    assert_eq!(r.err().map(|e| e.error), Some(Error::Cancelled));
+    // A wrong code is not a wrong password: no password window for it.
+    let ask = answering(&Seen::default(), &[Some(&["0"])], Duration::ZERO);
+    let r = connect_asking(hop(port, Some("secret")), ask, LONG).await;
+    assert_eq!(r.err().map(|e| e.error), Some(Error::Refused));
+    let port = server_mfa(Mfa::KeyThenCode).await;
+    let ask = answering(&Seen::default(), &[Some(&["0"])], Duration::ZERO);
+    let h = with_key(hop(port, None), "client_ed25519", None);
+    let r = connect_asking(h, ask, LONG).await;
+    assert_eq!(r.err().map(|e| e.error), Some(Error::Refused));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_password_is_not_sent_again_to_the_second_step() {
+    let port = server_mfa(Mfa::PasswordThenPassword).await;
+    let seen = Seen::default();
+    let ask = answering(&seen, &[Some(&["123456"])], Duration::ZERO);
+    connect_asking(hop(port, Some("secret")), ask, LONG)
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].prompts[0].text, "Password:");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_password_change_is_asked_and_the_old_password_is_not_kept() {
+    let port = server_mfa(Mfa::Change).await;
+    let seen = Seen::default();
+    let rounds: &[Option<&[&str]>] = &[Some(&["secret"]), Some(&["n3w-pass", "n3w-pass"])];
+    let ask = answering(&seen, rounds, Duration::ZERO);
+    let s = connect_asking(hop(port, Some("secret")), ask, LONG)
+        .await
+        .unwrap();
+    assert_eq!(s.password_used, [false]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].prompts[0].text, "Current password:");
+    // Control and direction characters are gone; the message of the empty round is kept.
+    assert_eq!(seen[0].instructions, "Change your password[31m now.");
+    assert_eq!(seen[1].prompts.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_stored_password_its_prompt_is_left_to_the_login_window() {
+    let port = server_mfa(Mfa::Change).await;
+    let seen = Seen::default();
+    let r = connect_asking(hop(port, None), answering(&seen, &[], Duration::ZERO), LONG).await;
+    assert!(matches!(
+        r.err().map(|e| e.error),
+        Some(Error::AuthFailed {
+            tried_password: false,
+            ..
+        })
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_hosts_question_names_its_hop() {
+    let bastion = server_mfa(Mfa::PasswordThenCode).await;
+    let target = server(host_key("host_b")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let print = |k: &str| {
+        host_key(k)
+            .public_key()
+            .fingerprint(Default::default())
+            .to_string()
+    };
+    let hops = [
+        trusting(hop(bastion, Some("secret")), &print("host_a")),
+        trusting(hop(target, Some("secret")), &print("host_b")),
+    ];
+    let seen = Seen::default();
+    let mut o = opts(&dir.path().join("known_hosts"));
+    o.ask = Some(answering(&seen, &[Some(&["123456"])], Duration::ZERO));
+    let s = ssh::connect(&hops, &o).await.unwrap();
+    assert_eq!(s.password_used, [true, true]);
+    assert_eq!(seen.lock().unwrap()[0].hop, 0);
 }

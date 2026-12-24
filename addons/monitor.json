@@ -1,0 +1,112 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Monitor zasobów",
+    "en": "Resource monitor"
+  },
+  "version": "4",
+  "interval": 5,
+  "views": [
+    {
+      "id": "resources",
+      "label": {
+        "pl": "Zasoby",
+        "en": "Resources"
+      },
+      "requires": {
+        "Linux": [
+          "awk",
+          "df"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nc() { awk '/^cpu /{i=$5+$6; s=0; for(n=2;n<=9;n++) s+=$n; print s, i}' /proc/stat; }\na=$(c); sleep 1; b=$(c)\necho \"$a $b\" | awk '{t=$3-$1; if (t>0) printf \"meter\\tcpu\\t%.0f\\t100\\t%%\\n\", 100*(t-$4+$2)/t}'\nawk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t) printf \"meter\\tram\\t%.0f\\t%.0f\\tB\\n\", (t-a)*1024, t*1024}' /proc/meminfo\ndf -kP / | awk 'NR==2{printf \"meter\\tdisk\\t%.0f\\t%.0f\\tB\\n\", $3*1024, ($3+$4)*1024}'",
+      "meters": [
+        {
+          "id": "cpu",
+          "label": {
+            "pl": "Procesor",
+            "en": "CPU"
+          }
+        },
+        {
+          "id": "ram",
+          "label": {
+            "pl": "Pamięć",
+            "en": "Memory"
+          }
+        },
+        {
+          "id": "disk",
+          "label": {
+            "pl": "Dysk",
+            "en": "Disk"
+          }
+        }
+      ]
+    },
+    {
+      "id": "processes",
+      "label": {
+        "pl": "Procesy",
+        "en": "Processes"
+      },
+      "requires": {
+        "Linux": [
+          "ps",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nps -eo pid=,ppid=,pcpu=,pmem=,user:32=,args= --sort=-pcpu | head -n 207 | awk -v me=$$ '{\n  pid=$1; cpu=$3; mem=$4; user=$5\n  if (pid==me || $2==me) next  # this script itself\n  # a name may hold a new line: all of stat. Not read: an id that no action takes\n  f=\"/proc/\" pid \"/stat\"; s=\"\"; while ((getline l < f) > 0) s=s l \" \"; close(f)\n  id=\"p\" pid; st=\"\"\n  if (sub(/^.*\\) /, \"\", s) && split(s, a, \" \") >= 20) { id=pid \":\" a[20]; st=a[1] }\n  args=$0; sub(/^ *[0-9]+ +[0-9]+ +[0-9.]+ +[0-9.]+ +[^ ]+ +/, \"\", args); gsub(/\\t/, \" \", args)\n  state=\"ok\"; if (st==\"Z\" || st==\"D\" || cpu+0>=90) state=\"warn\"\n  printf \"row\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", id, state, pid, user, cpu, mem, substr(args, 1, 160)\n}' | iconv -c -f UTF-8 -t UTF-8 2>/dev/null\n:",
+      "columns": [
+        {
+          "pl": "PID",
+          "en": "PID"
+        },
+        {
+          "pl": "Użytkownik",
+          "en": "User"
+        },
+        {
+          "pl": "CPU %",
+          "en": "CPU %"
+        },
+        {
+          "pl": "Pamięć %",
+          "en": "Memory %"
+        },
+        {
+          "pl": "Polecenie",
+          "en": "Command"
+        }
+      ],
+      "actions": [
+        {
+          "id": "details",
+          "label": {
+            "pl": "Szczegóły",
+            "en": "Details"
+          },
+          "output": "text",
+          "command": "LC_ALL=C; export LC_ALL\npid=${1%%:*}; start=${1#*:}\ncase \"$pid$start\" in \"\"|*[!0-9]*) exit 1 ;; esac\n[ \"$pid\" -gt 1 ] || exit 1\ns=$(cat \"/proc/$pid/stat\" 2>/dev/null); s=${s##*) }\nset -f; set -- $s\n[ \"$#\" -ge 20 ] || { echo \"no such process: $pid\" >&2; exit 1; }\nshift 19\n[ \"$1\" = \"$start\" ] || { echo \"no such process: $pid\" >&2; exit 1; }\ngrep -E '^(Name|State|Pid|PPid|Uid|Gid|Threads|VmSize|VmRSS|VmSwap):' \"/proc/$pid/status\"\nps -o lstart=,etime= -p \"$pid\"\nfor l in exe cwd; do t=$(readlink \"/proc/$pid/$l\" 2>/dev/null) && printf '%s: %s\\n' \"$l\" \"$t\"; done\nprintf 'cmdline: '; tr '\\0' ' ' < \"/proc/$pid/cmdline\" | head -c 8000; printf '\\n'\nn=$(ls \"/proc/$pid/fd\" 2>/dev/null) && printf 'open files: %s\\n' \"$(printf '%s\\n' \"$n\" | grep -c .)\"\nprintf '\\n'\nps -o pid,user,pcpu,pmem,stat,comm --ppid \"$pid\" | head -n 50"
+        },
+        {
+          "id": "term",
+          "label": {
+            "pl": "Zakończ",
+            "en": "Terminate"
+          },
+          "command": "LC_ALL=C; export LC_ALL\npid=${1%%:*}; start=${1#*:}\ncase \"$pid$start\" in \"\"|*[!0-9]*) exit 1 ;; esac\n[ \"$pid\" -gt 1 ] || exit 1\ns=$(cat \"/proc/$pid/stat\" 2>/dev/null); s=${s##*) }\nset -f; set -- $s\n[ \"$#\" -ge 20 ] || { echo \"no such process: $pid\" >&2; exit 1; }\nshift 19\n[ \"$1\" = \"$start\" ] || { echo \"no such process: $pid\" >&2; exit 1; }\ne=$(kill -s TERM \"$pid\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ermitted\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "kill",
+          "label": {
+            "pl": "Zabij",
+            "en": "Kill"
+          },
+          "command": "LC_ALL=C; export LC_ALL\npid=${1%%:*}; start=${1#*:}\ncase \"$pid$start\" in \"\"|*[!0-9]*) exit 1 ;; esac\n[ \"$pid\" -gt 1 ] || exit 1\ns=$(cat \"/proc/$pid/stat\" 2>/dev/null); s=${s##*) }\nset -f; set -- $s\n[ \"$#\" -ge 20 ] || { echo \"no such process: $pid\" >&2; exit 1; }\nshift 19\n[ \"$1\" = \"$start\" ] || { echo \"no such process: $pid\" >&2; exit 1; }\ne=$(kill -s KILL \"$pid\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ermitted\"*) exit 77 ;; esac\nexit 1"
+        }
+      ]
+    }
+  ]
+}

@@ -29,8 +29,14 @@ pub const SECURITY_KEY: u8 = 8;
 pub const WEAK_LINK: u8 = 9;
 /// A print job was lost; the data is the queue's name (UTF-8).
 pub const PRINT_FAILED: u8 = 10;
+/// To the tab only: x = 1 the picture left for the session's own window, 0 it is back.
+pub const VIEW: u8 = 11;
+/// The tab's sound is muted (x = 1): told to the window.
+pub const MUTED: u8 = 12;
+/// To the session's windows only: x = 1 the hosts file is locked, they cover the desktop.
+pub const LOCKED: u8 = 13;
 /// Largest desktop side the webview will size a canvas for (as in the RDP process).
-const MAX_SIDE: u16 = 8192;
+pub(crate) const MAX_SIDE: u16 = 8192;
 
 pub struct Proc {
     pub stdin: ChildStdin,
@@ -434,6 +440,8 @@ pub async fn next(
 ) -> Option<Vec<u8>> {
     loop {
         match rdp_proto::read::<_, Event>(stdout).await.ok()?? {
+            // The UI connects again after these words (`ui/src/lib/retry.ts`).
+            Event::Dropped => *ended = Some(crate::sessions::dropped_reason()),
             Event::Frame {
                 x,
                 y,
@@ -519,6 +527,9 @@ pub async fn next(
             Event::Closed { reason } => {
                 let reason = shown_reason(&reason);
                 *ended = Some(match ended.take() {
+                    Some(said) if said == crate::sessions::dropped_reason() => {
+                        format!("{said} ({reason})")
+                    }
                     Some(error) => format!("{reason} ({error})"),
                     None => reason,
                 });
@@ -652,7 +663,7 @@ fn family(os_release: &str) -> Option<Family> {
 
 /// A reason from the process as the tab shows it: may quote the server (error texts), so
 /// without control or hidden characters and short.
-fn shown_reason(text: &str) -> String {
+pub(crate) fn shown_reason(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() && !model::hidden_char(c))
         .take(300)

@@ -1,0 +1,95 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Dyski",
+    "en": "Disks"
+  },
+  "version": "1",
+  "interval": 30,
+  "views": [
+    {
+      "id": "space",
+      "label": {
+        "pl": "Miejsce",
+        "en": "Space"
+      },
+      "requires": {
+        "Linux": [
+          "df",
+          "timeout",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(timeout 6 df -PkT 2>/dev/null); [ $? != 124 ] || o=$(df -PkTl 2>/dev/null)\n[ -n \"$o\" ] || { df -PkT >/dev/null; exit 1; }\nprintf '%s\\n' \"$o\" | awk -v unit=b '\n  function h(k,  i) {\n    if (unit==\"n\") return sprintf(\"%.0f\", k)\n    i=1; while (k>=1024 && i<5) { k/=1024; i++ }\n    return sprintf(i==1 ? \"%.0f %s\" : \"%.1f %s\", k, substr(\"KMGTP\", i, 1) \"iB\")\n  }\n  NR>1 && match($0, / +-?[0-9]+ +-?[0-9]+ +-?[0-9]+ +([0-9]+%|-) +/) {\n    dev=substr($0, 1, RSTART-1); split(substr($0, RSTART, RLENGTH), v, \" \"); mnt=substr($0, RSTART+RLENGTH)\n    n=split(dev, a, \" \"); type=a[n]\n    if (type ~ /^(tmpfs|devtmpfs|squashfs|efivarfs|ramfs)$/) next\n    gsub(/\\t/, \" \", mnt)\n    s=\"ok\"; if (v[4]==\"-\") s=\"off\"; else if (v[4]+0>=95) s=\"bad\"; else if (v[4]+0>=85) s=\"warn\"\n    if (++r<=201) printf \"row\\tm:%d\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", r, s, substr(mnt, 1, 160), type, h(v[1]), h(v[2]), h(v[3]), v[4]\n  }' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Punkt montowania",
+          "en": "Mount point"
+        },
+        {
+          "pl": "Typ",
+          "en": "Type"
+        },
+        {
+          "pl": "Rozmiar",
+          "en": "Size"
+        },
+        {
+          "pl": "Zajęte",
+          "en": "Used"
+        },
+        {
+          "pl": "Wolne",
+          "en": "Free"
+        },
+        {
+          "pl": "Użycie",
+          "en": "Use"
+        }
+      ]
+    },
+    {
+      "id": "inodes",
+      "label": {
+        "pl": "I-węzły",
+        "en": "Inodes"
+      },
+      "requires": {
+        "Linux": [
+          "df",
+          "timeout",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(timeout 6 df -PiT 2>/dev/null); [ $? != 124 ] || o=$(df -PiTl 2>/dev/null)\n[ -n \"$o\" ] || { df -PiT >/dev/null; exit 1; }\nprintf '%s\\n' \"$o\" | awk -v unit=n '\n  function h(k,  i) {\n    if (unit==\"n\") return sprintf(\"%.0f\", k)\n    i=1; while (k>=1024 && i<5) { k/=1024; i++ }\n    return sprintf(i==1 ? \"%.0f %s\" : \"%.1f %s\", k, substr(\"KMGTP\", i, 1) \"iB\")\n  }\n  NR>1 && match($0, / +-?[0-9]+ +-?[0-9]+ +-?[0-9]+ +([0-9]+%|-) +/) {\n    dev=substr($0, 1, RSTART-1); split(substr($0, RSTART, RLENGTH), v, \" \"); mnt=substr($0, RSTART+RLENGTH)\n    n=split(dev, a, \" \"); type=a[n]\n    if (type ~ /^(tmpfs|devtmpfs|squashfs|efivarfs|ramfs)$/) next\n    gsub(/\\t/, \" \", mnt)\n    s=\"ok\"; if (v[4]==\"-\") s=\"off\"; else if (v[4]+0>=95) s=\"bad\"; else if (v[4]+0>=85) s=\"warn\"\n    if (++r<=201) printf \"row\\tm:%d\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", r, s, substr(mnt, 1, 160), type, h(v[1]), h(v[2]), h(v[3]), v[4]\n  }' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Punkt montowania",
+          "en": "Mount point"
+        },
+        {
+          "pl": "Typ",
+          "en": "Type"
+        },
+        {
+          "pl": "Wszystkie",
+          "en": "Total"
+        },
+        {
+          "pl": "Zajęte",
+          "en": "Used"
+        },
+        {
+          "pl": "Wolne",
+          "en": "Free"
+        },
+        {
+          "pl": "Użycie",
+          "en": "Use"
+        }
+      ]
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 //! the connection and applies input/resize in the order received.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::codec::{self, Decoder};
+use crate::proxmox::console;
 use crate::rdp::{self, KnownCerts, Outcome};
 use crate::store::{Hop, Store};
 
@@ -38,15 +39,223 @@ pub struct Sessions {
     live: Map,
     /// The RDP session that has keyboard focus: gets the system keys `keygrab` captures.
     grab_target: Arc<Mutex<Option<u64>>>,
+    /// The page that asked for them: monitor windows share one session.
+    grab_page: Mutex<String>,
     grab: std::sync::OnceLock<keygrab::Grab>,
     /// Connects in progress, by the UI's attempt number: firing one abandons that connect.
     pending: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    /// SSH login questions on screen, by their number (see [`session_answer`]).
+    questions: Questions,
+    turns: Arc<AtomicU64>,
     /// Set by a lock, until the file is unlocked again.
     was_locked: AtomicBool,
     /// The user's home folder, for the default key of `~/.ssh` (tests set their own).
     home: Option<PathBuf>,
     /// Files dropped on the window, not yet taken by a file panel.
     pub(crate) dropped: crate::sftp::Dropped,
+}
+
+/// What a lock, an unlock and the session's end do with its own window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win {
+    Show,
+    Hide,
+    Close,
+}
+
+pub(crate) type RdpWin = Arc<dyn Fn(Win) + Send + Sync>;
+
+/// Where a session's output goes: its tab, or (built-in RDP) a window of its own.
+pub(crate) struct View {
+    /// The tab's channel, from the connect on.
+    home: Channel<InvokeResponseBody>,
+    /// The windows' channels once they attached: the output goes there instead. By window: 0
+    /// is the only one, or the primary monitor's.
+    away: BTreeMap<usize, Channel<InvokeResponseBody>>,
+    /// The desktop over several monitors: each window's part of it, the primary first; empty:
+    /// one window with the whole desktop.
+    monitors: Vec<Area>,
+    /// Set from the moment the window is made until it is gone.
+    window: Option<RdpWin>,
+    /// RDP: the last size, pointer, question about a security key, server's file list, weak
+    /// link and mute, told to a new receiver.
+    replay: BTreeMap<u8, Vec<u8>>,
+    /// RDP: what the window needs to show the session (from the connect).
+    info: serde_json::Value,
+}
+
+pub(crate) type Sink = Arc<Mutex<View>>;
+
+/// A monitor window's part of the desktop, in its pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// What of a message goes to the monitor window `index`, which shows `area`: the picture cut to
+/// it, its size, the pointer, the question about a security key; everything else (sound, files)
+/// only to the primary one.
+fn part_for(frame: &[u8], index: usize, area: Area) -> Option<Vec<u8>> {
+    let word = |at: usize| u16::from_le_bytes([frame[at], frame[at + 1]]);
+    match *frame.first()? {
+        rdp::RESIZED => Some(rdp::frame(rdp::RESIZED, 0, 0, area.w, area.h, &[])),
+        rdp::FRAME if frame.len() >= 12 => {
+            let (x, y, w, h) = (word(4), word(6), word(8), word(10));
+            let rgba = &frame[12..];
+            if rgba.len() != usize::from(w) * usize::from(h) * 4 {
+                return None;
+            }
+            let (left, top) = (x.max(area.x), y.max(area.y));
+            let right = x.saturating_add(w).min(area.x.saturating_add(area.w));
+            let bottom = y.saturating_add(h).min(area.y.saturating_add(area.h));
+            if left >= right || top >= bottom {
+                return None;
+            }
+            let (width, height) = (right - left, bottom - top);
+            let row = usize::from(width) * 4;
+            let mut cut = rdp::frame(rdp::FRAME, left - area.x, top - area.y, width, height, &[]);
+            cut.reserve(row * usize::from(height));
+            for line in top - y..bottom - y {
+                let from = (usize::from(line) * usize::from(w) + usize::from(left - x)) * 4;
+                cut.extend_from_slice(&rgba[from..from + row]);
+            }
+            Some(cut)
+        }
+        rdp::POINTER | rdp::POINTER_DEFAULT | rdp::POINTER_HIDDEN => Some(frame.to_vec()),
+        // Every window holds its input while it is asked; x = 1: the dialog is in another one.
+        rdp::SECURITY_KEY if index > 0 => {
+            let mut told = frame.to_vec();
+            *told.get_mut(4)? = 1;
+            Some(told)
+        }
+        _ => (index == 0).then(|| frame.to_vec()),
+    }
+}
+
+enum Sent {
+    /// So many bytes left (less or more than given with monitor windows): each is acknowledged.
+    Ok(usize),
+    /// The window takes nothing any more (to be closed): the session goes back to the tab.
+    Lost(Option<RdpWin>),
+    /// The tab takes nothing any more: the session ends.
+    Dead,
+}
+
+impl View {
+    fn sink(home: Channel<InvokeResponseBody>) -> Sink {
+        Arc::new(Mutex::new(View {
+            home,
+            away: BTreeMap::new(),
+            monitors: Vec::new(),
+            window: None,
+            replay: BTreeMap::new(),
+            info: serde_json::Value::Null,
+        }))
+    }
+
+    fn remember(&mut self, frame: &[u8]) {
+        let slot = match frame.first() {
+            Some(
+                &kind @ (rdp::RESIZED
+                | rdp::SECURITY_KEY
+                | rdp::FILES
+                | rdp::WEAK_LINK
+                | rdp::MUTED),
+            ) => kind,
+            Some(&(rdp::POINTER | rdp::POINTER_DEFAULT | rdp::POINTER_HIDDEN)) => rdp::POINTER,
+            _ => return,
+        };
+        let mut kept = frame.to_vec();
+        // A list told again (x = 1) is not copied to the clipboard by itself a second time.
+        if slot == rdp::FILES {
+            kept[4] = 1;
+        }
+        self.replay.insert(slot, kept);
+    }
+
+    fn send(&mut self, chunk: Vec<u8>) -> Sent {
+        let mut sent = 0;
+        let mut lost = false;
+        if self.monitors.is_empty() || self.away.is_empty() {
+            sent = chunk.len();
+            let to = self.away.get(&0).unwrap_or(&self.home);
+            lost = to.send(InvokeResponseBody::Raw(chunk)).is_err();
+        } else {
+            for (&index, to) in &self.away {
+                let area = self.monitors.get(index);
+                if let Some(part) = area.and_then(|&a| part_for(&chunk, index, a)) {
+                    sent += part.len();
+                    lost |= to.send(InvokeResponseBody::Raw(part)).is_err();
+                }
+            }
+        }
+        match lost {
+            false => Sent::Ok(sent),
+            true if !self.away.is_empty() => {
+                self.away.clear();
+                Sent::Lost(self.window.clone())
+            }
+            true => Sent::Dead,
+        }
+    }
+
+    /// A new receiver (the tab, or the window `index`): told what it missed (the size first; the
+    /// slots are in this order).
+    fn repeat(&self, index: Option<usize>) {
+        for frame in self.replay.values() {
+            let (to, frame) = match index {
+                None => (Some(&self.home), Some(frame.clone())),
+                Some(i) => (
+                    self.away.get(&i),
+                    match self.monitors.get(i) {
+                        Some(&area) => part_for(frame, i, area),
+                        None => Some(frame.clone()),
+                    },
+                ),
+            };
+            if let (Some(to), Some(frame)) = (to, frame) {
+                let _ = to.send(InvokeResponseBody::Raw(frame));
+            }
+        }
+    }
+
+    /// Whether the question about a security key is on screen.
+    fn asking(&self) -> bool {
+        let told = self.replay.get(&rdp::SECURITY_KEY);
+        told.and_then(|f| f.get(12..))
+            .is_some_and(|p| !p.is_empty() && p != b"null")
+    }
+
+    /// Tells the windows to cover the desktop, or to show it again: hiding them may fail.
+    fn cover(&self, on: bool) {
+        for to in self.away.values() {
+            let frame = rdp::frame(rdp::LOCKED, on.into(), 0, 0, 0, &[]);
+            let _ = to.send(InvokeResponseBody::Raw(frame));
+        }
+    }
+
+    /// Tells the tab whether the picture left for the window (`true`) or is its own again, then
+    /// with what the window may have changed (JSON).
+    fn tell_home(&self, away: bool, now: &[u8]) {
+        let frame = rdp::frame(rdp::VIEW, away.into(), 0, 0, 0, now);
+        let _ = self.home.send(InvokeResponseBody::Raw(frame));
+    }
+
+    /// Whether the page `label` is one that shows the session now.
+    fn shown_in(&self, label: &str) -> bool {
+        (label == "main") == self.away.is_empty()
+    }
+}
+
+pub(crate) fn no_session() -> &'static str {
+    trs!("To okno nie ma sesji.", "This window has no session.")
+}
+
+fn view_of(sink: &Sink) -> MutexGuard<'_, View> {
+    sink.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The map owns the only command sender and `_stop`: removing the entry (tab closed, file
@@ -58,6 +267,8 @@ struct Live {
     flow: Arc<Flow>,
     /// Built-in RDP: the only kind that can take captured system keys.
     rdp: bool,
+    /// A desktop (RDP or VNC): frames, no terminal to log.
+    binary: bool,
     /// The key map's RDP swaps as scancodes, applied to captured system keys too.
     swaps: Vec<(u16, u16)>,
     /// RDP clipboard sharing allowed for this host.
@@ -71,13 +282,26 @@ struct Live {
     /// Windows' own client (mstsc window or the control in the tab): its input never
     /// reaches the page, so while it is open it counts as activity for the auto-lock.
     windows_client: bool,
-    /// See [`Session::smart_cards`].
-    smart_cards: bool,
+    /// See [`Session::ends_on_lock`].
+    ends_on_lock: bool,
     /// See [`Session::window`].
     window: Option<watch::Sender<bool>>,
+    view: Sink,
     /// SSH: the file panel (SFTP). Shared with transfers, which must not hold `Live` (its
     /// command sender keeps the connection open).
     sftp: Arc<crate::sftp::Slot>,
+}
+
+impl Live {
+    /// Built-in RDP: the picture is sent or not (through the queue that never fills up).
+    fn visible(&self, shown: bool) {
+        if let Some(files) = &self.files {
+            let _ = files.requests.send(rdp_proto::Request::Visible(shown));
+        } else if self.binary {
+            // A full queue keeps the picture coming, nothing worse.
+            let _ = self.commands.try_send(Command::Visible(shown));
+        }
+    }
 }
 
 /// Largest session log; logging stops there.
@@ -239,6 +463,23 @@ pub fn dropped() -> &'static str {
     trs!("Połączenie zostało zerwane.", "The connection was dropped.")
 }
 
+/// Before the words of a session's end that the UI may connect again after
+/// (`ui/src/lib/retry.ts`), in either language.
+const DROPPED_CODE: &str = "[dropped] ";
+
+pub(crate) fn dropped_reason() -> String {
+    format!("{DROPPED_CODE}{}", dropped())
+}
+
+/// A session the app closed itself was not dropped, however its server took that.
+fn end_reason(reason: String, closed_here: bool) -> String {
+    if closed_here && reason.starts_with(DROPPED_CODE) {
+        trs!("Sesja zamknięta.", "Session closed.").into()
+    } else {
+        reason
+    }
+}
+
 fn stuck() -> &'static str {
     trs!(
         "Serwer przestał odbierać dane: sesja zamknięta.",
@@ -251,7 +492,10 @@ enum Command {
     /// Terminal: columns and rows. RDP: physical pixels and the scale factor in percent.
     Resize(u32, u32, u32),
     Rdp(Vec<rdp_proto::Input>),
-    /// Offer the local clipboard text to an RDP server.
+    Vnc(Vec<crate::vnc::Input>),
+    /// VNC: the tab is shown or not.
+    Visible(bool),
+    /// Offer the local clipboard text to an RDP or VNC server.
     Clipboard(String),
     /// Anything else for the RDP process (files through the clipboard).
     Request(rdp_proto::Request),
@@ -259,15 +503,28 @@ enum Command {
     Sftp(oneshot::Sender<Result<ssh::Stream, String>>),
     /// SSH: run a command on this connection (see [`ssh::Input::exec`]).
     Exec(Run, oneshot::Sender<Result<ssh::Ran, ssh::ExecError>>),
+    /// SSH: run a command in a terminal on a channel of its own (see [`ssh::Input::terminal`]).
+    Terminal(TerminalRequest),
     /// Telnet: something harmless now and then, so firewalls and NAT keep an idle session
     /// (SSH has its own keepalive; RDP's TCP keepalive is in the RDP process).
     Keepalive,
 }
 
+/// A terminal asked for on a session's connection.
+struct TerminalRequest {
+    command: String,
+    cols: u32,
+    rows: u32,
+    reply: oneshot::Sender<Result<NewTerminal, ssh::ExecError>>,
+}
+
+/// With the character set of the session it belongs to.
+type NewTerminal = (ssh::Terminal, ssh::Output, codec::Charset);
+
 /// What [`Sessions::exec`] runs.
 pub(crate) struct Run {
-    /// Fixed in the program, at most with a checked row id of an add-on: nothing else from the
-    /// page, the server or a file (that goes on `stdin`).
+    /// Fixed in the program, at most with a checked row id and parameters of an add-on: nothing
+    /// else from the page, the server or a file (that goes on `stdin`).
     pub command: String,
     pub stdin: Option<Vec<u8>>,
     /// Most bytes of stdout.
@@ -280,6 +537,11 @@ fn lock(map: &Map) -> MutexGuard<'_, HashMap<u64, Arc<Live>>> {
 }
 
 impl Sessions {
+    /// Pinned Proxmox certificates, `host:port SHA256:…` like the RDP ones.
+    pub(crate) fn proxmox_certs_file(&self) -> PathBuf {
+        self.rdp_certs.0.with_file_name("proxmox_known_hosts")
+    }
+
     /// The files of remembered server keys: SSH (`known_hosts`) and RDP (`rdp_known_hosts`).
     pub(crate) fn key_files(&self) -> (&Path, &Path) {
         (&self.known_hosts, &self.rdp_certs.0)
@@ -302,8 +564,11 @@ impl Sessions {
             epoch: AtomicU64::new(0),
             live: Map::default(),
             grab_target: Arc::default(),
+            grab_page: Mutex::default(),
             grab: std::sync::OnceLock::new(),
             pending: Mutex::default(),
+            questions: Questions::default(),
+            turns: Arc::default(),
             was_locked: AtomicBool::new(false),
             home: std::env::home_dir().filter(|_| !cfg!(test)),
             dropped: Default::default(),
@@ -324,6 +589,10 @@ impl Sessions {
                     return false;
                 };
                 if !l.rdp {
+                    return false;
+                }
+                // Asked about a security key: the system gets the press.
+                if k.down && view_of(&l.view).asking() {
                     return false;
                 }
                 let k = keygrab::swapped(k, &l.swaps);
@@ -411,6 +680,30 @@ impl Sessions {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_info(&self, id: u64, info: serde_json::Value) {
+        view_of(&self.get(id).unwrap().view).info = info;
+    }
+
+    /// A stand-in for a built-in RDP session, with what would reach its RDP process.
+    #[cfg(test)]
+    pub(crate) fn fake_rdp(&self) -> (u64, mpsc::UnboundedReceiver<rdp_proto::Request>) {
+        let id = self.fake_session(false);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut live = lock(&self.live);
+        let entry = Arc::into_inner(live.remove(&id).unwrap()).unwrap();
+        let files = Some(Arc::new(crate::rdp_files::RdpFiles::new(tx)));
+        live.insert(
+            id,
+            Arc::new(Live {
+                rdp: true,
+                files,
+                ..entry
+            }),
+        );
+        (id, rx)
+    }
+
+    #[cfg(test)]
     fn fake_live(
         &self,
         windows_client: bool,
@@ -431,18 +724,171 @@ impl Sessions {
                     stuck: AtomicBool::new(false),
                 }),
                 rdp: false,
+                binary: false,
                 swaps: Vec::new(),
                 clipboard: false,
                 files: None,
                 security_keys: None,
                 log: Arc::default(),
                 windows_client,
-                smart_cards,
+                ends_on_lock: smart_cards,
                 window,
+                view: View::sink(Channel::new(|_| Ok(()))),
                 sftp: Arc::default(),
             }),
         );
         id
+    }
+
+    /// What the window of session `id` needs to show it; only the built-in client has one.
+    pub(crate) fn window_info(&self, id: u64) -> Result<serde_json::Value, String> {
+        built_in(self, id)?;
+        Ok(view_of(&self.get(id)?.view).info.clone())
+    }
+
+    /// The window of session `id` was made (hidden), or its monitor windows (`monitors`: the
+    /// part each shows): shown unless the file is locked. The picture stays in the tab until a
+    /// window attaches. Called again (with `own`'s clone) once more windows are built.
+    pub(crate) fn set_window(&self, id: u64, own: RdpWin, monitors: &[Area]) -> Result<(), String> {
+        built_in(self, id)?;
+        let live = self.get(id)?;
+        {
+            let mut view = view_of(&live.view);
+            view.window = Some(own.clone());
+            view.monitors = monitors.to_vec();
+            // Under the view's lock, which a lock takes after setting the flag.
+            if !self.was_locked.load(Ordering::Acquire) {
+                own(Win::Show);
+            }
+        }
+        // The session ended meanwhile: its tasks may have looked for a window already.
+        if !lock(&self.live).contains_key(&id) {
+            own(Win::Close);
+        }
+        Ok(())
+    }
+
+    /// The page of the window `index` is ready: the output goes to `output` from now on. Also
+    /// after a reload of that page.
+    pub(crate) fn attach(
+        &self,
+        id: u64,
+        index: usize,
+        output: Channel<InvokeResponseBody>,
+    ) -> Result<serde_json::Value, String> {
+        let live = self.get(id)?;
+        let mut view = view_of(&live.view);
+        if view.window.is_none() || index >= view.monitors.len().max(1) {
+            return Err(no_session().into());
+        }
+        if view.away.is_empty() {
+            view.tell_home(true, &[]);
+        }
+        view.away.insert(index, output);
+        self.repaint(&live, &mut view, Some(index));
+        let mut info = view.info.clone();
+        if let Some(area) = view.monitors.get(index) {
+            let side = |end: fn(&Area) -> u16| view.monitors.iter().map(end).max();
+            info["monitor"] = serde_json::json!({
+                "x": area.x,
+                "y": area.y,
+                "deskWidth": side(|a| a.x + a.w),
+                "deskHeight": side(|a| a.y + a.h),
+            });
+        }
+        drop(view);
+        // The tab's blur no longer counts: the window takes the keys when it has the focus.
+        self.release_keys(Some(id));
+        Ok(info)
+    }
+
+    /// The window of session `id` (or one of its monitor windows) is gone: the picture goes
+    /// back to the tab, with the speed mode in use and the host's `scaling` as saved now. The
+    /// session goes on. `own` closes the others; false for one of windows replaced since.
+    pub(crate) fn window_closed(&self, id: u64, own: &RdpWin, scaling: Option<String>) {
+        let Ok(live) = self.get(id) else { return };
+        {
+            let mut view = view_of(&live.view);
+            if !view.window.as_ref().is_some_and(|w| Arc::ptr_eq(w, own)) {
+                return;
+            }
+            view.window = None;
+            view.away.clear();
+            view.monitors.clear();
+            let now = serde_json::json!({
+                "rdpSpeed": view.info["rdpSpeed"],
+                "rdpScaling": scaling,
+            });
+            view.tell_home(false, now.to_string().as_bytes());
+            self.repaint(&live, &mut view, None);
+        }
+        // Its other monitor windows (not under the view's lock).
+        own(Win::Close);
+        self.release_keys(Some(id));
+    }
+
+    /// The desktop of session `id` over these monitors (the process is told; a resize goes back
+    /// to one).
+    pub(crate) fn monitors(&self, id: u64, list: Vec<rdp_proto::Monitor>) -> Result<(), String> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        self.send(id, Command::Request(rdp_proto::Request::Monitors(list)))
+    }
+
+    /// The tab muted or unmuted its sound: the window follows, now or when it attaches.
+    pub(crate) fn set_muted(&self, id: u64, muted: bool) -> Result<(), String> {
+        built_in(self, id)?;
+        let live = self.get(id)?;
+        let mut view = view_of(&live.view);
+        let frame = rdp::frame(rdp::MUTED, muted.into(), 0, 0, 0, &[]);
+        view.remember(&frame);
+        // Not `send`: a window that is gone is noticed by the output, which closes it.
+        if let Some(window) = view.away.get(&0) {
+            let _ = window.send(InvokeResponseBody::Raw(frame));
+        }
+        Ok(())
+    }
+
+    /// Output goes to another receiver: flow control starts over, it is told the size, pointer
+    /// and question, and the whole desktop is drawn again (not behind a lock).
+    fn repaint(&self, live: &Live, view: &mut View, index: Option<usize>) {
+        // What the old receiver did not acknowledge never will be.
+        live.flow.unacked.store(0, Ordering::Release);
+        view.repeat(index);
+        live.flow.acked.notify_one();
+        live.visible(false);
+        if !self.was_locked.load(Ordering::Acquire) {
+            live.visible(true);
+        } else if let Some(to) = index.and_then(|i| view.away.get(&i)) {
+            let frame = rdp::frame(rdp::LOCKED, 1, 0, 0, 0, &[]);
+            let _ = to.send(InvokeResponseBody::Raw(frame));
+        }
+    }
+
+    /// Nobody gets the captured system keys, if session `of` (or any: `None`) has them.
+    fn release_keys(&self, of: Option<u64>) {
+        let before = {
+            let mut target = self
+                .grab_target
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if of.is_some() && *target != of {
+                return;
+            }
+            target.take()
+        };
+        if let Some(left) = before {
+            end_offer_when_idle(self.live.clone(), self.grab_target.clone(), left);
+        }
+        if let Some(g) = self.grab.get() {
+            g.set_active(false);
+        }
+    }
+
+    /// Changes with every lock: a connect begun before one is refused.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Ends every session (another hosts file was opened).
@@ -478,6 +924,12 @@ impl Sessions {
             if let Some(files) = &l.files {
                 let _ = files.requests.send(rdp_proto::Request::Locked(false));
             }
+            let view = view_of(&l.view);
+            view.cover(false);
+            if let Some(own) = &view.window {
+                own(Win::Show);
+                l.visible(true);
+            }
             // Its windows stay as they are; new ones are left alone again.
             if let Some(window) = &l.window {
                 window.send_replace(false);
@@ -505,10 +957,21 @@ impl Sessions {
             let mut map = lock(&self.live);
             let all = map.values().cloned().collect();
             // Dropped with its entry: the writer task ends the client.
-            map.retain(|_, l| !l.smart_cards);
+            map.retain(|_, l| !l.ends_on_lock);
             all
         };
         for l in live {
+            // VNC: keys are let go, and the clipboard is no longer on offer.
+            if l.binary && !l.rdp {
+                let release = Command::Vnc(vec![crate::vnc::Input::ReleaseAll]);
+                let _ = l.commands.try_send(release);
+                let _ = l.commands.try_send(Command::Clipboard(String::new()));
+            }
+            view_of(&l.view).cover(true);
+            if let Some(own) = &view_of(&l.view).window {
+                own(Win::Hide);
+                l.visible(false);
+            }
             if let Some(window) = &l.window {
                 window.send_replace(true);
             }
@@ -533,12 +996,19 @@ enum Conn {
     Ssh(ssh::Input),
     /// The bastions (if any) carry the tunnel and must live as long as the session.
     Telnet(telnet::Input, #[allow(dead_code)] Option<ssh::Bastions>),
+    /// Its task keeps the bastions and ends when this is dropped.
+    Vnc(mpsc::Sender<crate::vnc::Cmd>),
     Rdp(tokio::process::ChildStdin, Box<tokio::process::Child>),
     /// Windows' own client (mstsc window or the control in the tab); sending (or
     /// dropping) ends it.
     External(Option<oneshot::Sender<()>>),
     /// This computer's shell or serial port.
     Local(local::Input),
+    /// The terminal of a Proxmox container.
+    Console(console::Input),
+    /// A further terminal on the connection of an SSH session (an add-on's action); closing it
+    /// leaves the connection.
+    Channel(ssh::Terminal),
 }
 
 impl Conn {
@@ -572,6 +1042,20 @@ impl Conn {
             }
             (Conn::Rdp(stdin, ..), Command::Request(r)) => rdp::send(stdin, r).await,
             (Conn::Telnet(i, _), Command::Keepalive) => i.keepalive().await.is_ok(),
+            (Conn::Vnc(c), Command::Vnc(input)) => {
+                c.send(crate::vnc::Cmd::Input(input)).await.is_ok()
+            }
+            (Conn::Vnc(c), Command::Clipboard(text)) => {
+                c.send(crate::vnc::Cmd::Clipboard(text)).await.is_ok()
+            }
+            // VNC carries text only: an image copied since ends the offer of the text before.
+            (Conn::Vnc(c), Command::Request(rdp_proto::Request::ClipboardImage(_))) => c
+                .send(crate::vnc::Cmd::Clipboard(String::new()))
+                .await
+                .is_ok(),
+            (Conn::Vnc(c), Command::Visible(shown)) => {
+                c.send(crate::vnc::Cmd::Visible(shown)).await.is_ok()
+            }
             (Conn::Ssh(i), Command::Sftp(reply)) => {
                 let stream = i.sftp().await.map_err(|e| match e {
                     ssh::Error::Network(m) if m.contains("refused") => trs!(
@@ -596,8 +1080,26 @@ impl Conn {
                 });
                 true
             }
+            (Conn::Ssh(i), Command::Terminal(r)) => {
+                let open = i.terminal(r.command, TERMINAL_TYPE, r.cols, r.rows);
+                tauri::async_runtime::spawn(async move {
+                    let opened = open.await.map(|(t, out)| (t, out, encoding));
+                    // Nobody waits for it any more: it must not run unseen.
+                    if let Err(Ok((t, ..))) = r.reply.send(opened) {
+                        t.close().await;
+                    }
+                });
+                true
+            }
+            (Conn::Channel(i), Command::Text(t)) => {
+                i.send(&codec::encode(encoding, &t)).await.is_ok()
+            }
+            (Conn::Channel(i), Command::Resize(c, r, _)) => i.resize(c, r).await.is_ok(),
             (Conn::Local(i), Command::Text(t)) => i.send(&codec::encode(encoding, &t)).await,
             (Conn::Local(i), Command::Resize(c, r, _)) => i.resize(clamp(c), clamp(r)),
+            (Conn::Console(i), Command::Text(t)) => i.data(codec::encode(encoding, &t)).await,
+            (Conn::Console(i), Command::Resize(c, r, _)) => i.resize(clamp(c), clamp(r)).await,
+            (Conn::Console(i), Command::Keepalive) => i.ping().await,
             // Text for RDP / pointer input for terminals: not applicable, ignore.
             _ => true,
         }
@@ -612,6 +1114,9 @@ impl Conn {
                 kill.take().map(|k| k.send(()));
             }
             Conn::Local(i) => i.close(),
+            Conn::Channel(i) => i.close().await,
+            // Ended by the drop.
+            Conn::Vnc(_) | Conn::Console(_) => {}
         }
     }
 }
@@ -623,6 +1128,8 @@ pub type Focused = Arc<dyn Fn() -> bool + Send + Sync>;
 enum Out {
     Ssh(ssh::Output),
     Telnet(Box<telnet::Output>),
+    /// With why it ended, once said.
+    Vnc(mpsc::Receiver<crate::vnc::Msg>, Option<String>),
     /// The process's own words on why the session ended, once it said.
     Rdp(
         tokio::process::ChildStdout,
@@ -635,6 +1142,7 @@ enum Out {
     /// No output; fires with the reason when Windows' own client has ended.
     External(oneshot::Receiver<String>, Option<String>),
     Local(local::Output),
+    Console(console::Output),
 }
 
 impl Out {
@@ -644,10 +1152,26 @@ impl Out {
         match self {
             Out::Ssh(o) => o.next().await,
             Out::Telnet(o) => o.next().await,
+            Out::Vnc(output, reason) => loop {
+                match output.recv().await? {
+                    crate::vnc::Msg::Frame(frame) => return Some(frame),
+                    // Only the focused session sets the local clipboard.
+                    crate::vnc::Msg::Clipboard(text) => {
+                        if focused() {
+                            crate::os_clipboard::set_text(text);
+                        }
+                    }
+                    crate::vnc::Msg::Ended(said) => {
+                        *reason = said.or_else(|| Some(dropped_reason()));
+                        return None;
+                    }
+                }
+            },
             Out::Rdp(o, files, keys, reason, reconnect) => {
                 rdp::next(o, (focused, seen), (files, keys), reconnect, reason).await
             }
             Out::Local(o) => o.next().await,
+            Out::Console(o) => o.next().await,
             Out::External(exited, reason) => {
                 *reason = exited.await.ok();
                 None
@@ -658,12 +1182,117 @@ impl Out {
     /// Why the session ended, when the client said (Windows' own client).
     fn reason(&mut self) -> Option<String> {
         match self {
-            Out::External(_, reason) | Out::Rdp(_, _, _, reason, _) => reason.take(),
-            Out::Ssh(o) if o.dropped() => Some(dropped().into()),
-            Out::Telnet(o) if o.dropped() => Some(dropped().into()),
-            Out::Local(o) if o.dropped() => Some(dropped().into()),
+            Out::External(_, reason) | Out::Rdp(_, _, _, reason, _) | Out::Vnc(_, reason) => {
+                reason.take()
+            }
+            Out::Ssh(o) if o.dropped() => Some(dropped_reason()),
+            Out::Telnet(o) if o.dropped() => Some(dropped_reason()),
+            Out::Local(o) if o.dropped() => Some(dropped_reason()),
+            Out::Console(o) if o.dropped() => Some(dropped_reason()),
             _ => None,
         }
+    }
+}
+
+type Questions = Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<Zeroizing<String>>>>>>;
+
+/// Longest answer to a login question.
+const MAX_ANSWER: usize = 1024;
+
+/// A server's login question ([`ssh::Question`]) as the tab shows it. All its texts but the
+/// host's are the server's.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginQuestion {
+    /// Goes back with the answers.
+    turn: u64,
+    host: String,
+    /// `user@address:port` of the hop that asks.
+    address: String,
+    name: String,
+    instructions: String,
+    prompts: Vec<LoginPrompt>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct LoginPrompt {
+    text: String,
+    echo: bool,
+}
+
+/// Takes the question off the list, however its connect ends.
+struct Asked(Questions, u64);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
+/// Puts the questions of the hops (`who`: name and address of each) to the tab.
+fn asker(
+    sessions: &Sessions,
+    channel: Channel<LoginQuestion>,
+    who: Vec<(String, String)>,
+) -> ssh::Ask {
+    let questions = Arc::clone(&sessions.questions);
+    let next = Arc::clone(&sessions.turns);
+    Arc::new(move |q: ssh::Question| {
+        let turn = next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        questions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(turn, tx);
+        let asked = Asked(Arc::clone(&questions), turn);
+        let (host, address) = who.get(q.hop).cloned().unwrap_or_default();
+        let shown = channel.send(LoginQuestion {
+            turn,
+            host,
+            address,
+            name: q.name,
+            instructions: q.instructions,
+            prompts: q
+                .prompts
+                .into_iter()
+                .map(|p| LoginPrompt {
+                    text: p.text,
+                    echo: p.echo,
+                })
+                .collect(),
+        });
+        Box::pin(async move {
+            let _asked = asked;
+            match shown {
+                Ok(()) => rx.await.ok(),
+                Err(_) => None,
+            }
+        })
+    })
+}
+
+/// The user's answers to a login question; used for that login only, never stored.
+#[tauri::command]
+pub fn session_answer(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    turn: u64,
+    answers: Vec<String>,
+) {
+    let answers: Vec<Zeroizing<String>> = answers.into_iter().map(Zeroizing::new).collect();
+    if !store.is_unlocked()() || answers.iter().any(|a| a.len() > MAX_ANSWER) {
+        return;
+    }
+    let waiting = sessions
+        .questions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&turn);
+    if let Some(waiting) = waiting {
+        let _ = waiting.send(answers);
     }
 }
 
@@ -707,6 +1336,9 @@ pub enum OpenError {
     NeedUser {
         host: String,
         host_id: Uuid,
+        /// VNC only: `address:port`, to show that the name and password go there unencrypted
+        /// to a server nothing checks. The password must be typed too.
+        address: Option<String>,
     },
     /// The host's SSH key file is encrypted: ask its passphrase, then call again with it in
     /// `passphrases` (`wrong`: the one given did not open it).
@@ -756,7 +1388,8 @@ pub struct ConfirmRun {
     /// Servers signed into with Kerberos, with the options in effect.
     kerberos: Vec<KerberosUse>,
     /// RDP: Windows' own client, and what of this computer the server gets
-    /// ("rdp-client", "smart-cards", "drives", "printers").
+    /// ("rdp-client", "smart-cards", "drives", "printers"), and "rdp-without-nla". VNC:
+    /// "vnc-account".
     resources: Vec<String>,
     /// RDP, built-in client: folders of this computer the server gets as drives.
     folders: Vec<crate::shared_folders::FolderView>,
@@ -820,7 +1453,8 @@ pub struct Opened {
     screen: Option<ScreenSize>,
     /// The server may switch 80/132 columns (DECCOLM).
     column_switch: bool,
-    /// Terminals: connect again when the connection drops (see [`dropped()`]).
+    /// Terminals and the built-in RDP client: connect again when the connection drops
+    /// (see [`dropped_reason()`]).
     auto_reconnect: bool,
     /// SSH: typed once the session is open.
     login_commands: Option<String>,
@@ -1099,7 +1733,7 @@ fn gate(
         (conn.ssh_forwards, conn.login_commands) = (None, None);
     }
     let mut needs = ap::host_needs(conn, windows);
-    if protocol != Protocol::Rdp {
+    if matches!(protocol, Protocol::Ssh | Protocol::Telnet) {
         needs.extend(
             conn.keymap
                 .as_ref()
@@ -1157,6 +1791,7 @@ fn gate(
                 ap::RDP_CLIENT => {
                     conn.rdp_backend = RdpBackend::Builtin;
                     (conn.rdp_drives, conn.rdp_printers) = (false, false);
+                    conn.rdp_without_nla = false;
                     // Not asked about for Windows' own client, so not approved for this one.
                     conn.hops[n.hop].kerberos = None;
                 }
@@ -1164,6 +1799,11 @@ fn gate(
                 ap::SMART_CARDS => conn.rdp_smart_cards = false,
                 ap::DRIVES => conn.rdp_drives = false,
                 ap::PRINTERS => conn.rdp_printers = false,
+                ap::WITHOUT_NLA => conn.rdp_without_nla = false,
+                ap::VNC_ACCOUNT => {
+                    let hop = &mut conn.hops[n.hop];
+                    (hop.user, hop.password) = (None, None);
+                }
                 _ => {}
             }
         }
@@ -1184,7 +1824,7 @@ fn gate(
     // What the map types, like the commands: it must reach the server as it was shown (the
     // file may change the encoding after the map was approved).
     let skipped_map = skip && pending.iter().any(|n| n.kind == ap::KEYMAP);
-    if protocol != Protocol::Rdp
+    if matches!(protocol, Protocol::Ssh | Protocol::Telnet)
         && !skipped_map
         && conn
             .keymap
@@ -1272,11 +1912,18 @@ fn gate(
         } else {
             Vec::new()
         },
-        resources: [ap::RDP_CLIENT, ap::SMART_CARDS, ap::DRIVES, ap::PRINTERS]
-            .into_iter()
-            .filter(|k| asked(k))
-            .map(str::to_string)
-            .collect(),
+        resources: [
+            ap::RDP_CLIENT,
+            ap::SMART_CARDS,
+            ap::DRIVES,
+            ap::PRINTERS,
+            ap::VNC_ACCOUNT,
+            ap::WITHOUT_NLA,
+        ]
+        .into_iter()
+        .filter(|k| asked(k))
+        .map(str::to_string)
+        .collect(),
         digest,
     })))
 }
@@ -1338,6 +1985,8 @@ pub async fn session_open<R: tauri::Runtime>(
     scale: Option<u32>,
     output: Channel<InvokeResponseBody>,
     closed: Channel<String>,
+    // The server's login questions, answered with `session_answer`.
+    ask: Channel<LoginQuestion>,
     // Chosen by the UI for this connect; `session_cancel` with it abandons the connect.
     attempt: Option<u64>,
 ) -> Result<Opened, OpenError> {
@@ -1362,6 +2011,7 @@ pub async fn session_open<R: tauri::Runtime>(
         (cols, rows, scale),
         output,
         closed,
+        ask,
     );
     tokio::select! {
         // A connect that is done wins over a cancel arriving at the same moment.
@@ -1382,6 +2032,7 @@ struct RdpHost {
     clipboard: bool,
     smart_cards: bool,
     security_keys: bool,
+    without_nla: bool,
     drives: bool,
     printers: bool,
     folders: Vec<crate::shared_folders::Folder>,
@@ -1400,6 +2051,7 @@ impl RdpHost {
             clipboard: conn.rdp_clipboard,
             smart_cards: conn.rdp_smart_cards,
             security_keys: conn.rdp_security_keys,
+            without_nla: conn.rdp_without_nla,
             drives: conn.rdp_drives,
             printers: conn.rdp_printers,
             folders: conn.rdp_folders.clone(),
@@ -1421,6 +2073,7 @@ impl RdpHost {
             && (self.clipboard, self.smart_cards, self.security_keys)
                 == (then.clipboard, then.smart_cards, then.security_keys)
             && (self.drives, self.printers) == (then.drives, then.printers)
+            && self.without_nla == then.without_nla
             && self.folders == then.folders
             && self.kerberos == then.kerberos
     }
@@ -1497,16 +2150,22 @@ pub async fn session_open_local(
         LocalTarget::Serial { port, baud } => ("serial", local::serial(port, *baud)),
     };
     let local::Session { input, output: out } = opened.map_err(|e| match &target {
-        LocalTarget::Shell => failed(tr!(
-            "Nie udało się uruchomić powłoki: {e}",
-            "Could not start the shell: {e}"
-        )),
-        LocalTarget::Serial { port, .. } => failed(format!("{port}: {e}")),
+        LocalTarget::Shell => {
+            crate::diagnostics::record_os("local.shell", &e.to_string());
+            failed(tr!(
+                "Nie udało się uruchomić powłoki: {e}",
+                "Could not start the shell: {e}"
+            ))
+        }
+        LocalTarget::Serial { port, .. } => {
+            crate::diagnostics::record_os("local.serial", &e.to_string());
+            failed(format!("{port}: {e}"))
+        }
     })?;
     let session = Session {
         conn: Conn::Local(input),
         out: Out::Local(out),
-        smart_cards: false,
+        ends_on_lock: false,
         window: None,
         rdp: false,
         swaps: Vec::new(),
@@ -1519,8 +2178,77 @@ pub async fn session_open_local(
     };
     // Only RDP sessions ask for anything on this channel.
     let (_, file_requests) = mpsc::unbounded_channel();
-    let id = start(sessions, epoch, session, file_requests, output, closed).await?;
+    let view = View::sink(output);
+    let id = start(sessions, epoch, session, file_requests, view, closed).await?;
     Ok(Opened {
+        terminal_type: Some(TERMINAL_TYPE.into()),
+        ..opened_without_host(id, protocol, defaults)
+    })
+}
+
+/// A session that runs `command` on the connection of SSH session `parent`. `epoch`: as
+/// before anything was looked at. The caller answers for `command`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_terminal(
+    sessions: &Sessions,
+    parent: u64,
+    epoch: u64,
+    command: String,
+    mut defaults: crate::store::TerminalDefaults,
+    approve: Option<&str>,
+    (cols, rows): (u32, u32),
+    output: Channel<InvokeResponseBody>,
+    closed: Channel<String>,
+) -> Result<Opened, OpenError> {
+    let name = trs!("Terminal dodatku", "Add-on terminal").into();
+    gate_local(&sessions.approved, name, &mut defaults, approve)?;
+    let size = |v: u32| v.clamp(1, u16::MAX.into());
+    let (reply, opened) = oneshot::channel();
+    let request = TerminalRequest {
+        command,
+        cols: size(cols),
+        rows: size(rows),
+        reply,
+    };
+    sessions
+        .send(parent, Command::Terminal(request))
+        .map_err(failed)?;
+    let (input, out, encoding) = opened.await.ok().and_then(Result::ok).ok_or_else(|| {
+        failed(trs!(
+            "Serwer nie otworzył terminala.",
+            "The server did not open the terminal."
+        ))
+    })?;
+    let session = Session {
+        conn: Conn::Channel(input),
+        out: Out::Ssh(out),
+        ends_on_lock: false,
+        window: None,
+        rdp: false,
+        swaps: Vec::new(),
+        binary: false,
+        clipboard: false,
+        files: None,
+        security_keys: None,
+        encoding,
+        keepalive: None,
+    };
+    let (_, file_requests) = mpsc::unbounded_channel();
+    let view = View::sink(output);
+    let id = start(sessions, epoch, session, file_requests, view, closed).await?;
+    Ok(Opened {
+        terminal_type: Some(TERMINAL_TYPE.into()),
+        ..opened_without_host(id, "addon", defaults)
+    })
+}
+
+/// What the UI is told of a session that is no connect to a host of the file.
+fn opened_without_host(
+    id: u64,
+    protocol: &'static str,
+    defaults: crate::store::TerminalDefaults,
+) -> Opened {
+    Opened {
         id,
         protocol,
         keys: defaults.keys,
@@ -1535,7 +2263,7 @@ pub async fn session_open_local(
         height: None,
         external: false,
         embed: None,
-        terminal_type: Some(TERMINAL_TYPE.into()),
+        terminal_type: None,
         screen: None,
         column_switch: false,
         auto_reconnect: false,
@@ -1550,17 +2278,72 @@ pub async fn session_open_local(
         password_used: Vec::new(),
         connected_at: crate::file::now(),
         cert_valid_until: None,
+    }
+}
+
+/// A Proxmox console as a session ([`console::proxmox_console`]). `epoch`: as before the
+/// connect. A lock ends it.
+pub(crate) async fn start_console(
+    sessions: &Sessions,
+    epoch: u64,
+    console: console::Console,
+    defaults: crate::store::TerminalDefaults,
+    output: Channel<InvokeResponseBody>,
+    closed: Channel<String>,
+) -> Result<Opened, String> {
+    let (protocol, conn, out, size, keepalive) = match console {
+        console::Console::Vnc(c) => (
+            "vnc",
+            Conn::Vnc(c.commands),
+            Out::Vnc(c.output, None),
+            Some(c.size),
+            None,
+        ),
+        console::Console::Terminal(input, out) => (
+            "proxmox",
+            Conn::Console(input),
+            Out::Console(out),
+            None,
+            Some(console::PING),
+        ),
+    };
+    let session = Session {
+        conn,
+        out,
+        ends_on_lock: true,
+        window: None,
+        rdp: false,
+        swaps: Vec::new(),
+        binary: size.is_some(),
+        clipboard: false,
+        files: None,
+        security_keys: None,
+        encoding: codec::Charset::UTF8,
+        keepalive,
+    };
+    let (_, file_requests) = mpsc::unbounded_channel();
+    let view = View::sink(output);
+    let id = match start(sessions, epoch, session, file_requests, view, closed).await {
+        Ok(id) => id,
+        Err(OpenError::Failed { message }) => return Err(message),
+        Err(_) => return Err(dropped().into()),
+    };
+    Ok(Opened {
+        width: size.map(|s| s.0),
+        height: size.map(|s| s.1),
+        terminal_type: size.is_none().then(|| TERMINAL_TYPE.into()),
+        ..opened_without_host(id, protocol, defaults)
     })
 }
 
 /// Registers a connect in progress; removed again however the connect ends.
-struct Pending<'a> {
+pub(crate) struct Pending<'a> {
     sessions: &'a Sessions,
     attempt: u64,
 }
 
 impl<'a> Pending<'a> {
-    fn new(sessions: &'a Sessions, attempt: u64, cancel: oneshot::Sender<()>) -> Self {
+    pub(crate) fn new(sessions: &'a Sessions, attempt: u64, cancel: oneshot::Sender<()>) -> Self {
         let mut map = sessions
             .pending
             .lock()
@@ -1617,6 +2400,7 @@ async fn open(
     (cols, rows, scale): (u32, u32, Option<u32>),
     output: Channel<InvokeResponseBody>,
     closed: Channel<String>,
+    ask: Channel<LoginQuestion>,
 ) -> Result<Opened, OpenError> {
     let mut passwords: HashMap<Uuid, Zeroizing<String>> = passwords
         .into_iter()
@@ -1676,7 +2460,7 @@ async fn open(
     let mut target = hops
         .pop()
         .ok_or_else(|| failed(trs!("Host nie istnieje.", "The host does not exist.")))?;
-    let terminal = target.protocol != Protocol::Rdp;
+    let terminal = matches!(target.protocol, Protocol::Ssh | Protocol::Telnet);
     // A fixed or locked screen is the size from the start, whatever the window is; with
     // "maximised" the window decides (the UI sends the size it shows).
     let screen = terminal.then(|| screen_size(conn.screen)).flatten();
@@ -1694,6 +2478,14 @@ async fn open(
     let legacy_ssh = hops.iter().any(|h| h.legacy_ssh)
         || (target.protocol == Protocol::Ssh && target.legacy_ssh);
     let via: Vec<String> = hops.iter().map(|h| h.name.clone()).collect();
+    let users_on_the_way = hops.iter().chain(std::iter::once(&target));
+    let asked_by = users_on_the_way
+        .zip(names.iter().zip(&addresses))
+        .map(|(hop, (name, address))| {
+            let user = hop.user.as_deref().map(|u| format!("{u}@"));
+            (name.clone(), user.unwrap_or_default() + address)
+        })
+        .collect();
     let mut chain = Vec::new();
     for (hop, id) in hops.into_iter().zip(&ids) {
         chain.push(ssh_hop(
@@ -1715,8 +2507,7 @@ async fn open(
             remote: f.remote,
             bind: f.bind,
             bind_port: f.bind_port,
-            host: f.host,
-            port: f.port,
+            target: f.target,
         })
         .collect();
     let opts = ssh::Options {
@@ -1729,6 +2520,7 @@ async fn open(
         timeout: Duration::from_secs(conn.connect_timeout.into()),
         compression: conn.ssh_compression,
         forwards,
+        ask: Some(asker(sessions, ask, asked_by)),
     };
     let hop_error = |e: ssh::HopError| hop_error(e, &names, &addresses, &ids);
 
@@ -1744,8 +2536,9 @@ async fn open(
     // Files through the RDP clipboard and answers of a security key: requests from the output
     // side to the RDP process.
     let (file_tx, file_requests) = mpsc::unbounded_channel();
+    let view = View::sink(output);
     let security_keys = {
-        let output = output.clone();
+        let view = Arc::clone(&view);
         // The RDP process is not trusted to keep to the host's setting.
         let (on, unlocked) = (conn.rdp_security_keys, store.is_unlocked());
         crate::security_key::SecurityKeys::new(
@@ -1753,7 +2546,14 @@ async fn open(
             file_tx.clone(),
             move |prompt| {
                 let message = rdp::frame(rdp::SECURITY_KEY, 0, 0, 0, 0, prompt);
-                let _ = output.send(InvokeResponseBody::Raw(message));
+                let lost = {
+                    let mut view = view_of(&view);
+                    view.remember(&message);
+                    view.send(message)
+                };
+                if let Sent::Lost(Some(own)) = lost {
+                    own(Win::Close);
+                }
             },
             move || on && unlocked(),
         )
@@ -1769,8 +2569,10 @@ async fn open(
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
+            let multimon = crate::file::Config::load(&store.data).rdp_all_monitors(host);
+            let shares = (conn.rdp_clipboard, multimon);
             let (conn_w, out, window) =
-                open_mstsc(&target, password, (cols, rows), conn.rdp_clipboard, extras)?;
+                open_mstsc(&target, password, (cols, rows), shares, extras)?;
             own_window = Some(window);
             (conn_w, out)
         }
@@ -1823,6 +2625,7 @@ async fn open(
                 // Windows lets only its own WebAuthn service talk to these keys; its own client
                 // passes them.
                 security_keys: conn.rdp_security_keys,
+                without_nla: conn.rdp_without_nla,
                 drives: shared.clone(),
                 // Only CUPS here: the built-in client on Windows shares no printer.
                 printers: if conn.rdp_printers && !cfg!(windows) {
@@ -1844,14 +2647,17 @@ async fn open(
                 sessions,
                 target,
                 rdp,
-                &output,
+                &view,
                 (&rdp_files, &security_keys),
                 unchanged,
             )
             .await?;
             desktop = Some(size);
-            // NLA (always on): the server checked the password before the desktop came.
-            used = vec![true];
+            // With NLA the server checked the password before the desktop came; without it the
+            // desktop may come first (KRdp checks after), so it does not count as checked.
+            // shortcut: also not counted when such a host's server does use NLA; report it from
+            // the RDP process if that matters.
+            used = vec![!conn.rdp_without_nla];
             (conn_w, out)
         }
         Protocol::Ssh => {
@@ -1868,7 +2674,15 @@ async fn open(
             cert_valid_until = s.cert_valid_until;
             (Conn::Ssh(s.input), Out::Ssh(s.output))
         }
-        _ => {
+        Protocol::Vnc => {
+            let password = passwords.remove(&host).or(target.password.take());
+            let (conn_w, out, accepted, size) =
+                open_vnc(host, &target, password, &chain, &opts, &hop_error).await?;
+            desktop = Some(size);
+            used = accepted;
+            (conn_w, out)
+        }
+        Protocol::Telnet => {
             let (conn_w, out, bastions_used) = open_telnet(
                 &target,
                 &chain,
@@ -1891,11 +2705,11 @@ async fn open(
         security_keys: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&security_keys)),
         conn: conn_w,
         out,
-        smart_cards: (external || embedded) && extras.smart_cards,
+        ends_on_lock: (external || embedded) && extras.smart_cards,
         window: own_window,
         rdp: protocol == Protocol::Rdp && !external && !embedded,
         swaps: keygrab::swaps(conn.keys.rdp.iter().map(|r| (&*r.from, &*r.to))),
-        binary: protocol == Protocol::Rdp,
+        binary: matches!(protocol, Protocol::Rdp | Protocol::Vnc),
         clipboard: conn.rdp_clipboard,
         encoding: conn.encoding,
         // Only Telnet sends its own keepalives (SSH has them in its options).
@@ -1903,13 +2717,23 @@ async fn open(
             .then(|| keepalive(conn.keepalive))
             .flatten(),
     };
-    let id = start(sessions, epoch, session, file_requests, output, closed).await?;
+    if session.rdp {
+        view_of(&view).info = serde_json::json!({
+            "title": names.last(),
+            "rdp": &conn.keys.rdp,
+            "rdpSpeed": conn.rdp_speed,
+            "host": host,
+            "drives": !shared.is_empty(),
+        });
+    }
+    let id = start(sessions, epoch, session, file_requests, view, closed).await?;
     Ok(Opened {
         id,
         protocol: match protocol {
             Protocol::Ssh => "ssh",
             Protocol::Telnet => "telnet",
             Protocol::Rdp => "rdp",
+            Protocol::Vnc => "vnc",
         },
         keys: conn.keys,
         look: conn.look,
@@ -1926,7 +2750,9 @@ async fn open(
         terminal_type: terminal.then_some(terminal_type),
         screen,
         column_switch: terminal && conn.column_switch,
-        auto_reconnect: terminal && conn.auto_reconnect,
+        // Windows' own clients (window and embedded) end with no such code yet.
+        auto_reconnect: (terminal || (protocol == Protocol::Rdp && !external && !embedded))
+            && conn.auto_reconnect,
         login_commands,
         bell: conn.bell,
         copy_on_select: conn.copy_on_select,
@@ -1941,6 +2767,86 @@ async fn open(
         connected_at,
         cert_valid_until,
     })
+}
+
+/// VNC, directly or through bastions (an SSH tunnel). `connect_timeout` covers all of it.
+/// The last two: per hop in `ids` order, whether its password was accepted, and the size of
+/// the desktop.
+async fn open_vnc(
+    host: Uuid,
+    target: &Hop,
+    password: Option<Zeroizing<String>>,
+    chain: &[ssh::Hop],
+    opts: &ssh::Options,
+    hop_error: &(dyn Fn(ssh::HopError) -> OpenError + Sync),
+) -> Result<(Conn, Out, Vec<bool>, (u16, u16)), OpenError> {
+    let name = &target.name;
+    let said = |m: String| failed(tr!("„{name}”: {m}", "“{name}”: {m}"));
+    let user = target.user.as_deref();
+    let refused = |e| match e {
+        crate::vnc::Error::Auth { tried } => OpenError::AuthFailed {
+            host: name.clone(),
+            host_id: host,
+            tried_password: tried,
+            note: None,
+        },
+        crate::vnc::Error::NeedUser => OpenError::NeedUser {
+            host: name.clone(),
+            host_id: host,
+            address: Some(address_port(&target.address, target.port)),
+        },
+        crate::vnc::Error::Failed(m) => {
+            crate::diagnostics::record_os("vnc.failed", &m);
+            said(m)
+        }
+    };
+    let late = |_| {
+        crate::diagnostics::record("vnc.timeout");
+        said(
+            trs!(
+                "Przekroczono czas łączenia VNC.",
+                "VNC connection timed out."
+            )
+            .into(),
+        )
+    };
+    let (c, mut used) = if chain.is_empty() {
+        let connecting = async {
+            let stream = tcp::connect(&target.address, target.port)
+                .await
+                .map_err(|e| {
+                    crate::diagnostics::record_os("vnc.network", &e.to_string());
+                    said(e.to_string())
+                })?;
+            tcp::tune(&stream, opts.keepalive);
+            crate::vnc::connect(stream, user, password, ())
+                .await
+                .map_err(refused)
+        };
+        let c = tokio::time::timeout(opts.timeout, connecting)
+            .await
+            .map_err(late)??;
+        (c, Vec::new())
+    } else {
+        // The tunnel times each of its own steps, and not the user's answers to its questions.
+        let (stream, keep) = ssh::tunnel(chain, &target.address, target.port, opts)
+            .await
+            .map_err(hop_error)?;
+        let used = keep.password_used.clone();
+        let connecting = crate::vnc::connect(stream, user, password, keep);
+        let c = tokio::time::timeout(opts.timeout, connecting)
+            .await
+            .map_err(late)?
+            .map_err(refused)?;
+        (c, used)
+    };
+    used.push(c.password_used);
+    Ok((
+        Conn::Vnc(c.commands),
+        Out::Vnc(c.output, None),
+        used,
+        c.size,
+    ))
 }
 
 /// The hosts (in `ids` order, bastions first) whose password the server accepted; `used` may
@@ -1964,7 +2870,9 @@ fn fill_users(
         // Bastions are SSH (checked before).
         let needs_user = hop.protocol == Protocol::Ssh
             || (i == last && hop.protocol == Protocol::Rdp && rdp_backend == RdpBackend::Builtin);
-        if !needs_user || hop.user.is_some() {
+        // VNC asks only when the server wants one; the one then typed is used.
+        let typed = i == last && hop.protocol == Protocol::Vnc && users.contains_key(id);
+        if !(needs_user || typed) || hop.user.is_some() {
             continue;
         }
         match users.remove(id).map(|u| u.trim().to_string()) {
@@ -1974,11 +2882,17 @@ fn fill_users(
                     && !u.chars().any(char::is_control) =>
             {
                 hop.user = Some(u);
+                // A name typed now never takes the saved password with it.
+                if typed {
+                    hop.password = None;
+                }
             }
             _ => {
                 return Err(OpenError::NeedUser {
                     host: hop.name.clone(),
                     host_id: *id,
+                    address: (hop.protocol == Protocol::Vnc)
+                        .then(|| address_port(&hop.address, hop.port)),
                 });
             }
         }
@@ -1997,8 +2911,14 @@ fn screen_size(screen: Screen) -> Option<ScreenSize> {
 }
 
 /// An SSH failure at hop `e.hop` (bastions first, then the host) as the UI shows it.
-fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uuid]) -> OpenError {
+pub(crate) fn hop_error(
+    e: ssh::HopError,
+    names: &[String],
+    addresses: &[String],
+    ids: &[Uuid],
+) -> OpenError {
     let (name, id) = (names[e.hop].clone(), ids[e.hop]);
+    log_ssh(&e.error);
     match e.error {
         ssh::Error::UnknownHostKey {
             fingerprint,
@@ -2036,6 +2956,11 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
         },
         ssh::Error::KeyFile(m) => failed(tr!("„{name}”: klucz SSH: {m}", "“{name}”: SSH key: {m}")),
         ssh::Error::Kerberos(m) => failed(format!("„{name}”: {m}")),
+        ssh::Error::Cancelled => OpenError::Cancelled,
+        ssh::Error::Refused => failed(tr!(
+            "„{name}”: serwer odrzucił logowanie",
+            "“{name}”: the server refused the sign-in"
+        )),
         ssh::Error::Network(m) => failed(tr!(
             "„{name}”: nie można połączyć: {m}",
             "“{name}”: cannot connect: {m}"
@@ -2043,6 +2968,24 @@ fn hop_error(e: ssh::HopError, names: &[String], addresses: &[String], ids: &[Uu
         ssh::Error::Protocol(m) => {
             failed(tr!("„{name}”: błąd SSH: {m}", "“{name}”: SSH error: {m}"))
         }
+    }
+}
+
+/// The kind of a failure for the diagnostics log; a question to the user is not one.
+fn log_ssh(error: &ssh::Error) {
+    use crate::diagnostics::{record, record_os};
+    match error {
+        ssh::Error::Network(m) => record_os("ssh.network", m),
+        ssh::Error::Protocol(m) => record_os("ssh.protocol", m),
+        ssh::Error::KeyFile(_) => record("ssh.key-file"),
+        ssh::Error::Kerberos(_) => record("ssh.kerberos"),
+        ssh::Error::Refused => record("ssh.refused"),
+        ssh::Error::HostKeyChanged { .. } => record("ssh.host-key-changed"),
+        ssh::Error::AuthFailed {
+            tried_password: true,
+            ..
+        } => record("ssh.auth"),
+        _ => {}
     }
 }
 
@@ -2072,7 +3015,7 @@ fn open_mstsc(
     target: &Hop,
     password: Option<Zeroizing<String>>,
     (cols, rows): (u32, u32),
-    clipboard: bool,
+    (clipboard, multimon): (bool, bool),
     extras: mstsc::Extras,
 ) -> Result<(Conn, Out, watch::Sender<bool>), OpenError> {
     if !mstsc::supported() {
@@ -2094,6 +3037,7 @@ fn open_mstsc(
         width: desktop_side(cols),
         height: desktop_side(rows),
         clipboard,
+        multimon,
         extras,
     };
     let (kill, exited, window) = rdp::start_mstsc(&launch).map_err(failed)?;
@@ -2156,6 +3100,7 @@ struct Rdp {
     sound: bool,
     smart_cards: bool,
     security_keys: bool,
+    without_nla: bool,
     drives: Vec<rdp_proto::SharedFolder>,
     printers: Vec<String>,
     write_limit: u64,
@@ -2182,7 +3127,7 @@ async fn open_rdp(
     sessions: &Sessions,
     target: Hop,
     rdp: Rdp,
-    output: &Channel<InvokeResponseBody>,
+    view: &Sink,
     (rdp_files, security_keys): (
         &Arc<crate::rdp_files::RdpFiles>,
         &Arc<crate::security_key::SecurityKeys>,
@@ -2240,6 +3185,7 @@ async fn open_rdp(
         sound: rdp.sound,
         smart_cards: rdp.smart_cards,
         security_keys: rdp.security_keys,
+        without_nla: rdp.without_nla,
         drives: rdp.drives,
         printers: rdp.printers,
         write_limit: rdp.write_limit,
@@ -2252,7 +3198,11 @@ async fn open_rdp(
             })
         }),
     };
-    match rdp::open(connect).await.map_err(failed)? {
+    match rdp::open(connect)
+        .await
+        .inspect_err(|m| crate::diagnostics::record_os("rdp.process", m))
+        .map_err(failed)?
+    {
         Outcome::Connected {
             width,
             height,
@@ -2280,14 +3230,12 @@ async fn open_rdp(
             }
             // First message on the channel: the size, so frames that beat the
             // command's reply to the webview are drawn on a canvas of the right size.
-            let _ = output.send(InvokeResponseBody::Raw(rdp::frame(
-                rdp::RESIZED,
-                0,
-                0,
-                width,
-                height,
-                &[],
-            )));
+            let size = rdp::frame(rdp::RESIZED, 0, 0, width, height, &[]);
+            {
+                let mut view = view_of(view);
+                view.remember(&size);
+                view.send(size);
+            }
             let certs = KnownCerts(sessions.rdp_certs.0.clone());
             let (address, port) = (target.address.clone(), target.port);
             let requests = rdp_files.requests.clone();
@@ -2326,19 +3274,28 @@ async fn open_rdp(
             key_type: trs!("Certyfikat", "Certificate").into(),
             address: address_port(&target.address, target.port),
         }),
-        Outcome::ChangedCert(fingerprint) => Err(OpenError::HostKeyChanged {
-            host: target_name,
-            fingerprint,
-            line: known.map_or(0, |k| k.0),
-            user_file: false,
-        }),
-        Outcome::AuthFailed => Err(OpenError::AuthFailed {
-            host: target_name,
-            host_id: host,
-            tried_password: true,
-            note: None,
-        }),
-        Outcome::Failed(m) => Err(failed(tr!("„{target_name}”: {m}", "“{target_name}”: {m}"))),
+        Outcome::ChangedCert(fingerprint) => {
+            crate::diagnostics::record("rdp.cert-changed");
+            Err(OpenError::HostKeyChanged {
+                host: target_name,
+                fingerprint,
+                line: known.map_or(0, |k| k.0),
+                user_file: false,
+            })
+        }
+        Outcome::AuthFailed => {
+            crate::diagnostics::record("rdp.auth");
+            Err(OpenError::AuthFailed {
+                host: target_name,
+                host_id: host,
+                tried_password: true,
+                note: None,
+            })
+        }
+        Outcome::Failed(m) => {
+            crate::diagnostics::record_os("rdp.failed", &m);
+            Err(failed(tr!("„{target_name}”: {m}", "“{target_name}”: {m}")))
+        }
     }
 }
 
@@ -2366,7 +3323,10 @@ async fn open_telnet(
             opts.timeout,
         )
         .await
-        .map_err(|e| failed(tr!("„{}”: {e}", "“{}”: {e}", target.name)))?;
+        .map_err(|e| {
+            crate::diagnostics::record_os("telnet.network", &e.to_string());
+            failed(tr!("„{}”: {e}", "“{}”: {e}", target.name))
+        })?;
         (s, None)
     } else {
         let (stream, keep) = ssh::tunnel(chain, &target.address, target.port, opts)
@@ -2395,8 +3355,9 @@ struct Session {
     /// RDP output: frames, not text to decode.
     binary: bool,
     clipboard: bool,
-    /// Windows' own client sharing this computer's smart cards: a lock closes it.
-    smart_cards: bool,
+    /// A lock closes it: Windows' own client sharing this computer's smart cards, or a
+    /// Proxmox console.
+    ends_on_lock: bool,
     /// mstsc's own window: `true` while locked, to have it minimized.
     window: Option<watch::Sender<bool>>,
     files: Option<Arc<crate::rdp_files::RdpFiles>>,
@@ -2413,7 +3374,7 @@ async fn start(
     epoch: u64,
     new: Session,
     mut file_requests: mpsc::UnboundedReceiver<rdp_proto::Request>,
-    output: Channel<InvokeResponseBody>,
+    view: Sink,
     closed: Channel<String>,
 ) -> Result<u64, OpenError> {
     let (mut conn_w, mut out) = (new.conn, new.out);
@@ -2446,14 +3407,16 @@ async fn start(
                 _stop: stop_tx,
                 flow: flow.clone(),
                 rdp: new.rdp,
+                binary: new.binary,
                 swaps: new.swaps,
                 clipboard,
                 files: new.files,
                 security_keys: new.security_keys.clone(),
                 log: log.clone(),
                 windows_client,
-                smart_cards: new.smart_cards,
+                ends_on_lock: new.ends_on_lock,
                 window: new.window,
+                view: Arc::clone(&view),
                 sftp: Arc::new(match conn_w {
                     Conn::Ssh(_) => crate::sftp::Slot::ssh(new.encoding),
                     _ => crate::sftp::Slot::default(),
@@ -2464,6 +3427,7 @@ async fn start(
 
     let (ended_tx, mut ended) = watch::channel(false);
     let encoding = new.encoding;
+    let shown = Arc::clone(&view);
     tauri::async_runtime::spawn(async move {
         // Ends when the map entry (the only sender) is dropped, or on a write error. Requests
         // about clipboard files come on their own channel and never keep the session open.
@@ -2491,6 +3455,11 @@ async fn start(
             if done {
                 break;
             }
+        }
+        // The session is over: so is its own window, before the goodbye (which may take long).
+        let own = view_of(&shown).window.clone();
+        if let Some(own) = own {
+            own(Win::Close);
         }
         // A server that takes nothing would hold a polite goodbye forever.
         let _ = tokio::time::timeout(Duration::from_secs(5), conn_w.close()).await;
@@ -2531,14 +3500,32 @@ async fn start(
                     *l = None;
                 }
             }
-            if output.send(InvokeResponseBody::Raw(text)).is_err() {
-                break trs!(
-                    "Okno sesji zostało zamknięte.",
-                    "The session window was closed."
-                )
-                .into();
+            let lost = {
+                // Held over the count: a change of receiver resets it under the same lock.
+                let mut view = view_of(&view);
+                if new.binary {
+                    view.remember(&text);
+                }
+                let sent = view.send(text);
+                if let Sent::Ok(bytes) = sent {
+                    // Terminals acknowledge what was decoded, desktops the frames' bytes.
+                    let n = if new.binary { bytes } else { n };
+                    flow.unacked.fetch_add(n, Ordering::AcqRel);
+                }
+                sent
+            };
+            match lost {
+                Sent::Ok(_) | Sent::Lost(None) => {}
+                // Its end brings the picture back to the tab.
+                Sent::Lost(Some(own)) => own(Win::Close),
+                Sent::Dead => {
+                    break trs!(
+                        "Okno sesji zostało zamknięte.",
+                        "The session window was closed."
+                    )
+                    .into();
+                }
             }
-            flow.unacked.fetch_add(n, Ordering::AcqRel);
             while flow.unacked.load(Ordering::Acquire) > MAX_UNACKED {
                 tokio::select! {
                     _ = flow.acked.notified() => {}
@@ -2547,7 +3534,12 @@ async fn start(
             }
         };
         // Dropping the entry (if still there) also stops the writer and closes the connection.
-        lock(&map).remove(&id);
+        let closed_here = lock(&map).remove(&id).is_none();
+        // A window made while the writer was saying goodbye.
+        let own = view_of(&view).window.clone();
+        if let Some(own) = own {
+            own(Win::Close);
+        }
         if let Some(keys) = &new.security_keys {
             keys.cancel();
         }
@@ -2556,7 +3548,10 @@ async fn start(
         } else {
             reason
         };
-        let _ = closed.send(reason.into_owned());
+        if !closed_here && reason.starts_with(DROPPED_CODE) {
+            crate::diagnostics::record("session.dropped");
+        }
+        let _ = closed.send(end_reason(reason.into_owned(), closed_here));
     });
     Ok(id)
 }
@@ -2609,6 +3604,10 @@ mod approval_tests {
         id
     }
 
+    fn set_address(doc: &mut Document, id: Uuid, to: &str) {
+        doc.node_mut(id).unwrap().kind = model::Kind::Host { address: to.into() };
+    }
+
     fn connect(
         a: &Approved,
         doc: &Document,
@@ -2640,6 +3639,139 @@ mod approval_tests {
         );
         std::fs::write(dir.path().join("approvals"), line).unwrap();
         assert!(connect(&a, &doc, id, false, None).is_ok());
+    }
+
+    /// The line 0.7.0 wrote for these rules: schema 10 must not ask again.
+    #[test]
+    fn a_forward_approval_from_before_still_holds_and_a_socks_port_is_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Ssh);
+        let n = doc.node_mut(id).unwrap();
+        n.settings.username = Some("root".into());
+        n.settings.ssh_forwards = Some("-L 8080:db:5432\n-R 9000:localhost:3000".into());
+        let signed = format!(
+            r#"["{id}","forwards",[["root","10.0.0.1",22]],"\"-L 8080:db:5432\\n-R 9000:localhost:3000\""]"#
+        );
+        let line = format!(
+            "{id} forwards {} f\n",
+            crate::approvals::hex(signed.as_bytes())
+        );
+        std::fs::write(dir.path().join("approvals"), line).unwrap();
+        assert!(connect(&a, &doc, id, false, None).is_ok());
+
+        let set = |doc: &mut Document, rules: &str| {
+            doc.node_mut(id).unwrap().settings.ssh_forwards = Some(rules.into());
+        };
+        set(&mut doc, "-D 1080");
+        let asked = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!(asked.rules, ["-D 1080"]);
+        connect(&a, &doc, id, false, Some(&asked.digest)).unwrap();
+        set(&mut doc, "-D 1081");
+        assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    #[test]
+    fn a_vnc_host_takes_the_default_bastion_and_asks_nothing_of_the_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let bastion = add(&mut doc, "b", "10.0.0.9", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Vnc);
+        doc.defaults.jump = Some(bastion);
+        doc.defaults.kerberos = Some(true);
+        doc.defaults.login_commands = Some("sudo -i".into());
+        doc.node_mut(bastion).unwrap().settings.kerberos = Some(false);
+        doc.node_mut(bastion).unwrap().settings.login_commands = None;
+        let conn = connect(&a, &doc, id, false, None).expect("nothing to ask about");
+        assert_eq!(conn.hops.len(), 2);
+        assert_eq!(conn.hops[1].port, 5900);
+        assert!(conn.hops[1].kerberos.is_none() && conn.login_commands.is_none());
+    }
+
+    /// A fake server may pick Apple's login and so get the account: asked first.
+    #[test]
+    fn a_vnc_account_is_given_only_after_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let bastion = add(&mut doc, "b", "10.0.0.9", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Vnc);
+        doc.node_mut(id).unwrap().settings.password = Some(model::Secret::new("p".into()));
+        connect(&a, &doc, id, false, None).expect("no user name, nothing to ask");
+        let before = doc.clone();
+        doc.node_mut(id).unwrap().settings.username = Some("me".into());
+        // An edit here is not a yes, nor does one move to another server.
+        a.record(&before, &doc, "f", false, true).unwrap();
+        let asked = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!(asked.resources, ["vnc-account"]);
+
+        let skipped = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        let target = &skipped.hops[0];
+        assert!(target.user.is_none() && target.password.is_none());
+
+        connect(&a, &doc, id, false, Some(&asked.digest)).unwrap();
+        let kept = connect(&a, &doc, id, false, None).unwrap();
+        assert!(kept.hops[0].user.is_some() && kept.hops[0].password.is_some());
+
+        let changes: [fn(&mut model::Settings); 2] = [
+            |s| s.username = Some("other".into()),
+            |s| s.port = Some(5901),
+        ];
+        for change in changes {
+            let mut other = doc.clone();
+            change(&mut other.node_mut(id).unwrap().settings);
+            assert!(connect(&a, &other, id, false, None).is_err());
+            connect(&a, &doc, id, false, Some(&asked.digest)).unwrap();
+        }
+        let mut moved = doc.clone();
+        set_address(&mut moved, id, "10.0.0.2");
+        a.record(&doc, &moved, "f", false, true).unwrap();
+        assert!(connect(&a, &moved, id, false, None).is_err());
+        let mut behind = doc.clone();
+        behind.node_mut(id).unwrap().settings.jump = Some(bastion);
+        assert!(connect(&a, &behind, id, false, None).is_err());
+
+        // Loopback behind a tunnel: another user of the bastion may hold the port.
+        for address in ["127.0.0.1", "::1", "LocalHost"] {
+            set_address(&mut behind, id, address);
+            let asked = connect(&a, &behind, id, false, None).err().unwrap();
+            assert_eq!(asked.resources, ["vnc-account"], "{address}");
+        }
+    }
+
+    #[test]
+    fn the_vnc_clipboard_is_off_unless_set() {
+        let mut doc = Document::new();
+        let bastion = add(&mut doc, "b", "10.0.0.9", Protocol::Ssh);
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Vnc);
+        let on = |doc: &Document| connection_in(doc, id, "f").unwrap().rdp_clipboard;
+        assert!(!on(&doc));
+        doc.node_mut(id).unwrap().settings.rdp_clipboard = Some(true);
+        assert!(on(&doc));
+        let n = doc.node_mut(id).unwrap();
+        n.settings.rdp_clipboard = None;
+        n.settings.jump = Some(bastion);
+        assert!(!on(&doc), "another machine behind the bastion");
+        set_address(&mut doc, id, "127.0.0.1");
+        assert!(!on(&doc), "also the bastion's own loopback");
+        doc.node_mut(id).unwrap().settings.rdp_clipboard = Some(false);
+        assert!(!on(&doc));
+        doc.node_mut(id).unwrap().settings.rdp_clipboard = None;
+        doc.defaults.rdp_clipboard = Some(true);
+        assert!(!on(&doc), "the defaults do not turn it on");
+    }
+
+    #[test]
+    fn a_typed_vnc_user_takes_no_saved_password() {
+        let mut doc = Document::new();
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Vnc);
+        doc.node_mut(id).unwrap().settings.password = Some(model::Secret::new("p".into()));
+        let mut conn = connection_in(&doc, id, "f").unwrap();
+        let users = std::collections::HashMap::from([(id, "me".to_string())]);
+        super::fill_users(&mut conn.hops, &conn.ids, users, model::RdpBackend::Builtin)
+            .ok()
+            .unwrap();
+        assert_eq!(conn.hops[0].user.as_deref(), Some("me"));
+        assert!(conn.hops[0].password.is_none());
     }
 
     #[test]
@@ -3518,7 +4650,7 @@ pub async fn session_log<R: tauri::Runtime>(
         store.require_unlocked()?;
     }
     let live = sessions.get(id)?;
-    if live.rdp {
+    if live.binary {
         return Err(trs!(
             "Zapis sesji działa tylko dla terminala.",
             "Session logs work only for terminals."
@@ -3593,7 +4725,7 @@ pub async fn session_log_auto(
 ) -> Result<String, String> {
     store.require_unlocked()?;
     let live = sessions.get(id)?;
-    if live.rdp {
+    if live.binary {
         return Err(trs!(
             "Zapis sesji działa tylko dla terminala.",
             "Session logs work only for terminals."
@@ -3648,11 +4780,37 @@ fn keep_releases(input: &mut Vec<rdp_proto::Input>) {
     input.retain(|i| matches!(i, rdp_proto::Input::ReleaseAll));
 }
 
+/// What still goes to the server while a security key is asked about: what lets go.
+fn keep_ups(input: &mut Vec<rdp_proto::Input>) {
+    use rdp_proto::Input::{Key, MouseButton, ReleaseAll};
+    input.retain(|i| {
+        matches!(
+            i,
+            ReleaseAll | Key { down: false, .. } | MouseButton { down: false, .. }
+        )
+    });
+}
+
 /// Whether the session is shown. An RDP desktop nobody sees is not sent (sound and clipboard
 /// go on); nothing for other sessions.
 #[tauri::command]
-pub fn rdp_visible(sessions: State<'_, Sessions>, id: u64, visible: bool) -> Result<(), String> {
-    sessions.send(id, Command::Request(rdp_proto::Request::Visible(visible)))
+pub fn rdp_visible<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    visible: bool,
+) -> Result<(), String> {
+    let live = sessions.get(id)?;
+    // Behind the lock screen nothing starts to be drawn again; a tab whose picture left for a
+    // window does not pause it.
+    if (visible && store.require_unlocked().is_err())
+        || !view_of(&live.view).shown_in(webview.label())
+    {
+        return Ok(());
+    }
+    live.visible(visible);
+    Ok(())
 }
 
 /// A key combination the page cannot type: this computer's system takes it first.
@@ -3694,6 +4852,10 @@ pub fn rdp_combo(
 ) -> Result<(), String> {
     store.require_unlocked()?;
     built_in(&sessions, id)?;
+    // Not while a security key is asked about.
+    if view_of(&sessions.get(id)?.view).asking() {
+        return Ok(());
+    }
     sessions.send(id, Command::Rdp(combo.input()))
 }
 
@@ -3711,7 +4873,27 @@ pub fn rdp_quality(
     sessions.send(
         id,
         Command::Request(rdp_proto::Request::Quality(quality(speed))),
-    )
+    )?;
+    // For a window that attaches from now on.
+    if let Some(info) = view_of(&sessions.get(id)?.view).info.as_object_mut() {
+        info.insert("rdpSpeed".into(), serde_json::json!(speed));
+    }
+    // The process tells of a weak link only when that changes: after a switch, not repeated.
+    view_of(&sessions.get(id)?.view)
+        .replay
+        .remove(&rdp::WEAK_LINK);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rdp_muted(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    muted: bool,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    sessions.set_muted(id, muted)
 }
 
 fn built_in(sessions: &Sessions, id: u64) -> Result<(), String> {
@@ -3739,7 +4921,27 @@ pub fn rdp_input(
             return Err(locked);
         }
     }
+    if view_of(&sessions.get(id)?.view).asking() {
+        keep_ups(&mut input);
+    }
     sessions.send(id, Command::Rdp(input))
+}
+
+/// Keyboard and mouse input for a VNC session (desktop pixels; see [`crate::vnc::Input`]).
+#[tauri::command]
+pub fn vnc_input(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    mut input: Vec<crate::vnc::Input>,
+) -> Result<(), String> {
+    if let Err(locked) = store.require_unlocked() {
+        input.retain(crate::vnc::Input::releases);
+        if input.is_empty() {
+            return Err(locked);
+        }
+    }
+    sessions.send(id, Command::Vnc(input))
 }
 
 /// Keyboard input. Sync on purpose: runs in arrival order, so keystrokes stay in order.
@@ -3770,7 +4972,8 @@ pub fn clipboard_set(store: State<'_, Store>, text: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub fn session_resize(
+pub fn session_resize<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     store: State<'_, Store>,
     sessions: State<'_, Sessions>,
     id: u64,
@@ -3780,16 +4983,35 @@ pub fn session_resize(
 ) -> Result<(), String> {
     let scale = scale.unwrap_or(100).clamp(100, 500);
     // Built-in RDP may connect again for a new size: not behind the lock screen.
-    if sessions.get(id)?.rdp && store.require_unlocked().is_err() {
+    let live = sessions.get(id)?;
+    if live.rdp && store.require_unlocked().is_err() {
         return Ok(());
+    }
+    // The tab of a session in its own window does not size its desktop; over several monitors
+    // nobody does.
+    {
+        let view = view_of(&live.view);
+        if !view.monitors.is_empty() || !view.shown_in(webview.label()) {
+            return Ok(());
+        }
     }
     sessions.send(id, Command::Resize(cols.max(1), rows.max(1), scale))
 }
 
 /// The webview has rendered `bytes` more bytes of output.
 #[tauri::command]
-pub fn session_ack(sessions: State<'_, Sessions>, id: u64, bytes: usize) -> Result<(), String> {
-    let flow = sessions.get(id)?.flow.clone();
+pub fn session_ack<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    sessions: State<'_, Sessions>,
+    id: u64,
+    bytes: usize,
+) -> Result<(), String> {
+    let live = sessions.get(id)?;
+    // A late answer of the page the output left does not count.
+    if !view_of(&live.view).shown_in(webview.label()) {
+        return Ok(());
+    }
+    let flow = live.flow.clone();
     // Saturating subtract (a CAS loop: `fetch_update` is deprecated on newer toolchains).
     let mut current = flow.unacked.load(Ordering::Acquire);
     while let Err(seen) = flow.unacked.compare_exchange_weak(
@@ -3807,27 +5029,54 @@ pub fn session_ack(sessions: State<'_, Sessions>, id: u64, bytes: usize) -> Resu
 /// The RDP session that now has keyboard focus (`None`: none has). Only that session gets
 /// the system keys captured on Windows.
 #[tauri::command]
-pub fn rdp_keygrab(
+pub fn rdp_keygrab<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     sessions: State<'_, Sessions>,
     store: State<'_, crate::store::Store>,
     id: Option<u64>,
 ) -> Result<(), String> {
     // Giving the keys up is always allowed; taking them not behind the lock screen.
-    if id.is_some() {
-        store.require_unlocked()?;
-    }
-    let before = std::mem::replace(
-        &mut *sessions
+    let Some(id) = id else {
+        // Only the page that shows the session gives them up: the tab's late blur must not
+        // take them from a window (nor the other way round).
+        let held = *sessions
             .grab_target
             .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        id,
-    );
-    if let Some(left) = before.filter(|&b| Some(b) != id) {
+            .unwrap_or_else(PoisonError::into_inner);
+        let label = webview.label();
+        let own = match crate::rdp_window::window_id(label) {
+            Some(n) => {
+                held == Some(n)
+                    && *sessions
+                        .grab_page
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        == label
+            }
+            None => held
+                .and_then(|h| sessions.get(h).ok())
+                .is_none_or(|l| view_of(&l.view).shown_in(label)),
+        };
+        if own {
+            sessions.release_keys(held);
+        }
+        return Ok(());
+    };
+    store.require_unlocked()?;
+    *sessions
+        .grab_page
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = webview.label().into();
+    let before = sessions
+        .grab_target
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(id);
+    if let Some(left) = before.filter(|&b| b != id) {
         end_offer_when_idle(sessions.live.clone(), sessions.grab_target.clone(), left);
     }
     if let Some(g) = sessions.grab.get() {
-        g.set_active(id.is_some());
+        g.set_active(true);
     }
     Ok(())
 }
@@ -4304,6 +5553,22 @@ mod lock_input_tests {
         assert_eq!(input, [Input::ReleaseAll]);
     }
 
+    #[test]
+    fn a_question_about_a_security_key_lets_only_releases_through() {
+        let key = |down| Input::Key { scancode: 2, down };
+        let button = |down| Input::MouseButton { button: 0, down };
+        let mut input = vec![
+            key(true),
+            button(true),
+            Input::MouseMove { x: 1, y: 1 },
+            key(false),
+            button(false),
+            Input::ReleaseAll,
+        ];
+        super::keep_ups(&mut input);
+        assert_eq!(input, [key(false), button(false), Input::ReleaseAll]);
+    }
+
     use super::serial_port_name;
 
     #[test]
@@ -4323,5 +5588,431 @@ mod lock_input_tests {
         // A path is a port elsewhere, not on Windows.
         assert_eq!(serial_port_name("/dev/ttyUSB0"), !cfg!(windows));
         assert_eq!(serial_port_name("UNC/server/share"), !cfg!(windows));
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use rdp_proto::Request;
+
+    type Got = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn channel() -> (Channel<InvokeResponseBody>, Got) {
+        let got = Got::default();
+        let into = got.clone();
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Raw(frame) = body {
+                into.lock().unwrap().push(frame);
+            }
+            Ok(())
+        });
+        (channel, got)
+    }
+
+    /// The first bytes (kind, x) of what arrived since the last look.
+    fn kinds(got: &Got) -> Vec<(u8, u8)> {
+        got.lock()
+            .unwrap()
+            .drain(..)
+            .map(|f| (f[0], f[4]))
+            .collect()
+    }
+
+    fn requests(rx: &mut mpsc::UnboundedReceiver<Request>) -> Vec<Request> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn window() -> (RdpWin, Arc<Mutex<Vec<Win>>>) {
+        let done: Arc<Mutex<Vec<Win>>> = Arc::default();
+        let into = done.clone();
+        (Arc::new(move |what| into.lock().unwrap().push(what)), done)
+    }
+
+    #[test]
+    fn the_picture_moves_to_a_window_and_back_on_the_same_connection() {
+        let sessions = Sessions::new("known_hosts".into());
+        let (id, mut rx) = sessions.fake_rdp();
+        let live = sessions.get(id).unwrap();
+        let (tab, at_tab) = channel();
+        {
+            let mut view = view_of(&live.view);
+            view.home = tab;
+            for kind in [
+                rdp::SECURITY_KEY,
+                rdp::POINTER,
+                rdp::FRAME,
+                rdp::RESIZED,
+                rdp::POINTER_HIDDEN,
+            ] {
+                view.remember(&rdp::frame(kind, 0, 0, 0, 0, &[]));
+            }
+        }
+        let (own, done) = window();
+        let (out, at_window) = channel();
+        assert!(
+            sessions.attach(id, 0, out.clone()).is_err(),
+            "no window yet"
+        );
+        sessions.set_window(id, own.clone(), &[]).unwrap();
+        assert_eq!(*done.lock().unwrap(), [Win::Show]);
+        assert!(view_of(&live.view).shown_in("main"), "until it attaches");
+        *sessions.grab_target.lock().unwrap() = Some(id);
+
+        live.flow.unacked.store(MAX_UNACKED + 1, Ordering::Release);
+        sessions.attach(id, 0, out).unwrap();
+        assert_eq!(*sessions.grab_target.lock().unwrap(), None);
+        assert_eq!(live.flow.unacked.load(Ordering::Acquire), 0);
+        // Size, the last pointer, the question; then the whole desktop again.
+        let replayed = [
+            (rdp::RESIZED, 0),
+            (rdp::POINTER_HIDDEN, 0),
+            (rdp::SECURITY_KEY, 0),
+        ];
+        assert_eq!(kinds(&at_window), replayed);
+        assert_eq!(kinds(&at_tab), [(rdp::VIEW, 1)]);
+        let repaint = [Request::Visible(false), Request::Visible(true)];
+        assert_eq!(requests(&mut rx), repaint);
+        let view = view_of(&live.view);
+        assert!(view.shown_in(&format!("rdp-{id}")) && !view.shown_in("main"));
+        drop(view);
+
+        // The server's list and a weak link are told again too, the list marked as repeated.
+        {
+            let mut view = view_of(&live.view);
+            view.remember(&rdp::frame(rdp::FILES, 0, 0, 0, 0, b"[]"));
+            view.remember(&rdp::frame(rdp::WEAK_LINK, 1, 0, 0, 0, &[]));
+        }
+        sessions.set_muted(id, true).unwrap();
+        assert_eq!(kinds(&at_window), [(rdp::MUTED, 1)]);
+        let replayed = [
+            (rdp::RESIZED, 0),
+            (rdp::POINTER_HIDDEN, 0),
+            (rdp::FILES, 1),
+            (rdp::SECURITY_KEY, 0),
+            (rdp::WEAK_LINK, 1),
+            (rdp::MUTED, 1),
+        ];
+
+        // The window is gone: back to the tab, and the session goes on.
+        *sessions.grab_target.lock().unwrap() = Some(id);
+        sessions.window_closed(id, &own, Some("2x".into()));
+        let back_to_tab = at_tab.lock().unwrap().first().unwrap()[12..].to_vec();
+        let now: serde_json::Value = serde_json::from_slice(&back_to_tab).unwrap();
+        assert_eq!(now["rdpScaling"], "2x");
+        assert_eq!(*sessions.grab_target.lock().unwrap(), None);
+        assert!(sessions.get(id).is_ok());
+        let mut back = vec![(rdp::VIEW, 0)];
+        back.extend(replayed);
+        assert_eq!(kinds(&at_tab), back);
+        assert_eq!(requests(&mut rx), repaint);
+        assert!(view_of(&live.view).shown_in("main"));
+        sessions.window_closed(id, &own, None);
+        assert!(requests(&mut rx).is_empty(), "once");
+    }
+
+    #[test]
+    fn a_lock_hides_the_window_and_stops_its_picture() {
+        let sessions = Sessions::new("known_hosts".into());
+        let (id, mut rx) = sessions.fake_rdp();
+        let (own, done) = window();
+        sessions.set_window(id, own.clone(), &[]).unwrap();
+        sessions.locked();
+        assert_eq!(*done.lock().unwrap(), [Win::Show, Win::Hide]);
+        assert!(requests(&mut rx).contains(&Request::Visible(false)));
+        // A window attaching behind the lock screen gets no picture.
+        sessions.attach(id, 0, channel().0).unwrap();
+        assert_eq!(requests(&mut rx), [Request::Visible(false)]);
+        sessions.unlocked();
+        assert_eq!(done.lock().unwrap().last(), Some(&Win::Show));
+        assert!(requests(&mut rx).contains(&Request::Visible(true)));
+
+        // One made while locked stays hidden.
+        let (id, _rx) = sessions.fake_rdp();
+        sessions.locked();
+        let (own, done) = window();
+        sessions.set_window(id, own.clone(), &[]).unwrap();
+        assert!(done.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_monitor_window_hears_of_the_question_and_of_a_lock() {
+        let area = Area {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        let sessions = Sessions::new("known_hosts".into());
+        let (id, _rx) = sessions.fake_rdp();
+        let (own, _done) = window();
+        sessions.set_window(id, own, &[area, area]).unwrap();
+        let (first, at_first) = channel();
+        let (second, at_second) = channel();
+        sessions.attach(id, 0, first).unwrap();
+        sessions.attach(id, 1, second).unwrap();
+        kinds(&at_first);
+        kinds(&at_second);
+        let live = sessions.get(id).unwrap();
+        let ask = |payload: &[u8]| {
+            let message = rdp::frame(rdp::SECURITY_KEY, 0, 0, 0, 0, payload);
+            let mut view = view_of(&live.view);
+            view.remember(&message);
+            view.send(message);
+            view.asking()
+        };
+        assert!(ask(b"{}"));
+        assert_eq!(kinds(&at_first), [(rdp::SECURITY_KEY, 0)]);
+        assert_eq!(kinds(&at_second), [(rdp::SECURITY_KEY, 1)]);
+        view_of(&live.view).repeat(Some(1));
+        assert!(kinds(&at_second).contains(&(rdp::SECURITY_KEY, 1)));
+        assert!(!ask(b"null"));
+        kinds(&at_first);
+        kinds(&at_second);
+
+        sessions.locked();
+        for at in [&at_first, &at_second] {
+            assert_eq!(kinds(at), [(rdp::LOCKED, 1)]);
+        }
+        sessions.unlocked();
+        for at in [&at_first, &at_second] {
+            assert_eq!(kinds(at), [(rdp::LOCKED, 0)]);
+        }
+        // A window attaching behind the lock screen is told too.
+        sessions.locked();
+        let (again, at_again) = channel();
+        sessions.attach(id, 1, again).unwrap();
+        assert!(kinds(&at_again).contains(&(rdp::LOCKED, 1)));
+    }
+
+    #[test]
+    fn a_window_that_takes_nothing_gives_the_picture_back() {
+        let (tab, at_tab) = channel();
+        let sink = View::sink(tab);
+        let mut view = view_of(&sink);
+        view.away
+            .insert(0, Channel::new(|_| Err(tauri::Error::WebviewNotFound)));
+        assert!(matches!(view.send(vec![0]), Sent::Lost(_)));
+        assert!(matches!(view.send(vec![0]), Sent::Ok(1)));
+        assert_eq!(at_tab.lock().unwrap().len(), 1);
+        view.home = Channel::new(|_| Err(tauri::Error::WebviewNotFound));
+        assert!(matches!(view.send(vec![0]), Sent::Dead));
+    }
+
+    fn picture(x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+        // Each pixel says where it is.
+        let pixels: Vec<u8> = (y..y + h)
+            .flat_map(|py| (x..x + w).flat_map(move |px| [px as u8, py as u8, 0, 255]))
+            .collect();
+        rdp::frame(rdp::FRAME, x, y, w, h, &pixels)
+    }
+
+    #[test]
+    fn each_monitor_window_gets_its_part_of_the_desktop() {
+        // 8x4 pixels: the second monitor is left of the primary.
+        let areas = [
+            Area {
+                x: 4,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            Area {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+        ];
+        let sessions = Sessions::new("known_hosts".into());
+        let (id, mut rx) = sessions.fake_rdp();
+        let (own, done) = window();
+        sessions.set_window(id, own.clone(), &areas).unwrap();
+        assert!(
+            sessions.attach(id, 2, channel().0).is_err(),
+            "no third window"
+        );
+        let (first, at_first) = channel();
+        let (second, at_second) = channel();
+        let info = sessions.attach(id, 0, first).unwrap();
+        assert_eq!(info["monitor"]["x"], 4);
+        assert_eq!(info["monitor"]["deskWidth"], 8);
+        sessions.attach(id, 1, second).unwrap();
+        requests(&mut rx);
+        let live = sessions.get(id).unwrap();
+        let sent = |frame: Vec<u8>| {
+            at_first.lock().unwrap().clear();
+            at_second.lock().unwrap().clear();
+            let Sent::Ok(bytes) = view_of(&live.view).send(frame) else {
+                panic!("not sent")
+            };
+            let (a, b) = (
+                at_first.lock().unwrap().clone(),
+                at_second.lock().unwrap().clone(),
+            );
+            assert_eq!(bytes, a.iter().chain(&b).map(Vec::len).sum::<usize>());
+            (a, b)
+        };
+        // Across both: cut where they meet, in each window's own places.
+        let (a, b) = sent(picture(3, 1, 3, 2));
+        let cut = |x, at: u16| {
+            let mut part = picture(at, 1, if at == 3 { 1 } else { 2 }, 2);
+            part[4..6].copy_from_slice(&u16::to_le_bytes(x));
+            part
+        };
+        assert_eq!(a, [cut(0, 4)]);
+        assert_eq!(b, [cut(3, 3)]);
+        // Only on one of them.
+        assert_eq!(
+            sent(picture(0, 0, 2, 2)),
+            (vec![], vec![picture(0, 0, 2, 2)])
+        );
+        // The size is each window's; sound and questions go to the primary one only.
+        let size = rdp::frame(rdp::RESIZED, 0, 0, 4, 4, &[]);
+        let (a, b) = sent(rdp::frame(rdp::RESIZED, 0, 0, 8, 4, &[]));
+        assert_eq!((a, b), (vec![size.clone()], vec![size]));
+        let sound = rdp::frame(rdp::AUDIO, 0, 0, 2, 0, &[0; 4]);
+        assert_eq!(sent(sound.clone()), (vec![sound], vec![]));
+        // A cut-off or lying frame goes nowhere.
+        let lying = rdp::frame(rdp::FRAME, 0, 0, 8, 4, &[0; 4]);
+        assert_eq!(sent(lying), (vec![], vec![]));
+        // One window gone: all are closed, the tab has the picture again.
+        sessions.window_closed(id, &own, None);
+        assert_eq!(done.lock().unwrap().last(), Some(&Win::Close));
+        assert!(view_of(&live.view).shown_in("main"));
+        assert!(view_of(&live.view).monitors.is_empty());
+        // The event of a window replaced since changes nothing.
+        let (next, _) = window();
+        sessions.set_window(id, next, &areas).unwrap();
+        sessions.window_closed(id, &own, None);
+        assert_eq!(view_of(&live.view).monitors.len(), 2);
+    }
+
+    /// Until `got` has more than it had.
+    fn more(got: &Got, what: &str) {
+        let had = got.lock().unwrap().len();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while got.lock().unwrap().len() <= had {
+            assert!(std::time::Instant::now() < until, "nothing more {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The real output task, with a server that sends without end and pages that never
+    /// acknowledge: it waits, and each change of receiver sets it going again.
+    #[test]
+    fn a_lost_window_leaves_the_same_connection_running_in_the_tab() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                accepted.fetch_add(1, Ordering::AcqRel);
+                std::thread::spawn(move || while s.write_all(&[b'x'; 4096]).is_ok() {});
+            }
+        });
+        let sessions = Arc::new(Sessions::new("known_hosts".into()));
+        let (tab, at_tab) = channel();
+        let (files, file_requests) = mpsc::unbounded_channel();
+        let id = tauri::async_runtime::block_on(async {
+            let telnet = telnet::connect(
+                "127.0.0.1",
+                port,
+                80,
+                24,
+                "vt100",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let session = Session {
+                conn: Conn::Telnet(telnet.input, None),
+                out: Out::Telnet(Box::new(telnet.output)),
+                rdp: true,
+                swaps: Vec::new(),
+                binary: true,
+                clipboard: false,
+                ends_on_lock: false,
+                window: None,
+                files: Some(Arc::new(crate::rdp_files::RdpFiles::new(files))),
+                security_keys: None,
+                encoding: codec::Charset::UTF8,
+                keepalive: None,
+            };
+            let closed = Channel::new(|_| Ok(()));
+            start(
+                &sessions,
+                0,
+                session,
+                file_requests,
+                View::sink(tab),
+                closed,
+            )
+            .await
+            .map_err(|_| ())
+            .unwrap()
+        });
+        let flow = sessions.get(id).unwrap().flow.clone();
+        let full = || {
+            while flow.unacked.load(Ordering::Acquire) <= MAX_UNACKED {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        full();
+
+        let dies = Arc::new(AtomicBool::new(false));
+        let (out, at_window) = channel();
+        let (end, broken) = (Arc::downgrade(&sessions), dies.clone());
+        let itself = Arc::new(std::sync::OnceLock::<RdpWin>::new());
+        let event = itself.clone();
+        let own: RdpWin = Arc::new(move |what| {
+            // As the window's `Destroyed` event does.
+            if what == Win::Close
+                && let (Some(s), Some(own)) = (end.upgrade(), event.get())
+            {
+                s.window_closed(id, own, None);
+            }
+        });
+        let _ = itself.set(own.clone());
+        sessions.set_window(id, own, &[]).unwrap();
+        let window = Channel::new(move |body| {
+            if broken.load(Ordering::Acquire) {
+                return Err(tauri::Error::WebviewNotFound);
+            }
+            out.send(body)
+        });
+        sessions.attach(id, 0, window).unwrap();
+        more(&at_window, "in the window");
+        full();
+
+        dies.store(true, Ordering::Release);
+        // The task waits for an answer: only the next chunk finds the window gone.
+        flow.unacked.store(0, Ordering::Release);
+        flow.acked.notify_one();
+        more(&at_tab, "back in the tab");
+        // The tab does not acknowledge, so the task waits; one answer sets it going again.
+        full();
+        let had = at_tab.lock().unwrap().len();
+        flow.unacked.store(0, Ordering::Release);
+        flow.acked.notify_one();
+        full();
+        assert!(
+            at_tab.lock().unwrap().len() > had,
+            "nothing more after that"
+        );
+        assert_eq!(sessions.count(), 1);
+        assert_eq!(connections.load(Ordering::Acquire), 1);
+        sessions.close_all();
+    }
+
+    #[test]
+    fn a_session_closed_here_is_not_dropped() {
+        assert_eq!(end_reason(dropped_reason(), false), dropped_reason());
+        assert!(!end_reason(dropped_reason(), true).starts_with(DROPPED_CODE));
+        assert_eq!(end_reason("x".into(), true), "x");
     }
 }

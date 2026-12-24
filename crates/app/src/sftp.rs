@@ -4,7 +4,8 @@
 //! bytes (base64). Everything from the server is untrusted: listings have a cap, saved files
 //! follow the rules of RDP clipboard files (plain name, no leading dot, new file only,
 //! readable by this user, never into the program's or a hidden folder) and a file that did
-//! not finish is removed. Uploads never replace a server file unless the user said so.
+//! not finish is removed. Uploads never replace a server file unless the user said so, and then
+//! the new content is written beside it and renamed over it only when it is whole.
 //!
 //! Files dragged into the page (Windows, macOS) come with no path: the page offers their names
 //! and sizes ([`sftp_offer`]) and sends a file's bytes when the upload asks ([`sftp_chunk`]).
@@ -48,6 +49,10 @@ const MAX_QUEUED: usize = 100_000;
 const MAX_UNSIZED: u64 = 64 << 30;
 /// Names of files to be replaced that the question gets.
 const SHOWN_EXISTS: usize = 5;
+/// One download of folders: files and folders, folders inside one another, bytes of their names.
+const MAX_TREE: usize = MAX_QUEUED;
+const MAX_DEPTH: usize = 64;
+const MAX_TREE_NAMES: usize = 16 << 20;
 /// Read size: a server that allows less just sends less.
 const CHUNK: u32 = 128 * 1024;
 /// Write size every server must take (the SFTP draft guarantees about 32 KB packets); more only
@@ -490,41 +495,14 @@ async fn list(raw: &RawSftpSession, charset: Charset, path: &[u8]) -> Result<Lis
         .next()
         .map(|f| f.filename)
         .unwrap_or_else(|| SftpString::from(path));
-    let handle = raw.opendir(abs.clone()).await?.handle;
-    let (mut entries, mut more, mut listed) = (Vec::new(), false, 0usize);
-    for round in 0.. {
-        if round >= MAX_ROUNDS {
-            more = true;
-            break;
-        }
-        match raw.readdir(handle.clone()).await {
-            Ok(name) => {
-                for f in name.files {
-                    let bytes = f.filename.as_bytes();
-                    // A name longer than any file system allows is no file (and could fill memory).
-                    if bytes == b"." || bytes == b".." || bytes.len() > MAX_NAME {
-                        continue;
-                    }
-                    listed += bytes.len();
-                    if entries.len() >= MAX_ENTRIES || listed > MAX_LIST_BYTES {
-                        more = true;
-                        break;
-                    }
-                    let kind = f.attrs.file_type();
-                    entries.push((f.filename, kind.is_dir(), kind.is_symlink(), f.attrs));
-                }
-                if more {
-                    break;
-                }
-            }
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
-            Err(e) => {
-                let _ = raw.close(handle).await;
-                return Err(e);
-            }
-        }
-    }
-    let _ = raw.close(handle).await;
+    let (files, more) = read_dir(raw, abs.clone()).await?;
+    let entries: Vec<_> = files
+        .into_iter()
+        .map(|f| {
+            let kind = f.attrs.file_type();
+            (f.filename, kind.is_dir(), kind.is_symlink(), f.attrs)
+        })
+        .collect();
     // A link to a folder opens like a folder (a few hundred links at most are asked about,
     // within one request's time in all: past it the rest show as files). A link to a file
     // shows that file's size.
@@ -572,6 +550,49 @@ async fn list(raw: &RawSftpSession, charset: Charset, path: &[u8]) -> Result<Lis
         entries: out,
         more,
     })
+}
+
+/// The entries of folder `path`, without `.` and `..`, and whether there were more than the
+/// caps let through.
+async fn read_dir(
+    raw: &RawSftpSession,
+    path: SftpString,
+) -> Result<(Vec<russh_sftp::protocol::File>, bool), SftpError> {
+    let handle = raw.opendir(path).await?.handle;
+    let (mut entries, mut more, mut listed) = (Vec::new(), false, 0usize);
+    for round in 0.. {
+        if round >= MAX_ROUNDS {
+            more = true;
+            break;
+        }
+        match raw.readdir(handle.clone()).await {
+            Ok(name) => {
+                for f in name.files {
+                    let bytes = f.filename.as_bytes();
+                    // A name longer than any file system allows is no file (and could fill memory).
+                    if bytes == b"." || bytes == b".." || bytes.len() > MAX_NAME {
+                        continue;
+                    }
+                    listed += bytes.len();
+                    if entries.len() >= MAX_ENTRIES || listed > MAX_LIST_BYTES {
+                        more = true;
+                        break;
+                    }
+                    entries.push(f);
+                }
+                if more {
+                    break;
+                }
+            }
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+            Err(e) => {
+                let _ = raw.close(handle).await;
+                return Err(e);
+            }
+        }
+    }
+    let _ = raw.close(handle).await;
+    Ok((entries, more))
 }
 
 fn trim_end(p: &[u8]) -> &[u8] {
@@ -785,8 +806,7 @@ impl<'a> Reads<'a> {
     }
 }
 
-/// Saves the server file `remote` into `dir` as `name` (made safe; a new file only). The file
-/// is removed when it does not finish.
+/// [`download_into`] with the name made safe, as the command does it.
 #[cfg(test)]
 async fn download_one(
     raw: &RawSftpSession,
@@ -797,22 +817,21 @@ async fn download_one(
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<PathBuf> {
     let partial = Mutex::default();
-    download_into(raw, remote, dir, name, on, progress, &partial).await
+    let local = crate::rdp_files::incoming_usable_name(name);
+    download_into(raw, remote, dir, &local, on, progress, &partial).await
 }
 
-/// `partial`: holds the file while it is written.
+/// Saves the server file `remote` into `dir` as `local` (a name already made safe; a new file
+/// only). The file is removed when it does not finish. `partial`: holds it while it is written.
 async fn download_into(
     raw: &RawSftpSession,
     remote: SftpString,
     dir: &Path,
-    name: &str,
+    local: &str,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     partial: &Mutex<Option<PathBuf>>,
 ) -> Res<PathBuf> {
-    // A name Windows does not take (`aux.c`) gets `_` before it: one such file does not stop
-    // the others.
-    let local = crate::rdp_files::incoming_usable_name(name);
     let size = raw
         .stat(remote.clone())
         .await
@@ -827,7 +846,7 @@ async fn download_into(
         .await
         .map_err(error)?
         .handle;
-    let (path, mut out) = match crate::rdp_files::create_unique(dir, &local) {
+    let (path, mut out) = match crate::rdp_files::create_unique(dir, local) {
         Ok(made) => made,
         Err(e) => {
             // The server's handle is not left open.
@@ -910,11 +929,249 @@ async fn download_into(
 pub struct Downloaded {
     saved: usize,
     folder: String,
-    /// Folders are not downloaded (one level, files only).
+    /// Links and special files inside folders: not followed, not downloaded. The first few.
     skipped: Vec<String>,
 }
 
-/// Downloads files of folder `dir` (`names`: base64 bytes) into a folder the user picks.
+/// The safe name of what lies `depth` folders down in a downloaded folder, by the rules of
+/// folders copied over RDP: inside one only `.git` and `.hg` (a tool takes them as its settings)
+/// lose their dot, and `HEAD` gets `_` (beside `objects` and `refs` it makes a repository).
+fn tree_name(depth: usize, name: &str) -> String {
+    use crate::rdp_files::incoming_usable_name as safe;
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    if let Some(rest) = last.strip_prefix('.').filter(|_| depth > 0) {
+        // Made safe without the dot, so that putting it back cannot give `.` or `..`.
+        let rest = safe(rest);
+        if !["git", "hg"].iter().any(|t| rest.eq_ignore_ascii_case(t)) {
+            return format!(".{rest}");
+        }
+    }
+    let name = safe(name);
+    if name.eq_ignore_ascii_case("HEAD") {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+/// A new folder in `dir` named `name` (or `name (1)`…), never one that was there, readable by
+/// this user only.
+fn new_folder(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for n in 0..1000 {
+        let path = dir.join(match n {
+            0 => name.to_string(),
+            _ => format!("{name} ({n})"),
+        });
+        match builder.create(&path) {
+            Ok(()) => {
+                vault::narrow_dir(&path);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// A server file or folder to download.
+struct Node {
+    remote: SftpString,
+    /// The name it gets here, already safe.
+    local: String,
+    /// The folder of the list it is in (`None`: picked by the user).
+    parent: Option<usize>,
+    /// Its path from the picked one, for the eyes.
+    rel: String,
+    depth: usize,
+    dir: bool,
+}
+
+/// What `names` of folder `dir` hold, a folder always before what is in it, and what inside
+/// folders is left out. Looked through whole before anything is saved: too many, too deep or
+/// too large fails it all.
+async fn remote_tree(
+    raw: &RawSftpSession,
+    charset: Charset,
+    dir: &SftpString,
+    names: &[Vec<u8>],
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut (dyn FnMut(&str) + Send),
+) -> Res<(Vec<Node>, Vec<String>)> {
+    let big = || {
+        tr!(
+            "Folder jest za duży (najwyżej {MAX_TREE} pozycji, {MAX_DEPTH} poziomów, 64 GB).",
+            "The folder is too large (at most {MAX_TREE} items, {MAX_DEPTH} levels, 64 GB)."
+        )
+    };
+    let mut nodes = Vec::new();
+    for raw_name in names {
+        on()?;
+        let name = shown(charset, raw_name);
+        let remote = dir.join(raw_name);
+        let is_dir = raw
+            .stat(remote.clone())
+            .await
+            .is_ok_and(|a| a.attrs.file_type().is_dir());
+        nodes.push(Node {
+            local: if is_dir {
+                tree_name(0, &name)
+            } else {
+                crate::rdp_files::incoming_usable_name(&name)
+            },
+            remote,
+            parent: None,
+            rel: name,
+            depth: 0,
+            dir: is_dir,
+        });
+    }
+    let (mut skipped, mut bytes, mut name_bytes) = (Vec::new(), 0u64, 0usize);
+    let mut at = 0;
+    while at < nodes.len() {
+        if !nodes[at].dir {
+            at += 1;
+            continue;
+        }
+        on()?;
+        let (folder, rel, depth) = (
+            nodes[at].remote.clone(),
+            nodes[at].rel.clone(),
+            nodes[at].depth + 1,
+        );
+        progress(&rel);
+        let failed = |e| format!("{rel}: {}", error(e));
+        let (files, more) = read_dir(raw, folder.clone()).await.map_err(failed)?;
+        if more {
+            return Err(tr!(
+                "Folder „{rel}” ma więcej niż {MAX_ENTRIES} pozycji.",
+                "The folder “{rel}” holds more than {MAX_ENTRIES} items."
+            ));
+        }
+        if depth > MAX_DEPTH && !files.is_empty() {
+            return Err(big());
+        }
+        for f in files {
+            let raw_name = f.filename.as_bytes();
+            let name = shown(charset, raw_name);
+            let rel = format!("{rel}/{name}");
+            let remote = folder.join(raw_name);
+            // No name of a file has `/`: such an entry would be another file.
+            let mut attrs = f.attrs;
+            if attrs.permissions.is_none() && !raw_name.contains(&b'/') {
+                on()?;
+                attrs = raw.lstat(remote.clone()).await.map_err(failed)?.attrs;
+            }
+            let kind = attrs.file_type();
+            if raw_name.contains(&b'/') || !(kind.is_dir() || kind.is_file()) {
+                if skipped.len() <= SHOWN_EXISTS {
+                    skipped.push(rel);
+                }
+                continue;
+            }
+            if kind.is_file() {
+                bytes = bytes.saturating_add(attrs.size.unwrap_or(0));
+            }
+            name_bytes += rel.len() + remote.as_bytes().len();
+            if nodes.len() >= MAX_TREE || name_bytes > MAX_TREE_NAMES || bytes > MAX_UNSIZED {
+                return Err(big());
+            }
+            nodes.push(Node {
+                local: tree_name(depth, &name),
+                remote,
+                parent: Some(at),
+                rel,
+                depth,
+                dir: kind.is_dir(),
+            });
+        }
+        at += 1;
+    }
+    Ok((nodes, skipped))
+}
+
+/// Saves `nodes` under `local`, every folder new (`name (1)` if taken, never merged into one
+/// that is there). Returns how many files; a failure says how many came before it.
+async fn download_tree(
+    raw: &RawSftpSession,
+    nodes: &[Node],
+    local: &Path,
+    on: &(dyn Fn() -> Res<()> + Sync),
+    progress: &mut FileProgress<'_>,
+    partial: &Mutex<Option<PathBuf>>,
+) -> Res<usize> {
+    let count = nodes.iter().filter(|n| !n.dir).count();
+    // Bytes that really came from folders: the sizes in a listing are only the server's word.
+    let in_folders = AtomicU64::new(0);
+    let mut made: Vec<PathBuf> = vec![PathBuf::new(); nodes.len()];
+    let mut saved = 0;
+    for (i, node) in nodes.iter().enumerate() {
+        let into = node.parent.map_or(local, |p| made[p].as_path());
+        let done = async {
+            on()?;
+            if node.dir {
+                return new_folder(into, &node.local).map(Some).map_err(|e| {
+                    tr!(
+                        "Nie można utworzyć folderu: {e}",
+                        "Cannot create the folder: {e}"
+                    )
+                });
+            }
+            let mut seen = 0u64;
+            let mut report = |done: u64, size| {
+                if node.parent.is_some() {
+                    in_folders.fetch_add(done.saturating_sub(seen), Ordering::Relaxed);
+                }
+                seen = done;
+                progress(Path::new(&node.rel), saved, count, done, size);
+            };
+            let on = || {
+                if in_folders.load(Ordering::Relaxed) > MAX_UNSIZED {
+                    return Err(
+                        trs!("Foldery mają ponad 64 GB.", "The folders hold over 64 GB.").into(),
+                    );
+                }
+                on()
+            };
+            download_into(
+                raw,
+                node.remote.clone(),
+                into,
+                &node.local,
+                &on,
+                &mut report,
+                partial,
+            )
+            .await
+            .map(|_| None)
+        }
+        .await
+        .map_err(|mut e| {
+            if node.parent.is_some() {
+                e = format!("{}: {e}", node.rel);
+            }
+            if saved > 0 {
+                tr!(
+                    "{e} Zapisano wcześniej plików: {saved}.",
+                    "{e} Files saved before: {saved}."
+                )
+            } else {
+                e
+            }
+        })?;
+        match done {
+            Some(path) => made[i] = path,
+            None => saved += 1,
+        }
+    }
+    Ok(saved)
+}
+
+/// Downloads files and folders of folder `dir` (`names`: base64 bytes) into a folder the user picks.
 #[tauri::command]
 pub async fn sftp_download(
     sessions: State<'_, Sessions>,
@@ -951,57 +1208,43 @@ pub async fn sftp_download(
         slot: &slot,
         generation: slot.cancel.load(Ordering::Acquire),
     };
-    let (mut saved, mut skipped) = (0, Vec::new());
     let mut last = Instant::now() - PROGRESS_EVERY;
-    for (index, raw_name) in names.iter().enumerate() {
-        let name = shown(charset, raw_name);
-        let remote = dir.join(raw_name);
-        if raw
-            .stat(remote.clone())
-            .await
-            .is_ok_and(|a| a.attrs.file_type().is_dir())
-        {
-            skipped.push(name);
-            continue;
+    let (mut current, mut seen) = (usize::MAX, 0u64);
+    let mut report = |file: &Path, index, count, done: u64, size| {
+        if index != current {
+            (current, seen) = (index, 0);
         }
-        let mut seen = 0u64;
-        let mut report = |done: u64, size| {
-            slot.moved(done.saturating_sub(seen));
-            seen = done;
-            if last.elapsed() >= PROGRESS_EVERY {
-                last = Instant::now();
-                let _ = progress.send(Progress {
-                    file: name.clone(),
-                    index,
-                    count: names.len(),
-                    done,
-                    total: size,
-                    want: None,
-                });
-            }
-        };
-        let on = || go.on();
-        download_into(&raw, remote, local, &name, &on, &mut report, &slot.partial)
-            .await
-            // The channel may be what broke: the next transfer opens a new one.
-            .inspect_err(|_| forget_channel(&slot))
-            .map_err(|e| {
-                if saved > 0 {
-                    tr!(
-                        "{e} Zapisano wcześniej plików: {saved}.",
-                        "{e} Files saved before: {saved}."
-                    )
-                } else {
-                    e
-                }
-            })?;
-        saved += 1;
+        slot.moved(done.saturating_sub(seen));
+        seen = done;
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = Instant::now();
+            let _ = progress.send(Progress {
+                file: file.display().to_string(),
+                index,
+                count,
+                done,
+                total: size,
+                want: None,
+            });
+        }
+    };
+    let on = || go.on();
+    let result = async {
+        let mut look = |folder: &str| report(Path::new(folder), 0, 0, 0, None);
+        let (nodes, mut skipped) = remote_tree(&raw, charset, &dir, &names, &on, &mut look).await?;
+        let saved = download_tree(&raw, &nodes, local, &on, &mut report, &slot.partial).await?;
+        if skipped.len() > SHOWN_EXISTS {
+            skipped[SHOWN_EXISTS] = "…".into();
+        }
+        Ok(Downloaded {
+            saved,
+            folder: local.display().to_string(),
+            skipped,
+        })
     }
-    Ok(Downloaded {
-        saved,
-        folder: local.display().to_string(),
-        skipped,
-    })
+    .await;
+    // The channel may be what broke: the next transfer opens a new one.
+    result.inspect_err(|_: &String| forget_channel(&slot))
 }
 
 #[derive(Serialize, Debug)]
@@ -1239,7 +1482,8 @@ pub async fn sftp_chunk(sessions: State<'_, Sessions>, request: Request<'_>) -> 
 }
 
 /// Sends `local` to the server as `remote`. Without `replace` an existing server file is never
-/// touched (exclusive create); a file we created and did not finish is removed.
+/// touched (exclusive create); with it the old content stays until the new one is whole. A file
+/// we created and did not finish is removed.
 async fn upload_one(
     raw: &RawSftpSession,
     local: &Path,
@@ -1319,20 +1563,28 @@ async fn upload_from(
         _ => SAFE_WRITE as usize,
     };
     let mut buf = vec![0u8; chunk];
-    // The first piece before a server file is cut: one that cannot be read leaves it alone.
+    // The first piece before anything is made on the server.
     let mut n = read_some(from, &mut buf, idle, on).await?;
     if page && n == 0 && size > 0 {
         return Err(cut_short());
     }
-    let flags = OpenFlags::WRITE
-        | OpenFlags::CREATE
-        | if replace {
-            OpenFlags::TRUNCATE
-        } else {
-            OpenFlags::EXCLUDE
-        };
+    let old = if replace {
+        replaced(raw, &remote).await?
+    } else {
+        None
+    };
+    // Over an existing file: written beside it first, readable by the owner only meanwhile.
+    let mut attrs = FileAttributes::empty();
+    let path = match &old {
+        Some((target, _)) => {
+            attrs.permissions = Some(0o600);
+            sibling(target, "part")
+        }
+        None => remote,
+    };
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
     let handle = raw
-        .open(remote.clone(), flags, FileAttributes::empty())
+        .open(path.clone(), flags, attrs)
         .await
         .map_err(error)?
         .handle;
@@ -1371,16 +1623,158 @@ async fn upload_from(
         Ok(())
     }
     .await;
-    let closed = raw.close(handle).await;
-    match (result, closed) {
-        (Err(e), _) => {
-            if !replace {
-                let _ = raw.remove(remote).await;
-            }
-            Err(e)
+    let result = match (result, &old) {
+        (Ok(()), Some((_, old))) => keep_attrs(raw, &handle, old).await.map_err(error),
+        (result, _) => result,
+    };
+    let closed = raw.close(handle).await.map_err(error);
+    // Asked once more: a Stop at the last moment still leaves the old file.
+    let result = result
+        .and(closed.map(|_| ()))
+        .and_then(|()| if old.is_some() { on() } else { Ok(()) });
+    if let Err(e) = result {
+        let _ = raw.remove(path).await;
+        return Err(e);
+    }
+    match old {
+        Some((target, _)) => swap(raw, path, target).await,
+        None => Ok(()),
+    }
+}
+
+/// The server file an upload over `remote` really replaces (a link stays, what it leads to is
+/// replaced) and its attributes; `None`: nothing is there.
+async fn replaced(
+    raw: &RawSftpSession,
+    remote: &SftpString,
+) -> Res<Option<(SftpString, FileAttributes)>> {
+    let mut path = remote.clone();
+    let mut attrs = match raw.lstat(path.clone()).await {
+        Ok(a) => a.attrs,
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
+    if attrs.file_type().is_symlink() {
+        let real = raw.realpath(path).await.map_err(error)?;
+        path = real
+            .files
+            .into_iter()
+            .next()
+            .ok_or_else(|| error(SftpError::UnexpectedPacket))?
+            .filename;
+        attrs = raw.lstat(path.clone()).await.map_err(error)?.attrs;
+    }
+    if attrs.permissions.is_some() && !attrs.file_type().is_file() {
+        return Err(trs!(
+            "Na serwerze to nie jest zwykły plik.",
+            "On the server this is not a regular file."
+        )
+        .into());
+    }
+    Ok(Some((path, attrs)))
+}
+
+/// A new name in the folder of `path` (not made from its name: that could be too long).
+fn sibling(path: &SftpString, ext: &str) -> SftpString {
+    let bytes = path.as_bytes();
+    let cut = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let name = format!(".mugs-{}.{ext}", uuid::Uuid::new_v4().simple());
+    SftpString::from([&bytes[..cut], name.as_bytes()].concat())
+}
+
+/// Gives the new file the old one's owner (as far as the server lets this user) and mode.
+async fn keep_attrs(
+    raw: &RawSftpSession,
+    handle: &russh_sftp::protocol::SftpHandle,
+    old: &FileAttributes,
+) -> Result<(), SftpError> {
+    let new = raw.fstat(handle.clone()).await?.attrs;
+    let owner = |uid, gid| {
+        let mut a = FileAttributes::empty();
+        (a.uid, a.gid) = (uid, gid);
+        a
+    };
+    let (mut user, mut group) = (true, true);
+    if (new.uid, new.gid) != (old.uid, old.gid)
+        && old.uid.is_some()
+        && raw
+            .fsetstat(handle.clone(), owner(old.uid, old.gid))
+            .await
+            .is_err()
+    {
+        user = new.uid == old.uid;
+        group = raw
+            .fsetstat(handle.clone(), owner(new.uid, old.gid))
+            .await
+            .is_ok();
+    }
+    let Some(mode) = old.permissions else {
+        return Ok(());
+    };
+    let mut mode = mode & 0o7777;
+    // Not set-id under another owner; another group gets no more than everyone.
+    if !user {
+        mode &= !0o4000;
+    }
+    if !group {
+        mode = mode & !0o2070 | ((mode & 0o007) << 3);
+    }
+    let mut a = FileAttributes::empty();
+    a.permissions = Some(mode);
+    match raw.fsetstat(handle.clone(), a).await {
+        Err(e) if new.permissions.map(|p| p & 0o7777) != Some(mode) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Puts the whole new file `new` where `target` is: atomically where the server can
+/// (`posix-rename@openssh.com`), else by moving the old one aside, never by removing it first.
+async fn swap(raw: &RawSftpSession, new: SftpString, target: SftpString) -> Res<()> {
+    let drop_new = async |e: SftpError| {
+        let _ = raw.remove(new.clone()).await;
+        Err(error(e))
+    };
+    // Only a refusal is followed by another try: after a timeout nobody knows what was done.
+    match raw.posix_rename(new.clone(), target.clone()).await {
+        Ok(_) => return Ok(()),
+        Err(SftpError::Status(_)) => {}
+        Err(e) => return drop_new(e).await,
+    }
+    match raw.rename(new.clone(), target.clone()).await {
+        Ok(_) => return Ok(()),
+        Err(SftpError::Status(_)) => {}
+        Err(e) => return drop_new(e).await,
+    }
+    let aside = sibling(&target, "old");
+    let left = |e: SftpError| {
+        let (old, new) = (
+            shown(Charset::UTF8, aside.as_bytes()),
+            shown(Charset::UTF8, new.as_bytes()),
+        );
+        let e = error(e);
+        tr!(
+            "{e} Na serwerze zostały: stary plik {old}, nowy {new}.",
+            "{e} Left on the server: the old file {old}, the new one {new}."
+        )
+    };
+    match raw.rename(target.clone(), aside.clone()).await {
+        Ok(_) => {}
+        Err(e @ SftpError::Status(_)) => return drop_new(e).await,
+        Err(e) => return Err(left(e)),
+    }
+    match raw.rename(new.clone(), target.clone()).await {
+        Ok(_) => {
+            let _ = raw.remove(aside).await;
+            Ok(())
         }
-        (Ok(()), Err(e)) => Err(error(e)),
-        (Ok(()), Ok(_)) => Ok(()),
+        Err(e @ SftpError::Status(_)) => {
+            if raw.rename(aside.clone(), target.clone()).await.is_ok() {
+                drop_new(e).await
+            } else {
+                Err(left(e))
+            }
+        }
+        Err(e) => Err(left(e)),
     }
 }
 
@@ -1760,6 +2154,68 @@ mod tests {
         stat_size: Option<u64>,
         /// Folders made with `mkdir` (or put there by a test).
         dirs: std::collections::HashSet<Vec<u8>>,
+        /// Links (path to the full path it leads to) and special files (a FIFO).
+        links: HashMap<Vec<u8>, Vec<u8>>,
+        special: std::collections::HashSet<Vec<u8>>,
+        /// Mode, user and group of files; others are 0644 of 1000:1000.
+        meta: HashMap<Vec<u8>, (u32, u32, u32)>,
+        /// No `posix-rename@openssh.com`.
+        no_posix: bool,
+        /// Plain renames of the new file (`.part`) are refused.
+        fail_rename: bool,
+        /// Only the superuser gives files away.
+        no_chown: bool,
+    }
+
+    impl Fs {
+        fn meta(&self, path: &[u8]) -> (u32, u32, u32) {
+            *self.meta.get(path).unwrap_or(&(0o644, 1000, 1000))
+        }
+
+        fn attrs_of(&self, path: &[u8]) -> Option<FileAttributes> {
+            if let Some(d) = self.files.get(path) {
+                let mut a = file_attrs(self.stat_size.map_or(d.len(), |n| n as usize));
+                let (mode, uid, gid) = self.meta(path);
+                a.permissions = Some(FileMode::REG.bits() | mode);
+                (a.uid, a.gid) = (Some(uid), Some(gid));
+                return Some(a);
+            }
+            let mut a = FileAttributes::empty();
+            if self.dirs.contains(path) {
+                Some(dir_attrs())
+            } else if self.links.contains_key(path) {
+                a.permissions = Some(FileMode::LNK.bits() | 0o777);
+                Some(a)
+            } else if self.special.contains(path) {
+                a.permissions = Some(FileMode::FIFO.bits() | 0o644);
+                Some(a)
+            } else {
+                (path == b"/home/sub").then(FileAttributes::dummy)
+            }
+        }
+
+        fn follow<'a>(&'a self, path: &'a [u8]) -> &'a [u8] {
+            self.links.get(path).map_or(path, Vec::as_slice)
+        }
+
+        fn mv(&mut self, from: &[u8], to: &[u8]) -> Result<(), StatusCode> {
+            let data = self.files.remove(from).ok_or(StatusCode::NoSuchFile)?;
+            self.files.insert(to.to_vec(), data);
+            match self.meta.remove(from) {
+                Some(m) => self.meta.insert(to.to_vec(), m),
+                None => self.meta.remove(to),
+            };
+            Ok(())
+        }
+
+        /// What was not cleaned up.
+        fn left_over(&self) -> Vec<String> {
+            self.files
+                .keys()
+                .filter(|k| k.windows(6).any(|w| w == b".mugs-"))
+                .map(|k| String::from_utf8_lossy(k).into_owned())
+                .collect()
+        }
     }
 
     fn dir_attrs() -> FileAttributes {
@@ -1808,6 +2264,7 @@ mod tests {
             } else {
                 path.into_bytes()
             };
+            let p = self.0.lock().unwrap().follow(&p).to_vec();
             Ok(Name {
                 id,
                 files: vec![File::dummy(p)],
@@ -1820,7 +2277,7 @@ mod tests {
                 handle: SftpHandle::from(path.as_bytes()),
             })
         }
-        async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        async fn readdir(&mut self, id: u32, h: SftpHandle) -> Result<Name, StatusCode> {
             let mut fs = self.0.lock().unwrap();
             if fs.endless {
                 return Ok(Name {
@@ -1832,33 +2289,82 @@ mod tests {
                 return Err(StatusCode::Eof);
             }
             fs.listed = true;
-            let mut files = vec![File::dummy("."), File::dummy(".."), File::dummy("sub")];
-            for (path, data) in &fs.files {
-                let name = &path[b"/home/".len()..];
-                files.push(File::new(name, file_attrs(data.len())));
+            let mut files = vec![File::dummy("."), File::dummy("..")];
+            let at = fs.follow(h.as_bytes());
+            if at == b"/home" {
+                files.push(File::dummy("sub"));
+            }
+            let prefix = [at, b"/"].concat();
+            let all = (fs.files.keys())
+                .chain(&fs.dirs)
+                .chain(fs.links.keys())
+                .chain(&fs.special);
+            for path in all {
+                let Some(name) = path.strip_prefix(prefix.as_slice()) else {
+                    continue;
+                };
+                // Deeper than this folder (a `/` in a hostile name stays).
+                let deeper = name
+                    .iter()
+                    .position(|&b| b == b'/')
+                    .is_some_and(|i| fs.dirs.contains(&path[..prefix.len() + i]));
+                if !deeper {
+                    files.push(File::new(name, fs.attrs_of(path).unwrap()));
+                }
             }
             Ok(Name { id, files })
         }
         async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
             let fs = self.0.lock().unwrap();
-            match fs.files.get(path.as_bytes()) {
-                Some(d) => Ok(Attrs {
-                    id,
-                    attrs: file_attrs(fs.stat_size.map_or(d.len(), |n| n as usize)),
-                }),
-                None if fs.dirs.contains(path.as_bytes()) => Ok(Attrs {
-                    id,
-                    attrs: dir_attrs(),
-                }),
-                None if path.as_bytes() == b"/home/sub" => Ok(Attrs {
-                    id,
-                    attrs: FileAttributes::dummy(),
-                }),
+            match fs.attrs_of(fs.follow(path.as_bytes())) {
+                Some(attrs) => Ok(Attrs { id, attrs }),
                 None => Err(StatusCode::NoSuchFile),
             }
         }
         async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
-            self.stat(id, path).await
+            match self.0.lock().unwrap().attrs_of(path.as_bytes()) {
+                Some(attrs) => Ok(Attrs { id, attrs }),
+                None => Err(StatusCode::NoSuchFile),
+            }
+        }
+        async fn fstat(&mut self, id: u32, h: SftpHandle) -> Result<Attrs, StatusCode> {
+            self.lstat(id, SftpString::from(h.as_bytes())).await
+        }
+        async fn fsetstat(
+            &mut self,
+            id: u32,
+            h: SftpHandle,
+            attrs: FileAttributes,
+        ) -> Result<Status, StatusCode> {
+            let mut fs = self.0.lock().unwrap();
+            let (mut mode, mut uid, mut gid) = fs.meta(h.as_bytes());
+            if let Some(u) = attrs.uid {
+                if fs.no_chown && u != uid {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                (uid, gid) = (u, attrs.gid.unwrap_or(gid));
+            }
+            if let Some(m) = attrs.permissions {
+                mode = m & 0o7777;
+            }
+            fs.meta.insert(h.as_bytes().to_vec(), (mode, uid, gid));
+            Ok(ok(id))
+        }
+        async fn rename(
+            &mut self,
+            id: u32,
+            from: SftpString,
+            to: SftpString,
+        ) -> Result<Status, StatusCode> {
+            let mut fs = self.0.lock().unwrap();
+            // As OpenSSH: never over a file that is there.
+            if fs.files.contains_key(to.as_bytes())
+                || (fs.fail_rename && from.as_bytes().ends_with(b".part"))
+            {
+                return Err(StatusCode::Failure);
+            }
+            fs.mv(from.as_bytes(), to.as_bytes())?;
+            Ok(ok(id))
         }
         async fn mkdir(
             &mut self,
@@ -1877,7 +2383,7 @@ mod tests {
             id: u32,
             name: SftpString,
             flags: OpenFlags,
-            _: FileAttributes,
+            attrs: FileAttributes,
         ) -> Result<Handle, StatusCode> {
             let mut fs = self.0.lock().unwrap();
             let exists = fs.files.contains_key(name.as_bytes());
@@ -1886,6 +2392,10 @@ mod tests {
             }
             if !exists && !flags.contains(OpenFlags::CREATE) {
                 return Err(StatusCode::NoSuchFile);
+            }
+            if let Some(mode) = attrs.permissions.filter(|_| !exists) {
+                let path = name.as_bytes().to_vec();
+                fs.meta.insert(path, (mode & 0o7777, 1000, 1000));
             }
             let f = fs.files.entry(name.as_bytes().to_vec()).or_default();
             if flags.contains(OpenFlags::TRUNCATE) {
@@ -1954,8 +2464,18 @@ mod tests {
             &mut self,
             id: u32,
             request: String,
-            _: Vec<u8>,
+            data: Vec<u8>,
         ) -> Result<russh_sftp::protocol::Packet, StatusCode> {
+            if request == "posix-rename@openssh.com" && !self.0.lock().unwrap().no_posix {
+                let string = |d: &[u8]| {
+                    let n = u32::from_be_bytes(d[..4].try_into().unwrap()) as usize;
+                    (d[4..4 + n].to_vec(), 4 + n)
+                };
+                let (from, used) = string(&data);
+                let (to, _) = string(&data[used..]);
+                self.0.lock().unwrap().mv(&from, &to)?;
+                return Ok(ok(id).into());
+            }
             if request != "limits@openssh.com" || !self.0.lock().unwrap().limits {
                 return Err(StatusCode::OpUnsupported);
             }
@@ -2298,6 +2818,285 @@ mod tests {
                 .unwrap()
                 .files
                 .contains_key(b"/home/half.txt".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_file_is_whole_or_untouched() {
+        let new = "mine".repeat(40_000);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, &new).unwrap();
+        let target: &[u8] = b"/home/f";
+        for case in ["posix", "plain", "refused", "stopped", "write", "no chown"] {
+            let (fs, raw) = connect(&[(b"f", b"theirs")]).await;
+            {
+                let mut fs = fs.lock().unwrap();
+                fs.meta.insert(target.to_vec(), (0o4750, 0, 7));
+                fs.no_posix = case == "plain" || case == "refused";
+                fs.fail_rename = case == "refused";
+                fs.fail_write_at = (case == "write").then_some(u64::from(SAFE_WRITE));
+                fs.no_chown = case == "no chown";
+            }
+            let calls = AtomicU64::new(0);
+            let on = || {
+                if case == "stopped" && calls.fetch_add(1, Ordering::Relaxed) >= 2 {
+                    Err("Przerwano.".to_string())
+                } else {
+                    Ok(())
+                }
+            };
+            let done = upload_one(
+                &raw,
+                &local,
+                id_of(&local),
+                "/home/f".into(),
+                true,
+                &on,
+                &mut |_, _| {},
+            )
+            .await;
+            let fs = fs.lock().unwrap();
+            assert_eq!(fs.left_over(), Vec::<String>::new(), "{case}");
+            let kept = matches!(case, "refused" | "stopped" | "write");
+            assert_eq!(done.is_err(), kept, "{case}: {done:?}");
+            let want: &[u8] = if kept { b"theirs" } else { new.as_bytes() };
+            assert!(fs.files[target] == want, "{case}");
+            let meta = match case {
+                // Not set-id under another owner.
+                "no chown" => (0o750, 1000, 7),
+                _ => (0o4750, 0, 7),
+            };
+            assert_eq!(fs.meta(target), meta, "{case}");
+        }
+        // A link stays a link: what it leads to is replaced.
+        let (fs, raw) = connect(&[(b"real", b"theirs")]).await;
+        fs.lock()
+            .unwrap()
+            .links
+            .insert(target.to_vec(), b"/home/real".to_vec());
+        let on = || Ok(());
+        upload_one(
+            &raw,
+            &local,
+            id_of(&local),
+            "/home/f".into(),
+            true,
+            &on,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        let fs = fs.lock().unwrap();
+        assert!(fs.files[b"/home/real".as_slice()] == new.as_bytes());
+        assert!(fs.links.contains_key(target) && !fs.files.contains_key(target));
+    }
+
+    async fn tree(
+        raw: &RawSftpSession,
+        picked: &[&str],
+        into: &Path,
+        on: &(dyn Fn() -> Res<()> + Sync),
+    ) -> Res<(usize, Vec<String>)> {
+        let names: Vec<_> = picked.iter().map(|n| n.as_bytes().to_vec()).collect();
+        let dir = SftpString::from("/home");
+        let (nodes, skipped) =
+            remote_tree(raw, Charset::UTF8, &dir, &names, on, &mut |_| {}).await?;
+        let mut quiet = |_: &Path, _, _, _, _| {};
+        let saved = download_tree(raw, &nodes, into, on, &mut quiet, &Mutex::default()).await?;
+        Ok((saved, skipped))
+    }
+
+    #[tokio::test]
+    async fn folders_download_whole_with_safe_names_and_without_links() {
+        let (fs, raw) = connect(&[
+            (b"d/a", b"1"),
+            (b"d/.gitignore", b"8"),
+            (b"d/A", b"2"),
+            (b"d/.bashrc", b"3"),
+            (b"d/.git/config", b"4"),
+            (b"d/aux", b"5"),
+            (b"d/..\\x", b"6"),
+            (b"d/deep/b", b"7"),
+        ])
+        .await;
+        {
+            let mut fs = fs.lock().unwrap();
+            for d in ["d", "d/.git", "d/deep", "d/empty"] {
+                fs.dirs.insert(format!("/home/{d}").into_bytes());
+            }
+            // A loop, and a FIFO that would hang the download.
+            fs.links
+                .insert(b"/home/d/loop".to_vec(), b"/home/d".to_vec());
+            fs.special.insert(b"/home/d/fifo".to_vec());
+        }
+        let local = tempfile::tempdir().unwrap();
+        std::fs::create_dir(local.path().join("d")).unwrap();
+        std::fs::write(local.path().join("d/a"), "mine").unwrap();
+        let on = || Ok(());
+        let (saved, mut skipped) = tree(&raw, &["d"], local.path(), &on).await.unwrap();
+        assert_eq!(saved, 8);
+        skipped.sort();
+        assert_eq!(skipped, ["d/fifo", "d/loop"]);
+        assert_eq!(
+            std::fs::read(local.path().join("d/a")).unwrap(),
+            b"mine",
+            "a folder that was there is not merged into"
+        );
+        let got = local.path().join("d (1)");
+        // `a` and `A` are one name on some systems: one of them then gets ` (1)`.
+        let mut pair: Vec<_> = std::fs::read_dir(&got)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().to_lowercase();
+                name == "a" || name == "a (1)"
+            })
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
+        pair.sort();
+        assert_eq!(pair, ["1", "2"]);
+        for (name, data) in [
+            (".gitignore", "8"),
+            (".bashrc", "3"),
+            ("_git/config", "4"),
+            ("_aux", "5"),
+            ("x", "6"),
+            ("deep/b", "7"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(got.join(name)).unwrap(),
+                data,
+                "{name}"
+            );
+        }
+        assert!(got.join("empty").is_dir());
+        assert!(!got.join("loop").exists() && !got.join("fifo").exists());
+
+        // Stop while looking through: nothing is made. In the middle of a file: it goes.
+        let big = vec![9u8; CHUNK as usize * 4];
+        let (fs, raw) = connect(&[(b"e/big", &big)]).await;
+        fs.lock().unwrap().dirs.insert(b"/home/e".to_vec());
+        for after in [1, 7] {
+            let into = tempfile::tempdir().unwrap();
+            let calls = AtomicU64::new(0);
+            let stop = || {
+                if calls.fetch_add(1, Ordering::Relaxed) >= after {
+                    Err("Przerwano.".to_string())
+                } else {
+                    Ok(())
+                }
+            };
+            let e = tree(&raw, &["e"], into.path(), &stop).await.unwrap_err();
+            assert!(e.contains("Przerwano"), "{e}");
+            assert_eq!(into.path().join("e").exists(), after > 1);
+            assert!(!into.path().join("e/big").exists());
+        }
+    }
+
+    #[test]
+    fn names_inside_a_downloaded_folder() {
+        for (name, want) in [
+            (".gitignore", ".gitignore"),
+            (".git", "_git"),
+            (".GIT", "_GIT"),
+            (".hg", "_hg"),
+            ("HEAD", "_HEAD"),
+            ("..\\x", "x"),
+            ("aux", "_aux"),
+        ] {
+            assert_eq!(tree_name(1, name), want, "{name}");
+        }
+        assert_eq!(tree_name(0, ".gitignore"), "_gitignore");
+        for dots in [".", "..", "...", ". .", ".. "] {
+            let got = tree_name(1, dots);
+            assert!(
+                got != "." && got != ".." && !got.is_empty(),
+                "{dots:?}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_too_deep_or_too_large_saves_nothing() {
+        let local = tempfile::tempdir().unwrap();
+        let on = || Ok(());
+        let (fs, raw) = connect(&[]).await;
+        let mut path = String::from("/home/d");
+        for _ in 0..=MAX_DEPTH {
+            fs.lock().unwrap().dirs.insert(path.clone().into_bytes());
+            path.push_str("/d");
+        }
+        // Exactly the deepest allowed, then one more.
+        tree(&raw, &["d"], local.path(), &on).await.unwrap();
+        fs.lock().unwrap().dirs.insert(path.into_bytes());
+        let into = tempfile::tempdir().unwrap();
+        assert!(tree(&raw, &["d"], into.path(), &on).await.is_err());
+
+        let (fs, raw) = connect(&[(b"d/big", b"x")]).await;
+        fs.lock().unwrap().dirs.insert(b"/home/d".to_vec());
+        fs.lock().unwrap().stat_size = Some(MAX_UNSIZED + 1);
+        assert!(tree(&raw, &["d"], into.path(), &on).await.is_err());
+        assert_eq!(std::fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    /// The real OpenSSH `sftp-server` over its pipes, where this computer has one: the
+    /// posix-rename, owner and mode requests as a server takes them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_works_on_the_openssh_server() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Stdio;
+        let Some(program) = [
+            "/usr/lib/ssh/sftp-server",
+            "/usr/lib/openssh/sftp-server",
+            "/usr/libexec/sftp-server",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).exists()) else {
+            return;
+        };
+        let mut child = tokio::process::Command::new(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pipes = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+        let raw = RawSftpSession::new(pipes);
+        raw.init().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, target, link) = (
+            tmp.path().join("local"),
+            tmp.path().join("target"),
+            tmp.path().join("link"),
+        );
+        std::fs::write(&local, "new content").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o741)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let on = || Ok(());
+        upload_one(
+            &raw,
+            &local,
+            id_of(&local),
+            link.to_str().unwrap().into(),
+            true,
+            &on,
+            &mut |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new content");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o741
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            3,
+            "no leftovers"
         );
     }
 
@@ -2891,6 +3690,7 @@ mod tests {
             timeout: Duration::from_secs(15),
             compression: false,
             forwards: Vec::new(),
+            ask: None,
         };
         let fp = match ssh::connect(&[hop(None)], &opts).await {
             Err(ssh::HopError {

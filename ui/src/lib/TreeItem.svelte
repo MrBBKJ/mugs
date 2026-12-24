@@ -4,14 +4,15 @@
   import TreeItem from './TreeItem.svelte';
   import Icon from './Icon.svelte';
   import SessionState from './SessionState.svelte';
-  import { PROTOCOLS, type TreeNode } from './api';
+  import { isDesktop, PROTOCOLS, type ProxmoxVm, type TreeNode } from './api';
+  import { consoleHost } from './proxmox';
   import type { DropPlace, TreeState } from './treeState.svelte';
   import { highlight } from './treeFilter';
   import { TAB_COLORS } from './vt';
   import { t } from './i18n';
 
   let { node, depth, parent, next, tree }: {
-    node: TreeNode;
+    node: TreeNode & { only?: number[] };
     depth: number;
     parent: string | null;
     /** The sibling after this node (`null`: it is the last). */
@@ -19,7 +20,24 @@
     tree: TreeState;
   } = $props();
   // While searching, every folder left in the pruned tree is open.
-  const expanded = $derived(!!tree.filter || tree.expanded.has(node.id));
+  const expanded = $derived(!!tree.filter || (node.folder ? tree.expanded.has(node.id) : !tree.shut.has(node.id)));
+  const pve = $derived(node.proxmox ? tree.machines[node.id] : undefined);
+  const vms = $derived(pve && 'vms' in pve ? pve.vms.filter((v) => !node.only || node.only.includes(v.vm)) : []);
+  /** The one row under a Proxmox host that lists no machine. */
+  const note = $derived(!pve ? t('main.proxmox.loading')
+    : 'note' in pve ? (pve.note === 'failed' ? pve.message : t(`main.proxmox.note.${pve.note}`))
+    : pve.vms.length ? '' : t('main.proxmox.empty'));
+  const kindName = (v: ProxmoxVm) => (v.type === 'lxc' ? 'LXC' : 'QEMU');
+  const liveVm = (v: ProxmoxVm) => tree.live[consoleHost({ host: node.id, vm: v.vm, type: v.type, name: v.name })];
+  const liveWords = (s: TreeState['live'][string] | undefined) =>
+    s === 'open' ? t('main.tree.open') : s === 'connecting' ? t('main.about.connecting') : s === 'waiting' ? t('main.state.waiting') : '';
+  const vmAbout = (v: ProxmoxVm) => [`${v.name || v.vm} (${kindName(v)})`, t(`main.proxmox.status.${v.status}`), liveWords(liveVm(v))].filter(Boolean).join(', ');
+  /** Nothing is dropped among the machines (without this it would go to the end of the tree). */
+  function noDrop(e: DragEvent) {
+    if (!tree.dragging) return;
+    e.stopPropagation();
+    tree.drop = null;
+  }
   /** A folder opens like a drawer, in step with its arrow (same time, same curve as the
    * twisty's turn): the rows slide down out from under the folder's row while the rows below
    * make room; closing slides them back up, and a click half-way turns it round. At once while
@@ -50,8 +68,8 @@
   const reachText = $derived(reach ? t(`main.tree.reach.${reach}`) : '');
   /** Said in words too (not only by colour): the name, protocol, address, colour, session. */
   const about = $derived(node.folder ? [node.name, color && t('main.colorOf', { color: color.label.toLowerCase() })].filter(Boolean).join(', ')
-    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && t('main.colorOf', { color: color.label.toLowerCase() }), node.protocol === 'telnet' && t('main.tree.unencrypted'), node.legacySsh && t('main.tree.weaker'), node.hasNotes && t('main.tree.notes'), reachText,
-      live === 'open' ? t('main.tree.open') : live === 'connecting' ? t('main.about.connecting') : live === 'waiting' ? t('main.state.waiting') : ''].filter(Boolean).join(', '));
+    : [`${node.name} (${PROTOCOLS[node.protocol!].label}, ${node.address})`, color && t('main.colorOf', { color: color.label.toLowerCase() }), (node.protocol === 'telnet' || node.protocol === 'vnc') && t('main.tree.unencrypted'), node.legacySsh && t('main.tree.weaker'), node.hasNotes && t('main.tree.notes'), reachText,
+      liveWords(live)].filter(Boolean).join(', '));
 
   /** Upper half: before this row; lower half: after it; the middle of a folder: into it. */
   function place(e: DragEvent): DropPlace {
@@ -101,9 +119,9 @@
 
 <li>
   <div class={['row', { 'line-before': mark === 'before', 'line-after': mark === 'after' }]} style:padding-left="{4 + depth * 14}px">
-    {#if node.folder}
+    {#if node.folder || node.proxmox}
       <button class={['twisty', { open: expanded }]} aria-label={t(expanded ? 'main.tree.collapse' : 'main.tree.expand')}
-        aria-expanded={expanded} disabled={!!tree.filter} onclick={() => tree.toggle(node.id)}>
+        aria-expanded={expanded} disabled={!!tree.filter} onclick={() => (node.folder ? tree.toggle(node.id) : tree.showMachines(node.id, !expanded))}>
         <Icon name="chevron" size={14} />
       </button>
     {:else}
@@ -126,9 +144,9 @@
       ondragover={dragOver}
       ondrop={drop}
     >
-      <span class={['kind', { up: reach === 'up' }]}><Icon name={node.folder ? 'folder' : node.protocol === 'rdp' ? 'monitor' : 'terminal'} /></span>
+      <span class={['kind', { up: reach === 'up' }]}><Icon name={node.folder ? 'folder' : isDesktop(node.protocol) ? 'monitor' : 'terminal'} /></span>
       <span class="name">{#each highlight(node.name, tree.filter) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
-      {#if node.protocol === 'telnet'}<span class="warn-mark" role="img" title={t('main.telnetPlain')} aria-label={t('main.telnetPlain')}><Icon name="lockOpen" size={13} /></span>{/if}
+      {#if node.protocol === 'telnet' || node.protocol === 'vnc'}{const plain = $derived(t(node.protocol === 'vnc' ? 'main.vncPlain' : 'main.telnetPlain'))}<span class="warn-mark" role="img" title={plain} aria-label={plain}><Icon name="lockOpen" size={13} /></span>{/if}
       {#if node.legacySsh}<span class="warn-mark" role="img" title={t('main.tree.legacy')} aria-label={t('main.tree.legacy')}><Icon name="alert" size={13} /></span>{/if}
       {#if node.hasNotes}<span class="notes-mark" aria-hidden="true"><Icon name="notes" size={13} /></span>{/if}
       {#if live}<span class="meta"><SessionState status={live} word /></span>
@@ -140,6 +158,52 @@
       {#each node.children as child, i (child.id)}
         <TreeItem node={child} depth={depth + 1} parent={node.id} next={node.children[i + 1]?.id ?? null} {tree} />
       {/each}
+    </ul>
+  {:else if node.proxmox && expanded}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <ul transition:fold ondragover={noDrop} ondrop={noDrop}>
+      {#each vms as v (v.vm)}
+        <li>
+          <div class="row" style:padding-left="{4 + (depth + 1) * 14}px">
+            <span class="twisty"></span>
+            <!-- Focus takes the hosts' selection away: Delete or F2 here must not reach a host. -->
+            <button class="label machine" data-vm={`pve:${node.id}:${v.vm}`} title={vmAbout(v)} aria-label={vmAbout(v)}
+              onfocus={() => (tree.selected = null)}
+              onclick={(e) => e.currentTarget.focus()}
+              ondblclick={() => tree.pve.open(node.id, v)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  tree.pve.open(node.id, v);
+                }
+                if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+                  e.preventDefault();
+                  tree.pve.menu(e, node.id, v);
+                }
+              }}
+              oncontextmenu={(e) => { e.preventDefault(); e.currentTarget.focus(); tree.pve.menu(e, node.id, v); }}>
+              <span class={['kind', { up: v.status === 'running' }]}><Icon name={v.type === 'lxc' ? 'terminal' : 'monitor'} /></span>
+              <span class={['state', v.status]}></span>
+              <span class="name">{#each highlight(v.name || String(v.vm), tree.filter) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
+              {#if liveVm(v)}<span class="meta"><SessionState status={liveVm(v)!} word /></span>{/if}
+              <span class="meta">{kindName(v)}</span>
+            </button>
+          </div>
+        </li>
+      {/each}
+      {#if note}
+        <li>
+          <div class="row" style:padding-left="{4 + (depth + 1) * 14}px">
+            <span class="twisty"></span>
+            <button class="label note" title={note} aria-label={t('main.proxmox.title', { name: note })}
+              onfocus={() => (tree.selected = null)} onclick={() => tree.pve.window(node.id)}
+              oncontextmenu={(e) => { e.preventDefault(); tree.pve.window(node.id); }}>
+              {#if pve && 'note' in pve}<span class="warn-mark"><Icon name="alert" size={13} /></span>{/if}
+              <span class="name">{note}</span>
+            </button>
+          </div>
+        </li>
+      {/if}
     </ul>
   {/if}
 </li>
@@ -181,6 +245,13 @@
   .kind { display: grid; flex: none; }
   /* A reachable host has a green icon; any other stays grey. The words are in its tooltip. */
   .label .kind.up :global(svg) { color: var(--ok); }
+  .label.machine:focus { background: var(--muted); border-color: var(--line); }
+  .label.note { color: var(--fg-muted); font-weight: 400; }
+  .label .warn-mark :global(svg) { color: var(--warn); }
+  /* A green dot runs, a grey square is stopped, a ring is unknown: not told by colour alone. */
+  .state { flex: none; box-sizing: border-box; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--fg-muted); }
+  .state.running { background: var(--ok); border-color: var(--ok); }
+  .state.stopped { background: var(--fg-muted); border-radius: 1px; }
   .meta { flex: none; font-size: var(--text-sm); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   /* On the selection background the muted grey is too faint (below 4.5:1 in dark themes). */
   .label.selected .meta { color: var(--fg); }

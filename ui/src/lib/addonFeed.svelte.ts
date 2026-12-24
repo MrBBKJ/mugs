@@ -24,7 +24,7 @@ class Feed {
   onBar = $state<string[]>(saved('addonBar').split(',').filter(Boolean));
   /** What an open panel reads, by session: the status bar takes it from there (`null`: nothing
    *  to show, or the last read failed). */
-  panel = $state<Record<number, { id: string; got: AddonData | null } | undefined>>({});
+  panel = $state<Record<number, { id: string; view: string; got: AddonData | null } | undefined>>({});
 
   choose(id: string) {
     this.chosen = id;
@@ -46,13 +46,13 @@ export function inTurn<T>(session: number, call: () => Promise<T>): Promise<T> {
 }
 
 /** Reads the view every `every` seconds, the next only after the answer, until stopped. */
-export function poll(session: number, id: string, every: number, done: (got: AddonData | null, error: string) => void): () => void {
+export function poll(session: number, id: string, view: string, every: number, done: (got: AddonData | null, error: string) => void): () => void {
   let current = true;
   let timer: ReturnType<typeof setTimeout>;
   const read = async () => {
     try {
       // Stopped while it waited its turn: nothing is sent.
-      const got = await inTurn(session, async () => (current ? api.addonView(session, id) : null));
+      const got = await inTurn(session, async () => (current ? api.addonView(session, id, view) : null));
       if (!current) return;
       done(got, '');
     } catch (e) {

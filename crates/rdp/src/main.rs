@@ -28,12 +28,13 @@ use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
     ClientConnector, ConnectionResult, ConnectorResult, Credentials, DesktopSize, ServerName,
 };
-use ironrdp_core::{ReadCursor, WriteBuf, decode_cursor};
+use ironrdp_core::{EncodeResult, ReadCursor, WriteBuf, decode_cursor};
 use ironrdp_displaycontrol::client::DisplayControlClient;
-use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
+use ironrdp_displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation};
+use ironrdp_pdu::gcc;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
@@ -41,7 +42,7 @@ use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneI
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, fast_path};
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, split_tokio_framed};
-use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Quality, Request};
+use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Monitor, Quality, Request};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -221,6 +222,8 @@ async fn run(
     let mut reconnecting = false;
     // Not shown in the app (kept over a reconnect).
     let mut hidden = false;
+    // The monitors of the desktop (kept over a reconnect); empty: one, of `size`.
+    let mut monitors: Vec<Monitor> = Vec::new();
     // The app was told the link is weak (kept over a reconnect too).
     let mut weak = false;
     // Set by a sign-in that goes on with NTLM: its second attempt ends with the first's time.
@@ -259,7 +262,13 @@ async fn run(
         // The whole connect, not only TCP: a server that goes quiet after the TCP handshake
         // must not hang the tab (the app waits `connect_timeout` + 60 s).
         let limit = Duration::from_secs(u64::from(c.connect_timeout.clamp(5, 300)) + 45);
-        let connecting = connect(&c, size, backend, &sound_tx, (devices, security_keys));
+        let connecting = connect(
+            &c,
+            (size, &monitors),
+            backend,
+            &sound_tx,
+            (devices, security_keys),
+        );
         let end = deadline
             .take()
             .unwrap_or_else(|| tokio::time::Instant::now() + limit);
@@ -355,6 +364,7 @@ async fn run(
                 c.quality,
                 &mut weak,
                 &mut failed,
+                &mut monitors,
             ),
             events,
         )
@@ -369,7 +379,8 @@ async fn run(
                 c.scale = scale.unwrap_or(c.scale);
                 c.quality = quality.unwrap_or(c.quality);
                 let _ = events.send(Event::MayReconnect).await;
-                if !may_reconnect(&mut requests, &mut size, &mut c, &mut hidden).await {
+                let state = (&mut size, &mut monitors);
+                if !may_reconnect(&mut requests, state, &mut c, &mut hidden).await {
                     c.password.zeroize();
                     return trs!(
                         "Nie połączono ponownie: plik z hostami jest zablokowany albo zmieniły się ustawienia hosta lub klucz serwera.",
@@ -384,6 +395,9 @@ async fn run(
             }
             Err(e) => {
                 c.password.zeroize();
+                if lost(&e) {
+                    let _ = events.send(Event::Dropped).await;
+                }
                 return tr!(
                     "Sesja przerwana: {}",
                     "Session interrupted: {}",
@@ -398,7 +412,7 @@ async fn run(
 /// input was for the connection that is gone.
 async fn may_reconnect(
     requests: &mut mpsc::UnboundedReceiver<Request>,
-    size: &mut DesktopSize,
+    (size, monitors): (&mut DesktopSize, &mut Vec<Monitor>),
     c: &mut Connect,
     hidden: &mut bool,
 ) -> bool {
@@ -415,6 +429,12 @@ async fn may_reconnect(
                     height: height.max(200),
                 };
                 c.scale = s.clamp(100, 500);
+                monitors.clear();
+            }
+            Some(Request::Monitors(list)) => {
+                if let Some(bounds) = desktop_of(&list) {
+                    (*size, *monitors) = (bounds, list);
+                }
             }
             Some(Request::Visible(shown)) => *hidden = !shown,
             Some(Request::Quality(q)) => c.quality = q,
@@ -489,8 +509,103 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, String> {
+/// The desktop around these monitors; `None`: not a layout a server can be asked for.
+fn desktop_of(monitors: &[Monitor]) -> Option<DesktopSize> {
+    let primary = monitors.iter().filter(|m| m.primary).count();
+    if !(2..=rdp_proto::MAX_MONITORS).contains(&monitors.len())
+        || primary != 1
+        || monitors.iter().any(|m| {
+            m.width < 200
+                || m.height < 200
+                || !m.width.is_multiple_of(2)
+                || (m.primary && (m.left, m.top) != (0, 0))
+                // Far off: would overflow the sums below.
+                || m.left.unsigned_abs() > u32::from(MAX_SIDE)
+                || m.top.unsigned_abs() > u32::from(MAX_SIDE)
+        })
+    {
+        return None;
+    }
+    let side = |edges: fn(&Monitor) -> (i32, u16)| {
+        let start = monitors.iter().map(|m| edges(m).0).min()?;
+        let end = monitors
+            .iter()
+            .map(|m| edges(m).0 + i32::from(edges(m).1))
+            .max()?;
+        u16::try_from(end - start).ok()
+    };
+    let width = side(|m| (m.left, m.width))?;
+    let height = side(|m| (m.top, m.height))?;
+    desktop_ok(width, height).then_some(DesktopSize { width, height })
+}
+
+/// The monitors as the connect tells them (GCC): inclusive right and bottom edges.
+fn gcc_monitors(
+    monitors: &[Monitor],
+) -> (
+    Option<gcc::ClientMonitorData>,
+    Option<gcc::ClientMonitorExtendedData>,
+) {
+    if monitors.is_empty() {
+        return (None, None);
+    }
+    let layout = monitors
+        .iter()
+        .map(|m| gcc::Monitor {
+            left: m.left,
+            top: m.top,
+            right: m.left + i32::from(m.width) - 1,
+            bottom: m.top + i32::from(m.height) - 1,
+            flags: if m.primary {
+                gcc::MonitorFlags::PRIMARY
+            } else {
+                gcc::MonitorFlags::empty()
+            },
+        })
+        .collect();
+    let extended = monitors
+        .iter()
+        .map(|m| gcc::ExtendedMonitorInfo {
+            // Not known.
+            physical_width: 0,
+            physical_height: 0,
+            orientation: gcc::MonitorOrientation::Landscape,
+            desktop_scale_factor: m.scale.clamp(100, 500),
+            device_scale_factor: 100,
+        })
+        .collect();
+    (
+        Some(gcc::ClientMonitorData { monitors: layout }),
+        Some(gcc::ClientMonitorExtendedData {
+            extended_monitors_info: extended,
+        }),
+    )
+}
+
+/// The same for a live change (Display Control).
+fn live_monitors(monitors: &[Monitor]) -> EncodeResult<DisplayControlMonitorLayout> {
+    let entries = monitors
+        .iter()
+        .map(|m| {
+            let (w, h) = (m.width.into(), m.height.into());
+            let entry = if m.primary {
+                MonitorLayoutEntry::new_primary(w, h)?
+            } else {
+                MonitorLayoutEntry::new_secondary(w, h)?.with_position(m.left, m.top)?
+            };
+            entry.with_desktop_scale_factor(m.scale.clamp(100, 500))
+        })
+        .collect::<EncodeResult<Vec<_>>>()?;
+    DisplayControlMonitorLayout::new(&entries)
+}
+
+fn config(
+    c: &Connect,
+    size: DesktopSize,
+    monitors: &[Monitor],
+) -> Result<ironrdp_connector::Config, String> {
     let codecs = client_codecs_capabilities(&[]).map_err(|e| format!("codecs: {e}"))?;
+    let (monitor_layout, monitor_extended_layout) = gcc_monitors(monitors);
     Ok(ironrdp_connector::Config {
         // shortcut: ironrdp-connector 0.14 keeps `Credentials` (and sspi its copies)
         // in plain Strings it never wipes, so the password stays in this process's freed
@@ -510,8 +625,8 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: size,
-        monitor_layout: None,
-        monitor_extended_layout: None,
+        monitor_layout,
+        monitor_extended_layout,
         desktop_physical_size: None,
         desktop_orientation: None,
         // None sends 100, as the connector did before it was a setting.
@@ -539,7 +654,8 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
         hardware_id: None,
         license_cache: None,
         enable_server_pointer: true,
-        autologon: false,
+        // Without NLA the Client Info PDU is the only sign-in: ask the server to use it.
+        autologon: c.without_nla,
         // Off: the server is told not to play sound for this session at all.
         #[expect(
             deprecated,
@@ -568,12 +684,23 @@ fn config(c: &Connect, size: DesktopSize) -> Result<ironrdp_connector::Config, S
 /// The refusal of a server without NLA. Not worded like a failed login
 /// ([`rdp_proto::is_auth_failure`]): the app would drop the password and ask again forever.
 const NO_NLA: [&str; 2] = [
-    "serwer nie wymaga NLA (logowania na poziomie sieci); połączenie odrzucone",
-    "the server does not require NLA (network-level sign-in); connection refused",
+    "serwer nie wymaga NLA; połączenie odrzucone (opcja hosta „Pozwól bez NLA”)",
+    "the server does not require NLA; connection refused (host option “Allow without NLA”)",
 ];
 
 fn no_nla() -> &'static str {
     NO_NLA[usize::from(lang::is_en())]
+}
+
+/// Whether the server's choice is NLA; `None`: refused. Without NLA (CredSSP) the password goes
+/// to the server inside the TLS session before the server proved more than its certificate:
+/// only where the host allows it, and never without TLS.
+fn security(selected: ironrdp_pdu::nego::SecurityProtocol, without_nla: bool) -> Option<bool> {
+    use ironrdp_pdu::nego::SecurityProtocol as P;
+    if selected.intersects(P::HYBRID | P::HYBRID_EX) {
+        return Some(true);
+    }
+    (without_nla && selected == P::SSL).then_some(false)
 }
 
 /// SHA-256 of the server's TLS public key as CredSSP binds it (the subjectPublicKey BIT
@@ -588,7 +715,7 @@ fn fingerprint(public_key: &[u8]) -> String {
 
 async fn connect(
     c: &Connect,
-    size: DesktopSize,
+    (size, monitors): (DesktopSize, &[Monitor]),
     clipboard: clipboard::TextClipboard,
     sound: &mpsc::Sender<sound::Block>,
     (devices, security_keys): (Option<devices::SafeRdpdr>, Option<webauthn::Listener>),
@@ -600,16 +727,8 @@ async fn connect(
     .await
     .map_err(|_| trs!("przekroczono czas łączenia", "connection timed out").to_string())?
     .map_err(|e| tr!("nie można połączyć: {e}", "cannot connect: {e}"))?;
-    // The OS probes an idle connection: firewalls and NAT keep it, and a server gone without
-    // a word ends the session within minutes.
-    if c.keepalive > 0 {
-        let every = Duration::from_secs(c.keepalive.into());
-        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
-            &socket2::TcpKeepalive::new()
-                .with_time(every)
-                .with_interval(every.min(Duration::from_secs(15))),
-        );
-    }
+    let every = (c.keepalive > 0).then(|| Duration::from_secs(c.keepalive.into()));
+    tcp::tune(&stream, every);
     let client_addr = stream.local_addr().map_err(|e| e.to_string())?;
     let mut framed = ironrdp_tokio::TokioFramed::new(stream);
     let low = c.quality.low_sound;
@@ -618,7 +737,7 @@ async fn connect(
         drdynvc = drdynvc.with_listener(listener);
     }
     let mut connector =
-        ClientConnector::new(config(c, size)?, client_addr).with_static_channel(drdynvc);
+        ClientConnector::new(config(c, size, monitors)?, client_addr).with_static_channel(drdynvc);
     // Clipboard off for this host: no CLIPRDR channel, so the server can neither read nor set it.
     if c.clipboard {
         connector = connector.with_static_channel(SafeCliprdr(
@@ -645,16 +764,19 @@ async fn connect(
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
         .map_err(|e| e.to_string())?;
-    // Without NLA (CredSSP) the password would go to the server inside the TLS session
-    // before the server proved anything; refuse such servers.
+    let mut nla = true;
     if let ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } =
         connector.state
-        && !selected_protocol.intersects(
-            ironrdp_pdu::nego::SecurityProtocol::HYBRID
-                | ironrdp_pdu::nego::SecurityProtocol::HYBRID_EX,
-        )
     {
-        return Err(no_nla().into());
+        nla = security(selected_protocol, c.without_nla).ok_or_else(|| no_nla().to_string())?;
+    }
+    // Kerberos signs in only through NLA.
+    if !nla && c.kerberos.as_ref().is_some_and(|k| !k.fallback) {
+        return Err(trs!(
+            "serwer nie wymaga NLA, a host dopuszcza tylko Kerberos; połączenie odrzucone",
+            "the server does not require NLA and the host allows only Kerberos; connection refused"
+        )
+        .into());
     }
     let (initial, leftover) = framed.into_inner();
     // Nothing may come between the X.224 confirm and TLS: unencrypted bytes must never pass
@@ -667,7 +789,7 @@ async fn connect(
         .into());
     }
     // The certificate chain is not validated; the pinned key below is the check, and it
-    // happens before any credential is sent (CredSSP comes after).
+    // happens before any credential is sent (CredSSP or the Client Info PDU come after).
     let (tls, public_key) = tls::upgrade(initial, &c.server_name)
         .await
         .map_err(|e| format!("TLS: {e}"))?;
@@ -690,7 +812,7 @@ async fn connect(
     let erased: Box<dyn Stream> = Box::new(tls);
     let mut framed = ironrdp_tokio::TokioFramed::new(erased);
     // Done here, before `connect_finalize`, which then leaves CredSSP out.
-    if let Some(k) = &c.kerberos {
+    if let Some(k) = c.kerberos.as_ref().filter(|_| nla) {
         match kerberos::sign_in(&mut framed, &mut connector, k, c, public_key.clone()).await {
             Ok(()) => {}
             Err(kerberos::Refusal::NtlmInstead) => return Ok(Connected::NtlmInstead),
@@ -969,6 +1091,13 @@ fn operations(
                 out.extend(db.apply(std::mem::take(&mut ops)));
                 out.extend(db.release_all());
             }
+            Input::Locks { caps, num, scroll } => {
+                out.extend(db.apply(std::mem::take(&mut ops)));
+                // Not while a key is down: Windows' key hook (Win) goes past the page.
+                if !db.keyboard_state().any() {
+                    out.push(ironrdp_input::synchronize_event(scroll, num, caps, false));
+                }
+            }
         }
     }
     out.extend(db.apply(ops));
@@ -990,6 +1119,28 @@ fn pointer(p: &ironrdp_graphics::pointer::DecodedPointer) -> rdp_proto::Pointer 
         hot_y: p.hotspot_y.min(p.height - 1),
         rgba: p.bitmap_data.clone(),
     }
+}
+
+/// Whether the connection itself went away. Not what the server said (a sign-out, another user
+/// taking the session over: those end it cleanly) and not what it sent wrong.
+fn lost(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind as K;
+    std::iter::successors(Some(e), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| {
+            matches!(
+                e.kind(),
+                K::UnexpectedEof
+                    | K::ConnectionReset
+                    | K::ConnectionAborted
+                    | K::BrokenPipe
+                    | K::NotConnected
+                    | K::TimedOut
+                    | K::NetworkDown
+                    | K::NetworkUnreachable
+                    | K::HostUnreachable
+            )
+        })
 }
 
 /// "top: cause: root" for an error and its sources (the top level alone says only "PDU error").
@@ -1154,6 +1305,7 @@ async fn send_rect(
     true
 }
 
+#[expect(clippy::type_complexity, reason = "the loop's sources, one tuple")]
 async fn session(
     result: Box<ConnectionResult>,
     framed: Framed,
@@ -1166,7 +1318,7 @@ async fn session(
     local: &clipboard::Local,
     // What comes off this loop besides notes: sound to play, smart card answers to send, and
     // requests for a security key.
-    (sound, cards_ready, keys, hidden, locked, quality, weak, failed): (
+    (sound, cards_ready, keys, hidden, locked, quality, weak, failed, monitors): (
         &mut mpsc::Receiver<sound::Block>,
         &tokio::sync::Notify,
         &mut webauthn::Keys,
@@ -1176,6 +1328,7 @@ async fn session(
         Quality,
         &mut bool,
         &mut mpsc::UnboundedReceiver<String>,
+        &mut Vec<Monitor>,
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
@@ -1318,6 +1471,7 @@ async fn session(
                         stage.process_fastpath_input(&mut image, &events)?
                     }
                     Request::Resize { width, height, scale } => {
+                        monitors.clear();
                         let (w, h) = MonitorLayoutEntry::adjust_display_size(width.into(), height.into());
                         let scale = scale.clamp(100, 500);
                         // Windows sends no more sound after a live resize that came while it
@@ -1337,6 +1491,37 @@ async fn session(
                             None => return Ok(Flow::Reconnect(w as u16, h as u16, Some(scale), None)),
                         }
                     }
+                    Request::Monitors(list) => match desktop_of(&list) {
+                        // Not a layout to ask for: the app checks before it sends one.
+                        None => Vec::new(),
+                        Some(bounds) => {
+                            let count = list.len() as u32;
+                            *monitors = list;
+                            let (w, h) = (bounds.width, bounds.height);
+                            let again = || Ok(Flow::Reconnect(w, h, None, None));
+                            // As on a resize (above): sound that is playing would stop.
+                            if !on_newer_graphics(&stage) && heard.is_some_and(|t| t.elapsed() < PLAYING) {
+                                return again();
+                            }
+                            // Display control that takes this many, else at the connect. A server
+                            // that takes fewer would be sent a cut layout.
+                            let takes = stage
+                                .display_control_capabilities()
+                                .is_some_and(|c| c.max_num_monitors() >= count);
+                            let sent = takes
+                                .then(|| live_monitors(monitors).ok())
+                                .flatten()
+                                .and_then(|layout| stage.encode_monitor_layout(&layout));
+                            match sent {
+                                Some(Ok(frame)) => {
+                                    let primary = monitors.iter().find(|m| m.primary);
+                                    asked = Some((w, h, primary.map_or(100, |m| m.scale)));
+                                    vec![ActiveStageOutput::ResponseFrame(frame)]
+                                }
+                                Some(Err(_)) | None => return again(),
+                            }
+                        }
+                    },
                     // Sent before the lock, read after it: not offered any more.
                     r if locked.load(Ordering::Acquire) && clipboard::offers(&r) => Vec::new(),
                     // Without a CLIPRDR channel (clipboard off) `cliprdr` does nothing; the app
@@ -1955,10 +2140,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_keys_go_between_the_releases_and_the_keys() {
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent as Event;
+        let locks = Input::Locks {
+            caps: true,
+            num: true,
+            scroll: false,
+        };
+        let key = Input::Key {
+            scancode: 0x1E,
+            down: true,
+        };
+        let events = operations(&mut Database::new(), &[Input::ReleaseAll, locks, key]);
+        let expected = ironrdp_input::synchronize_event(false, true, true, false);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], expected);
+        assert!(matches!(events[1], Event::KeyboardEvent(..)));
+        // Win held from Windows' hook: a sync would let it go.
+        let win = Input::Key {
+            scancode: 0xE05B,
+            down: true,
+        };
+        let events = operations(&mut Database::new(), &[win, locks, key]);
+        assert!(!events.contains(&expected));
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
     fn refusing_a_server_without_nla_is_not_a_failed_login() {
         for m in NO_NLA {
             assert!(!rdp_proto::is_auth_failure(m), "{m}");
         }
+    }
+
+    #[test]
+    fn without_nla_only_where_the_host_allows_it_and_only_over_tls() {
+        use ironrdp_pdu::nego::SecurityProtocol as P;
+        assert_eq!(security(P::HYBRID, false), Some(true));
+        assert_eq!(security(P::HYBRID_EX, true), Some(true));
+        assert_eq!(security(P::SSL, false), None);
+        assert_eq!(security(P::SSL, true), Some(false));
+        // Standard RDP security (no TLS): never.
+        assert_eq!(security(P::empty(), true), None);
     }
 
     #[test]

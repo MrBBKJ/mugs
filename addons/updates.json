@@ -1,0 +1,85 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Aktualizacje",
+    "en": "Updates"
+  },
+  "version": "1",
+  "interval": 300,
+  "views": [
+    {
+      "id": "packages",
+      "label": {
+        "pl": "Pakiety",
+        "en": "Packages"
+      },
+      "requires": {
+        "Linux": [
+          "awk"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nif command -v apt-get >/dev/null 2>&1; then\n  set -- /var/lib/apt/lists/*Packages*\n  [ -e \"$1\" ] || { printf 'row\\tp:0\\twarn\\t%s\\t\\t\\n' \"no package lists\"; exit 0; }\n  o=$(apt-get -s dist-upgrade) || exit 1\n  printf '%s\\n' \"$o\" | awk '$1==\"Inst\" {\n    old=\"\"; new=$3; if ($3 ~ /^\\[/) { old=$3; gsub(/[][]/, \"\", old); new=$4 }\n    sub(/^\\(/, \"\", new)\n    if (++n<=201) printf \"row\\tp:%d\\twarn\\t%s\\t%s\\t%s\\n\", n, $2, new, old }'\nelif command -v dnf >/dev/null 2>&1; then\n  o=$(dnf -q -C repoquery --upgrades --latest-limit=1 --qf '%{name}.%{arch} %{evr}\\n' 2>&1) || {\n    case \"$o\" in *\"no cache\"*|*\"Cache-only\"*) printf 'row\\tp:0\\twarn\\t%s\\t\\t\\n' \"no package lists\"; exit 0 ;; esac\n    printf '%s\\n' \"$o\" >&2; exit 1; }\n  printf '%s\\n' \"$o\" | awk 'NF==2 && $1 ~ /\\./ { if (++n<=201) printf \"row\\tp:%d\\twarn\\t%s\\t%s\\t\\n\", n, $1, $2 }'\nelse\n  echo \"no apt-get or dnf\" >&2; exit 1\nfi",
+      "columns": [
+        {
+          "pl": "Pakiet",
+          "en": "Package"
+        },
+        {
+          "pl": "Nowa wersja",
+          "en": "New version"
+        },
+        {
+          "pl": "Obecna",
+          "en": "Current"
+        }
+      ],
+      "actions": [
+        {
+          "id": "refresh",
+          "label": {
+            "pl": "Odśwież listę",
+            "en": "Refresh list"
+          },
+          "row": false,
+          "output": "terminal",
+          "command": "if command -v apt-get >/dev/null; then apt-get update; else dnf makecache; fi; exec \"${SHELL:-sh}\" -i"
+        },
+        {
+          "id": "upgrade",
+          "label": {
+            "pl": "Aktualizuj",
+            "en": "Upgrade"
+          },
+          "row": false,
+          "output": "terminal",
+          "command": "if command -v apt-get >/dev/null; then apt-get dist-upgrade; else dnf upgrade; fi; exec \"${SHELL:-sh}\" -i"
+        }
+      ]
+    },
+    {
+      "id": "restart",
+      "label": {
+        "pl": "Restart",
+        "en": "Restart"
+      },
+      "requires": {
+        "Linux": [
+          "sort",
+          "tail",
+          "uname"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nr() { n=$((n+1)); printf 'row\\tr:%d\\twarn\\t%s\\t%s\\n' \"$n\" \"$1\" \"$2\"; }\nn=0\nif [ -e /run/reboot-required ]; then\n  r reboot-required \"$(sort -u /run/reboot-required.pkgs 2>/dev/null | head -n 20 | tr '\\t\\n' '  ')\"\nfi\nif ! systemd-detect-virt -cq 2>/dev/null; then\n  new=$(for f in /boot/vmlinuz-* /lib/modules/*/vmlinuz; do\n    [ -e \"$f\" ] || continue\n    case \"$f\" in (/boot/*) v=${f#/boot/vmlinuz-} ;; (*) v=${f%/vmlinuz}; v=${v##*/} ;; esac\n    case \"$v\" in (*rescue*) ;; (*) printf '%s\\n' \"$v\" ;; esac\n  done | sort -V | tail -n 1)\n  [ -z \"$new\" ] || [ \"$new\" = \"$(uname -r)\" ] || r kernel \"$(uname -r) -> $new\"\nfi\nif command -v needs-restarting >/dev/null 2>&1; then\n  needs-restarting -r >/dev/null 2>&1; [ $? != 1 ] || r needs-restarting \"\"\nfi\n:",
+      "columns": [
+        {
+          "pl": "Powód",
+          "en": "Reason"
+        },
+        {
+          "pl": "Szczegóły",
+          "en": "Details"
+        }
+      ]
+    }
+  ]
+}

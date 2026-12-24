@@ -4,14 +4,17 @@
 </script>
 
 <script lang="ts">
-  import { inOwnNotes, typingElsewhere } from './focus';
+  import { inOwnNotes, mayFocus, maySpread } from './focus';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { api, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed } from './api';
+  import { api, SPEEDS, type KeyPrompt, type KeyReply, type Opened, type RdpCombo, type RdpInput, type RdpScaling, type RdpSpeed, type RdpWindowInfo } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { Connection, type TabStatus } from './connection.svelte';
   import { Acks } from './acks';
   import { SCANCODES } from './scancodes';
+  import { MAC, WINDOWS } from './combo';
+  import { LOCK_KEYS, lockState, macTap } from './rdpKeys';
   import Icon from './Icon.svelte';
+  import { pointerCursor, type Pointer } from './pointer';
   import { RdpAudio } from './rdpAudio';
   import SessionOverlay from './SessionOverlay.svelte';
   import RdpFilesBar from './RdpFilesBar.svelte';
@@ -21,8 +24,16 @@
   import { DEFAULT_LIMITS, barSummary, type ClipFile } from './fmt';
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
+  import type { Tab } from './tabsState.svelte';
 
-  let { host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false, full = false, shares, onfull }: {
+  let { popped, onpopout, onmonitors, host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false, full = false, shares, onfull }: {
+    /** The desktop's own window, of this session: it attaches instead of connecting, and never
+     *  ends the session. */
+    popped?: number;
+    /** The tab: whether its desktop can have, or has, a window of its own. */
+    onpopout?: (p: Tab['popout']) => void;
+    /** The tab: whether its desktop can take, or takes, every monitor. */
+    onmonitors?: (m: Tab['monitors']) => void;
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -48,6 +59,18 @@
   let canvas: HTMLCanvasElement;
   let ctx: CanvasRenderingContext2D;
   let id: number | null = null;
+  /** The session, when the built-in client runs it (only that can move to a window). */
+  let popId = $state<number | null>(null);
+  /** The picture is in a window of its own: this tab only says so and sends nothing. */
+  let away = $state(false);
+  /** The tab: it is over every monitor. In a window: this is one monitor's part of that. */
+  let spread = $state(false);
+  /** A monitor window's place in the whole desktop. */
+  let monitor: RdpWindowInfo['monitor'];
+  /** Remembered for the host: every monitor; `null`: there is only one. */
+  let allMonitors = $state<boolean | null>(null);
+  /** Still to be done for this connection, once there is a picture here. */
+  let spreadSoon = $state(false);
   // The session may have just ended: a refused ack is fine.
   const acks = new Acks((id, n) => api.ack(id, n).catch(() => {}));
   /** The server's desktop, in its pixels (also the canvas's). */
@@ -65,7 +88,14 @@
   let embed = $state<number | null>(null);
   /** The server's sound (only when the host plays it here; otherwise none arrives). */
   const audio = new RdpAudio((on) => onsound?.(on));
-  $effect(() => audio.mute(muted));
+  /** In a window: what the tab has muted. */
+  let tabMuted = $state(false);
+  $effect(() => audio.mute(popped === undefined ? muted : tabMuted));
+  $effect(() => {
+    if (popped === undefined && popId !== null) api.rdpMuted(popId, muted).catch(() => {});
+  });
+  /** In a window: the server sees this computer's folders (only the built-in client has one). */
+  let windowShares = $state<'folders' | undefined>();
   /** The first picture of the desktop arrived; until then the tab says it is waiting for it. */
   let painted = $state(false);
   /** The host's key map: physical key `from` acts as key `to` (e.g. Caps Lock as Ctrl). */
@@ -105,16 +135,28 @@
     return Math.min(area.w / desk.w, area.h / desk.h);
   });
 
-  const conn = new Connection((s) => onstatus(s), async () => {
+  /** An older session's late words are not this one's. */
+  let turn = 0;
+  /** The desktop had a window of its own when the connection dropped: it gets one again.
+   *  (Every monitor is remembered for the host, and so comes back by itself.) */
+  let popAgain = false;
+
+  const conn: Connection = new Connection((s) => onstatus(s), async () => {
+    const mine = ++turn;
     painted = false;
+    unpop();
+    if (popped !== undefined) return attach();
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, cols: wanted().w, rows: wanted().h, scale: scale() },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, ask: conn.asker(), cols: wanted().w, rows: wanted().h, scale: scale() },
       draw,
       (reason) => {
+        if (mine !== turn) return;
+        const own = away && !spread;
         release();
         audio.close();
         id = null;
+        unpop();
         acks.stop();
         external = false;
         embed = null;
@@ -122,14 +164,18 @@
         askSpeed = null;
         weak = false;
         conn.closed(reason);
+        popAgain = own && conn.stage === 'retry';
       },
     );
     conn.passwordUsed = o.passwordUsed;
-    if (conn.destroyed) {
+    // Also when it ended before this answer came: the countdown goes on.
+    if (conn.destroyed || mine !== turn || conn.stage !== 'connecting') {
       api.closeSession(o.id);
       return;
     }
+    conn.autoReconnect = !!o.autoReconnect;
     id = o.id;
+    synced = false;
     seen = true;
     speed = o.rdpSpeed;
     weak = false;
@@ -141,31 +187,165 @@
     if (o.external) {
       external = true;
       onopened(o);
+      askMonitors();
       return;
     }
-    // An automatic try does not take the focus from a field typed in elsewhere.
-    const takes = () => !inOwnNotes(box) && !(conn.retries && typingElsewhere(document.activeElement, box));
+    // Connecting does not take the focus from what is typed or asked elsewhere.
+    const takes = () => mayFocus(box);
     if (o.embed !== null) {
       embed = o.embed;
       onopened(o);
       placeEmbed(takes());
       return;
     }
+    popId = id;
     acks.start(id);
     // Connected again in a tab nobody looks at.
     sight();
     resizeCanvas(o.width ?? 800, o.height ?? 600);
     onopened(o);
+    askMonitors(takes());
+    if (popAgain) api.rdpWindowOpen(o.id).catch((e) => (fileState.notice = String(e)));
+    popAgain = false;
     await tick();
     if (late) follow(true);
     if (active && keyboard && takes()) canvas.focus();
   });
 
+  /** Nothing of a window or of the monitors is left from the connection before. */
+  function unpop() {
+    popId = allMonitors = null;
+    away = spread = spreadSoon = false;
+  }
+
+  function askMonitors(spreads = false) {
+    const of = id;
+    api.rdpMonitors(host).then((all) => {
+      if (id !== of) return;
+      allMonitors = all;
+      spreadSoon = spreads && all === true;
+    }, () => {});
+  }
+
+  function takeMonitors() {
+    if (popId === null) return;
+    const of = popId;
+    spread = true;
+    spreadSoon = false;
+    api.rdpMonitorsOpen(of).catch((e) => {
+      spread = false;
+      fileState.notice = String(e);
+    });
+  }
+
+  function remember(all: boolean) {
+    allMonitors = all;
+    if (!all) spreadSoon = false;
+    return api.setRdpMonitors(host, all).catch((e) => (fileState.notice = String(e)));
+  }
+
+  // Only what is looked at takes the screens. A moment first: the server's display control,
+  // which resizes without connecting again, comes up a little after the picture.
+  $effect(() => {
+    if (!spreadSoon || !painted || !active || locked || away) return;
+    // Asked when the timer fires: only then has the focus followed a tab just switched to. Refused,
+    // it is not tried again; the button stays.
+    const may = () => !keyAsked && maySpread(keyboard, box);
+    const timer = setTimeout(() => (may() ? takeMonitors() : (spreadSoon = false)), 1000);
+    return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    if (popped !== undefined) return;
+    const all = allMonitors;
+    const of = popId;
+    const out = away;
+    const on = spread;
+    let m: Tab['monitors'];
+    // What is remembered for the host, so that it can also be turned off back in the tab. Windows'
+    // own client only remembers: it takes the monitors as it connects.
+    if (all !== null && (external || (of !== null && conn.stage === 'open' && (on || !out)))) {
+      m = { on: all, toggle: () => (all
+        ? remember(false).then(() => (on && of !== null ? api.rdpWindowClose(of) : undefined)).catch((e) => (fileState.notice = String(e)))
+        : remember(true).then(takeMonitors)) };
+    }
+    untrack(() => onmonitors?.(m));
+  });
+
+  let filesClipboard = false;
+  /** The window's page: the session's picture and input come here. */
+  async function attach() {
+    // The replayed size and pointer may be drawn before this answers: the canvas is left alone.
+    const o = await api.rdpWindowAttach(draw);
+    id = o.id;
+    speed = o.rdpSpeed;
+    monitor = o.monitor;
+    spread = monitor !== undefined;
+    // A monitor's part has its monitor's size.
+    scaling = spread ? 'fit' : (o.rdpScaling ?? 'fit');
+    filesClipboard = o.filesClipboard;
+    limits = { fileGb: o.maxFileGb, totalGb: o.maxTotalGb };
+    windowShares = o.drives ? 'folders' : undefined;
+    remap = new Map(o.rdp.map((r) => [r.from, r.to]));
+    acks.start(id);
+    await tick();
+    follow();
+    canvas.focus();
+  }
+
+  /** The tab's side: the picture left for the window, or is back. */
+  function moved(out: boolean, now?: Pick<Opened, 'rdpSpeed' | 'rdpScaling'>) {
+    away = out;
+    if (out) {
+      clearTimeout(timer);
+      timer = undefined;
+      pending = [];
+      kept.clear();
+      // Rust took the keys back itself.
+      grabbing = false;
+      // Asked again in the window.
+      keyPrompt = null;
+      askSpeed = null;
+      weak = false;
+      remoteFiles = null;
+      filesNote = offerNote = '';
+      auto = clipPending = false;
+      // A settings answer still on its way must not copy the list from here.
+      announced++;
+      audio.close();
+    } else {
+      spread = false;
+      // As the window left them, before the size is worked out.
+      if (now) {
+        speed = now.rdpSpeed;
+        scaling = now.rdpScaling ?? 'fit';
+      }
+      // What the process was told, and the desktop's size, are the window's now.
+      seen = undefined;
+      sight();
+      // A window closed by its keys (Alt+F4) never saw them let go.
+      queue('ReleaseAll');
+      owed = true;
+      follow();
+    }
+  }
+
+  $effect(() => {
+    if (popped !== undefined) return;
+    const of = popId;
+    const out = away;
+    const p = of === null || conn.stage !== 'open' ? undefined : {
+      away: out,
+      toggle: () => (out ? api.rdpWindowClose(of) : api.rdpWindowOpen(of)).catch((e) => (fileState.notice = String(e))),
+    };
+    untrack(() => onpopout?.(p));
+  });
+
   /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
-  let seen = true;
+  let seen: boolean | undefined = true;
   function sight() {
     const want = !locked && active;
-    if (id === null || external || embed !== null || want === seen) return;
+    if (away || id === null || external || embed !== null || want === seen) return;
     seen = want;
     // The session may have just ended.
     api.rdpVisible(id, want).catch(() => {});
@@ -184,19 +364,7 @@
   }
 
   /** The server's pointer image, drawn again when the picture's size changes. */
-  let pointer = $state.raw<{ rgba: Uint8ClampedArray<ArrayBuffer>; w: number; h: number; hx: number; hy: number } | null>(null);
-  /** CSS cursor from it (RGBA), as large as the picture's pixels. */
-  function pointerCursor({ rgba, w, h, hx, hy }: NonNullable<typeof pointer>, k: number) {
-    const img = document.createElement('canvas');
-    [img.width, img.height] = [w, h];
-    img.getContext('2d')!.putImageData(new ImageData(rgba, w, h), 0, 0);
-    // Engines ignore cursors over 128 px.
-    k = Math.min(k, 128 / Math.max(w, h));
-    const out = document.createElement('canvas');
-    [out.width, out.height] = [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
-    out.getContext('2d')!.drawImage(img, 0, 0, out.width, out.height);
-    return `url(${out.toDataURL()}) ${Math.round(hx * k)} ${Math.round(hy * k)}, default`;
-  }
+  let pointer = $state.raw<Pointer | null>(null);
   $effect(() => {
     if (pointer) cursor = pointerCursor(pointer, shown);
   });
@@ -252,6 +420,10 @@
   /** A program on the server asks for a security key. */
   let keyPrompt = $state<KeyPrompt | null>(null);
   const keyAsked = $derived(keyPrompt !== null);
+  /** A monitor window other than the first: asked about there, this one only holds its input. */
+  let keyElsewhere = $state(false);
+  /** In a window: the hosts file is locked. Hiding the window may fail, so the desktop is covered. */
+  let covered = $state(false);
   function keyReply(reply: KeyReply) {
     const turn = keyPrompt?.turn;
     // The session may have just ended: its question goes with it.
@@ -260,9 +432,24 @@
 
   /** Message from the RDP process: 12-byte header (kind, x, y, w, h) + RGBA. */
   function draw(bytes: Uint8Array) {
+    // Also outside flow control.
+    if (bytes[0] === 11) {
+      moved(bytes[4] === 1, bytes.length > 12 ? JSON.parse(new TextDecoder().decode(bytes.subarray(12))) : undefined);
+      return;
+    }
+    // Also from the program: the tab's mute, for the window.
+    if (bytes[0] === 12) {
+      tabMuted = bytes[4] === 1;
+      return;
+    }
     // Not from the server, so outside its flow control (no ack).
     if (bytes[0] === 8) {
       keyPrompt = JSON.parse(new TextDecoder().decode(bytes.subarray(12))) as KeyPrompt | null;
+      keyElsewhere = bytes[4] === 1;
+      return;
+    }
+    if (bytes[0] === 13) {
+      covered = bytes[4] === 1;
       return;
     }
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -295,15 +482,21 @@
           auto = false;
           clipPending = false;
           const n = ++announced;
-          if (list.length) void api.fileSettings().then((c) => {
+          // A window may not read the settings: it got them on attach. A list told again (x = 1)
+          // is only shown: it was copied, or not, where it first came.
+          if (list.length && popped === undefined) void api.fileSettings().then((c) => {
             limits = { fileGb: c.rdpMaxFileGb, totalGb: c.rdpMaxTotalGb };
+            if (x !== 1) copyAtOnce(c.rdpFilesClipboard);
+          }).catch(() => {});
+          else if (list.length && x !== 1) copyAtOnce(filesClipboard);
+          function copyAtOnce(on: boolean) {
             // Too big or too many: the bar says so and nothing is downloaded.
             const sum = barSummary(list, limits);
-            if (c.rdpFilesClipboard && announced === n && !sum.tooBig && !sum.tooMany) {
+            if (on && announced === n && !sum.tooBig && !sum.tooMany) {
               auto = true;
               clipPending = true;
             }
-          }).catch(() => {});
+          }
         } catch {
           remoteFiles = null;
         }
@@ -328,6 +521,8 @@
     if (id !== null && batch.length) api.rdpInput(id, batch);
   }
   function queue(i: RdpInput) {
+    // A late blur of the tab must not let go of what is held in the window.
+    if (away) return;
     const last = pending.at(-1);
     if (typeof i === 'object' && 'MouseMove' in i && typeof last === 'object' && last && 'MouseMove' in last) {
       pending[pending.length - 1] = i;
@@ -339,10 +534,22 @@
   // This view holds the Windows system-key grab. Tracked here, not via `blur`: a canvas in a
   // tab that gets hidden loses focus without a blur event.
   let grabbing = false;
+  /** The server was told this computer's lock keys since the desktop got the keyboard. */
+  let synced = false;
+  /** Before the first key or click: the server takes every key as up with it. */
+  function syncLocks(e: KeyboardEvent | MouseEvent) {
+    // A lock key mapped to or from another one is the server's own matter.
+    if (synced || [...remap].some((pair) => pair.some((code) => LOCK_KEYS.includes(code)))) return;
+    synced = true;
+    queue({ Locks: lockState(e, WINDOWS) });
+  }
   function focused() {
+    synced = false;
     // An mstsc tab has no desktop here: nothing to send keys or the clipboard to. Nor while a
     // security key is asked about: what is typed then is for the key.
-    if (id === null || keyAsked || external || embed !== null) return;
+    if (id === null || away || keyAsked || external || embed !== null) return;
+    // Of several monitor windows only the one the system has in front takes the keys.
+    if (monitor && !document.hasFocus()) return;
     // A folder copied here that cannot be offered: said in the bar, next to the server's files if any.
     api.rdpClipboardSync(id).then(() => {
       offerNote = offerHidden = '';
@@ -360,28 +567,47 @@
 
   function blurred() {
     queue('ReleaseAll');
+    synced = false;
+    // At once: after a click on another monitor's window it must not let go of that press.
+    flush();
     // Their release goes elsewhere; a later release of the same key must reach the server.
     kept.clear();
     release();
   }
 
+  // What is held is let go: nothing more is sent of it, and without a dialog nothing takes the focus.
+  $effect(() => {
+    if (keyAsked || covered) untrack(blurred);
+  });
+
   function pos(e: MouseEvent) {
     const r = canvas.getBoundingClientRect();
-    const x = Math.floor(((e.clientX - r.left) * canvas.width) / r.width);
-    const y = Math.floor(((e.clientY - r.top) * canvas.height) / r.height);
-    return { x: Math.max(0, Math.min(canvas.width - 1, x)), y: Math.max(0, Math.min(canvas.height - 1, y)) };
+    let x = Math.floor(((e.clientX - r.left) * canvas.width) / r.width);
+    let y = Math.floor(((e.clientY - r.top) * canvas.height) / r.height);
+    // In the whole desktop: a drag goes on to the next monitor.
+    let [w, h] = [canvas.width, canvas.height];
+    if (monitor) [x, y, w, h] = [x + monitor.x, y + monitor.y, monitor.deskWidth, monitor.deskHeight];
+    return { x: Math.max(0, Math.min(w - 1, x)), y: Math.max(0, Math.min(h - 1, y)) };
   }
 
   /** Keys kept from the server (shortcuts that work in a session too): their release is not sent. */
   const kept = new Set<string>();
   function key(e: KeyboardEvent, down: boolean) {
-    if (down && shortcuts.everywhere(e)) { kept.add(e.code); return; }
-    if (!down && kept.delete(e.code)) return;
+    // A desktop's window has no tabs to move between: every key is the server's.
+    if (down && popped === undefined && shortcuts.everywhere(e)) { kept.add(e.code); return; }
+    // A press that was not kept: the release kept for before never came (a Mac with Command).
+    if (down) kept.delete(e.code);
+    else if (kept.delete(e.code)) return;
     const scancode = SCANCODES[remap.get(e.code) ?? e.code];
     // A PIN typed to the security key never goes to the server.
     if (scancode === undefined || keyAsked) return;
     e.preventDefault();
-    queue({ Key: { scancode, down } });
+    // Not from a lock key itself: whether it shows the state before or after differs.
+    if (down && !LOCK_KEYS.includes(e.code)) syncLocks(e);
+    if (MAC && macTap(e, down)) {
+      queue({ Key: { scancode, down: true } });
+      queue({ Key: { scancode, down: false } });
+    } else queue({ Key: { scancode, down } });
   }
 
   function wheel(e: WheelEvent) {
@@ -393,13 +619,19 @@
 
   // Follow the window size; the server resizes live (or the process reconnects).
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The picture just came back from its window: the server is told the tab's size, whatever
+   *  the canvas and "1:1" say. */
+  let owed = false;
   function follow(chosen = false) {
+    // Over several monitors the size is theirs.
+    if (away || monitor || (owed && locked)) return;
     const { w, h } = wanted();
     // A collapsed pane asks for nothing (`wanted` never goes under 200).
     const room = physical();
     if (embed !== null) placeEmbed(false, true);
     // "1:1" keeps the desktop as it is while the window changes.
-    else if ((scaling !== '1:1' || chosen) && active && id !== null && room.w > 200 && room.h > 200 && (w !== canvas.width || h !== canvas.height)) {
+    else if ((scaling !== '1:1' || chosen || owed) && active && id !== null && room.w > 200 && room.h > 200 && (owed || w !== canvas.width || h !== canvas.height)) {
+      owed = false;
       api.resize(id, w, h, scale());
     }
   }
@@ -413,7 +645,7 @@
 
   function setScaling(mode: RdpScaling) {
     scaling = mode;
-    api.rdpScaling(host, mode).catch((e) => (fileState.notice = String(e)));
+    (popped === undefined ? api.rdpScaling(host, mode) : api.rdpWindowScaling(mode)).catch((e) => (fileState.notice = String(e)));
     follow(true);
     canvas.focus();
   }
@@ -499,7 +731,7 @@
 
   // Full screen only while there is a desktop here with the keyboard and a handle to leave by.
   $effect(() => {
-    if (full && !(conn.stage === 'open' && active && keyboard && !locked && !keyAsked && !external && embed === null)) untrack(() => onfull(false));
+    if (full && !(conn.stage === 'open' && active && keyboard && !locked && !away && !keyAsked && !external && embed === null)) untrack(() => onfull(false));
   });
   // The button that switched it took the focus; the key grab follows the desktop's.
   let wasFull = false;
@@ -517,7 +749,7 @@
     audio.close();
     clearTimeout(resizeTimer);
     clearTimeout(timer);
-    if (id !== null) api.closeSession(id);
+    if (id !== null && popped === undefined) api.closeSession(id);
     conn.wipe();
   });
 
@@ -533,7 +765,7 @@
 
   $effect(() => {
     // The question about a security key keeps the keyboard; the desktop gets it back after.
-    if (active && keyboard && !keyAsked && canvas && id !== null && !external && embed === null) {
+    if (active && keyboard && !away && !keyAsked && !covered && canvas && id !== null && !external && embed === null) {
       tick().then(() => {
         if (inOwnNotes(box)) return;
         canvas.focus();
@@ -546,16 +778,18 @@
   });
 </script>
 
-<div class={['session', { hidden: !active }]}>
-  <RdpHandle enabled={conn.stage === 'open' && active && !locked && !keyAsked && !external && embed === null}
+<div class={['session', { hidden: !active || covered }]}>
+  <RdpHandle enabled={conn.stage === 'open' && active && !locked && !away && !keyAsked && !external && embed === null}
     {scaling} {speed} slower={weak ? slower : null} bind:weakSeen oncombo={combo} onscaling={setScaling}
-    onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()} {full} {shares} {onfull}>
+    onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()} full={full || (popped !== undefined && spread)} shares={popped === undefined ? shares : windowShares} {onfull}
+    spread={popped !== undefined && spread} onmonitors={popped === undefined && allMonitors !== null && popId !== null ? () => remember(true).then(takeMonitors) : undefined}
+    onback={popped === undefined ? undefined : () => api.rdpWindowClose(popped)}>
     <div class="screen" bind:this={box}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <canvas
         bind:this={canvas}
         tabindex={external || embed !== null ? -1 : 0}
-        inert={keyAsked}
+        inert={keyAsked || away}
         aria-label={t('session.rdp.desktop')}
         class={{ pixels: zoom() > 1 }}
         style:width="{desk.w * shown}px"
@@ -563,7 +797,7 @@
         style:cursor={cursor}
         onmousemove={(e) => queue({ MouseMove: pos(e) })}
         onpointerdown={(e) => canvas.setPointerCapture(e.pointerId)}
-        onmousedown={(e) => { audio.wake(); canvas.focus(); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
+        onmousedown={(e) => { audio.wake(); canvas.focus(); syncLocks(e); queue({ MouseMove: pos(e) }); queue({ MouseButton: { button: e.button, down: true } }); }}
         onmouseup={(e) => queue({ MouseButton: { button: e.button, down: false } })}
         oncontextmenu={(e) => e.preventDefault()}
         onwheel={wheel}
@@ -577,6 +811,11 @@
           <p><strong>{t('session.rdp.external')}</strong> {t('session.rdp.externalOf')}</p>
           <p>{t('session.rdp.externalCert')}</p>
         </div>
+      {:else if away && popId !== null}
+        <div class="external" role="status">
+          <p><strong>{t('session.rdp.external')}</strong></p>
+          <button type="button" onclick={() => popId !== null && api.rdpWindowClose(popId).catch((e) => (fileState.notice = String(e)))}>{t('session.rdp.back')}</button>
+        </div>
       {/if}
     </div>
   </RdpHandle>
@@ -586,15 +825,16 @@
         onhide={() => { remoteFiles = null; filesNote = ''; if (offerNote) offerHidden = offerNote; offerNote = ''; }} />
     {/key}
   {/if}
-  {#if conn.stage === 'open' && !painted && !external && embed === null}
+  <!-- Not over a monitor window: its handle is the way out. -->
+  {#if conn.stage === 'open' && !painted && !away && !spread && !external && embed === null}
     <div class="waiting" role="status">
       <span class="spin" aria-hidden="true"><Icon name="loader" size={20} /></span>
       <p><strong>{t('session.rdp.waiting')}</strong></p>
       <p class="hint">{t('session.rdp.waitingHint')}</p>
-      {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
+      {#if ongiveup && popped === undefined}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
     </div>
   {/if}
-  {#if keyPrompt && conn.stage === 'open'}
+  {#if keyPrompt && !keyElsewhere && conn.stage === 'open'}
     <SecurityKeyPrompt prompt={keyPrompt} visible={active} keyboard={active && keyboard} onreply={keyReply} />
   {/if}
   <SessionOverlay {conn} cert {ongiveup} keyboard={active && keyboard} />
@@ -606,8 +846,9 @@
 <style>
   .session { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term-bg); }
   .hidden { visibility: hidden; }
-  .screen { position: relative; flex: 1; min-height: 0; overflow: auto; }
-  canvas { display: block; outline: none; cursor: default; }
+  .screen { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; }
+  /* `margin: auto` centres, and unlike `justify-content` leaves a larger picture scrollable. */
+  canvas { display: block; flex: none; margin: auto; outline: none; cursor: default; }
   .pixels { image-rendering: pixelated; }
   /* Before the first picture: a quiet note (it waits a moment, so a quick desktop shows no flash). */
   .waiting {
@@ -621,4 +862,5 @@
   .external { position: absolute; inset: 0; display: grid; place-content: center; gap: 4px; padding: 24px;
     background: var(--bg); color: var(--fg); text-align: center; }
   .external p { margin: 0; max-width: 46ch; }
+  .external button { justify-self: center; margin-top: var(--space-2); height: var(--control-h); padding: 0 14px; }
 </style>

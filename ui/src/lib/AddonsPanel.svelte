@@ -82,8 +82,8 @@
         <span class="name"><bdi>{name}</bdi>
           {#if a.verified}<span class="badge ok">{t('addons.verified')}</span>{/if}
           {#if a.state === 'needsApproval'}<span class="badge warn">{t('addons.needsApproval')}</span>{/if}
-          <span class="sub"><bdi>{a.verified ? 'Mugs' : a.source}</bdi>{a.version ? ` · ${a.version}` : ''}{a.commit ? ` · ${a.commit.slice(0, 7)}` : ''}{a.state === 'ready' && a.actions.length ? ` · ${t(a.control ? 'addons.control' : 'addons.view')}` : ''}</span></span>
-        {#if a.state === 'ready' && a.meters.length}
+          <span class="sub"><bdi>{a.verified ? 'Mugs' : a.source}</bdi>{a.version ? ` · ${a.version}` : ''}{a.commit ? ` · ${a.commit.slice(0, 7)}` : ''}{a.state === 'ready' && a.views.some((v) => v.actions.length) ? ` · ${t(a.control ? 'addons.control' : 'addons.view')}` : ''}</span></span>
+        {#if a.state === 'ready' && a.views.some((v) => v.meters.length)}
           <label><input type="checkbox" checked={feed.onBar.includes(a.id)} aria-label={t('addons.named', { action: t('addons.onBar'), name })}
             onchange={(e) => feed.setBar(a.id, e.currentTarget.checked)} />{t('addons.onBar')}</label>
         {/if}
@@ -95,7 +95,7 @@
             onclick={() => ask({ kind: 'github', repo: a.source }, t('addons.update'), a)}>{t('addons.update')}</button>
         {/if}
         <!-- Built-in ones only: the backend answers an approved GitHub one with its newest commit. -->
-        {#if a.state === 'ready' && a.verified && a.actions.length}
+        {#if a.state === 'ready' && a.verified && a.views.some((v) => v.actions.length)}
           <button type="button" disabled={busy} aria-label={t('addons.named', { action: t('addons.access'), name })}
             onclick={() => ask({ kind: 'installed', id: a.id }, t('addons.approve'), a)}>{t('addons.access')}</button>
         {/if}
@@ -107,24 +107,18 @@
     {/each}
   </section>
 
-  {#if list?.builtin.length}
-    <section class="set" aria-labelledby="addons-builtin">
-      <h3 id="addons-builtin">{t('addons.builtin')}</h3>
-      {#each list.builtin as b (b.name)}
-        <div class="set-row">
-          <span class="name">{b.label[language.lang]} <span class="badge ok">{t('addons.verified')}</span></span>
-          <button type="button" disabled={busy} aria-label={t('addons.named', { action: t('addons.install'), name: b.label[language.lang] })}
-            onclick={() => ask({ kind: 'builtin', name: b.name }, t('addons.install'))}>{t('addons.install')}</button>
-        </div>
-      {/each}
-    </section>
-  {/if}
-
-  <section class="set" aria-labelledby="addons-github">
-    <h3 id="addons-github">{t('addons.github')}</h3>
+  <section class="set" aria-labelledby="addons-available">
+    <h3 id="addons-available">{t('addons.available')}</h3>
+    {#each list?.builtin ?? [] as b (b.name)}
+      <div class="set-row">
+        <span class="name">{b.label[language.lang]} <span class="badge ok">{t('addons.verified')}</span></span>
+        <button type="button" disabled={busy} aria-label={t('addons.named', { action: t('addons.install'), name: b.label[language.lang] })}
+          onclick={() => ask({ kind: 'builtin', name: b.name }, t('addons.install'))}>{t('addons.install')}</button>
+      </div>
+    {/each}
     <form class="set-row" onsubmit={(e) => { e.preventDefault(); if (repo.trim()) ask({ kind: 'github', repo: repo.trim() }, t('addons.install')); }}>
       <input bind:value={repo} aria-label={t('addons.repo')} placeholder={t('addons.repo')} maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false" />
-      <button type="submit" disabled={busy || !repo.trim()} aria-label={t('addons.named', { action: t('addons.install'), name: t('addons.github') })}>{t('addons.install')}</button>
+      <button type="submit" disabled={busy || !repo.trim()} aria-label={t('addons.named', { action: t('addons.install'), name: t('addons.repo') })}>{t('addons.install')}</button>
     </form>
   </section>
 

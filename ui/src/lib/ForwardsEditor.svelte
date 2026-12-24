@@ -1,29 +1,32 @@
 <!-- SSH port forwarding as a list, like PuTTY's Tunnels page: the rules, then one row to add
-     another (direction, where it listens, where it leads). The value stays the text the hosts
-     file keeps, one `-L`/`-R` rule per line. -->
+     another (kind, where it listens, where it leads;
+     SOCKS leads nowhere fixed). The value stays the text the hosts
+     file keeps, one `-L`/`-R`/`-D` rule per line. -->
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { t } from './i18n';
-  import { formatForwards, listenPort, MAX_FORWARDS, parseForwards, validDest, validSource } from './forwards';
+  import { formatForwards, listenPort, MAX_FORWARDS, parseForwards, validDest, validSocks, validSource } from './forwards';
 
   let { value = $bindable('') }: { value: string } = $props();
 
   const rules = $derived(parseForwards(value));
-  let remote = $state(false);
+  let type = $state<'L' | 'R' | 'D'>('L');
+  const remote = $derived(type === 'R');
+  const socks = $derived(type === 'D');
   let src = $state('');
   let dest = $state('');
   let error = $state('');
   let srcEl: HTMLInputElement;
-  let destEl: HTMLInputElement;
+  let destEl = $state<HTMLInputElement>()!;
   const full = $derived(rules.length >= MAX_FORWARDS);
 
   function add() {
     const s = src.trim();
-    const d = dest.trim();
-    if (!validSource(s)) {
-      error = t('host.forwards.badSource');
+    const d = socks ? '' : dest.trim();
+    if (socks ? !validSocks(s) : !validSource(s)) {
+      error = t(socks ? 'host.forwards.badSocks' : 'host.forwards.badSource');
       srcEl.focus();
-    } else if (!validDest(d)) {
+    } else if (!socks && !validDest(d)) {
       error = t('host.forwards.badDest');
       destEl.focus();
     } else if (rules.some((r) => !r.raw && r.remote === remote && listenPort(r.src) === listenPort(s))) {
@@ -40,7 +43,7 @@
 
   /** Before the form saves: a rule typed but not added is added (`false`: it is not valid). */
   export function flush(): boolean {
-    if (!src.trim() && !dest.trim()) return true;
+    if (!src.trim() && (socks || !dest.trim())) return true;
     if (full) {
       // Not dropped without a word: the user typed it to have it.
       error = t('host.forwards.full', { n: MAX_FORWARDS });
@@ -63,7 +66,7 @@
     }
   }
 
-  const kind = (r: boolean) => t(r ? 'host.forwards.remote' : 'host.forwards.local');
+  const kind = (r: boolean, dest: string) => t(!dest ? 'host.forwards.socks' : r ? 'host.forwards.remote' : 'host.forwards.local');
 </script>
 
 <div class="fwd">
@@ -79,12 +82,14 @@
         </li>
         <li class="empty warn">{t('host.forwards.unknown')}</li>
       {:else}
-      <li>
-        <span class="kind" title={kind(r.remote)}>{r.remote ? 'R' : 'L'}<span class="sr">{kind(r.remote)}</span></span>
+      <li class={{ socks: !r.dest }}>
+        <span class="kind" title={kind(r.remote, r.dest)}>{r.dest ? (r.remote ? 'R' : 'L') : 'D'}<span class="sr">{kind(r.remote, r.dest)}</span></span>
         <span class="mono">{r.src}</span>
-        <Icon name="arrowRight" size={14} />
-        <span class="mono dest">{r.dest}</span>
-        <button type="button" class="icon" onclick={() => remove(i)} aria-label={t('host.forwards.remove', { v: `${r.src} → ${r.dest}` })}>
+        {#if r.dest}
+          <Icon name="arrowRight" size={14} />
+          <span class="mono dest">{r.dest}</span>
+        {/if}
+        <button type="button" class="icon" onclick={() => remove(i)} aria-label={t('host.forwards.remove', { v: r.dest ? `${r.src} → ${r.dest}` : `SOCKS ${r.src}` })}>
           <Icon name="x" size={16} />
         </button>
       </li>
@@ -94,28 +99,33 @@
     {/each}
   </ul>
 
-  <div class="add">
+  <div class={['add', { socks }]}>
     <div class="field">
       <span id="fwd-dir">{t('host.forwards.direction')}</span>
-      <div class="seg" role="radiogroup" aria-labelledby="fwd-dir">
-        <label class={{ on: !remote }}><input type="radio" name="fwd-dir" bind:group={remote} value={false} />{t('host.forwards.local')}</label>
-        <label class={{ on: remote }}><input type="radio" name="fwd-dir" bind:group={remote} value={true} />{t('host.forwards.remote')}</label>
+      <div class="seg" role="radiogroup" aria-labelledby="fwd-dir" onchange={() => (error = '')}>
+        <label class={{ on: type === 'L' }}><input type="radio" name="fwd-dir" bind:group={type} value="L" />{t('host.forwards.local')}</label>
+        <label class={{ on: remote }}><input type="radio" name="fwd-dir" bind:group={type} value="R" />{t('host.forwards.remote')}</label>
+        <label class={{ on: socks }}><input type="radio" name="fwd-dir" bind:group={type} value="D" />{t('host.forwards.socks')}</label>
       </div>
     </div>
     <label class="field">
       <span>{t(remote ? 'host.forwards.srcRemote' : 'host.forwards.srcLocal')}</span>
-      <input id="f-forwards" class="mono" bind:this={srcEl} bind:value={src} onkeydown={enter} placeholder="8080"
-        spellcheck="false" autocomplete="off" maxlength="64" aria-invalid={error === t('host.forwards.badSource')} />
+      <input id="f-forwards" class="mono" bind:this={srcEl} bind:value={src} onkeydown={enter} placeholder={socks ? '1080' : '8080'}
+        spellcheck="false" autocomplete="off" maxlength="64" aria-invalid={error === t('host.forwards.badSource') || error === t('host.forwards.badSocks')} />
     </label>
-    <label class="field">
-      <span>{t(remote ? 'host.forwards.destRemote' : 'host.forwards.destLocal')}</span>
-      <input class="mono" bind:this={destEl} bind:value={dest} onkeydown={enter} placeholder="localhost:80"
-        spellcheck="false" autocomplete="off" maxlength="300" aria-invalid={error === t('host.forwards.badDest')} />
-    </label>
+    {#if !socks}
+      <label class="field">
+        <span>{t(remote ? 'host.forwards.destRemote' : 'host.forwards.destLocal')}</span>
+        <input class="mono" bind:this={destEl} bind:value={dest} onkeydown={enter} placeholder="localhost:80"
+          spellcheck="false" autocomplete="off" maxlength="300" aria-invalid={error === t('host.forwards.badDest')} />
+      </label>
+    {/if}
     <button type="button" onclick={add} disabled={full}><Icon name="plus" size={16} />{t('host.forwards.add')}</button>
   </div>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <p class="hint">{t(full ? 'host.forwards.full' : remote ? 'host.forwards.hintRemote' : 'host.forwards.hintLocal', { n: MAX_FORWARDS })}</p>
+  {#if full}
+    <p class="hint">{t('host.forwards.full', { n: MAX_FORWARDS })}</p>
+  {/if}
 </div>
 
 <style>
@@ -128,7 +138,7 @@
   .list li + li { border-top: 1px solid var(--border); }
   .list .mono { color: var(--fg); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .list li.empty { display: block; padding: var(--space-2) var(--space-3); }
-  .list li.raw { grid-template-columns: 24px minmax(0, 1fr) 30px; }
+  .list li.raw, .list li.socks { grid-template-columns: 24px minmax(0, 1fr) 30px; }
   .list li.raw .kind { border-color: var(--warn); color: var(--warn-fg, var(--fg)); }
   .list li.warn { border-top: 0; padding-top: 0; color: var(--warn-fg, var(--fg-muted)); font-size: var(--text-sm); }
   .kind {
@@ -138,7 +148,7 @@
   .add { display: grid; grid-template-columns: auto minmax(5em, 10em) minmax(0, 1fr) auto; gap: var(--space-3); align-items: end; }
   .field { display: grid; gap: var(--space-1); min-width: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   .field input { min-width: 0; font-family: var(--font-mono); }
-  .add > button { display: inline-flex; align-items: center; gap: var(--space-2); }
+  .add > button { grid-column: -2 / -1; display: inline-flex; align-items: center; gap: var(--space-2); }
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .seg label {
     position: relative; display: grid; place-items: center; height: calc(var(--control-h) - 2px); padding: 0 var(--space-3);
@@ -153,6 +163,6 @@
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   @media (max-width: 640px) {
     .add { grid-template-columns: 1fr 1fr; }
-    .add > .field:first-child, .add > button { grid-column: 1 / -1; }
+    .add > .field:first-child, .add.socks > .field, .add > button { grid-column: 1 / -1; }
   }
 </style>

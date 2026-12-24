@@ -15,7 +15,7 @@ export interface SplitAddress {
 export function splitAddress(text: string): SplitAddress | null {
   let rest = text.trim().replace(/\/+$/, '');
   let protocol: Protocol | undefined;
-  const scheme = /^(ssh|telnet|rdp):\/\//i.exec(rest);
+  const scheme = /^(ssh|telnet|rdp|vnc):\/\//i.exec(rest);
   if (scheme) {
     protocol = scheme[1].toLowerCase() as Protocol;
     rest = rest.slice(scheme[0].length);

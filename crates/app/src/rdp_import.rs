@@ -127,7 +127,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// `host`, `host:port`, `[v6]` or `[v6]:port`.
-fn address_port(full: &str) -> Option<(&str, Option<u16>)> {
+pub(crate) fn address_port(full: &str) -> Option<(&str, Option<u16>)> {
     let (host, port) = if let Some(rest) = full.strip_prefix('[') {
         let (host, rest) = rest.split_once(']')?;
         match rest {

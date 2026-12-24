@@ -1,0 +1,219 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Usługi i logi",
+    "en": "Services and logs"
+  },
+  "version": "1",
+  "interval": 15,
+  "views": [
+    {
+      "id": "services",
+      "label": {
+        "pl": "Usługi",
+        "en": "Services"
+      },
+      "requires": {
+        "Linux": [
+          "systemctl",
+          "journalctl",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nfiles=$(systemctl list-unit-files --type=service --no-legend --no-pager) || exit 1\nunits=$(systemctl list-units --type=service --all --plain --no-legend --no-pager) || exit 1\n{ printf '%s\\n' \"$files\" | awk 'NF>1 {print \"F\", $1, $2}'; printf '%s\\n' \"$units\" | awk 'NF>=4 {d=$0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ */, \"\", d); print \"U\", $1, $2, $3, $4, d}'; } | awk '\n  function row(u, s, st, en, d) {\n    id=u; if (u !~ /^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/ || length(u)>128) id=\"x:\" ++x\n    gsub(/\\t/, \" \", u); gsub(/\\t/, \" \", d)\n    line[s, ++n[s]] = sprintf(\"row\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\", id, s, substr(u, 1, 100), st, en, substr(d, 1, 80))\n  }\n  $1==\"F\" { auto[$2]=$3; next }\n  $1==\"U\" {\n    if ($3==\"not-found\" && $4==\"inactive\") next\n    seen[$2]=1; d=$0; sub(/^U [^ ]+ [^ ]+ [^ ]+ [^ ]+ ?/, \"\", d)\n    s=\"off\"; if ($4==\"active\") s=\"ok\"; if ($4 ~ /ing$/) s=\"warn\"; if ($4==\"failed\" || $5==\"auto-restart\") s=\"bad\"\n    row($2, s, $4 \"/\" $5, auto[$2], d)\n  }\n  END {\n    for (u in auto) if (!(u in seen) && u !~ /@\\.service$/ && auto[u]!=\"alias\") row(u, \"off\", \"inactive\", auto[u], \"\")\n    split(\"bad warn ok off\", o, \" \")\n    for (i=1; i<=4; i++) for (j=1; j<=n[o[i]]; j++) print line[o[i], j]\n  }' | head -n 201 | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Usługa",
+          "en": "Service"
+        },
+        {
+          "pl": "Stan",
+          "en": "Status"
+        },
+        {
+          "pl": "Autostart",
+          "en": "At boot"
+        },
+        {
+          "pl": "Opis",
+          "en": "Description"
+        }
+      ],
+      "actions": [
+        {
+          "id": "start",
+          "label": {
+            "pl": "Uruchom",
+            "en": "Start"
+          },
+          "command": "case \"$1\" in *.service) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$1\ne=$(systemctl --no-ask-password start -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "stop",
+          "label": {
+            "pl": "Zatrzymaj",
+            "en": "Stop"
+          },
+          "command": "case \"$1\" in *.service) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$1\ne=$(systemctl --no-ask-password stop -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "restart",
+          "label": {
+            "pl": "Uruchom ponownie",
+            "en": "Restart"
+          },
+          "command": "case \"$1\" in *.service) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$1\ne=$(systemctl --no-ask-password restart -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "status",
+          "label": {
+            "pl": "Status",
+            "en": "Status"
+          },
+          "output": "text",
+          "command": "case \"$1\" in *.service) ;; *) exit 1 ;; esac\nsystemctl status --no-pager -n 20 -- \"$1\" 2>/dev/null | tail -c 60000\n:"
+        },
+        {
+          "id": "logs",
+          "label": {
+            "pl": "Logi",
+            "en": "Logs"
+          },
+          "output": "text",
+          "command": "case \"$1\" in *.service) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nu=$1\nexec 3>&1\ne=$({ LC_ALL=C journalctl -u \"$u\" -n 200 --no-pager | tail -c 60000 >&3; } 2>&1)\ncase \"$e\" in *\"not seeing messages\"*|*\"insufficient permissions\"*) printf '%s\\n' \"$e\" >&2; exit 77 ;; esac"
+        }
+      ]
+    },
+    {
+      "id": "timers",
+      "label": {
+        "pl": "Timery",
+        "en": "Timers"
+      },
+      "requires": {
+        "Linux": [
+          "systemctl",
+          "journalctl",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(systemctl show --no-pager '*.timer' -p Id -p Unit -p ActiveState -p NextElapseUSecRealtime -p LastTriggerUSec) || exit 1\nprintf '%s\\n' \"$o\" | awk '\n  function flush() {\n    u=v[\"Id\"]; if (u==\"\") return\n    id=u; if (u !~ /^[A-Za-z0-9][A-Za-z0-9_.@:-]*$/ || length(u)>128) id=\"x:\" ++x\n    a=v[\"ActiveState\"]; s=\"off\"; if (a==\"active\") s=\"ok\"; if (a==\"failed\") s=\"bad\"\n    printf \"row\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", id, s, substr(u, 1, 100), substr(v[\"Unit\"], 1, 100), v[\"NextElapseUSecRealtime\"], v[\"LastTriggerUSec\"]\n    split(\"\", v)\n  }\n  /^$/ { flush(); next }\n  { i=index($0, \"=\"); if (i) { x_=substr($0, i+1); gsub(/\\t/, \" \", x_); if (x_==\"n/a\") x_=\"\"; v[substr($0, 1, i-1)]=x_ } }\n  END { flush() }' | head -n 201 | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Timer",
+          "en": "Timer"
+        },
+        {
+          "pl": "Uruchamia",
+          "en": "Runs"
+        },
+        {
+          "pl": "Następnie",
+          "en": "Next"
+        },
+        {
+          "pl": "Ostatnio",
+          "en": "Last"
+        }
+      ],
+      "actions": [
+        {
+          "id": "run",
+          "label": {
+            "pl": "Uruchom teraz",
+            "en": "Run now"
+          },
+          "command": "case \"$1\" in *.timer) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$(systemctl show -p Unit --value -- \"$1\"); [ -n \"$u\" ] || exit 1\ne=$(systemctl --no-ask-password start -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "start",
+          "label": {
+            "pl": "Uruchom",
+            "en": "Start"
+          },
+          "command": "case \"$1\" in *.timer) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$1\ne=$(systemctl --no-ask-password start -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "stop",
+          "label": {
+            "pl": "Zatrzymaj",
+            "en": "Stop"
+          },
+          "command": "case \"$1\" in *.timer) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nLC_ALL=C; export LC_ALL\nu=$1\ne=$(systemctl --no-ask-password stop -- \"$u\" 2>&1) && exit 0\nprintf '%s\\n' \"$e\" >&2\ncase \"$e\" in *\"ccess denied\"*|*\"uthentication required\"*|*\"ot privileged\"*|*\"ermission denied\"*) exit 77 ;; esac\nexit 1"
+        },
+        {
+          "id": "logs",
+          "label": {
+            "pl": "Logi",
+            "en": "Logs"
+          },
+          "output": "text",
+          "command": "case \"$1\" in *.timer) ;; *) echo \"unsupported unit name\" >&2; exit 1 ;; esac\nu=$(systemctl show -p Unit --value -- \"$1\"); [ -n \"$u\" ] || exit 1\nexec 3>&1\ne=$({ LC_ALL=C journalctl -u \"$u\" -n 200 --no-pager | tail -c 60000 >&3; } 2>&1)\ncase \"$e\" in *\"not seeing messages\"*|*\"insufficient permissions\"*) printf '%s\\n' \"$e\" >&2; exit 77 ;; esac"
+        }
+      ]
+    },
+    {
+      "id": "cron",
+      "label": {
+        "pl": "Cron",
+        "en": "Cron"
+      },
+      "requires": {
+        "Linux": [
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\ntab() { # source, user (\"\" = sixth field)\n  awk -v src=\"$1\" -v who=\"$2\" '\n    /^[ \\t]*(#|$)/ || /^[ \\t]*[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/ { next }\n    { gsub(/\\t/, \" \"); sub(/^ +/, \"\"); n=split($0, a, / +/); k=5; if ($0 ~ /^@/) k=1\n      u=who; c=k+1; if (u==\"\") { u=a[c]; c++ }\n      if (n<c) next\n      when=a[1]; for (i=2; i<=k; i++) when=when \" \" a[i]\n      cmd=$0; for (i=1; i<c; i++) sub(/^[^ ]+ +/, \"\", cmd)\n      printf \"%s\\t%s\\t%s\\t%s\\n\", src, when, u, substr(cmd, 1, 160) }'\n}\n{\n  for f in /etc/crontab /etc/cron.d/*; do [ -f \"$f\" ] && [ -r \"$f\" ] && tab \"$(printf '%s' \"$f\" | tr '\\t\\n' '  ')\" \"\" < \"$f\"; done\n  if [ \"$(id -u)\" = 0 ]; then\n    for f in /var/spool/cron/crontabs/* /var/spool/cron/*; do\n      [ -f \"$f\" ] && tab \"$(printf '%s' \"$f\" | tr '\\t\\n' '  ')\" \"${f##*/}\" < \"$f\"\n    done\n  else\n    crontab -l 2>/dev/null | tab crontab \"$(id -un)\"\n  fi\n  for p in hourly daily weekly monthly; do\n    for f in \"/etc/cron.$p\"/*; do\n      [ -f \"$f\" ] && [ -x \"$f\" ] && printf '/etc/cron.%s\\t@%s\\troot\\t%s\\n' \"$p\" \"$p\" \"$(printf '%s' \"$f\" | tr '\\t\\n' '  ')\"\n    done\n  done\n} | head -n 201 | awk '{ printf \"row\\tc:%d\\tok\\t%s\\n\", NR, $0 }' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Źródło",
+          "en": "Source"
+        },
+        {
+          "pl": "Kiedy",
+          "en": "When"
+        },
+        {
+          "pl": "Użytkownik",
+          "en": "User"
+        },
+        {
+          "pl": "Polecenie",
+          "en": "Command"
+        }
+      ]
+    },
+    {
+      "id": "errors",
+      "label": {
+        "pl": "Błędy",
+        "en": "Errors"
+      },
+      "requires": {
+        "Linux": [
+          "journalctl",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nexec 3>&1\ne=$({ journalctl -b -p err -r -n 300 --no-pager -o short-iso | awk '\n  /^[0-9][0-9][0-9][0-9]-/ {\n    t=$1; src=$3; sub(/(\\[[0-9]+\\])?:$/, \"\", src)\n    m=$0; sub(/^[^ ]+ +[^ ]+ +/, \"\", m); i=index(m, \": \"); if (i) m=substr(m, i+2)\n    gsub(/\\t/, \" \", m); gsub(/\\t/, \" \", src)\n    if (++n<=100) printf \"row\\te:%d\\twarn\\t%s\\t%s\\t%s\\n\", n, t, substr(src, 1, 40), substr(m, 1, 200)\n  }' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; } >&3; } 2>&1)\ncase \"$e\" in *\"not seeing messages\"*|*\"insufficient permissions\"*) printf '%s\\n' \"$e\" >&2; exit 77 ;; esac",
+      "columns": [
+        {
+          "pl": "Czas",
+          "en": "Time"
+        },
+        {
+          "pl": "Źródło",
+          "en": "Source"
+        },
+        {
+          "pl": "Komunikat",
+          "en": "Message"
+        }
+      ]
+    }
+  ]
+}

@@ -93,8 +93,8 @@ where
         .ok_or_else(|| io::Error::other("server sent no certificate"))?;
     let cert = x509_cert::Certificate::from_der(der).map_err(io::Error::other)?;
     let key = cert
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .subject_public_key
         .as_bytes()
         .ok_or_else(|| io::Error::other("unusable server public key"))?

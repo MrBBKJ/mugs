@@ -1,4 +1,5 @@
-//! The server keys this program remembers (its own `known_hosts` and `rdp_known_hosts`),
+//! The server keys this program remembers (its own `known_hosts`, `rdp_known_hosts` and
+//! `proxmox_known_hosts`),
 //! listed and removable in Settings. Removing one makes the next connection ask again
 //! whether to trust the key the server shows: the UI asks first. The user's own
 //! `~/.ssh/known_hosts` is never written.
@@ -18,7 +19,7 @@ type Res<T> = Result<T, String>;
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownKey {
-    /// `ssh`, `rdp` or `ca` (a certificate authority; `host` is its pattern).
+    /// `ssh`, `rdp`, `proxmox` or `ca` (a certificate authority; `host` is its pattern).
     kind: &'static str,
     /// 1-based line in its file (with `host` and `fingerprint`, what a removal must match).
     line: usize,
@@ -65,13 +66,13 @@ fn open(path: &Path) -> std::io::Result<(std::fs::File, String)> {
     Ok((file, text))
 }
 
-/// The entries of one file. RDP lines are `host:port SHA256:…`.
+/// The entries of one file. RDP and Proxmox lines are `host:port SHA256:…`.
 fn entries(kind: &'static str, text: &str) -> Vec<KnownKey> {
     text.lines()
         .enumerate()
         .filter_map(|(i, l)| {
             let mut kind = kind;
-            let (host, fingerprint, id, revoked) = if kind != "rdp" {
+            let (host, fingerprint, id, revoked) = if !matches!(kind, "rdp" | "proxmox") {
                 let d = ssh::known_hosts::describe(l)?;
                 kind = if d.ca { "ca" } else { "ssh" };
                 (d.hosts, d.fingerprint, d.id, d.revoked)
@@ -118,13 +119,15 @@ fn without(
     if shown.is_none() {
         return Err(changed().into());
     }
-    // RDP: the same certificate under another spelling of the server (or twice) would stay
+    // RDP and Proxmox: the same certificate under another spelling of the server (or twice) would stay
     // trusted, and so would a CA written twice. A different one stays: it has its own row.
     let same: Vec<usize> = all
         .iter()
         .filter(|e| {
             let same_server = match kind {
-                "rdp" => server_key(&e.host).is_some_and(|k| Some(k) == server_key(host)),
+                "rdp" | "proxmox" => {
+                    server_key(&e.host).is_some_and(|k| Some(k) == server_key(host))
+                }
                 "ca" => e.kind == "ca" && e.host == host,
                 _ => false,
             };
@@ -160,6 +163,7 @@ pub fn known_keys_list(
     let (ssh_file, rdp_file) = sessions.key_files();
     let mut list = entries("ssh", &read(ssh_file)?);
     list.extend(entries("rdp", &read(rdp_file)?));
+    list.extend(entries("proxmox", &read(&sessions.proxmox_certs_file())?));
     for k in &mut list {
         k.name = k.name.take().and_then(|id| names.get(&id).cloned());
     }
@@ -177,10 +181,12 @@ pub fn known_keys_remove(
 ) -> Res<()> {
     store.with_open(|_| Ok(()))?;
     let (ssh_file, rdp_file) = sessions.key_files();
+    let proxmox_file = sessions.proxmox_certs_file();
     let (kind, path) = match kind.as_str() {
         "ssh" => ("ssh", ssh_file),
         "ca" => ("ca", ssh_file),
         "rdp" => ("rdp", rdp_file),
+        "proxmox" => ("proxmox", proxmox_file.as_path()),
         _ => return Err(trs!("Nieznany rodzaj klucza.", "Unknown key type.").into()),
     };
     // The tree host the key was accepted for: without the pin it may be another server.
@@ -192,6 +198,7 @@ pub fn known_keys_remove(
     // host (bastions too) it vouched for.
     let ids = match kind {
         "rdp" => store.with_open(|o| Ok(rdp_hosts_at(&o.doc, &host)))?,
+        "proxmox" => store.with_open(|o| Ok(proxmox_hosts_at(&o.doc, &host)))?,
         "ca" => store.with_open(|o| Ok(ssh_hosts_under(&o.doc, &host)))?,
         _ => tag.into_iter().collect(),
     };
@@ -217,6 +224,18 @@ fn rdp_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
             (h.protocol == model::Protocol::Rdp
                 && server_key(&format!("{}:{}", h.address, h.port)) == server_key(server))
             .then(|| c.ids.last().copied())?
+        })
+        .collect()
+}
+
+/// The Proxmox entries whose address is `server` (`host:port`).
+fn proxmox_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
+    doc.host_names()
+        .into_iter()
+        .filter_map(|(id, _)| {
+            let url = doc.find(id)?.settings.proxmox_url.as_deref()?;
+            let (host, port) = crate::proxmox::parse_url(url)?;
+            (server_key(&format!("{host}:{port}")) == server_key(server)).then_some(id)
         })
         .collect()
 }
@@ -344,6 +363,16 @@ mod tests {
         /// Runs once between reading the file and replacing it (a `learn` meanwhile).
         pub(super) static MEANWHILE: std::cell::Cell<Option<fn(&Path)>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_proxmox_certificate_is_listed_and_removed() {
+        let text = "PVE:8006 SHA256:aaa\npve.:8006 SHA256:aaa\nother:8006 SHA256:bbb\n";
+        let listed = entries("proxmox", text);
+        assert_eq!(listed[0].kind, "proxmox");
+        assert_eq!(listed[0].fingerprint.as_deref(), Some("SHA256:aaa"));
+        let rest = without("proxmox", text, 1, "PVE:8006", Some("SHA256:aaa")).unwrap();
+        assert_eq!(rest, "other:8006 SHA256:bbb\n");
     }
 
     #[test]

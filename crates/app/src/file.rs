@@ -1,24 +1,28 @@
 //! Where the vault file lives and keeping this device in step with copies of it in a sync
 //! folder: newer versions are taken, conflicting ones are put to the user, who picks one
-//! whole version (nothing is merged). Also the master password change and auto-lock.
+//! whole version or each differing host on its own (a host is never merged field by field).
+//! Also the master password change and auto-lock.
 //!
 //! The file in a sync folder is untrusted input: it is size-limited, opened only with the
 //! key already held (another salt means another password or another file), and the names
 //! shown from it are shortened.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use model::{Document, Kind, Node};
+use model::{Document, Group, KeyMap, Kind, Node, Settings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sync::Relation;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, State};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::export::{Change, fields, readable};
 use crate::sessions::Sessions;
 use crate::store::{Open, Store, check_master_password, parse, vault_error};
 
@@ -94,6 +98,9 @@ pub struct Config {
     /// Text, not an enum: an unknown value must not lose the other settings.
     #[serde(default)]
     pub rdp_scaling: std::collections::BTreeMap<String, String>,
+    /// RDP hosts whose desktop takes every monitor of this computer, by host id: "all".
+    #[serde(default)]
+    pub rdp_monitors: std::collections::BTreeMap<String, String>,
     /// Folders shared with an RDP host from this computer, by host id.
     #[serde(default)]
     pub rdp_folders: std::collections::BTreeMap<String, Vec<crate::shared_folders::Folder>>,
@@ -115,6 +122,12 @@ fn default_max_total() -> u32 {
 }
 
 impl Config {
+    pub fn rdp_all_monitors(&self, host: uuid::Uuid) -> bool {
+        self.rdp_monitors
+            .get(&host.to_string())
+            .is_some_and(|m| m == "all")
+    }
+
     pub fn rdp_scaling(&self, host: uuid::Uuid) -> Option<String> {
         self.rdp_scaling
             .get(&host.to_string())
@@ -160,6 +173,7 @@ impl Default for Config {
             rdp_max_total_gb: default_max_total(),
             host_check_minutes: 0,
             rdp_scaling: Default::default(),
+            rdp_monitors: Default::default(),
             rdp_folders: Default::default(),
             ssh_default_key: None,
         }
@@ -931,10 +945,12 @@ impl Store {
         (conflict, stuck)
     }
 
-    /// Settles the conflict with the version the user picked. The other one is kept aside in
-    /// this device's data directory. The saved version names both in its history, so every
+    /// Settles the conflict with the version (or the hosts) the user picked. What is not kept
+    /// stays aside in this device's data directory (after picking host by host: both versions).
+    /// `view`: [`ConflictView::seen`] of what the user looked at; needed to pick by host.
+    /// The saved version names both in its history, so every
     /// device sees it as the newer one. On failure the conflict stays as it was.
-    pub(crate) fn resolve(&self, keep: Keep) -> Res<()> {
+    pub(crate) fn resolve(&self, keep: Keep, view: Option<&str>) -> Res<()> {
         // Read before the lock, as for any edit: a version written since is taken first (and
         // may settle the conflict on its own).
         let seen = look(&self.path());
@@ -948,11 +964,7 @@ impl Store {
             self.refresh(open, seen)?;
             if let (Some((version, copy)), Some(now)) = (shown, open.conflict.as_mut()) {
                 if now.theirs.version() != version {
-                    return Err(trs!(
-                        "W międzyczasie przyszła inna wersja pliku. Sprawdź konflikt jeszcze raz.",
-                        "Another version of the file arrived meanwhile. Check the conflict again."
-                    )
-                    .into());
+                    return Err(changed_meanwhile());
                 }
                 // The same version read again from the file: still the sync client's copy.
                 if now.copy.is_none() {
@@ -964,20 +976,34 @@ impl Store {
                 "There is no conflict to resolve."
             ))?;
             let ours = open.doc.clone();
-            let (mut next, dropped, label) = match keep {
-                Keep::Ours => (ours, c.theirs.clone(), "druga-wersja"),
-                Keep::Theirs => (c.theirs.clone(), ours, "ta-wersja"),
+            let outdated = match view {
+                Some(view) => view != seen_ids(&ours, &c.theirs),
+                None => matches!(keep, Keep::Each { .. }),
             };
-            if let Some(v) = dropped.version()
-                && !next.history.contains(&v)
-            {
-                next.history.push(v);
-            }
-            // A pick is not an edit of a form: what was loaded before is out of date.
-            self.replaced();
-            let saved = self
-                .keep_aside(&open.key, &dropped, label)
-                .and_then(|()| self.save(open, next, None));
+            let built = match &keep {
+                _ if outdated => Err(changed_meanwhile()),
+                Keep::Ours => Ok((ours.clone(), vec![(&c.theirs, "druga-wersja")])),
+                Keep::Theirs => Ok((c.theirs.clone(), vec![(&ours, "ta-wersja")])),
+                Keep::Each { hosts, rest } => {
+                    let picks = hosts.iter().map(|(id, s)| (*id, s.0)).collect();
+                    sync::merge(&ours, &c.theirs, &picks, rest.map(|s| s.0))
+                        .map(|m| (m, vec![(&c.theirs, "druga-wersja"), (&ours, "ta-wersja")]))
+                        .map_err(merge_error)
+                }
+            };
+            let saved = built.and_then(|(mut next, aside)| {
+                for (doc, label) in aside {
+                    if let Some(v) = doc.version()
+                        && !next.history.contains(&v)
+                    {
+                        next.history.push(v);
+                    }
+                    self.keep_aside(&open.key, doc, label)?;
+                }
+                // A pick is not an edit of a form: what was loaded before is out of date.
+                self.replaced();
+                self.save(open, next, None)
+            });
             match saved {
                 Ok(()) => Ok(c.copy),
                 Err(e) => {
@@ -1361,10 +1387,154 @@ pub struct ConflictView {
     copy: Option<String>,
     ours: VersionView,
     theirs: VersionView,
-    only_ours: Vec<String>,
-    only_theirs: Vec<String>,
-    changed: Vec<String>,
+    /// Ids of both versions, handed back with the pick: one made of an outdated view is refused.
+    seen: String,
+    hosts: Vec<HostView>,
+    /// What is not a host, by name, and how the default settings differ.
+    rest: Vec<String>,
+    rest_changes: Vec<Change>,
+    /// The folders whose settings differ, or that only one version has with settings.
+    folders: Vec<HostView>,
     more: bool,
+}
+
+/// A differing host: its path in each version (`None`: not there) and how they differ.
+#[derive(Serialize)]
+struct HostView {
+    id: Uuid,
+    ours: Option<String>,
+    theirs: Option<String>,
+    changes: Vec<Change>,
+}
+
+fn seen_ids(ours: &Document, theirs: &Document) -> String {
+    format!("{:?} {:?}", ours.version(), theirs.version())
+}
+
+/// Fields that differ, ours to theirs. Passwords and tokens: only whether one is set
+/// (`true`), never the value; notes: only the field's name.
+fn setting_changes(
+    section: &'static str,
+    (ours, a): (&Document, &Settings),
+    (theirs, b): (&Document, &Settings),
+    out: &mut Vec<Change>,
+) {
+    let mut push = |field: &str, from: Option<Value>, to: Option<Value>| {
+        out.push(Change {
+            section,
+            field: field.to_string(),
+            from: from.map(readable),
+            to: to.map(readable),
+        });
+    };
+    let set = |s: &Option<model::Secret>| s.as_ref().map(|_| Value::Bool(true));
+    if a.password != b.password {
+        push("password", set(&a.password), set(&b.password));
+    }
+    if a.proxmox_token != b.proxmox_token {
+        push(
+            "proxmox_token",
+            set(&a.proxmox_token),
+            set(&b.proxmox_token),
+        );
+    }
+    let (mut x, mut y) = (fields(a), fields(b));
+    // Compared as stored: two bastions (or key maps) of one name still differ.
+    let names: std::collections::BTreeSet<String> = x
+        .keys()
+        .chain(y.keys())
+        .filter(|f| x.get(*f) != y.get(*f))
+        .cloned()
+        .collect();
+    // Ids of other nodes and of own key maps: shown by name (and address).
+    for (doc, s, map) in [(ours, a, &mut x), (theirs, b, &mut y)] {
+        let name = |id: Uuid| {
+            doc.find(id).map(|n| match &n.kind {
+                Kind::Host { address } => Value::String(format!("{} ({address})", n.name)),
+                Kind::Folder { .. } => Value::String(n.name.clone()),
+            })
+        };
+        for (field, id) in [("jump", s.jump), ("proxmox_host", s.proxmox_host)] {
+            if let Some(name) = id.and_then(name) {
+                map.insert(field.into(), name);
+            }
+        }
+        if let Some(KeyMap::Custom(id)) = s.keymap
+            && let Some(m) = doc.keymaps.iter().find(|m| m.id == id)
+        {
+            map.insert("keymap".into(), serde_json::json!({ "custom": m.name }));
+        }
+    }
+    for f in names {
+        push(&f, x.remove(&f), y.remove(&f));
+    }
+}
+
+// shortcut: a tree walk per differing node; index the nodes if thousands differ.
+/// How a host or folder differs. One that only one version has is compared with an empty one:
+/// its address and settings are what picking it brings.
+fn host_view(ours: &Document, theirs: &Document, h: sync::HostDiff) -> HostView {
+    let mut changes = Vec::new();
+    let (a, b) = (ours.find(h.id), theirs.find(h.id));
+    let both = a.is_some() && b.is_some();
+    let text = |v: &str| Some(Value::String(crate::approvals::shown(v)));
+    let folder = |p: &Option<String>| {
+        let p = p.as_deref().unwrap_or_default();
+        text(p.rsplit_once('/').map_or("/", |f| f.0))
+    };
+    let mut push = |field: &str, from, to| {
+        changes.push(Change {
+            section: "terminal",
+            field: field.into(),
+            from,
+            to,
+        });
+    };
+    if let (Some(a), Some(b)) = (a, b)
+        && a.name != b.name
+    {
+        push("name", text(&a.name), text(&b.name));
+    }
+    let address = |n: Option<&Node>| match n.map(|n| &n.kind) {
+        Some(Kind::Host { address }) => text(address),
+        _ => None,
+    };
+    if address(a) != address(b) {
+        push("address", address(a), address(b));
+    }
+    if both && h.moved {
+        push("folder", folder(&h.ours), folder(&h.theirs));
+    }
+    if a.map_or("", |n| &n.notes) != b.map_or("", |n| &n.notes) {
+        push("notes", None, None);
+    }
+    let notes = |n: Option<&'_ Node>| n.map(|n| n.connection_notes.clone()).unwrap_or_default();
+    if notes(a) != notes(b) {
+        push("connection_notes", None, None);
+    }
+    // A folder's colour is its own field, not a setting.
+    let color = |n: Option<&Node>| {
+        n.and_then(|n| n.color)
+            .and_then(|c| serde_json::to_value(c).ok())
+    };
+    if color(a) != color(b) {
+        push("appearance.tabColor", color(a), color(b));
+    }
+    let empty = Settings::default();
+    setting_changes(
+        "terminal",
+        (ours, a.map_or(&empty, |n| &n.settings)),
+        (theirs, b.map_or(&empty, |n| &n.settings)),
+        &mut changes,
+    );
+    // Names are the other device's text.
+    let shown = |p: Option<String>| p.map(|p| crate::approvals::shown(&p));
+    HostView {
+        id: h.id,
+        ours: shown(h.ours),
+        theirs: shown(h.theirs),
+        changes,
+    }
 }
 
 fn version_view(doc: &Document) -> VersionView {
@@ -1390,6 +1560,15 @@ pub fn vault_conflict(store: State<'_, Store>) -> Res<Option<ConflictView>> {
     store.with_open(|open| {
         Ok(open.conflict.as_ref().map(|c| {
             let d = sync::diff(&open.doc, &c.theirs);
+            let mut rest_changes = Vec::new();
+            for (group, section) in [(Group::Terminal, "terminal"), (Group::Rdp, "rdp")] {
+                setting_changes(
+                    section,
+                    (&open.doc, open.doc.defaults_of(group)),
+                    (&c.theirs, c.theirs.defaults_of(group)),
+                    &mut rest_changes,
+                );
+            }
             ConflictView {
                 older: c.relation == Relation::Older,
                 older_date: c.theirs.saved_at < open.doc.saved_at,
@@ -1400,26 +1579,70 @@ pub fn vault_conflict(store: State<'_, Store>) -> Res<Option<ConflictView>> {
                     .map(|n| shown_name(&n.to_string_lossy())),
                 ours: version_view(&open.doc),
                 theirs: version_view(&c.theirs),
-                only_ours: d.only_ours,
-                only_theirs: d.only_theirs,
-                changed: d.changed,
+                seen: seen_ids(&open.doc, &c.theirs),
+                hosts: d
+                    .hosts
+                    .into_iter()
+                    .map(|h| host_view(&open.doc, &c.theirs, h))
+                    .collect(),
+                rest: d.rest,
+                rest_changes,
+                folders: d
+                    .folders
+                    .into_iter()
+                    .map(|f| host_view(&open.doc, &c.theirs, f))
+                    .filter(|f| !f.changes.is_empty())
+                    .collect(),
                 more: d.more,
             }
         }))
     })
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Keep {
     Ours,
     Theirs,
+    /// Every differing host on its own, the rest (when it differs) as one.
+    Each {
+        hosts: HashMap<Uuid, Side>,
+        rest: Option<Side>,
+    },
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(remote = "sync::Side", rename_all = "camelCase")]
+enum SideDef {
+    Ours,
+    Theirs,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+pub struct Side(#[serde(with = "SideDef")] sync::Side);
+
+fn merge_error(e: sync::MergeError) -> String {
+    match e {
+        sync::MergeError::Picks => changed_meanwhile(),
+        sync::MergeError::Tree(e) => crate::store::tree_error(e),
+        sync::MergeError::TooManyKeymaps => {
+            trs!("Za dużo map klawiszy.", "Too many key maps.").into()
+        }
+    }
+}
+
+fn changed_meanwhile() -> String {
+    trs!(
+        "W międzyczasie przyszła inna wersja pliku. Sprawdź konflikt jeszcze raz.",
+        "Another version of the file arrived meanwhile. Check the conflict again."
+    )
+    .into()
 }
 
 /// Settles the conflict with the version the user picked (see [`Store::resolve`]).
 #[tauri::command(async)]
-pub fn vault_resolve(store: State<'_, Store>, keep: Keep) -> Res<()> {
-    store.resolve(keep)
+pub fn vault_resolve(store: State<'_, Store>, keep: Keep, seen: Option<String>) -> Res<()> {
+    store.resolve(keep, seen.as_deref())
 }
 
 #[derive(Serialize)]
@@ -1584,6 +1807,19 @@ pub fn settings_rdp_scaling(store: State<'_, Store>, host: uuid::Uuid, mode: Str
         config.rdp_scaling.insert(host.to_string(), mode);
     } else {
         return Err(trs!("Nieznane skalowanie.", "Unknown scaling.").into());
+    }
+    config.save(&store.data)
+}
+
+/// Remembers on this computer whether a host's desktop takes every monitor.
+#[tauri::command]
+pub fn settings_rdp_monitors(store: State<'_, Store>, host: uuid::Uuid, all: bool) -> Res<()> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    if all {
+        config.rdp_monitors.insert(host.to_string(), "all".into());
+    } else {
+        config.rdp_monitors.remove(&host.to_string());
     }
     config.save(&store.data)
 }
@@ -2130,6 +2366,34 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_shows_what_one_side_brings_without_secrets() {
+        let ours = Document::new();
+        let mut theirs = ours.clone();
+        let mut lab = Node::folder("lab");
+        lab.color = Some(model::TabColor::Green);
+        let lab_id = lab.id;
+        theirs.add(None, lab).unwrap();
+        // As another program could write it: names are not checked on load.
+        theirs.node_mut(lab_id).unwrap().name = "lab\u{202e}".into();
+        let mut host = Node::host("web", "10.6.6.6");
+        host.settings.username = Some("evil".into());
+        host.settings.password = Some(model::Secret::new("hunter2".into()));
+        theirs.add(Some(lab_id), host).unwrap();
+        let d = sync::diff(&ours, &theirs);
+        let views: Vec<HostView> = d
+            .hosts
+            .into_iter()
+            .chain(d.folders)
+            .map(|h| host_view(&ours, &theirs, h))
+            .collect();
+        let shown = serde_json::to_string(&views).unwrap();
+        for part in ["10.6.6.6", "evil", "password", "appearance.tabColor"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains("hunter2") && !shown.contains('\u{202e}'));
+    }
+
+    #[test]
     fn a_damaged_file_is_restored_from_a_copy_only_with_the_same_password() {
         let (_dir, store) = store();
         open_new(&store);
@@ -2399,12 +2663,9 @@ mod tests {
         let d = store
             .with_open(|o| Ok(sync::diff(&o.doc, &o.conflict.as_ref().unwrap().theirs)))
             .unwrap();
-        assert_eq!(
-            (d.only_ours, d.only_theirs),
-            (vec!["here".into()], vec!["there".into()])
-        );
+        assert_eq!(d.rest.len(), 2);
 
-        store.resolve(Keep::Theirs).unwrap();
+        store.resolve(Keep::Theirs, None).unwrap();
         assert_eq!(names(&store), ["there"]);
         assert_eq!(
             std::fs::read_dir(store.conflicts_dir()).unwrap().count(),
@@ -2413,9 +2674,115 @@ mod tests {
         );
         add(&store, "more").unwrap();
         assert!(
-            store.resolve(Keep::Ours).is_err(),
+            store.resolve(Keep::Ours, None).is_err(),
             "nothing left to resolve"
         );
+    }
+
+    #[test]
+    fn hosts_are_picked_one_by_one() {
+        let (_d, store) = store();
+        open_new(&store);
+        let path = store.path();
+        let web = Node::host("web", "10.0.0.1");
+        let id = web.id;
+        store.change(|d| d.add(None, web)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let password = |d: &mut Document, p: &str| {
+            d.settings_mut(Some(id)).unwrap().password = Some(model::Secret::new(p.into()));
+        };
+        store
+            .change(|d| {
+                password(d, "secret-here");
+                d.add(None, Node::host("here", "10.0.0.2"))
+            })
+            .unwrap();
+        std::fs::write(&path, &before).unwrap();
+        edit_elsewhere(&path, |d| {
+            password(d, "secret-there");
+            d.settings_mut(Some(id)).unwrap().login_commands = Some("rm x".into());
+        });
+        add(&store, "x").unwrap_err();
+
+        let (seen, view) = store
+            .with_open(|o| {
+                let theirs = &o.conflict.as_ref().unwrap().theirs;
+                let view: Vec<_> = sync::diff(&o.doc, theirs)
+                    .hosts
+                    .into_iter()
+                    .map(|h| host_view(&o.doc, theirs, h))
+                    .collect();
+                Ok((
+                    seen_ids(&o.doc, theirs),
+                    serde_json::to_string(&view).unwrap(),
+                ))
+            })
+            .unwrap();
+        assert!(view.contains("\"password\"") && view.contains("rm x"));
+        assert!(!view.contains("secret-"), "no password in what is shown");
+
+        let other = store
+            .with_open(|o| {
+                Ok(sync::diff(&o.doc, &o.conflict.as_ref().unwrap().theirs)
+                    .hosts
+                    .iter()
+                    .find(|h| h.id != id)
+                    .unwrap()
+                    .id)
+            })
+            .unwrap();
+        let each = |hosts: &[(Uuid, sync::Side)]| Keep::Each {
+            hosts: hosts.iter().map(|(id, s)| (*id, Side(*s))).collect(),
+            rest: None,
+        };
+        let all = [(id, sync::Side::Theirs), (other, sync::Side::Ours)];
+        // A host without a pick, an outdated view, no view: refused, nothing decided.
+        assert!(store.resolve(each(&all[..1]), Some(&seen)).is_err());
+        assert!(store.resolve(each(&all), Some("old")).is_err());
+        assert!(store.resolve(each(&all), None).is_err());
+        assert_eq!(add(&store, "x").unwrap_err(), conflict_pending());
+
+        store.resolve(each(&all), Some(&seen)).unwrap();
+        let doc = store.with_open(|o| Ok(o.doc.clone())).unwrap();
+        let web = &doc.find(id).unwrap().settings;
+        assert_eq!(web.password.as_ref().unwrap().expose(), "secret-there");
+        assert!(doc.find(other).is_some());
+        assert_eq!(
+            std::fs::read_dir(store.conflicts_dir()).unwrap().count(),
+            2,
+            "both versions kept aside"
+        );
+    }
+
+    #[test]
+    fn what_the_ui_sends_is_a_pick_and_bastions_of_one_name_differ() {
+        let id = Uuid::new_v4();
+        for rest in [Value::Null, "ours".into()] {
+            let sent = serde_json::json!({ "each": { "hosts": { id.to_string(): "theirs" }, "rest": rest } });
+            assert!(matches!(
+                serde_json::from_value(sent),
+                Ok(Keep::Each { hosts, .. }) if hosts[&id].0 == sync::Side::Theirs
+            ));
+        }
+
+        let mut doc = Document::new();
+        let (a, b) = (Node::host("gw", "10.0.0.1"), Node::host("gw", "10.0.0.2"));
+        let (x, y) = (
+            Settings {
+                jump: Some(a.id),
+                ..Default::default()
+            },
+            Settings {
+                jump: Some(b.id),
+                ..Default::default()
+            },
+        );
+        doc.add(None, a).unwrap();
+        doc.add(None, b).unwrap();
+        let mut out = Vec::new();
+        setting_changes("terminal", (&doc, &x), (&doc, &y), &mut out);
+        assert_eq!(out[0].field, "jump");
+        assert_ne!(out[0].from, out[0].to);
     }
 
     #[test]
@@ -2427,7 +2794,7 @@ mod tests {
         let theirs = store
             .with_open(|o| Ok(o.conflict.as_ref().unwrap().theirs.clone()))
             .unwrap();
-        store.resolve(Keep::Ours).unwrap();
+        store.resolve(Keep::Ours, None).unwrap();
         let saved = store.with_open(|o| Ok(o.doc.clone())).unwrap();
         assert_eq!(sync::relation(&theirs, &saved), Relation::Newer);
         assert_eq!(names(&store), ["here"]);
@@ -2442,7 +2809,7 @@ mod tests {
         // The versions kept aside cannot be written: `conflicts` is a file.
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::write(store.conflicts_dir(), b"").unwrap();
-        assert!(store.resolve(Keep::Theirs).is_err());
+        assert!(store.resolve(Keep::Theirs, None).is_err());
         assert_eq!(
             add(&store, "x").unwrap_err(),
             conflict_pending(),
@@ -2636,7 +3003,7 @@ mod tests {
         }
         diverge(&store);
         add(&store, "x").unwrap_err();
-        store.resolve(Keep::Ours).unwrap(); // something in conflicts/
+        store.resolve(Keep::Ours, None).unwrap(); // something in conflicts/
         assert_eq!(
             store
                 .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
@@ -3004,7 +3371,7 @@ mod tests {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            s.spawn(|| tx.send(store.resolve(Keep::Ours)).unwrap());
+            s.spawn(|| tx.send(store.resolve(Keep::Ours, None)).unwrap());
             let done = rx.recv_timeout(Duration::from_secs(5));
             if done.is_err() {
                 // Unblock the stuck thread before failing.

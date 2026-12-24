@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { PROTOCOLS, type TreeNode } from './api';
+  import { isDesktop, PROTOCOLS, type TreeNode } from './api';
   import { TAB_COLORS } from './vt';
   import { when, type Recent } from './recent';
   import type { Workspace } from './workspaces';
@@ -69,7 +69,7 @@
             <li>
               <button type="button" class={['recent-host', { colored: !!color?.css }]} onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
                 aria-label={t('main.start.connect', { name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address: n.address ?? '', color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '', when: when(r.at) })}>
-                <span class="recent-icon" aria-hidden="true"><Icon name={n.protocol === 'rdp' ? 'monitor' : 'terminal'} size={16} /></span>
+                <span class="recent-icon" aria-hidden="true"><Icon name={isDesktop(n.protocol) ? 'monitor' : 'terminal'} size={16} /></span>
                 <span class="recent-name"><span class="ellipsis">{n.name}</span></span>
                 <span class="recent-addr ellipsis">{n.address}</span>
                 <span class="recent-proto">{PROTOCOLS[n.protocol ?? 'ssh'].label}</span>

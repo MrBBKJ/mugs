@@ -8,16 +8,18 @@
   import Editor, { type EditorMode } from './Editor.svelte';
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
-  import { api, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
+  import VncView from './VncView.svelte';
+  import { type ProxmoxAction, type ProxmoxError, type ProxmoxVm, api, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { commandRows } from './commandRows';
   import { approveAndSend, snippetSend } from './snippets';
   import AddonBar from './AddonBar.svelte';
-  import { ADDONS_ENABLED } from './addons';
+  import { isAddonHost } from './addons';
   import { fullScreen } from './fullscreen';
   import { feed } from './addonFeed.svelte';
   import NotesPanel from './NotesPanel.svelte';
+  import ProxmoxDialog from './ProxmoxDialog.svelte';
   import SerialDialog from './SerialDialog.svelte';
   import WorkspaceDialog from './WorkspaceDialog.svelte';
   import { capture, MAX_TABS, removeWorkspace, saveWorkspace, workspaces, type Workspace } from './workspaces';
@@ -25,6 +27,9 @@
   import { asking } from './transfers.svelte';
   import type { TabStatus } from './connection.svelte';
   import { localTarget, SHELL_HOST } from './localHost';
+  import { ACTIONS, answering, consoleHost, consoleTarget, directTo, sortVms, type Direct } from './proxmox';
+  import { connectItems, said } from './proxmoxMenu';
+  import type { HostPreset } from './HostForm.svelte';
   import RdpClientDialog from './RdpClientDialog.svelte';
   import { onDestroy, onMount, untrack, tick } from 'svelte';
   import { WINDOWS } from './combo';
@@ -35,11 +40,11 @@
   import StartScreen from './StartScreen.svelte';
   import TabEntry from './TabEntry.svelte';
   import PaneHead from './PaneHead.svelte';
-  import { forgetAnswers, settingsRevision } from './revision.svelte';
+  import { forgetAnswers, settingsRevision, appLock } from './revision.svelte';
   import { TAB_COLORS } from './vt';
   import { fileState } from './fileState.svelte';
   import { update } from './update.svelte';
-  import { TreeState } from './treeState.svelte';
+  import { TreeState, type Machines } from './treeState.svelte';
   import { ancestors } from './treeNav';
   import { TabsState, type Tab, type Zone } from './tabsState.svelte';
   import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
@@ -60,6 +65,7 @@
   // Unlocked again: the tree is read anew (the file may have changed meanwhile).
   let wasLocked = false;
   $effect(() => {
+    appLock.on = locked;
     if (locked) {
       editor = null;
       settings = null;
@@ -67,6 +73,7 @@
       exporting = null;
       menu = null;
       notesFor = null;
+      proxmoxFor = null;
       askRdpClient = false;
       workspaceAsk = false;
       wasLocked = true;
@@ -225,7 +232,7 @@
   // A question that needs the program around it: nobody is left with a bare screen.
   $effect(() => {
     if (full === null) return;
-    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor
+    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor || proxmoxFor
       || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
   });
   const isFull = $derived(full !== null);
@@ -234,6 +241,7 @@
   });
   /** The host whose notes are open in a window of their own (no session needed). */
   let notesFor = $state<string | null>(null);
+  let proxmoxFor = $state<string | null>(null);
   /** Opens the notes beside the tab's session and puts the cursor in a new one. One panel beside
    *  a session at a time. Only hosts of the file have notes (not quick connect or this computer). */
   async function openNotes(tab: Tab) {
@@ -270,7 +278,8 @@
   let restorable = $state(lastTabs());
   const reopen = $derived(restorable.filter((h) => index.get(h)?.folder === false));
   $effect(() => {
-    const hosts = tabs.list.map((t) => t.host);
+    // Not a console: its id holds the machine's name, which stays out of this computer's memory.
+    const hosts = tabs.list.map((t) => t.host).filter((h) => !consoleTarget(h) && !isAddonHost(h));
     // An empty start keeps the offer until it is used or new tabs replace it.
     if (!hosts.length && untrack(() => restorable.length)) return;
     restorable = [];
@@ -300,7 +309,7 @@
   let workspaceAsk = $state(false);
   /** A host id a saved tab can be opened from now. */
   const hasHost = (h: string) => !!localTarget(h) || index.get(h)?.folder === false;
-  const saveable = (h: string) => !quickHosts.has(h);
+  const saveable = (h: string) => !quickHosts.has(h) && !consoleTarget(h) && !isAddonHost(h);
   function openWorkspace(w: Workspace) {
     tabs.openWorkspace(w, hasHost);
   }
@@ -328,7 +337,11 @@
   /** Hosts connected to lately that are still in the tree (start screen). */
   const recent = $derived(tabs.list.length ? [] : recentHosts().filter((r) => index.get(r.id)?.folder === false).slice(0, 6));
   /** The tree as shown: everything, or only what the search finds. */
-  const visible = $derived(filterTree(nodes, tree.filter));
+  const visible = $derived(filterTree(nodes, tree.filter, machinesOf));
+  function machinesOf(id: string) {
+    const m = tree.machines[id];
+    return m && 'vms' in m ? m.vms : [];
+  }
   let search = $state<HTMLInputElement>();
   function searchKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -337,10 +350,15 @@
       else searchOpen = false;
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const first = hostsOf(visible)[0];
+      // A search for a machine's name opens its console, not its Proxmox host.
+      const first = hostsOf(filterTree(nodes, tree.filter))[0];
+      const server = first ? undefined : hostsOf(visible).find((n) => n.only);
       if (first) {
         tree.selected = first.id;
         tabs.connect(first.id);
+      } else if (server?.only) {
+        const v = machinesOf(server.id).find((m) => server.only!.includes(m.vm));
+        if (v) openMachine(server.id, v);
       }
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -524,6 +542,7 @@
             { ...fixed(t('main.edit'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
             { label: t('main.notes'), icon: 'note', action: () => (notesFor = node.id) },
+            { label: t('main.proxmox.menu'), icon: 'monitor', action: () => (proxmoxFor = node.id) },
             { label: t('main.copyAddress'), icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
             { label: t('settings.file.export'), icon: 'upload', action: () => (exporting = node.id) },
             'separator',
@@ -560,9 +579,9 @@
       label: t('main.menu.tab', { name: tab.title }),
       back: e.currentTarget instanceof HTMLElement ? e.currentTarget.querySelector<HTMLElement>('button') : null,
       items: [
-        { label: t('main.reconnect'), icon: 'refresh', action: () => tabs.reconnect(tab.key) },
-        { ...keyed(t('main.duplicate'), 'duplicate'), icon: 'copy', action: () => tabs.duplicate(tab.key, false) },
-        { label: t('main.duplicateBeside'), icon: 'columns', action: () => tabs.duplicate(tab.key, true), disabled: tabs.shown.length >= MAX_PANES },
+        { label: t('main.reconnect'), icon: 'refresh', action: () => tabs.reconnect(tab.key), disabled: isAddonHost(tab.host) },
+        { ...keyed(t('main.duplicate'), 'duplicate'), icon: 'copy', action: () => tabs.duplicate(tab.key, false), disabled: isAddonHost(tab.host) },
+        { label: t('main.duplicateBeside'), icon: 'columns', action: () => tabs.duplicate(tab.key, true), disabled: tabs.shown.length >= MAX_PANES || isAddonHost(tab.host) },
         'separator',
         ...(tab.rdp ? [] : [tab.watchQuiet
           ? { label: t('main.noWatch'), icon: 'coffee' as const, action: () => (tab.watchQuiet = false) }
@@ -570,6 +589,8 @@
         ...(tab.log ? [tab.log.on
           ? { label: t('main.stopLog'), icon: 'record' as const, action: tab.log.toggle }
           : { label: t('main.startLog'), icon: 'record' as const, action: tab.log.toggle }] : []),
+        ...(tab.popout ? [{ label: t(tab.popout.away ? 'session.rdp.back' : 'main.ownWindow'), icon: tab.popout.away ? 'popIn' as const : 'popOut' as const, action: tab.popout.toggle }] : []),
+        ...(tab.monitors ? [{ label: t(tab.monitors.on ? 'session.rdp.oneMonitor' : 'session.rdp.allMonitors'), icon: 'monitor' as const, action: tab.monitors.toggle }] : []),
         { label: t('main.editHost'), icon: 'pencil', action: () => (editor = { kind: 'edit', id: tab.host }), disabled: !index.has(tab.host) },
         'separator',
         { ...keyed(t('main.close'), 'closeTab'), icon: 'x', action: () => tabs.close(tab.key) },
@@ -611,7 +632,16 @@
     void tabs.bar.length; void tabs.bar.map((i) => ('tab' in i ? i.tab.key : i.group));
     if (!tabStrip) return;
     // The strip and every entry: a renamed host or a resized window changes what fits.
-    const sizes = new ResizeObserver(measureTabs);
+    // A narrower strip (arrows or a button appeared) must not hide the chosen tab. Only its width:
+    // a renamed tab must not undo scrolling by hand.
+    let width = tabStrip.clientWidth;
+    const sizes = new ResizeObserver(() => {
+      if (tabStrip && tabStrip.clientWidth !== width) {
+        width = tabStrip.clientWidth;
+        showActiveTab();
+      }
+      measureTabs();
+    });
     sizes.observe(tabStrip);
     for (const el of tabStrip.children) sizes.observe(el);
     measureTabs();
@@ -624,11 +654,12 @@
   function tabWheel(e: WheelEvent) {
     if (tabStrip && e.deltaX === 0 && e.deltaY !== 0) tabStrip.scrollLeft += e.deltaY;
   }
+  /** The whole entry with its close button, after it has its width; scroll-padding keeps it clear of the buttons. */
+  const showActiveTab = () => requestAnimationFrame(() => tabStrip?.querySelector('[role="tab"][aria-selected="true"]')?.closest('.tab')
+    ?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
   $effect(() => {
     void [tabs.active, tabs.view, tabs.bar.length];
-    // The whole entry with its close button, after the new tab has its width; scroll-padding keeps it clear of the buttons.
-    requestAnimationFrame(() => tabStrip?.querySelector('[role="tab"][aria-selected="true"]')?.closest('.tab')
-      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
+    showActiveTab();
   });
 
   /** The menu of a split's entry in the tab bar. */
@@ -662,6 +693,7 @@
   /** Opens (`open`) or closes every folder of the tree. */
   function expandAll(open: boolean) {
     const walk = (list: TreeNode[]) => list.forEach((c) => {
+      if (c.proxmox) tree.showMachines(c.id, open);
       if (!c.folder) return;
       if (open) tree.expanded.add(c.id);
       else tree.expanded.delete(c.id);
@@ -726,10 +758,10 @@
   }
 
   const index = $derived.by(() => {
-    const m = new Map<string, { parent: string | null; folder: boolean; name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] }>();
+    const m = new Map<string, { parent: string | null; folder: boolean; name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor']; proxmox: boolean }>();
     const walk = (list: TreeNode[], parent: string | null) =>
       list.forEach((n) => {
-        m.set(n.id, { parent, folder: n.folder, name: n.name, address: n.address, protocol: n.protocol, tabColor: n.tabColor });
+        m.set(n.id, { parent, folder: n.folder, name: n.name, address: n.address, protocol: n.protocol, tabColor: n.tabColor, proxmox: n.proxmox });
         walk(n.children, n.id);
       });
     walk(nodes, null);
@@ -953,6 +985,11 @@
   const sharedPanes = () => group().length;
   /** A Telnet pane among them: what is typed (also a password for sudo) goes there unencrypted. */
   const sharedTelnet = () => group().some((k) => tabs.find(k)?.protocol === 'Telnet');
+  /** Sharing is on, but the pane with the keyboard is left out: its typing goes nowhere else. */
+  const alone = $derived.by(() => {
+    const tab = tabs.broadcast ? tabs.find(tabs.active ?? -1) : undefined;
+    return tab && tab.rdp === false && tab.listen !== true ? tab.title : null;
+  });
   /** What is typed in pane `from` goes to the other chosen panes, as typed there. */
   function share(from: number, data: string, paste = false) {
     for (const k of group()) if (k !== from) tabs.find(k)?.write?.(data, paste);
@@ -1004,8 +1041,6 @@
   /** Addons allowed to run. Read beside the tree: a broken addons file must not hide the hosts. */
   let addons = $state<Addon[]>([]);
   function readAddons() {
-    // Hidden: an empty list, so there is no button, panel or meter either.
-    if (!ADDONS_ENABLED) return;
     api.addons().then((l) => (addons = l.installed.filter((a) => a.state === 'ready')), () => (addons = []));
   }
 
@@ -1040,6 +1075,105 @@
     if (parent) tree.expanded.add(parent);
     editor = { kind: 'new', folder, parent };
   }
+
+  // Machines under the Proxmox hosts: read while unlocked and the window is seen, again 30 s
+  // after each answer, 5 min after a failure (a refused token every 30 s gets an address banned
+  // by fail2ban). Never answers a question: a host that needs one says so in its row, and
+  // closing the Proxmox window (where it is answered) reads at once.
+  const pveIds = $derived([...index].filter(([, n]) => n.proxmox).map(([id]) => id).join());
+  let readMachines = (_host: string) => {};
+  $effect(() => {
+    void proxmoxFor;
+    const ids = pveIds ? pveIds.split(',') : [];
+    if (locked) {
+      tree.machines = {};
+      return;
+    }
+    let current = true;
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const reading = new Set<string>();
+    const load = async (id: string) => {
+      if (!current || document.hidden || reading.has(id)) return;
+      reading.add(id);
+      let found: Machines;
+      try {
+        found = { vms: sortVms(await api.proxmoxVms(id, {})) };
+      } catch (e) {
+        const p = e as ProxmoxError;
+        found = { note: p?.kind && p.kind !== 'cancelled' ? p.kind : 'failed', message: said(e) };
+      }
+      reading.delete(id);
+      if (!current) return;
+      tree.machines[id] = found;
+      clearTimeout(timers.get(id));
+      timers.set(id, setTimeout(load, 'note' in found ? 300_000 : 30_000, id));
+    };
+    const all = () => ids.forEach(load);
+    readMachines = load;
+    untrack(all);
+    document.addEventListener('visibilitychange', all);
+    return () => {
+      current = false;
+      timers.forEach(clearTimeout);
+      document.removeEventListener('visibilitychange', all);
+    };
+  });
+
+  const hostsWith = (protocol: Direct) => [...index].filter(([, n]) => !n.folder && n.protocol === protocol).map(([id]) => id);
+  /** A new host for a machine, in its Proxmox host's folder. */
+  function newMachineHost(server: string, preset: HostPreset) {
+    editor = { kind: 'new', folder: false, parent: index.get(server)?.parent ?? null, preset };
+  }
+  function openMachine(server: string, v: ProxmoxVm) {
+    if (v.status !== 'stopped') tabs.connect(consoleHost({ host: server, vm: v.vm, type: v.type, name: v.name }));
+  }
+  /** A question (the server or its certificate) is answered in the Proxmox window. */
+  const inWindow = (server: string) => async () => {
+    if (!locked) proxmoxFor = server;
+    return false;
+  };
+  async function directMachine(server: string, v: ProxmoxVm, protocol: Direct) {
+    error = '';
+    try {
+      const found = await directTo(api, hostsWith(protocol), server, v, protocol, inWindow(server));
+      if (locked) return;
+      if (typeof found === 'string') tabs.connect(found);
+      else if (found) newMachineHost(server, found);
+    } catch (e) {
+      error = said(e);
+    }
+  }
+  async function powerMachine(server: string, v: ProxmoxVm, action: ProxmoxAction) {
+    error = '';
+    try {
+      // The system window of the backend asks first.
+      if (!(await answering((a) => api.proxmoxPower(server, v.vm, action, a), inWindow(server)))) return;
+      readMachines(server);
+      // Proxmox only starts a task: the state changes a moment later.
+      setTimeout(() => readMachines(server), 4000);
+    } catch (e) {
+      error = said(e);
+    }
+  }
+  tree.pve = {
+    open: openMachine,
+    window: (server) => (proxmoxFor = server),
+    menu: (e, server, v) => {
+      const back = e.currentTarget as HTMLElement;
+      const r = back.getBoundingClientRect();
+      const at = e instanceof MouseEvent && e.clientX ? { x: e.clientX, y: e.clientY } : { x: r.left + 16, y: r.bottom };
+      menu = {
+        ...at, back, label: t('main.menu.of', { name: v.name || v.vm }),
+        items: [
+          ...connectItems(v, () => openMachine(server, v), (p) => void directMachine(server, v, p)),
+          'separator',
+          ...ACTIONS[v.status].map((a): MenuItem => ({
+            label: t(`main.proxmox.${a}`), icon: a === 'start' ? 'arrowRight' : 'x', danger: a === 'stop', action: () => void powerMachine(server, v, a),
+          })),
+        ],
+      };
+    },
+  };
 
   async function lock() {
     editor = null;
@@ -1087,7 +1221,7 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || proxmoxFor || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
@@ -1193,6 +1327,8 @@
           if (tree.filter) endSearch();
           else tree.selected = null;
         }
+        // On a machine's row these keys must not reach a host selected meanwhile.
+        if ((e.target as Element).closest('.machine, .note')) return;
         if (e.key === 'F2') edit();
         if ((e.key === 'Delete' || (MAC && e.metaKey && e.key === 'Backspace')) && tree.selected) {
           e.preventDefault();
@@ -1299,8 +1435,8 @@
       {#if tabs.broadcast}
         <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
           title={t('main.broadcast.tip')}
-          aria-label={t('main.broadcast.label', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.labelTelnet') : '' })}>
-          <Icon name="keyboard" size={15} /><span class="btn-label">{t('main.broadcast.on', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.onTelnet') : '' })}</span><span class="btn-short">{sharedPanes()}</span><Icon name="x" size={13} /></button>
+          aria-label={alone !== null ? t('main.broadcast.aloneLabel', { name: alone }) : t('main.broadcast.label', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.labelTelnet') : '' })}>
+          <Icon name="keyboard" size={15} /><span class="btn-label">{alone !== null ? t('main.broadcast.alone', { name: alone }) : t('main.broadcast.on', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.onTelnet') : '' })}</span><span class="btn-short">{alone !== null ? 1 : sharedPanes()}</span><Icon name="x" size={13} /></button>
       {:else if terminalPanes().length >= 2}
         <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label={t('main.broadcast.start')}
           title={t('main.broadcast.startTip')}>
@@ -1328,15 +1464,18 @@
           <div class="pane-body">
           <div class="pane-view">
           {#key tab.gen}
-          {#if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
+          {#if tab.protocol === 'VNC'}
+            <VncView host={tab.host} {locked} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
+              onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.warning = consoleTarget(tab.host) ? '' : t('main.vncPlain'); }} />
+          {:else if tab.rdp}
+            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onpopout={(p) => (tab.popout = p)} onmonitors={(m) => (tab.monitors = m)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0 && !isFull} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.connectedAt = o.connectedAt; tab.certUntil = o.certValidUntil; tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
               onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
-              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} {addons} onaddons={(p) => (tab.addons = p)} name={tab.title} />
+              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} {addons} onaddons={(p) => (tab.addons = p)} onrun={(h) => tabs.connect(h)} name={tab.title} />
           {/if}
           {/key}
           </div>
@@ -1409,7 +1548,7 @@
     <div class="meters">
       {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
         {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
-        {#each addons.filter((a) => a.meters.length && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
+        {#each addons.filter((a) => a.views.some((v) => v.meters.length) && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
           <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) { tabs.find(tabs.active ?? -1)!.notes = false; p.toggle(); } }} />
         {/each}
       {/if}
@@ -1447,6 +1586,16 @@
   <dialog class="notes-dialog" {@attach notesDialog} aria-label={t('main.notes')} oncancel={(e) => { e.preventDefault(); notesFor = null; }}>
     <NotesPanel host={notesFor} title={t('main.notes.of', { name: index.get(notesFor)!.name })} onclose={() => (notesFor = null)} />
   </dialog>
+{/if}
+
+{#if proxmoxFor && index.has(proxmoxFor)}
+  <ProxmoxDialog host={proxmoxFor} name={index.get(proxmoxFor)!.name} address={index.get(proxmoxFor)!.address}
+    servers={[...index].filter(([id, n]) => n.proxmox && id !== proxmoxFor).map(([id, n]) => ({ id, name: n.name }))}
+    hosts={hostsWith}
+    onconsole={(c) => { proxmoxFor = null; tabs.connect(consoleHost(c)); }}
+    onconnect={(id) => { proxmoxFor = null; tabs.connect(id); }}
+    onnewhost={(server, preset) => { proxmoxFor = null; newMachineHost(server, preset); }}
+    onsaved={reload} onclose={() => (proxmoxFor = null)} />
 {/if}
 
 {#if serialAsk}

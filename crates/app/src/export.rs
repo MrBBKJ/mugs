@@ -705,7 +705,7 @@ pub(crate) struct Change {
 }
 
 /// Settings by field name, without the password; the appearance's fields one by one.
-fn fields(s: &Settings) -> BTreeMap<String, Value> {
+pub(crate) fn fields(s: &Settings) -> BTreeMap<String, Value> {
     let mut s = s.clone();
     (s.password, s.proxmox_token) = (None, None);
     let appearance = serde_json::to_value(std::mem::take(&mut s.appearance));
@@ -723,7 +723,7 @@ fn object(v: serde_json::Result<Value>) -> impl Iterator<Item = (String, Value)>
 }
 
 /// Text from a file as it can be read ([`crate::approvals::shown`]).
-fn readable(v: Value) -> Value {
+pub(crate) fn readable(v: Value) -> Value {
     match v {
         Value::String(s) => Value::String(crate::approvals::shown(&s)),
         Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, readable(v))).collect()),
@@ -929,9 +929,6 @@ impl Bundle {
         program.map(|program| {
             move |store: &Store| {
                 program.apply(store)?;
-                if !crate::addons::ADDONS_ENABLED {
-                    return Ok(());
-                }
                 crate::addons::import(&store.data, &addons)
             }
         })
@@ -1278,7 +1275,7 @@ mod tests {
         assert_eq!(old["schema"], 8);
         let mut new: serde_json::Value =
             serde_json::from_slice(&Document::from_json(&plain).unwrap().to_json()).unwrap();
-        assert_eq!(new["schema"], 9);
+        assert_eq!(new["schema"], 10);
         new["schema"] = 8.into();
         assert_eq!(new, old);
 
@@ -1301,6 +1298,68 @@ mod tests {
         assert_eq!(doc.defaults.encoding.as_deref(), Some("ISO-8859-2"));
         assert_eq!(doc.rdp_defaults.rdp_colors, Some(16));
         assert_eq!((doc.keymaps.len(), doc.snippets.len()), (1, 1));
+    }
+
+    /// Written by the code of 0.7.0, with made-up data.
+    #[test]
+    fn schema_9_files_are_taken_without_loss() {
+        let hosts = include_bytes!("../tests-data/schema9-hosts.bin");
+        let (_, plain) = vault::open(hosts, b"Master haslo 1!").unwrap();
+        let old: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(old["schema"], 9);
+        let parsed = crate::store::parse(&plain).unwrap();
+        let mut new: serde_json::Value = serde_json::from_slice(&parsed.to_json()).unwrap();
+        assert_eq!(new["schema"], 10);
+        new["schema"] = 9.into();
+        assert_eq!(new, old);
+
+        let export = include_bytes!("../tests-data/schema9-export.bin");
+        let bundle = open(export, PW).unwrap().unwrap();
+        let mut doc = Document::new();
+        let take = Take {
+            defaults: true,
+            ..Take::default()
+        };
+        add(&mut doc, bundle, take, Ok, None, None).unwrap();
+        let aix = find(&doc.nodes, "aix");
+        let s = &aix.settings;
+        assert_eq!(s.password.as_ref().unwrap().expose(), "fixture-pass");
+        assert_eq!(
+            s.ssh_forwards.as_deref(),
+            Some("-L 8080:db:5432\n-R 9000:localhost:3000")
+        );
+        assert_eq!(s.kerberos_realm.as_deref(), Some("EXAMPLE.TEST"));
+        assert_eq!(s.proxmox_host, Some(find(&doc.nodes, "pve").id));
+        assert_eq!(s.proxmox_vm, Some(101));
+        assert_eq!(aix.connection_notes.len(), 1);
+        assert_eq!(doc.rdp_defaults.rdp_colors, Some(16));
+    }
+
+    #[test]
+    fn vnc_and_socks_forwards_survive_a_save_and_an_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let mut screen = Node::host("screen", "10.0.0.1");
+        screen.settings.protocol = Some(model::Protocol::Vnc);
+        let mut web = Node::host("web", "10.0.0.2");
+        web.settings.ssh_forwards = Some("-D 1080".into());
+        here.change(|d| {
+            d.add(None, screen)?;
+            d.add(None, web)
+        })
+        .unwrap();
+        let bytes = exported(&here, &dir.path().join("out.mugs"));
+        let saved = here.with_open(|o| Ok(o.doc.clone())).unwrap();
+        let saved = crate::store::parse(&saved.to_json()).unwrap();
+        let (_dir, _there, imported) = imported(open(&bytes, PW).unwrap().unwrap());
+        for doc in [saved, imported] {
+            let screen = &find(&doc.nodes, "screen").settings;
+            assert_eq!(screen.protocol, Some(model::Protocol::Vnc));
+            let web = &find(&doc.nodes, "web").settings;
+            assert_eq!(web.ssh_forwards.as_deref(), Some("-D 1080"));
+        }
+        let newer = format!(r#"{{"schema":{},"nodes":[]}}"#, Document::SCHEMA + 1);
+        assert!(crate::store::parse(newer.as_bytes()).is_err());
     }
 
     #[test]

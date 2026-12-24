@@ -1,9 +1,11 @@
 import { remember } from './recent';
-import { PROTOCOLS, type TreeNode } from './api';
+import { isDesktop, PROTOCOLS, type TreeNode } from './api';
 import { TAB_COLORS } from './vt';
 import { t } from './i18n';
 import { localTarget } from './localHost';
+import { consoleTarget } from './proxmox';
 import { quickHosts } from './quick';
+import { addonRun, isAddonHost } from './addons';
 import type { TabStatus } from './connection.svelte';
 import {
   balance, geometry, grid, leaves, MAX_PANES, removeLeaf, replaceLeaf, splitLeaf, step, swap,
@@ -51,6 +53,11 @@ export interface Tab {
   pasteTrusted?: boolean;
   /** RDP in Windows' own client: its window takes the keyboard, the page cannot see where it is. */
   embedded?: boolean;
+  /** RDP, built-in client, while open: its desktop's own window (set by the view). */
+  popout?: { away: boolean; toggle: () => void };
+  /** RDP on a computer with several monitors: whether the host is remembered to take all of them
+   *  (set by the view). */
+  monitors?: { on: boolean; toggle: () => void };
   /** What of this computer the server sees: its drives (Windows' own client) or chosen folders. */
   shares?: 'drives' | 'folders';
 }
@@ -174,8 +181,25 @@ export class TabsState {
   add(host: string): number {
     const key = this.next++;
     const local = localTarget(host);
-    if (!local && !quickHosts.has(host)) remember(host);
+    const console = consoleTarget(host);
+    if (isAddonHost(host)) {
+      const run = addonRun(host);
+      this.list.push({
+        key, host, title: run?.title ?? '?', address: run?.address ?? '',
+        protocol: 'SSH', rdp: false, status: 'connecting', warning: '', color: null, via: [], gen: 0,
+      });
+      return key;
+    }
+    if (!local && !console && !quickHosts.has(host)) remember(host);
     const n = this.info(host);
+    if (console) {
+      const desktop = console.type === 'qemu';
+      this.list.push({
+        key, host, title: console.name || String(console.vm), address: this.info(console.host)?.name ?? '',
+        protocol: desktop ? 'VNC' : 'Proxmox', rdp: desktop, status: 'connecting', warning: '', color: null, via: [], gen: 0,
+      });
+      return key;
+    }
     this.list.push({
       key, host,
       title: local ? (local.kind === 'shell' ? t('main.localTerminal') : local.port) : (n?.name ?? '?'),
@@ -183,7 +207,7 @@ export class TabsState {
       protocol: local ? (local.kind === 'shell' ? 'Shell' : 'Serial') : PROTOCOLS[n?.protocol ?? 'ssh'].label,
       // The colour from the tree at once (a red folder's tab is red while it asks for a password);
       // the session's look confirms it when it opens.
-      rdp: n?.protocol === 'rdp', status: 'connecting', warning: '', color: n?.tabColor ? TAB_COLORS[n.tabColor].css : null, via: [], gen: 0,
+      rdp: isDesktop(n?.protocol), status: 'connecting', warning: '', color: n?.tabColor ? TAB_COLORS[n.tabColor].css : null, via: [], gen: 0,
     });
     return key;
   }
@@ -200,7 +224,8 @@ export class TabsState {
    *  (`again`), a desktop gets a new view. */
   reconnect(key: number) {
     const t = this.find(key);
-    if (!t) return;
+    // An add-on's terminal runs its command once.
+    if (!t || isAddonHost(t.host)) return;
     this.active = key;
     // Set first: an open session replaced on purpose is not told as "ended".
     t.status = 'connecting';
@@ -210,6 +235,8 @@ export class TabsState {
     t.write = t.log = t.files = t.addons = undefined;
     t.via = [];
     t.embedded = undefined;
+    t.popout = undefined;
+    t.monitors = undefined;
     t.shares = undefined;
   }
 
@@ -249,7 +276,7 @@ export class TabsState {
   /** A second session to the same host: a new tab, or (`beside`) a split next to this one. */
   duplicate(key: number, beside: boolean) {
     const t = this.find(key);
-    if (!t) return;
+    if (!t || isAddonHost(t.host)) return;
     const copy = this.add(t.host);
     // Beside: in the split the tab is in (or a new one with it); else a tab of its own.
     const g = this.groupOf(key);
@@ -334,9 +361,10 @@ export class TabsState {
     const base = this.layout ?? { tab: first };
     let other = this.hidden();
     if (other === undefined) {
+      if (isAddonHost(this.find(first)!.host)) return;
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, certUntil: undefined, files: undefined, addons: undefined, playing: false, listen: undefined, embedded: undefined, shares: undefined, termType: undefined, size: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, certUntil: undefined, files: undefined, addons: undefined, again: undefined, playing: false, listen: undefined, embedded: undefined, popout: undefined, monitors: undefined, shares: undefined, termType: undefined, size: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

@@ -1,0 +1,188 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Docker",
+    "en": "Docker"
+  },
+  "version": "3",
+  "interval": 10,
+  "views": [
+    {
+      "id": "containers",
+      "label": {
+        "pl": "Kontenery",
+        "en": "Containers"
+      },
+      "requires": {
+        "Darwin": [
+          "docker"
+        ],
+        "Linux": [
+          "docker"
+        ]
+      },
+      "command": "o=$(docker ps -a --format '{{.ID}}\\t{{.State}}\\t{{.Names}}\\t{{.Image}}\\t{{.Status}}') || { case \"$(docker ps 2>&1)\" in *\"ermission denied\"*) exit 77 ;; esac; exit 1; }\nprintf '%s\\n' \"$o\" | awk -F'\\t' 'NF==5 { s=\"warn\"; if ($2==\"running\") s=\"ok\"; if ($2==\"created\" || $2==\"exited\") s=\"off\"; if ($2==\"dead\" || $5 ~ /unhealthy/ || ($2==\"exited\" && $5 !~ /^Exited \\((0|137|143)\\)/)) s=\"bad\"; printf \"row\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", $1, s, $3, $4, $5 }'",
+      "columns": [
+        {
+          "pl": "Nazwa",
+          "en": "Name"
+        },
+        {
+          "pl": "Obraz",
+          "en": "Image"
+        },
+        {
+          "pl": "Stan",
+          "en": "Status"
+        }
+      ],
+      "actions": [
+        {
+          "id": "start",
+          "label": {
+            "pl": "Uruchom",
+            "en": "Start"
+          },
+          "command": "docker start \"$1\""
+        },
+        {
+          "id": "stop",
+          "label": {
+            "pl": "Zatrzymaj",
+            "en": "Stop"
+          },
+          "command": "docker stop \"$1\""
+        },
+        {
+          "id": "restart",
+          "label": {
+            "pl": "Uruchom ponownie",
+            "en": "Restart"
+          },
+          "command": "docker restart \"$1\""
+        },
+        {
+          "id": "logs",
+          "label": {
+            "pl": "Logi",
+            "en": "Logs"
+          },
+          "output": "text",
+          "command": "docker logs --tail 200 \"$1\" 2>&1 | tail -c 60000"
+        },
+        {
+          "id": "shell",
+          "label": {
+            "pl": "Powłoka",
+            "en": "Shell"
+          },
+          "output": "terminal",
+          "command": "docker exec -it \"$1\" sh"
+        }
+      ]
+    },
+    {
+      "id": "compose",
+      "label": {
+        "pl": "Compose",
+        "en": "Compose"
+      },
+      "requires": {
+        "Darwin": [
+          "docker"
+        ],
+        "Linux": [
+          "docker"
+        ]
+      },
+      "command": "o=$(docker ps -a --format '{{.Label \"com.docker.compose.project\"}}\\t{{.State}}\\t{{.Status}}\\t{{.Label \"com.docker.compose.project.working_dir\"}}') || { case \"$(docker ps 2>&1)\" in *\"ermission denied\"*) exit 77 ;; esac; exit 1; }\nprintf '%s\\n' \"$o\" | awk -F'\\t' '$1 ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ && length($1)<=128 {\n  t[$1]++; d[$1]=$4\n  if ($2==\"running\") up[$1]++\n  if ($2==\"dead\" || $2==\"restarting\" || $3 ~ /unhealthy/ || ($2==\"exited\" && $3 !~ /^Exited \\((0|137|143)\\)/)) bad[$1]=1\n}\nEND { for (p in t) { s=\"warn\"; if (up[p]+0==t[p]) s=\"ok\"; if (up[p]+0==0) s=\"off\"; if (p in bad) s=\"bad\"\n  printf \"row\\t%s\\t%s\\t%s\\t%d/%d\\t%s\\n\", p, s, p, up[p], t[p], d[p] } }' | sort | head -n 201",
+      "columns": [
+        {
+          "pl": "Projekt",
+          "en": "Project"
+        },
+        {
+          "pl": "Działa",
+          "en": "Running"
+        },
+        {
+          "pl": "Katalog",
+          "en": "Directory"
+        }
+      ],
+      "actions": [
+        {
+          "id": "start",
+          "label": {
+            "pl": "Uruchom",
+            "en": "Start"
+          },
+          "command": "docker compose -p \"$1\" start"
+        },
+        {
+          "id": "stop",
+          "label": {
+            "pl": "Zatrzymaj",
+            "en": "Stop"
+          },
+          "command": "docker compose -p \"$1\" stop"
+        },
+        {
+          "id": "restart",
+          "label": {
+            "pl": "Uruchom ponownie",
+            "en": "Restart"
+          },
+          "command": "docker compose -p \"$1\" restart"
+        },
+        {
+          "id": "logs",
+          "label": {
+            "pl": "Logi",
+            "en": "Logs"
+          },
+          "output": "text",
+          "command": "docker compose -p \"$1\" logs --tail 200 2>&1 | tail -c 60000"
+        }
+      ]
+    },
+    {
+      "id": "space",
+      "label": {
+        "pl": "Miejsce",
+        "en": "Space"
+      },
+      "requires": {
+        "Darwin": [
+          "docker"
+        ],
+        "Linux": [
+          "docker"
+        ]
+      },
+      "command": "o=$(docker system df --format '{{.Type}}\\t{{.TotalCount}}\\t{{.Active}}\\t{{.Size}}\\t{{.Reclaimable}}') || { case \"$(docker ps 2>&1)\" in *\"ermission denied\"*) exit 77 ;; esac; exit 1; }\nprintf '%s\\n' \"$o\" | awk -F'\\t' 'NF==5 { printf \"row\\ts:%d\\tok\\t%s\\t%s\\t%s\\t%s\\t%s\\n\", ++n, $1, $2, $3, $4, $5 }'",
+      "columns": [
+        {
+          "pl": "Rodzaj",
+          "en": "Kind"
+        },
+        {
+          "pl": "Liczba",
+          "en": "Count"
+        },
+        {
+          "pl": "Używane",
+          "en": "Active"
+        },
+        {
+          "pl": "Rozmiar",
+          "en": "Size"
+        },
+        {
+          "pl": "Do odzyskania",
+          "en": "Reclaimable"
+        }
+      ]
+    }
+  ]
+}

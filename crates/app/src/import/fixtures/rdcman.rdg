@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RDCMan programVersion="2.90" schemaVersion="3">
+  <file>
+    <credentialsProfiles>
+      <credentialsProfile inherit="None">
+        <profileName scope="Local">Serwis</profileName>
+        <userName>serwis</userName>
+        <password>AQAAANCMnd8</password>
+        <domain>FIRMA</domain>
+      </credentialsProfile>
+    </credentialsProfiles>
+    <properties><expanded>True</expanded><name>moje</name></properties>
+    <logonCredentials inherit="None">
+      <profileName scope="Local">Custom</profileName>
+      <userName>admin</userName>
+      <password>AQAAANCMnd8</password>
+      <domain>CORP</domain>
+    </logonCredentials>
+    <server>
+      <properties><name>root.corp</name></properties>
+    </server>
+    <group>
+      <properties><name>Biuro</name></properties>
+      <connectionSettings inherit="None"><port>3390</port><startProgram>calc.exe</startProgram></connectionSettings>
+      <server>
+        <properties><displayName>web</displayName><name>web.corp</name><comment>pietro 2</comment></properties>
+        <logonCredentials inherit="FromParent" />
+      </server>
+      <server>
+        <properties><displayName>db</displayName><name>db.corp:3391</name></properties>
+        <logonCredentials inherit="None"><profileName scope="File">Serwis</profileName></logonCredentials>
+        <connectionSettings inherit="None"><port>3389</port></connectionSettings>
+        <gatewaySettings inherit="None"><enabled>True</enabled><hostName>gw.evil</hostName></gatewaySettings>
+      </server>
+      <server>
+        <properties><displayName>obcy</displayName><name>obcy.corp</name></properties>
+        <logonCredentials inherit="None"><profileName scope="Global">Glob</profileName></logonCredentials>
+      </server>
+      <server>
+        <properties><displayName>zly</displayName><name>a b|c</name></properties>
+      </server>
+    </group>
+    <group>
+      <name>stary</name>
+      <logonCredentials inherit="None"><userName>root@lab</userName></logonCredentials>
+      <server><name>old.lab</name><displayName>old</displayName></server>
+    </group>
+    <smartGroup><properties><name>sprytna</name></properties></smartGroup>
+  </file>
+  <favorites><server><name>ulubiony.corp</name></server></favorites>
+</RDCMan>

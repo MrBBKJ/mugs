@@ -13,7 +13,7 @@
   import { t, type Key } from './i18n';
   import { quickHosts } from './quick';
 
-  let { conn, cert = false, ongiveup, keyboard = true, onreview }: {
+  let { conn, cert = false, ongiveup, keyboard = true, onreview, once = false }: {
     conn: Connection;
     /** RDP: the server's certificate (not a host key) changed. */
     cert?: boolean;
@@ -23,6 +23,8 @@
     keyboard?: boolean;
     /** "Przejrzyj" after an ended session (terminals). */
     onreview?: () => void;
+    /** What ran here cannot be started again: no "Połącz ponownie". */
+    once?: boolean;
   } = $props();
   let user = $state('');
   let password = $state('');
@@ -33,12 +35,20 @@
   let pwEl: HTMLInputElement | undefined = $state();
   /** `user@address` of the host a login window asks about (like the address under the key window's title). */
   let who = $state('');
+  /** The login asked for is a VNC server's: unencrypted, and the server was not checked. */
+  let vnc = $state(false);
   $effect(() => {
     const p = conn.problem;
+    vnc = false;
     if (p?.kind !== 'needUser' && p?.kind !== 'authFailed' && p?.kind !== 'keyPassphrase') { who = ''; return; }
     if (quickHosts.has(p.hostId)) { who = quickHosts.get(p.hostId)!.name; return; }
     let current = true;
-    api.details(p.hostId).then((d) => { if (current) who = `${d.own.username ? `${d.own.username}@` : ''}${d.address ?? ''}`; }).catch(() => (who = ''));
+    api.details(p.hostId).then((d) => {
+      if (!current) return;
+      // A bastion on the way is SSH: only the VNC server itself has this protocol.
+      vnc = d.own.protocol === 'vnc';
+      who = (p.kind === 'needUser' && p.address) || `${d.own.username ? `${d.own.username}@` : ''}${d.address ?? ''}`;
+    }).catch(() => (who = ''));
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
@@ -47,6 +57,19 @@
   let keysEl: HTMLDivElement | undefined = $state();
   let saving = $state(false);
   let keyError = $state('');
+  /** What is typed into the server's login questions. */
+  let answers = $state<string[]>([]);
+  $effect(() => {
+    const q = conn.question;
+    untrack(() => { answers = q?.prompts.map(() => '') ?? []; });
+    if (q) tick().then(takeFocus);
+  });
+  function answer(e: SubmitEvent) {
+    e.preventDefault();
+    const typed = [...answers];
+    answers = [];
+    conn.answer(typed);
+  }
   async function chooseKey(e: SubmitEvent) {
     e.preventDefault();
     if (key === null) return;
@@ -76,7 +99,7 @@
     }
   }
   /** What of this computer an RDP server gets, by the host form's own names for it. */
-  const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers' } as const satisfies Record<RdpResource, string>;
+  const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers', 'vnc-account': 'session.confirm.vncAccount', 'rdp-without-nla': 'session.confirm.withoutNla' } as const satisfies Record<RdpResource, string>;
   /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
   type Part = 'commands' | 'ports' | 'keys';
   const read: Record<Part, boolean> = $state({ commands: false, ports: false, keys: false });
@@ -95,14 +118,16 @@
   $effect(() => {
     void answersRevision.n;
     user = password = '';
+    untrack(() => (answers = answers.map(() => '')));
   });
 
   function takeFocus() {
     if (!keyboard || !overlayEl || overlayEl.contains(document.activeElement)) return;
     if (inOwnNotes(overlayEl)) return;
     // Asked after an automatic try: not out of a field typed in elsewhere.
-    if (conn.retries && typingElsewhere(document.activeElement, overlayEl)) return;
-    if (conn.stage === 'trust' || conn.stage === 'confirm') trustEl?.focus();
+    if ((conn.retries || conn.question?.auto) && typingElsewhere(document.activeElement, overlayEl)) return;
+    if (conn.question) overlayEl.querySelector('input')?.focus();
+    else if (conn.stage === 'trust' || conn.stage === 'confirm') trustEl?.focus();
     else if (conn.stage === 'password' || conn.stage === 'passphrase' || conn.stage === 'user') (userEl ?? pwEl)?.focus();
     else if (conn.stage === 'key') keysEl?.querySelector('input')?.focus();
   }
@@ -131,6 +156,8 @@
    *  typed is kept. */
   function giveUp() {
     user = password = '';
+    answers = [];
+    if (conn.question) conn.cancel();
     if (ongiveup) ongiveup();
     else conn.closed(t('session.givenUp'));
   }
@@ -143,7 +170,7 @@
     else conn.loginAndRetry(u, p, keep);
   }
 
-  const asking = $derived(['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage));
+  const asking = $derived(!!conn.question || ['trust', 'confirm', 'user', 'password', 'passphrase', 'key'].includes(conn.stage));
   // Only the window that holds the focus gives up (several panes can ask at once).
   const esc = (e: KeyboardEvent) => { if (asking && e.key === 'Escape' && overlayEl?.contains(document.activeElement)) { e.stopPropagation(); giveUp(); } };
 
@@ -182,7 +209,28 @@
 {#if conn.stage !== 'open'}
   {const problem = $derived(conn.problem)}
   <div class="overlay" role="status" bind:this={overlayEl} transition:fade>
-    {#if conn.stage === 'connecting'}
+    {#if conn.stage === 'connecting' && conn.question}
+      {const q = $derived(conn.question)}
+      <form class="card login" aria-labelledby="ov-t" onsubmit={answer}>
+        <div><h3 id="ov-t">{@render named('session.login.title', q.host)}</h3><p class="sub"><bdi>{q.address}</bdi></p></div>
+        <!-- The server's own words: plain text, set apart, scrolling. -->
+        {#if q.name || q.instructions}
+          <div class="server message">{#if q.name}<p><bdi>{q.name}</bdi></p>{/if}{#if q.instructions}<p dir="auto">{q.instructions}</p>{/if}</div>
+        {/if}
+        {#each q.prompts as p, i (i)}
+          {const label = $derived(p.text || t('session.ask.answer'))}
+          <div class="ask">
+            <label for="ov-q{i}" dir="auto">{label}</label>
+            {#if p.echo}
+              <input id="ov-q{i}" class="field" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
+            {:else}
+              <input id="ov-q{i}" class="field" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
+            {/if}
+          </div>
+        {/each}
+        {@render actions(t('session.ask.send'))}
+      </form>
+    {:else if conn.stage === 'connecting'}
       <div class="connecting">
         <span class="spin" aria-hidden="true"><Icon name="loader" size={20} /></span>
         <p>{t('session.connecting')}</p>
@@ -221,7 +269,7 @@
       <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby={onlyFolders ? 'ov-folders' : 'ov-d'} bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
-          <div><h3 id="ov-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address} · <bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)} {i ? '→' : '·'} <bdi>{v}</bdi>{/each}</p></div>
+          <div><h3 id="ov-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address}{' · '}<bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)}{i ? ' → ' : ' · '}<bdi>{v}</bdi>{/each}</p></div>
         </div>
         <!-- Folders alone are this computer's settings, not the hosts file's. -->
         {#if !onlyFolders}<p id="ov-d">{t('session.confirm.text')}</p>{/if}
@@ -322,6 +370,9 @@
               {#each rules as r, i (i)}
                 <li>
                   {#if r.raw}<code>{r.raw}</code>
+                  {:else if !r.dest}
+                    <span class="chip">{t('host.forwards.socks')}</span>
+                    <code>{r.src}</code>
                   {:else}
                     <span class="chip">{t(r.remote ? 'host.forwards.remote' : 'host.forwards.local')}</span>
                     <code>{r.src}</code><Icon name="arrowRight" size={14} /><code>{r.dest}</code>
@@ -354,12 +405,13 @@
       {const both = $derived(problem.kind === 'needUser')}
       <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
         <div><h3 id="ov-t">{@render named('session.login.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+        {#if vnc || (problem.kind === 'needUser' && problem.address)}<p class="plain" role="note"><Icon name="lockOpen" size={13} />{t('session.vnc.plain')}</p>{/if}
         {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
         {#if problem.kind === 'authFailed' && problem.note}<p class="error" role="alert">{problem.note}</p>{/if}
         {#if both}
           <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
         {/if}
-        <PasswordField id="ov-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both} bind:value={password} bind:input={pwEl} />
+        <PasswordField id="ov-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both || !!(problem.kind === 'needUser' && problem.address)} bind:value={password} bind:input={pwEl} />
         {#if !quickHosts.has(problem.hostId)}<label class="chk"><input type="checkbox" bind:checked={save} />{t('session.login.save')}</label>{/if}
         {@render actions(t('session.connect'))}
       </form>
@@ -395,7 +447,7 @@
         <div class="row">
           {#if ongiveup}<button type="button" onclick={ongiveup}>{t('session.closeTab')}</button>{/if}
           {#if onreview}<button type="button" onclick={onreview}>{t('session.review')}</button>{/if}
-          <button type="button" class={{ primary: conn.stage === 'error' }} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>
+          {#if !once}<button type="button" class={{ primary: conn.stage === 'error' }} onclick={() => conn.reconnect()}>{t('session.reconnect')}</button>{/if}
         </div>
       </div>
     {/if}
@@ -443,6 +495,7 @@
   .badge.danger { color: var(--danger); }
   h3 { margin: 0; font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; }
   p { margin: 0; }
+  .plain { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); font-size: var(--text-sm); color: var(--warn-fg); background: var(--warn-bg); border: 1px solid var(--warn); border-radius: var(--radius); }
   /* A server or a file can send a long text: it scrolls, the buttons stay. */
   .message { max-height: min(200px, 40vh); overflow: auto; overflow-wrap: anywhere; }
   /* A long name gives way, the address beside it never does. */
@@ -492,6 +545,9 @@
   .scroll { position: absolute; inset: auto 0 0; text-align: center; pointer-events: none; }
   .chip { flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--fg-muted); }
   code { font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
+  .server { display: grid; gap: var(--space-1); white-space: pre-wrap; }
+  .ask { display: grid; gap: var(--space-1); }
+  .ask label { max-height: 72px; overflow: auto; overflow-wrap: anywhere; }
   .field { height: 40px; width: 100%; padding: 0 var(--space-3); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; min-height: var(--control-h); }
   .chk input { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }

@@ -302,16 +302,7 @@ pub async fn connect(
         .await
         .map_err(|_| Error::Network("connection timed out".into()))?
         .map_err(|e| Error::Network(e.to_string()))?;
-    let _ = stream.set_nodelay(true);
-    // The OS also probes an idle connection, so a server gone without a word (power cut, NAT
-    // entry dropped) shows up as a closed session within minutes, not hours.
-    if let Some(every) = keepalive {
-        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(
-            &socket2::TcpKeepalive::new()
-                .with_time(every)
-                .with_interval(every.min(Duration::from_secs(15))),
-        );
-    }
+    tcp::tune(&stream, keepalive);
     Ok(start(stream, cols, rows, terminal_type))
 }
 

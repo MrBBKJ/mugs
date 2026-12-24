@@ -1,5 +1,5 @@
-//! Importing hosts from other programs: OpenSSH's `~/.ssh/config` and mRemoteNG's
-//! `confCons.xml`. The file is picked and read here and parsed as untrusted input (size, count
+//! Importing hosts from other programs: OpenSSH's `~/.ssh/config`, mRemoteNG's
+//! `confCons.xml`, PuTTY's sessions and RDCMan's `.rdg`. The file is picked and read here and parsed as untrusted input (size, count
 //! and value limits; anything odd is skipped and listed with the reason). The preview gets
 //! names, addresses, protocol, port, user, the jump host and "has a password / notes", never
 //! a password or the notes themselves. Mugs' own export file ([`crate::export`]) comes in the
@@ -8,6 +8,8 @@
 //! preview's row numbers (which hosts the user picked) mean the same hosts at the import.
 
 mod mremoteng;
+mod putty;
+mod rdcman;
 pub(crate) mod ssh_config;
 
 use std::collections::{HashMap, HashSet};
@@ -36,6 +38,8 @@ pub enum Source {
     SshConfig,
     Mremoteng,
     Mugs,
+    Putty,
+    Rdcman,
 }
 
 pub(crate) struct Item {
@@ -58,6 +62,8 @@ pub(crate) struct Host {
     pub password: Option<Zeroizing<String>>,
     pub ssh_key: Option<String>,
     pub jump: Option<Jump>,
+    /// SSH port forwarding rules ([`model::parse_forwards`]).
+    pub forwards: Option<String>,
 }
 
 /// A bastion named in the file (only hosts of the same file can be one).
@@ -99,6 +105,20 @@ impl Parsed {
     pub fn skip(&mut self, name: &str, why: impl Into<String>) {
         skip_into(&mut self.skipped, name, why);
     }
+}
+
+fn bad_name() -> &'static str {
+    trs!(
+        "nazwa nie nadaje się do drzewa",
+        "the name cannot be used in the tree"
+    )
+}
+
+fn bad_address(address: &str) -> String {
+    tr!(
+        "niepoprawny albo pusty adres „{address}”",
+        "invalid or empty address “{address}”"
+    )
 }
 
 /// Notes what was left out and why (the list for the UI is capped).
@@ -173,24 +193,29 @@ pub(crate) fn pick_for_test(source: Source, path: PathBuf) {
     *picked_file() = Some((source, path, 0));
 }
 
-/// `picked`: the file from [`import_pick`]; otherwise OpenSSH's own `~/.ssh/config`.
+/// `picked`: the file from [`import_pick`]; otherwise OpenSSH's own `~/.ssh/config` or
+/// PuTTY's `~/.putty/sessions`.
 fn read(source: Source, picked: bool, session: u64) -> Res<(Vec<u8>, String)> {
     let chosen = picked_file()
         .clone()
         .filter(|(s, _, at)| *s == source && *at == session)
         .map(|(_, p, _)| p);
+    let home = || {
+        std::env::home_dir().ok_or(trs!(
+            "Nie wiem, gdzie jest katalog domowy.",
+            "The home folder is unknown."
+        ))
+    };
     let path = match (picked, chosen, source) {
         (true, Some(p), _) => p,
         (true, None, _) => {
             return Err(trs!("Wybierz plik jeszcze raz.", "Choose the file again.").into());
         }
-        (false, _, Source::SshConfig) => std::env::home_dir()
-            .ok_or(trs!(
-                "Nie wiem, gdzie jest katalog domowy.",
-                "The home folder is unknown."
-            ))?
-            .join(".ssh")
-            .join("config"),
+        (false, _, Source::SshConfig) => home()?.join(".ssh").join("config"),
+        (false, _, Source::Putty) => home()?.join(".putty").join("sessions"),
+        (false, _, Source::Rdcman) => {
+            return Err(trs!("Wybierz plik RDCMan.", "Choose an RDCMan file.").into());
+        }
         (false, _, Source::Mremoteng) => {
             return Err(trs!("Wybierz plik mRemoteNG.", "Choose an mRemoteNG file.").into());
         }
@@ -208,7 +233,9 @@ fn read(source: Source, picked: bool, session: u64) -> Res<(Vec<u8>, String)> {
         )
     };
     let mut bytes = Vec::new();
-    {
+    if source == Source::Putty && !picked {
+        bytes = putty::read_dir(&path)?;
+    } else {
         use std::io::Read as _;
         vault::open_file(&path)
             .map_err(cannot)?
@@ -238,6 +265,8 @@ fn parse(source: Source, bytes: &[u8], password: Option<&str>) -> Res<Parsed> {
             Ok(ssh_config::parse(text))
         }
         Source::Mremoteng => mremoteng::parse(bytes, password),
+        Source::Putty => putty::parse(bytes),
+        Source::Rdcman => rdcman::parse(bytes),
         Source::Mugs => unreachable!("an export file does not go through `Item`"),
     }
 }
@@ -567,6 +596,7 @@ pub(crate) fn to_nodes(items: Vec<Item>, with_passwords: bool) -> Vec<Node> {
                             .filter(|_| with_passwords)
                             .map(|p| Secret::new(p.to_string())),
                         ssh_key: h.ssh_key,
+                        ssh_forwards: h.forwards,
                         ..Settings::default()
                     };
                     names.entry(i.name.clone()).or_insert(n.id);
@@ -817,6 +847,15 @@ pub async fn import_pick<R: Runtime>(
                 "mRemoteNG connections file (confCons.xml)"
             ))
             .add_filter("mRemoteNG", &["xml"]),
+        Source::Putty => dialog
+            .set_title(trs!(
+                "Eksport rejestru z sesjami PuTTY (.reg)",
+                "Registry export with PuTTY sessions (.reg)"
+            ))
+            .add_filter("PuTTY", &["reg"]),
+        Source::Rdcman => dialog
+            .set_title(trs!("Plik RDCMan (.rdg)", "RDCMan file (.rdg)"))
+            .add_filter("RDCMan", &["rdg"]),
         Source::Mugs => dialog
             .set_title(trs!("Plik eksportu Mugs", "Mugs export file"))
             .add_filter("Mugs", &["mugs"]),

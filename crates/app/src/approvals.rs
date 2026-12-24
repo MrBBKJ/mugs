@@ -1,6 +1,7 @@
 //! What the hosts file makes this computer do at a connect (port forwarding, commands typed
 //! after login, keys of an own map that type text, old SSH algorithms, a private key file of
-//! this computer, Windows' RDP client, this computer's smart cards, drives and printers on the
+//! this computer, Windows' RDP client, an RDP server without NLA, this computer's smart cards,
+//! drives and printers on the
 //! server) and what a saved command types comes from a file that another device in the sync (or whoever shares it) may have
 //! changed. It happens only once the user approved exactly that on this computer: one line
 //! `id kind digest file` in `approvals`, beside `known_hosts` and never synced. `id` is the
@@ -41,12 +42,19 @@ pub const RDP_CLIENT: &str = "rdp-client";
 pub const SMART_CARDS: &str = "smart-cards";
 pub const DRIVES: &str = "drives";
 pub const PRINTERS: &str = "printers";
+/// An RDP server without NLA gets the password inside TLS, checked only by its certificate.
+pub const WITHOUT_NLA: &str = "rdp-without-nla";
 /// Folders shared by the built-in client: their paths and what the server may do with them.
 pub const FOLDERS: &str = "rdp-folders";
 /// The text a saved command types, whether Enter follows and where it is offered.
 pub const SNIPPET: &str = "snippet";
 /// What an add-on runs on a server, and whether it may only look or also act.
 pub const ADDON: &str = "addon";
+/// A VNC host's user name and password given to whoever answers at its address: macOS login
+/// is neither encrypted as a whole nor is the server checked.
+pub const VNC_ACCOUNT: &str = "vnc-account";
+/// The address a Proxmox entry's API token is sent to.
+pub const PROXMOX: &str = "proxmox";
 
 /// The `file` of typed (quick) hosts: they are in no hosts file.
 const QUICK: &str = "quick";
@@ -114,6 +122,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub fn answer_digest(pending: &[Need]) -> String {
     let all: Vec<&str> = pending.iter().map(|n| n.digest.as_str()).collect();
     hex(all.join("\n").as_bytes())
+}
+
+/// The address of a Proxmox entry.
+pub fn proxmox_need(id: Uuid, url: &str, file: &str) -> Need {
+    Need::new(id, PROXMOX, 0, &[], &url, file)
 }
 
 /// The options of the default settings that need approval. Approved there (set on this
@@ -205,6 +218,9 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                 if client {
                     out.push(need(RDP_CLIENT, &format!("{:?}", conn.rdp_backend)));
                 }
+                if !client && conn.rdp_without_nla {
+                    out.push(need(WITHOUT_NLA, ""));
+                }
                 // Drives: only Windows' own client passes them. Printers: it does, and
                 // elsewhere the built-in one too.
                 for (on, kind) in [
@@ -216,6 +232,9 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                         out.push(need(kind, ""));
                     }
                 }
+            }
+            Protocol::Vnc if target && h.user.is_some() => {
+                out.push(need(VNC_ACCOUNT, ""));
             }
             _ => {}
         }
@@ -384,7 +403,12 @@ fn all_needs(
             })
             .unwrap_or_default()
     });
+    let proxmox = index.values().filter_map(|n| {
+        let url = n.settings.proxmox_url.as_deref()?;
+        matches!(n.kind, Kind::Host { .. }).then(|| proxmox_need(n.id, url, file))
+    });
     needs
+        .chain(proxmox)
         .chain(default_needs(doc, file))
         .chain(doc.keymaps.iter().filter_map(|m| keymap_need(m, file)))
         .chain(doc.snippets.iter().map(|s| snippet_need(s, file)))
@@ -397,8 +421,10 @@ fn all_needs(
 fn set_here(before: &Document, after: &Document, n: &Need) -> bool {
     let value = |s: &Settings| match n.kind {
         LEGACY => s.legacy_ssh.map(|v| v.to_string()),
+        WITHOUT_NLA => s.rdp_without_nla.map(|v| v.to_string()),
         SSH_KEY => s.ssh_key.clone(),
         SSH_CERT => s.ssh_cert.clone(),
+        PROXMOX => s.proxmox_url.clone(),
         // Kerberos never: its approval joins several values, inherited ones too, so changing
         // one here would approve a KDC another device wrote. It asks once, in the window.
         RDP_CLIENT => s.rdp_backend.map(|v| format!("{v:?}")),
@@ -550,7 +576,8 @@ impl Approved {
         self.update(
             |id, kind, file, line| {
                 let ours = file == conn.file || (quick && file == QUICK && Some(id) == last);
-                if !ours {
+                // A connection does not use the Proxmox address: its approval is not its to judge.
+                if !ours || kind == PROXMOX {
                     return false;
                 }
                 if id.is_nil() {
@@ -561,7 +588,7 @@ impl Approved {
                         && conn
                             .hops
                             .last()
-                            .is_some_and(|h| h.protocol != Protocol::Rdp)
+                            .is_some_and(|h| matches!(h.protocol, Protocol::Ssh | Protocol::Telnet))
                 } else {
                     Some(id) == last
                         || (conn.ids.contains(&id)
@@ -603,8 +630,9 @@ impl Approved {
             let new = all_needs(after, file, windows, &config);
             let mut add = Vec::new();
             for (key, n) in &new {
-                // Folders never go to another server without asking, also after an edit here.
-                if n.kind == KEYMAP || n.kind == FOLDERS {
+                // Folders and a VNC account never go to another server without asking, also
+                // after an edit here.
+                if matches!(n.kind, KEYMAP | FOLDERS | VNC_ACCOUNT) {
                     continue;
                 }
                 let carried = match old.get(key) {
@@ -624,6 +652,35 @@ impl Approved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_without_nla_asks_unless_set_here_and_again_for_another_address() {
+        let mut doc = Document::new();
+        let mut node = Node::host("kde", "kde.lan");
+        node.settings.protocol = Some(Protocol::Rdp);
+        let before = node.clone();
+        node.settings.rdp_without_nla = Some(true);
+        let id = node.id;
+        doc.add(None, node).unwrap();
+        let needs =
+            |doc: &Document| host_needs(&crate::store::connection_in(doc, id, "f").unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let a = Approved::new(dir.path().join("approvals"));
+        // As it comes from an import or the sync: nothing approved it.
+        let n = needs(&doc);
+        assert_eq!(n.iter().map(|n| n.kind).collect::<Vec<_>>(), [WITHOUT_NLA]);
+        assert!(!a.has(&n[0]).unwrap());
+        // Set in the form on this computer: that is the yes, for this address only.
+        let mut old = Document::new();
+        old.add(None, before).unwrap();
+        a.record(&old, &doc, "f", false, true).unwrap();
+        assert!(a.has(&needs(&doc)[0]).unwrap());
+        let Kind::Host { address } = &mut doc.node_mut(id).unwrap().kind else {
+            panic!("a host");
+        };
+        *address = "other.lan".into();
+        assert!(!a.has(&needs(&doc)[0]).unwrap());
+    }
 
     #[test]
     fn an_add_on_approval_stays_until_its_content_or_level_changes() {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
   import { onMount, tick } from 'svelte';
-  import { api, type ExportPick, type TreeNode } from './api';
+  import { isDesktop, api, type ExportPick, type TreeNode } from './api';
   import Icon from './Icon.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
   import { dash, pickOnly, pickedIds, selectAll, state as pickState, toggleRow, treeRows } from './importSelect';
@@ -57,7 +57,7 @@
           {const st = $derived(pickState(rows, picked, i))}
           <label class="chk" style:padding-left="{12 + r.depth * 16}px">
             <input type="checkbox" {@attach fromAction(dash, () => st)} checked={st === true} onchange={() => (picked = toggleRow(rows!, picked, i))} />
-            <Icon name={r.dir ? 'folder' : r.node.protocol === 'rdp' ? 'monitor' : 'terminal'} size={14} />
+            <Icon name={r.dir ? 'folder' : isDesktop(r.node.protocol) ? 'monitor' : 'terminal'} size={14} />
             <bdi>{r.node.name}</bdi>
           </label>
         {/each}

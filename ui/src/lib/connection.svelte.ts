@@ -1,16 +1,12 @@
 import { untrack } from 'svelte';
-import { api, type OpenError } from './api';
+import { api, type LoginQuestion, type OpenError } from './api';
 import { dropPassword, forget, remember, spend, takeAll, type PendingSave } from './loginSave';
-import { answersRevision } from './revision.svelte';
+import { answersRevision, appLock } from './revision.svelte';
+import { closedReason, retryWait, slept } from './retry';
 import { t } from './i18n';
 
 export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'key' | 'error';
 
-/** The backend's words, in either language, for a connection that went away by itself
- *  (`sessions::dropped()`). */
-export const DROPPED = ['Połączenie zostało zerwane.', 'The connection was dropped.'];
-/** Waits before each automatic reconnect, in seconds. */
-const RETRY_AFTER = [5, 10, 20, 30, 60];
 /** `waiting`: the program asks the user something (host key, password, user name). */
 export type TabStatus = 'connecting' | 'waiting' | 'open' | 'closed' | 'error';
 
@@ -20,6 +16,9 @@ export type TabStatus = 'connecting' | 'waiting' | 'open' | 'closed' | 'error';
 export class Connection {
   stage = $state<Stage>('connecting');
   problem = $state<OpenError | null>(null);
+  /** The server's login question, while the connect waits for the answer. `auto`: asked during
+   *  an automatic try. */
+  question = $state<(LoginQuestion & { auto: boolean }) | null>(null);
   message = $state('');
   /** `saveLogin` failed after a good connect (a short text, never the password). */
   saveError = $state('');
@@ -46,6 +45,10 @@ export class Connection {
   /** Seconds until the next automatic try (stage `retry`). */
   countdown = $state(0);
   private retryTimer: ReturnType<typeof setInterval> | undefined;
+  /** When this series of automatic tries began, when the next is due, the last tick (ms). */
+  private since = 0;
+  private due = 0;
+  private ticked = 0;
 
   constructor(
     private readonly onstatus: (s: TabStatus) => void,
@@ -56,10 +59,23 @@ export class Connection {
       void answersRevision.n;
       untrack(() => this.forget());
     });
+    // The network is back: no use waiting out the countdown.
+    $effect(() => {
+      const online = () => {
+        // Also during an attempt: if it still fails, the next wait is short.
+        if (!this.retries || (this.stage !== 'retry' && this.stage !== 'connecting')) return;
+        this.hurry();
+        this.tick();
+      };
+      window.addEventListener('online', online);
+      return () => window.removeEventListener('online', online);
+    });
   }
 
   /** The file was locked or a host may have changed: nothing typed or agreed to before counts. */
   private forget() {
+    if (this.question) this.cancel();
+    this.question = null;
     spend(this, false);
     for (const k of Object.keys(this.users)) delete this.users[k];
     takeAll(this.pending, []);
@@ -67,6 +83,8 @@ export class Connection {
 
   private set(s: Stage) {
     this.stage = s;
+    // The countdown's timer also runs through an attempt, to notice a sleep during it.
+    if (s !== 'retry' && s !== 'connecting') clearInterval(this.retryTimer);
     // A view that is gone no longer speaks for its tab (a reconnect from the tab menu made a new one).
     if (this.destroyed) return;
     // Waiting for the user's decision (key, password) is not an error.
@@ -79,19 +97,24 @@ export class Connection {
     const mine = this.attemptId;
     this.set('connecting');
     this.problem = null;
+    this.question = null;
     this.passwordUsed = [];
     try {
       await this.attempt();
       // A newer attempt (a reconnect from the tab menu) speaks for the view now.
       if (mine !== this.attemptId) return;
-      this.retries = 0;
+      this.question = null;
       // Used up: a later reconnect asks again (a removed server key or a changed host must not get them).
       spend(this, false);
+      // It ended before the answer came: `closed` has spoken.
+      if (this.stage !== 'connecting') return;
+      this.retries = 0;
       this.set('open');
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
       for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
     } catch (e) {
       if (mine !== this.attemptId) return;
+      this.question = null;
       const err = (typeof e === 'object' && e && 'kind' in e ? e : { kind: 'failed', message: String(e) }) as OpenError;
       this.problem = err;
       spend(this, ['unknownHostKey', 'confirmRun', 'authFailed', 'keyPassphrase', 'needUser', 'chooseKey'].includes(err.kind));
@@ -112,6 +135,26 @@ export class Connection {
         if (!(this.autoReconnect && this.retries > 0 && this.scheduleRetry())) this.set('error');
       }
     }
+  }
+
+  /** Takes the server's questions of the attempt in progress. */
+  asker() {
+    const mine = this.attemptId;
+    return (q: LoginQuestion) => {
+      if (mine !== this.attemptId || this.destroyed) return;
+      // A server that asks ends the automatic tries: they must not ask over and over.
+      this.question = { ...q, auto: this.retries > 0 };
+      this.retries = 0;
+      this.onstatus('waiting');
+    };
+  }
+
+  answer(answers: string[]) {
+    const q = this.question;
+    if (!q) return;
+    this.question = null;
+    this.onstatus('connecting');
+    api.answerLogin(q.turn, answers).catch(() => {});
   }
 
   trustAndRetry() {
@@ -159,19 +202,49 @@ export class Connection {
 
   /** The next automatic try, if any is left; false: none. */
   private scheduleRetry(): boolean {
-    if (this.destroyed || this.retries >= RETRY_AFTER.length) return false;
+    const now = Date.now();
+    if (this.retries === 0) this.since = now;
+    else this.wake(now);
+    const wait = retryWait(this.retries, this.since, now);
+    if (this.destroyed || wait === null) return false;
     clearInterval(this.retryTimer);
-    this.countdown = RETRY_AFTER[this.retries++];
+    this.retries++;
+    this.countdown = wait;
+    this.due = now + wait * 1000;
+    this.ticked = now;
     this.set('retry');
-    this.retryTimer = setInterval(() => {
-      if (--this.countdown <= 0) this.retryNow();
-    }, 1000);
+    this.retryTimer = setInterval(() => this.tick(), 1000);
     return true;
   }
 
+  /** Try at once; if that fails, the short waits start over. */
+  private hurry() {
+    this.retries = 1;
+    this.due = Date.now();
+  }
+
+  private wake(now: number) {
+    if (slept(this.ticked, now)) {
+      this.hurry();
+      this.since = now; // the hour counts from waking up
+    }
+    this.ticked = now;
+  }
+
+  private tick() {
+    const now = Date.now();
+    this.wake(now);
+    if (this.stage !== 'retry') return;
+    // By the clock: a hidden window's timer may be slowed down.
+    this.countdown = Math.max(0, Math.ceil((this.due - now) / 1000));
+    // Locked: the file gives no logins; the try waits for unlocking.
+    if (this.countdown === 0 && !appLock.on) this.retryNow();
+  }
+
   closed(reason: string) {
-    this.message = reason;
-    if (this.autoReconnect && DROPPED.includes(reason) && this.scheduleRetry()) return;
+    const { dropped, text } = closedReason(reason);
+    this.message = text;
+    if (this.autoReconnect && dropped && this.scheduleRetry()) return;
     this.set('closed');
   }
 
@@ -193,14 +266,12 @@ export class Connection {
 
   /** "Połącz teraz" during the countdown, or its end. */
   retryNow() {
-    clearInterval(this.retryTimer);
     if (!this.destroyed) this.connect();
   }
 
   /** "Nie łącz ponownie": the tab ends as closed. */
   stopRetrying() {
     clearInterval(this.retryTimer);
-    this.retries = RETRY_AFTER.length;
     this.set('closed');
   }
 

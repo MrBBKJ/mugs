@@ -45,6 +45,79 @@ async fn each(addrs: &[SocketAddr]) -> Result<TcpStream, Error> {
     Err(last)
 }
 
+/// The silence after which a connection with keepalive is given up: long enough that a short
+/// break (Wi-Fi moving, a router restarting) does not end a session.
+const DEAD: Duration = Duration::from_secs(90);
+/// The longest keepalive that still gets a limit on unacknowledged data: beyond it the limit
+/// would be no sooner than the system's own.
+const LIMITED: Duration = Duration::from_secs(15 * 60);
+
+/// A session's socket: no delay for small packets and, with the host's keepalive `every`
+/// (`None`: off, the connection is never given up here), probes of an idle connection and a
+/// limit on data the server does not acknowledge, so a server gone without a word (power cut,
+/// NAT entry dropped) shows up as a closed session within minutes.
+pub fn tune(stream: &TcpStream, every: Option<Duration>) {
+    let _ = stream.set_nodelay(true);
+    let Some(every) = every else { return };
+    let socket = socket2::SockRef::from(stream);
+    let interval = every.clamp(Duration::from_secs(1), Duration::from_secs(15));
+    let _ = socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(every)
+            .with_interval(interval)
+            .with_retries((DEAD.as_secs() / interval.as_secs()) as u32),
+    );
+    // Not shorter than the idle time and the probes: on Linux it also ends those.
+    if every <= LIMITED {
+        limit(&socket, every + DEAD);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn limit(socket: &socket2::SockRef<'_>, after: Duration) {
+    let _ = socket.set_tcp_user_timeout(Some(after));
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn limit(socket: &socket2::SockRef<'_>, after: Duration) {
+    use std::os::fd::AsRawFd as _;
+    // <netinet/tcp.h>, in seconds; not in the libc crate.
+    const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+    let seconds = after.as_secs() as libc::c_int;
+    // SAFETY: an open socket of `socket`, and a pointer to an int with its size.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_RXT_CONNDROPTIME,
+            (&raw const seconds).cast(),
+            size_of_val(&seconds) as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn limit(socket: &socket2::SockRef<'_>, after: Duration) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_TCP, TCP_MAXRT, setsockopt};
+    let seconds = after.as_secs() as u32;
+    // SAFETY: an open socket of `socket`, and a pointer to a DWORD with its size.
+    unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_TCP,
+            TCP_MAXRT,
+            (&raw const seconds).cast(),
+            size_of_val(&seconds) as i32,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn limit(_: &socket2::SockRef<'_>, _: Duration) {}
+
 /// macOS checks the Local Network permission during a program's first connection, and refuses
 /// that one at once ("No route to host") even when the permission was given long ago; a moment
 /// later it lets the same connection through. Seen again when the system forgets the answer.
@@ -84,6 +157,22 @@ mod tests {
         assert_eq!(run(&[HostUnreachable; 9]).await, (4, Err(HostUnreachable)));
         let refused = run(&[ConnectionRefused]).await;
         assert_eq!(refused, (1, Err(ConnectionRefused)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn keepalive_off_leaves_the_connection_alone() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        for (every, limit) in [(None, None), (Some(30), Some(120)), (Some(3600), None)] {
+            let stream = connect("127.0.0.1", port).await.unwrap();
+            tune(&stream, every.map(Duration::from_secs));
+            let socket = socket2::SockRef::from(&stream);
+            assert!(stream.nodelay().unwrap());
+            assert_eq!(socket.keepalive().unwrap(), every.is_some());
+            let limit = limit.map(Duration::from_secs);
+            assert_eq!(socket.tcp_user_timeout().unwrap(), limit, "{every:?}");
+        }
     }
 
     #[tokio::test]

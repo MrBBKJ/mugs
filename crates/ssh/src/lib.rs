@@ -10,10 +10,11 @@ pub mod known_hosts;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use russh::client::{self, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::Algorithm;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
@@ -22,13 +23,18 @@ use russh::keys::{
 };
 use russh::{
     Channel, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Disconnect,
-    Preferred, cipher, compression, kex, mac,
+    MethodKind, MethodSet, Preferred, cipher, compression, kex, mac,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 /// Opening a channel (SFTP, a forwarded connection) on a connection that is already up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// `-D`: connections served at once per rule; more are closed right away.
+pub const MAX_SOCKS: usize = 128;
+/// `-D`: how long a client has to say where it wants to go.
+const SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Terminal type when the host sets none.
 pub const DEFAULT_TERM: &str = "xterm-256color";
 
@@ -99,15 +105,14 @@ pub struct Kerberos {
 /// One port forwarding rule (`model::parse_forwards` reads them from a host's settings).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
-    /// `-R`: the server listens, this computer connects on; `-L` the other way round.
+    /// `-R`: the server listens, this computer connects on; `-L` and `-D` the other way round.
     pub remote: bool,
     /// Where the listening side binds (`*`: every address); `None`: loopback here (`-L`),
     /// the server's loopback (`-R`).
     pub bind: Option<String>,
     pub bind_port: u16,
-    /// Where the other side connects to.
-    pub host: String,
-    pub port: u16,
+    /// Where the other side connects to; `None`: `-D`, a SOCKS5 proxy whose client names it.
+    pub target: Option<(String, u16)>,
 }
 
 /// The server's ports this connection asked to listen on (`-R`), and where each leads here.
@@ -129,7 +134,32 @@ pub struct Options {
     pub compression: bool,
     /// Port forwarding on the target (never on a bastion), set up once the shell is open.
     pub forwards: Vec<Forward>,
+    /// Puts the server's login questions to the user; `None`: there is no one to ask.
+    pub ask: Option<Ask>,
 }
+
+/// A keyboard-interactive round of a server (a one-time code, a new password). Every text is
+/// the server's: untrusted, already cut and without control characters, to be shown as plain
+/// text beside the host's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// Index into the hops.
+    pub hop: usize,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<Prompt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    /// The answer may be shown while typed.
+    pub echo: bool,
+}
+
+/// One answer per prompt, or `None`: the user gave up.
+pub type Answers = Option<Vec<Zeroizing<String>>>;
+pub type Ask = Arc<dyn Fn(Question) -> Pin<Box<dyn Future<Output = Answers> + Send>> + Send + Sync>;
 
 /// Which hop (index into the hops passed to [`connect`]) failed, and how.
 #[derive(Debug, PartialEq, Eq)]
@@ -169,6 +199,10 @@ pub enum Error {
     },
     /// Kerberos failed and the hop allows no password: why. Nothing to ask the user for.
     Kerberos(String),
+    /// The user did not answer the server's question.
+    Cancelled,
+    /// The server did not accept the user's answers (a one-time code).
+    Refused,
     Protocol(String),
 }
 
@@ -193,6 +227,8 @@ impl fmt::Display for Error {
             Error::KeyPassphrase { wrong: false } => write!(f, "the key needs its passphrase"),
             Error::KeyPassphrase { wrong: true } => write!(f, "wrong key passphrase"),
             Error::Kerberos(e) => write!(f, "{e}"),
+            Error::Cancelled => write!(f, "cancelled"),
+            Error::Refused => write!(f, "sign-in refused"),
             Error::Protocol(e) => write!(f, "SSH error: {e}"),
         }
     }
@@ -700,7 +736,7 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
     })
 }
 
-/// The tasks that listen for `-L` forwards; they stop when the session goes.
+/// The tasks that listen for `-L` and `-D` forwards; they stop when the session goes.
 struct Listeners(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for Listeners {
@@ -723,13 +759,16 @@ fn describe(f: &Forward) -> String {
     } else {
         bind.to_string()
     };
-    let host = if f.host.contains(':') {
-        format!("[{}]", f.host)
+    let Some((host, port)) = &f.target else {
+        return format!("-D {bind}:{}", f.bind_port);
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        f.host.clone()
+        host.clone()
     };
     let side = if f.remote { "-R" } else { "-L" };
-    format!("{side} {bind}:{} -> {host}:{}", f.bind_port, f.port)
+    format!("{side} {bind}:{} -> {host}:{port}", f.bind_port)
 }
 
 /// Sets up every forward; one that fails does not stop the others or the session, it is only
@@ -743,10 +782,14 @@ async fn start_forwards(
     let mut tasks = Vec::new();
     let mut notes = String::new();
     for f in forwards {
-        let started = if f.remote {
-            remote_forward(handle, remote, f, timeout).await
-        } else {
-            local_forward(handle, f).await.map(|task| tasks.push(task))
+        let started = match &f.target {
+            None => socks_forward(handle, f).await.map(|task| tasks.push(task)),
+            Some((host, port)) if f.remote => {
+                remote_forward(handle, remote, f, (host, *port), timeout).await
+            }
+            Some((host, port)) => local_forward(handle, f, (host, *port))
+                .await
+                .map(|task| tasks.push(task)),
         };
         notes.push_str(&match started {
             Ok(()) => tr!(
@@ -773,6 +816,7 @@ async fn start_forwards(
 async fn local_forward(
     handle: &Arc<client::Handle<Client>>,
     f: &Forward,
+    (host, port): (&str, u16),
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let bind = match f.bind.as_deref() {
         None => "127.0.0.1",
@@ -781,7 +825,7 @@ async fn local_forward(
     };
     let listener = listen(bind, f.bind_port).await?;
     let weak = Arc::downgrade(handle);
-    let (host, port) = (f.host.clone(), u32::from(f.port));
+    let (host, port) = (host.to_string(), u32::from(port));
     Ok(tokio::spawn(async move {
         loop {
             let (mut local, peer) = match listener.accept().await {
@@ -811,6 +855,137 @@ async fn local_forward(
             });
         }
     }))
+}
+
+/// `-D`: a SOCKS5 proxy here (CONNECT only, no authentication, so loopback only); each
+/// connection becomes a direct-tcpip channel to the address the client names, resolved by the
+/// server. The connections live in the listener's task and end with it.
+async fn socks_forward(
+    handle: &Arc<client::Handle<Client>>,
+    f: &Forward,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let bind = match f.bind.as_deref() {
+        None | Some("localhost") => "127.0.0.1",
+        Some(b) => b,
+    };
+    if !bind
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|a| a.is_loopback())
+    {
+        return Err(trs!("tylko adres loopback", "loopback addresses only").into());
+    }
+    let listener = listen(bind, f.bind_port).await?;
+    let weak = Arc::downgrade(handle);
+    Ok(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let Ok((local, peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            while connections.try_join_next().is_some() {}
+            if connections.len() < MAX_SOCKS {
+                connections.spawn(socks_connection(local, peer, weak.clone()));
+            }
+        }
+    }))
+}
+
+async fn socks_connection(
+    mut local: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    handle: std::sync::Weak<client::Handle<Client>>,
+) {
+    let asked = tokio::time::timeout(SOCKS_TIMEOUT, socks_request(&mut local)).await;
+    let Ok(Ok((host, port))) = asked else { return };
+    let Some(handle) = handle.upgrade() else {
+        return;
+    };
+    let open = handle.channel_open_direct_tcpip(
+        host,
+        port.into(),
+        peer.ip().to_string(),
+        u32::from(peer.port()),
+    );
+    let channel = tokio::time::timeout(CONNECT_TIMEOUT, open).await;
+    drop(handle);
+    let Ok(Ok(channel)) = channel else {
+        // General failure.
+        let _ = socks_reply(&mut local, 1).await;
+        return;
+    };
+    if socks_reply(&mut local, 0).await.is_ok() {
+        let mut remote = channel.into_stream();
+        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+    }
+}
+
+/// A SOCKS5 reply; the bound address is not known here, so it is all zeros.
+async fn socks_reply(local: &mut tokio::net::TcpStream, code: u8) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    local.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+/// The SOCKS5 greeting and request (RFC 1928): where the client wants to connect. Anything
+/// else is answered as the protocol asks, where it can be, and is an error.
+async fn socks_request(local: &mut tokio::net::TcpStream) -> std::io::Result<(String, u16)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut head = [0u8; 2];
+    local.read_exact(&mut head).await?;
+    if head[0] != 5 {
+        return Err(bad());
+    }
+    let mut methods = vec![0; head[1].into()];
+    local.read_exact(&mut methods).await?;
+    if !methods.contains(&0) {
+        local.write_all(&[5, 0xff]).await?;
+        return Err(bad());
+    }
+    local.write_all(&[5, 0]).await?;
+    let mut request = [0u8; 4];
+    local.read_exact(&mut request).await?;
+    let [version, command, reserved, kind] = request;
+    if version != 5 || reserved != 0 {
+        return Err(bad());
+    }
+    let host = match kind {
+        1 => {
+            let mut a = [0u8; 4];
+            local.read_exact(&mut a).await?;
+            Some(std::net::Ipv4Addr::from(a).to_string())
+        }
+        3 => {
+            let mut name = vec![0; local.read_u8().await?.into()];
+            local.read_exact(&mut name).await?;
+            String::from_utf8(name)
+                .ok()
+                .filter(|n| !n.is_empty() && !n.chars().any(char::is_control))
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            local.read_exact(&mut a).await?;
+            Some(std::net::Ipv6Addr::from(a).to_string())
+        }
+        _ => {
+            socks_reply(local, 8).await?;
+            return Err(bad());
+        }
+    };
+    // The whole request is read before any refusal: closing with bytes unread can reset the
+    // connection and lose the reply.
+    let port = local.read_u16().await?;
+    if command != 1 {
+        socks_reply(local, 7).await?;
+        return Err(bad());
+    }
+    match host {
+        Some(host) if port != 0 => Ok((host, port)),
+        _ => {
+            socks_reply(local, 1).await?;
+            Err(bad())
+        }
+    }
 }
 
 /// A listener on `bind:port` that never takes the port over from a local service: macOS and
@@ -855,6 +1030,7 @@ async fn remote_forward(
     handle: &client::Handle<Client>,
     remote: &Remote,
     f: &Forward,
+    (host, host_port): (&str, u16),
     timeout: Duration,
 ) -> Result<(), String> {
     let bind = match f.bind.as_deref() {
@@ -869,7 +1045,7 @@ async fn remote_forward(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     // In the table first: the server may open a channel as soon as it listens.
-    table().push((port, f.host.clone(), f.port));
+    table().push((port, host.to_string(), host_port));
     let asked = tokio::time::timeout(timeout, handle.tcpip_forward(bind, port)).await;
     match asked {
         Ok(Ok(_)) => Ok(()),
@@ -997,6 +1173,7 @@ async fn connect_chain(
             Remote::default()
         };
         let (handle, used, until) = connect_hop(
+            i,
             hop,
             key.as_ref(),
             &certs[i],
@@ -1015,7 +1192,9 @@ async fn connect_chain(
     Ok((handles, password_used, cert_until))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_hop(
+    index: usize,
     hop: &Hop,
     key: Option<&PrivateKey>,
     cert: &UserCert,
@@ -1040,6 +1219,10 @@ async fn connect_hop(
     // `client::Config` is non-exhaustive since russh 0.67.
     let mut config = client::Config::default();
     config.keepalive_interval = opts.keepalive;
+    // As much silence as TCP gets ([`tcp::tune`]): a short break ends no session.
+    if let Some(every) = opts.keepalive {
+        config.keepalive_max = (90 / every.as_secs().max(1)).max(3) as usize;
+    }
     config.preferred = {
         let mut p = if hop.legacy {
             legacy_preferred()
@@ -1077,6 +1260,7 @@ async fn connect_hop(
         match via {
             None => {
                 let stream = tcp::connect(&t.host, t.port).await?;
+                tcp::tune(&stream, opts.keepalive);
                 client::connect_stream(config, stream, handler).await
             }
             Some(bastion) => {
@@ -1107,8 +1291,16 @@ async fn connect_hop(
     // A KDC out of reach (no VPN) must leave time for the other methods.
     let kerberos_wait = (opts.timeout / 3).min(MAX_KERBEROS_WAIT);
     let mut notes = Vec::new();
-    let logged_in = tokio::time::timeout(
+    // The time the user takes to answer does not count.
+    let (asking, mut waiting) = watch::channel(false);
+    let asker = Asker {
+        ask: opts.ask.as_ref(),
+        hop: index,
+        asking: &asking,
+    };
+    let logged_in = within(
         opts.timeout,
+        &mut waiting,
         login(
             &mut handle,
             hop,
@@ -1116,11 +1308,12 @@ async fn connect_hop(
             cert,
             opts.use_agent,
             kerberos_wait,
+            &asker,
             &mut notes,
         ),
     )
     .await
-    .map_err(|_| Error::Network("login timed out".into()))?;
+    .ok_or_else(|| Error::Network("login timed out".into()))?;
     match logged_in {
         Login::Failed { password_sent } => {
             notes.extend(cert.note.clone());
@@ -1139,6 +1332,8 @@ async fn connect_hop(
             "serwer zamknął połączenie, zanim sprawdził hasło (np. po zbyt wielu próbach kluczy)",
             "the server closed the connection before checking the password (e.g. after too many key attempts)"
         ).into())),
+        Login::Cancelled => Err(Error::Cancelled),
+        Login::Refused => Err(Error::Refused),
         Login::WithoutPassword => Ok((handle, false, None)),
         Login::WithCertificate { valid_until } => Ok((handle, false, valid_until)),
         Login::WithPassword => Ok((handle, true, None)),
@@ -1155,6 +1350,10 @@ enum Login {
     },
     /// The connection went away before the server answered the password.
     Closed,
+    /// The user gave no answer to the server's question.
+    Cancelled,
+    /// The user's answers were not accepted, and no stored password is in question.
+    Refused,
     WithoutPassword,
     WithPassword,
     WithCertificate {
@@ -1488,7 +1687,7 @@ async fn kerberos_login(
     host: &str,
     k: &Kerberos,
     wait: Duration,
-) -> Result<(), String> {
+) -> Result<Option<MethodSet>, String> {
     let service = format!("host@{}", k.name.as_deref().unwrap_or(host));
     let (realm, delegate) = (k.realm.clone(), k.delegate);
     let mut gss = Gss {
@@ -1505,8 +1704,13 @@ async fn kerberos_login(
         let result = h
             .authenticate_gssapi_with_mic(user, mechanisms, &mut gss)
             .await;
-        if result.is_ok_and(|r| r.success()) {
-            return Ok(());
+        match result {
+            Ok(AuthResult::Success) => return Ok(None),
+            Ok(AuthResult::Failure {
+                partial_success: true,
+                remaining_methods,
+            }) => return Ok(Some(remaining_methods)),
+            _ => {}
         }
     }
     Err(match gss.failed {
@@ -1519,10 +1723,68 @@ async fn kerberos_login(
     })
 }
 
+/// Rounds of one keyboard-interactive login (a password change takes about six), and
+/// questions in one round.
+const MAX_ROUNDS: usize = 12;
+const MAX_PROMPTS: usize = 8;
+/// How long a question waits for the user.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Runs `f` for at most `limit`, not counting the time `asking` is true.
+async fn within<F: Future>(
+    limit: Duration,
+    asking: &mut watch::Receiver<bool>,
+    f: F,
+) -> Option<F::Output> {
+    let mut f = std::pin::pin!(f);
+    let mut left = limit;
+    loop {
+        let waiting = *asking.borrow_and_update();
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            r = &mut f => return Some(r),
+            _ = asking.changed() => {}
+            () = tokio::time::sleep(left), if !waiting => return None,
+        }
+        if !waiting {
+            left = left.saturating_sub(started.elapsed());
+        }
+    }
+}
+
+struct Asker<'a> {
+    ask: Option<&'a Ask>,
+    hop: usize,
+    asking: &'a watch::Sender<bool>,
+}
+
+/// A method that did not fail: it logged in, or it counted and the server wants more.
+enum Tried {
+    In(Login),
+    More(MethodSet),
+}
+
+fn tried(result: Result<AuthResult, impl Sized>, login: Login) -> Option<Tried> {
+    match result {
+        Ok(AuthResult::Success) => Some(Tried::In(login)),
+        Ok(AuthResult::Failure {
+            partial_success: true,
+            remaining_methods,
+        }) => Some(Tried::More(remaining_methods)),
+        _ => None,
+    }
+}
+
+/// Whether `method` may come next: any before a partial success, then only what was named.
+fn wants(more: &Option<MethodSet>, method: MethodKind) -> bool {
+    more.as_ref().is_none_or(|m| m.contains(&method))
+}
+
 /// Kerberos first, when on. Then the key file (its certificate before the plain key), agent
-/// keys, and the stored password (plain, then keyboard-interactive, which many older servers
-/// such as AIX use for passwords). With no key file and no password, the default key comes
-/// before the agent's. `notes`: why something was not used.
+/// keys, the stored password, and keyboard-interactive: many older servers such as AIX use it
+/// for passwords, and one-time codes and forced password changes come through it.
+/// `notes`: why something was not used.
+#[allow(clippy::too_many_arguments)]
 async fn login(
     h: &mut client::Handle<Client>,
     hop: &Hop,
@@ -1530,14 +1792,18 @@ async fn login(
     cert: &UserCert,
     use_agent: bool,
     kerberos_wait: Duration,
+    asker: &Asker<'_>,
     notes: &mut Vec<String>,
 ) -> Login {
     let user = hop.target.user.as_str();
-    let password = hop.password.as_ref();
+    let mut password = hop.password.as_ref();
     let cert = cert.cert.as_ref();
+    // What the server still wants after a method it accepted only in part.
+    let mut more = None;
     if let Some(k) = &hop.kerberos {
         match kerberos_login(h, user, &hop.target.host, k, kerberos_wait).await {
-            Ok(()) => return Login::WithoutPassword,
+            Ok(None) => return Login::WithoutPassword,
+            Ok(Some(methods)) => more = Some(methods),
             Err(why) => {
                 notes.push(why);
                 // Kerberos only: no key, certificate, agent or password instead.
@@ -1548,18 +1814,180 @@ async fn login(
                 }
             }
         }
+        if !k.fallback {
+            password = None;
+        }
     }
+    if more.is_none() {
+        match keys_login(h, hop, key, cert, use_agent, notes).await {
+            Some(Tried::In(login)) => return login,
+            Some(Tried::More(methods)) => more = Some(methods),
+            None => {}
+        }
+    }
+    // The password was accepted as one of several methods; or reached the server and was not.
+    let mut accepted = false;
+    let mut refused = false;
+    if let Some(password) = password
+        && wants(&more, MethodKind::Password)
+    {
+        // russh 0.65 wipes this copy (`auth::Method::Password` zeroizes on drop).
+        match h.authenticate_password(user, password.as_str()).await {
+            Ok(AuthResult::Success) => return Login::WithPassword,
+            Ok(AuthResult::Failure {
+                partial_success: true,
+                remaining_methods,
+            }) => {
+                accepted = true;
+                more = Some(remaining_methods);
+            }
+            Ok(_) => refused = true,
+            Err(_) => return Login::Closed,
+        }
+    }
+    let failed = |password_sent| Login::Failed { password_sent };
+    if !wants(&more, MethodKind::KeyboardInteractive) {
+        return failed(refused);
+    }
+    let Ok(mut reply) = h.authenticate_keyboard_interactive_start(user, None).await else {
+        // The plain password was refused; the server offers nothing else.
+        return failed(refused);
+    };
+    // The stored password answered a question; the user did; a new password was asked for.
+    let (mut sent, mut answered, mut changed) = (false, false, false);
+    // What rounds without a question said, for the next one.
+    let mut said = String::new();
+    for _ in 0..MAX_ROUNDS {
+        // Only an answer with the password counts (a server may let anyone in here), and a
+        // changed one is no longer the password.
+        let login = |sent: bool, changed: bool| match (sent || accepted) && !changed {
+            true => Login::WithPassword,
+            false => Login::WithoutPassword,
+        };
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return login(sent, changed),
+            KeyboardInteractiveAuthResponse::Failure {
+                partial_success,
+                remaining_methods,
+            } => {
+                if partial_success {
+                    let next = Some(remaining_methods);
+                    if let Some(password) = password.filter(|_| !accepted)
+                        && wants(&next, MethodKind::Password)
+                        && h.authenticate_password(user, password.as_str())
+                            .await
+                            .is_ok_and(|r| r.success())
+                    {
+                        return login(true, changed);
+                    }
+                    // Kerberos only: no key or agent after a partial success either.
+                    if wants(&next, MethodKind::PublicKey)
+                        && hop.kerberos.as_ref().is_none_or(|k| k.fallback)
+                        && let Some(Tried::In(login)) =
+                            keys_login(h, hop, key, cert, use_agent, notes).await
+                    {
+                        return login;
+                    }
+                    // The answers were right: what is missing is a password.
+                    return failed(false);
+                }
+                if answered && !sent && !refused {
+                    return Login::Refused;
+                }
+                return failed(sent || refused);
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                let wants_password =
+                    matches!(&prompts[..], [p] if !p.echo && asks_for_password(&p.prompt));
+                let answers = if prompts.is_empty() {
+                    for text in [name, instructions] {
+                        if !text.trim().is_empty() && said.len() < MAX_TEXT {
+                            said.push_str(&text);
+                            said.push('\n');
+                        }
+                    }
+                    Vec::new()
+                } else if wants_password && !sent && !accepted && password.is_some() {
+                    sent = true;
+                    // shortcut: russh 0.65 keeps keyboard-interactive answers in plain
+                    // `Vec<String>` it never wipes (client/encrypted.rs, `AuthInfoResponse`),
+                    // so this copy and the typed ones stay in freed memory; upgrade when
+                    // russh takes zeroizing answers.
+                    password.iter().map(|p| p.to_string()).collect()
+                } else if wants_password && sent && !changed {
+                    return failed(true);
+                } else if wants_password && password.is_none() && more.is_none() && !answered {
+                    // Nothing typed yet: the usual login window, which can save it.
+                    return failed(false);
+                } else {
+                    // A question the stored password does not answer.
+                    let Some(ask) = asker.ask.filter(|_| prompts.len() <= MAX_PROMPTS) else {
+                        return failed(sent || refused);
+                    };
+                    changed |= prompts.iter().any(|p| asks_for_new(&p.prompt));
+                    let question = Question {
+                        hop: asker.hop,
+                        name: clean(&name, MAX_LINE),
+                        instructions: clean(&format!("{said}{instructions}"), MAX_TEXT),
+                        prompts: prompts
+                            .iter()
+                            .map(|p| Prompt {
+                                text: clean(&p.prompt, MAX_LINE),
+                                echo: p.echo,
+                            })
+                            .collect(),
+                    };
+                    said.clear();
+                    asker.asking.send_replace(true);
+                    let typed = tokio::time::timeout(ANSWER_TIMEOUT, ask(question)).await;
+                    asker.asking.send_replace(false);
+                    match typed {
+                        Ok(Some(typed)) if typed.len() == prompts.len() => {
+                            answered = true;
+                            typed.iter().map(|a| a.to_string()).collect()
+                        }
+                        _ => return Login::Cancelled,
+                    }
+                };
+                match h.authenticate_keyboard_interactive_respond(answers).await {
+                    Ok(r) => reply = r,
+                    // Gone after the password was sent (e.g. "too many authentication
+                    // failures"): it was refused, not unchecked.
+                    Err(_) if answered && !sent && !refused => return Login::Refused,
+                    Err(_) if sent || answered => return failed(sent || refused),
+                    Err(_) => return Login::Closed,
+                }
+            }
+        }
+    }
+    failed(sent || refused)
+}
+
+/// The key file (or the default key), then the agent's keys.
+async fn keys_login(
+    h: &mut client::Handle<Client>,
+    hop: &Hop,
+    key: Option<&PrivateKey>,
+    cert: Option<&Certificate>,
+    use_agent: bool,
+    notes: &mut Vec<String>,
+) -> Option<Tried> {
+    let user = hop.target.user.as_str();
     // Whether the certificate had a key to go with.
     let mut offered = false;
     if let Some(key) = key
-        && let Some(login) = key_login(h, user, key, cert).await
+        && let Some(done) = key_login(h, user, key, cert).await
     {
-        return login;
+        return Some(done);
     }
     // With no key file and no password the default key goes before the agent: an agent
     // holding many keys would use up the server's MaxAuthTries before it was tried.
     if key.is_none()
-        && password.is_none()
+        && hop.password.is_none()
         && let Some(path) = &hop.default_key
     {
         let file = KeyFile {
@@ -1568,17 +1996,16 @@ async fn login(
         };
         if let Ok(key) = load_key(&file) {
             offered |= cert.is_some_and(|c| c.public_key() == key.public_key().key_data());
-            if let Some(login) = key_login(h, user, &key, cert).await {
-                return login;
+            if let Some(done) = key_login(h, user, &key, cert).await {
+                return Some(done);
             }
         }
     }
     // With a key file its certificate has been tried already: once is enough for `MaxAuthTries`.
     if use_agent
-        && let Some(login) =
-            agent_login(h, user, cert.filter(|_| key.is_none()), &mut offered).await
+        && let Some(done) = agent_login(h, user, cert.filter(|_| key.is_none()), &mut offered).await
     {
-        return login;
+        return Some(done);
     }
     // A named certificate (with a key file, `user_cert` has checked the two).
     if key.is_none() && cert.is_some() && !offered && matches!(hop.cert, Cert::File(_)) {
@@ -1590,64 +2017,34 @@ async fn login(
             .into(),
         );
     }
-    let Some(password) = password else {
-        return Login::Failed {
-            password_sent: false,
-        };
-    };
-    // russh 0.65 wipes this copy (`auth::Method::Password` zeroizes on drop).
-    match h.authenticate_password(user, password.as_str()).await {
-        Ok(r) if r.success() => return Login::WithPassword,
-        Ok(_) => {}
-        Err(_) => return Login::Closed,
-    }
-    let Ok(mut reply) = h.authenticate_keyboard_interactive_start(user, None).await else {
-        // The plain password was refused; the server offers nothing else.
-        return Login::Failed {
-            password_sent: true,
-        };
-    };
-    let mut sent = false;
-    for _ in 0..3 {
-        match reply {
-            // Only an answer with the password counts: a server may let anyone in here.
-            KeyboardInteractiveAuthResponse::Success if sent => return Login::WithPassword,
-            KeyboardInteractiveAuthResponse::Success => return Login::WithoutPassword,
-            KeyboardInteractiveAuthResponse::Failure { .. } => {
-                return Login::Failed {
-                    password_sent: true,
-                };
-            }
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let asked: Vec<(&str, bool)> = prompts
-                    .iter()
-                    .map(|p| (p.prompt.as_str(), p.echo))
-                    .collect();
-                let Some(answers) = interactive_answers(&asked, sent, password) else {
-                    // A question the stored password does not answer (a one-time code, a new
-                    // password): give up, the UI asks for the password.
-                    return Login::Failed {
-                        password_sent: true,
-                    };
-                };
-                sent |= !answers.is_empty();
-                match h.authenticate_keyboard_interactive_respond(answers).await {
-                    Ok(r) => reply = r,
-                    // Gone after the password was sent (e.g. "too many authentication
-                    // failures"): it was refused, not unchecked.
-                    Err(_) if sent => {
-                        return Login::Failed {
-                            password_sent: true,
-                        };
-                    }
-                    Err(_) => return Login::Closed,
-                }
-            }
-        }
-    }
-    Login::Failed {
-        password_sent: true,
-    }
+    None
+}
+
+/// Longest name or prompt, and instructions, of a server that are shown.
+const MAX_LINE: usize = 200;
+const MAX_TEXT: usize = 2000;
+
+/// A server's text as plain text: at most `max` characters, only line breaks of the control
+/// characters, nothing that reorders the line it is shown in.
+fn clean(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|&c| {
+            c == '\n'
+                || !(c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Asks for a new password (or to repeat it): the stored one is about to be out of date.
+fn asks_for_new(prompt: &str) -> bool {
+    prompt
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| ["new", "retype", "nowe"].contains(&w))
 }
 
 /// A hidden prompt asking for the login password ("Password:", "root's Password:",
@@ -1696,28 +2093,19 @@ fn asks_for_password(prompt: &str) -> bool {
             "passcode",
             "verification",
             "weryfikacyjny",
+            "one",
+            "time",
+            "onetime",
+            "oath",
+            "factor",
+            "sms",
+            "jednorazowe",
+            "jednorazowy",
+            "neues",
         ]
         .contains(w)
     });
     password && !other
-}
-
-/// Answers to one keyboard-interactive round: no prompts (a message), nothing to answer;
-/// exactly one hidden password prompt, the password (only once per login). Anything else:
-/// `None`, the stored password answers no other question.
-fn interactive_answers(
-    prompts: &[(&str, bool)],
-    sent: bool,
-    password: &Zeroizing<String>,
-) -> Option<Vec<String>> {
-    match prompts {
-        [] => Some(Vec::new()),
-        // shortcut: russh 0.65 keeps keyboard-interactive answers in plain `Vec<String>` it never
-        // wipes (client/encrypted.rs, `AuthInfoResponse`), so this copy stays in freed memory;
-        // upgrade when russh takes zeroizing answers.
-        [(text, false)] if !sent && asks_for_password(text) => Some(vec![password.to_string()]),
-        _ => None,
-    }
 }
 
 /// The certificate issued for this key first (if any), then the key alone. Each try counts
@@ -1727,22 +2115,22 @@ async fn key_login(
     user: &str,
     key: &PrivateKey,
     cert: Option<&Certificate>,
-) -> Option<Login> {
+) -> Option<Tried> {
     let hash = rsa_hash(h, key.public_key()).await;
     let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
-    if let Some(cert) = cert.filter(|c| c.public_key() == key.public_key().key_data())
-        && h.authenticate_openssh_cert(user, with_hash.clone(), cert.clone())
-            .await
-            .is_ok_and(|r| r.success())
-    {
-        return Some(Login::WithCertificate {
+    if let Some(cert) = cert.filter(|c| c.public_key() == key.public_key().key_data()) {
+        let result = h
+            .authenticate_openssh_cert(user, with_hash.clone(), cert.clone())
+            .await;
+        let login = Login::WithCertificate {
             valid_until: until(cert),
-        });
+        };
+        if let Some(done) = tried(result, login) {
+            return Some(done);
+        }
     }
-    h.authenticate_publickey(user, with_hash)
-        .await
-        .is_ok_and(|r| r.success())
-        .then_some(Login::WithoutPassword)
+    let result = h.authenticate_publickey(user, with_hash).await;
+    tried(result, Login::WithoutPassword)
 }
 
 async fn agent_login(
@@ -1750,7 +2138,7 @@ async fn agent_login(
     user: &str,
     cert: Option<&Certificate>,
     offered: &mut bool,
-) -> Option<Login> {
+) -> Option<Tried> {
     #[cfg(unix)]
     if let Ok(agent) = AgentClient::connect_env().await {
         return try_agent_keys(h, user, cert, offered, agent).await;
@@ -1769,7 +2157,7 @@ async fn try_agent_keys<R>(
     file: Option<&Certificate>,
     offered: &mut bool,
     mut agent: AgentClient<R>,
-) -> Option<Login>
+) -> Option<Tried>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1796,22 +2184,22 @@ where
             let public = PublicKey::new(cert.public_key().clone(), "");
             let hash = rsa_hash(h, &public).await;
             let valid_until = until(&cert);
-            if h.authenticate_certificate_with(user, cert, hash, &mut agent)
-                .await
-                .is_ok_and(|r| r.success())
-            {
-                return Some(Login::WithCertificate { valid_until });
+            let result = h
+                .authenticate_certificate_with(user, cert, hash, &mut agent)
+                .await;
+            if let Some(done) = tried(result, Login::WithCertificate { valid_until }) {
+                return Some(done);
             }
         }
         let Some(key) = key else {
             continue;
         };
         let hash = rsa_hash(h, &key).await;
-        if h.authenticate_publickey_with(user, key, hash, &mut agent)
-            .await
-            .is_ok_and(|r| r.success())
-        {
-            return Some(Login::WithoutPassword);
+        let result = h
+            .authenticate_publickey_with(user, key, hash, &mut agent)
+            .await;
+        if let Some(done) = tried(result, Login::WithoutPassword) {
+            return Some(done);
         }
     }
     None
@@ -1995,6 +2383,61 @@ impl Input {
         }
     }
 
+    /// Runs `command` in a terminal on a channel of its own. The caller answers for `command`,
+    /// as with [`Input::exec`]. The future holds no borrow.
+    pub fn terminal(
+        &self,
+        command: String,
+        term: &'static str,
+        cols: u32,
+        rows: u32,
+    ) -> impl Future<Output = Result<(Terminal, Output), ExecError>> + Send + use<> {
+        let handle = self.handle.clone();
+        async move {
+            let until = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+            let mut channel =
+                match tokio::time::timeout_at(until, handle.channel_open_session()).await {
+                    Ok(Ok(channel)) => channel,
+                    Ok(Err(russh::Error::ChannelOpenFailure(_))) => return Err(ExecError::Refused),
+                    Ok(Err(_)) => return Err(ExecError::Lost),
+                    Err(_) => return Err(ExecError::Timeout),
+                };
+            let run = async {
+                channel
+                    .request_pty(false, term, cols, rows, 0, 0, &[])
+                    .await
+                    .map_err(|_| ExecError::Lost)?;
+                channel
+                    .exec(true, command)
+                    .await
+                    .map_err(|_| ExecError::Lost)?;
+                loop {
+                    match channel.wait().await {
+                        Some(ChannelMsg::Success) => return Ok(()),
+                        Some(ChannelMsg::Failure) => return Err(ExecError::Refused),
+                        Some(ChannelMsg::Close) | None => return Err(ExecError::Lost),
+                        _ => {}
+                    }
+                }
+            };
+            let ran = tokio::time::timeout_at(until, run)
+                .await
+                .unwrap_or(Err(ExecError::Timeout));
+            if let Err(e) = ran {
+                // A late answer must not leave the command running unseen.
+                let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
+                return Err(e);
+            }
+            let (read, write) = channel.split();
+            let output = Output {
+                read,
+                ended: false,
+                notes: None,
+            };
+            Ok((Terminal { write }, output))
+        }
+    }
+
     pub async fn close(&self) {
         let _ = self.write.close().await;
         let _ = self
@@ -2004,6 +2447,29 @@ impl Input {
         for b in self.bastions.iter().rev() {
             let _ = b.disconnect(Disconnect::ByApplication, "", "en").await;
         }
+    }
+}
+
+/// The writing side of [`Input::terminal`].
+pub struct Terminal {
+    write: ChannelWriteHalf<client::Msg>,
+}
+
+impl Terminal {
+    pub async fn send(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.write.data(bytes).await.map_err(protocol)
+    }
+
+    pub async fn resize(&self, cols: u32, rows: u32) -> Result<(), Error> {
+        self.write
+            .window_change(cols, rows, 0, 0)
+            .await
+            .map_err(protocol)
+    }
+
+    /// The channel only: the connection stays.
+    pub async fn close(&self) {
+        let _ = self.write.close().await;
     }
 }
 
@@ -2074,9 +2540,7 @@ mod tests {
     }
 
     #[test]
-    fn the_password_answers_only_one_password_question_once() {
-        let pw = Zeroizing::new("tajne".to_string());
-        let once = |p: &[(&str, bool)]| interactive_answers(p, false, &pw);
+    fn what_asks_for_the_password() {
         for ok in [
             "Password: ",
             "root's Password:",
@@ -2086,7 +2550,7 @@ mod tests {
             "Password for root@codeserver.old.example:",
             "(admin@10.0.0.5) Password:",
         ] {
-            assert_eq!(once(&[(ok, false)]), Some(vec!["tajne".into()]), "{ok:?}");
+            assert!(asks_for_password(ok), "{ok:?}");
         }
         for no in [
             "New password:",
@@ -2096,24 +2560,17 @@ mod tests {
             "Enter PASSCODE:",
             "Nowe hasło:",
             "Re-enter password:",
+            "One-time password (OATH) for `admin':",
+            "Hasło jednorazowe:",
+            "SMS password:",
         ] {
-            assert_eq!(once(&[(no, false)]), None, "{no:?}");
+            assert!(!asks_for_password(no), "{no:?}");
         }
-        assert_eq!(
-            once(&[("Password:", true)]),
-            None,
-            "a visible prompt is no password prompt"
-        );
-        assert_eq!(
-            once(&[("Password:", false), ("Password:", false)]),
-            None,
-            "two at once"
-        );
-        assert_eq!(once(&[]), Some(vec![]), "a message only");
-        assert_eq!(
-            interactive_answers(&[("Password:", false)], true, &pw),
-            None,
-            "asked again after the password: wrong, or something else"
-        );
+    }
+
+    #[test]
+    fn a_servers_text_is_cut_and_loses_what_is_not_text() {
+        assert_eq!(clean(" a\x1b\r\u{202e}b\nc\u{7} ", 20), "ab\nc");
+        assert_eq!(clean("ąęść", 2), "ąę");
     }
 }

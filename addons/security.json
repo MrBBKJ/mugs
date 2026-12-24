@@ -1,0 +1,76 @@
+{
+  "format": 2,
+  "name": {
+    "pl": "Bezpieczeństwo",
+    "en": "Security"
+  },
+  "version": "2",
+  "interval": 30,
+  "views": [
+    {
+      "id": "users",
+      "label": {
+        "pl": "Zalogowani",
+        "en": "Logged in"
+      },
+      "requires": {
+        "Linux": [
+          "who",
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\no=$(who) || exit 1\nprintf '%s\\n' \"$o\" | awk 'NF>=3 {\n  from=\"\"; if (match($0, /\\([^()]*\\)[ \\t]*$/)) { from=substr($0, RSTART+1); sub(/\\)[ \\t]*$/, \"\", from); $0=substr($0, 1, RSTART-1) }\n  # who of a systemd build says the service first: \"bob sshd pts/3\"\n  t=2; if ($3 ~ /^(pts\\/|tty)/) t=3\n  when=$(t+1); for (i=t+2; i<=NF; i++) when=when \" \" $i\n  if (++n<=201) printf \"row\\tu:%d\\tok\\t%s\\t%s\\t%s\\t%s\\n\", n, $1, $t, from, when\n}' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }",
+      "columns": [
+        {
+          "pl": "Użytkownik",
+          "en": "User"
+        },
+        {
+          "pl": "Terminal",
+          "en": "Terminal"
+        },
+        {
+          "pl": "Skąd",
+          "en": "From"
+        },
+        {
+          "pl": "Od",
+          "en": "Since"
+        }
+      ]
+    },
+    {
+      "id": "failed",
+      "label": {
+        "pl": "Nieudane logowania",
+        "en": "Failed logins"
+      },
+      "requires": {
+        "Linux": [
+          "awk",
+          "iconv"
+        ]
+      },
+      "command": "LC_ALL=C; export LC_ALL\nparse() {\n  awk '{\n    # the program is a fixed field, and the message is after the first \": \": a login cannot say either\n    if ($1 ~ /^[0-9][0-9][0-9][0-9]-/) { t=$1; prog=$3 } else { t=$1 \" \" $2 \" \" $3; prog=$5 }\n    if (prog !~ /^sshd(-session|-auth)?(\\[[0-9]+\\])?:$/) next\n    m=substr($0, index($0, \": \")+2)\n    gsub(/\\t/, \" \", m)\n    if (m ~ /^Invalid user /) { kind=\"Invalid user\"; sub(/^Invalid user /, \"\", m) }\n    else if (m ~ /^Failed [^ ]+ for /) { split(m, w, \" \"); kind=\"Failed \" w[2]; sub(/^Failed [^ ]+ for (invalid user )?/, \"\", m) }\n    else next\n    # the name is the attacker own text: the address follows the last \" from \"\n    k=split(m, p, \" from \"); if (k<2) next\n    user=p[1]; for (i=2; i<k; i++) user=user \" from \" p[i]\n    split(p[k], a, \" \")\n    if (++n<=100) printf \"row\\tf:%d\\twarn\\t%s\\t%s\\t%s\\t%s\\n\", n, t, substr(user, 1, 64), substr(a[1], 1, 64), kind\n  }' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || :; }\n}\nif command -v journalctl >/dev/null 2>&1; then\n  exec 3>&1\n  e=$({ journalctl -r -n 2000 --no-pager -o short-iso -t sshd -t sshd-session -t sshd-auth | parse >&3; } 2>&1)\n  case \"$e\" in *\"not seeing messages\"*|*\"insufficient permissions\"*) printf '%s\\n' \"$e\" >&2; exit 77 ;; esac\nelse\n  f=/var/log/auth.log; [ -e \"$f\" ] || f=/var/log/secure\n  [ -e \"$f\" ] || { echo \"no journalctl, auth.log or secure\" >&2; exit 1; }\n  [ -r \"$f\" ] || exit 77\n  grep -E '^([A-Z][a-z][a-z] +[0-9]+ +[0-9:]+|[0-9][0-9][0-9][0-9]-[^ ]+) +[^ ]+ +sshd(-session|-auth)?(\\[[0-9]+\\])?: (Failed|Invalid user) ' \"$f\" | tail -n 100 | awk '{l[NR]=$0} END {for (i=NR; i; i--) print l[i]}' | parse\nfi",
+      "columns": [
+        {
+          "pl": "Czas",
+          "en": "Time"
+        },
+        {
+          "pl": "Użytkownik",
+          "en": "User"
+        },
+        {
+          "pl": "Adres",
+          "en": "Address"
+        },
+        {
+          "pl": "Rodzaj",
+          "en": "Kind"
+        }
+      ]
+    }
+  ]
+}

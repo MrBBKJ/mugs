@@ -3,8 +3,9 @@
 //! sound (one PCM block, `image::SERVER_SOUND`, as soon as a client takes sound), and optionally
 //! a clipboard that offers files or an image.
 //!
-//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles|drives|printer]` (`tiles`: the picture comes as
-//! [`TILES`] x [`TILES`] touching squares, each its own update). It listens on a free port of 127.0.0.1
+//! `mugs-rdp-testserver <fixtures dir> [files|image|tiles|drives|printer|tls]` (`tiles`: the picture
+//! comes as [`TILES`] x [`TILES`] touching squares, each its own update; `tls`: no NLA, the
+//! credentials of the Client Info PDU are checked). It listens on a free port of 127.0.0.1
 //! and reports on stdout, one line each:
 //! - `port <n>` first, once it listens;
 //! - `accepted` for each connection;
@@ -68,10 +69,11 @@ struct Display {
     layouts: mpsc::UnboundedSender<DesktopSize>,
     resized: std::sync::Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<DesktopSize>>>,
     tiles: bool,
+    display_control: bool,
 }
 
 impl Display {
-    fn new(tiles: bool) -> Self {
+    fn new(tiles: bool, display_control: bool) -> Self {
         let (layouts, resized) = mpsc::unbounded_channel();
         Self {
             size: DesktopSize {
@@ -81,6 +83,7 @@ impl Display {
             layouts,
             resized: std::sync::Arc::new(tokio::sync::Mutex::new(resized)),
             tiles,
+            display_control,
         }
     }
 }
@@ -93,6 +96,8 @@ struct OneUpdate {
     suppressed: Arc<AtomicBool>,
     was_suppressed: bool,
     tiles: bool,
+    /// On a desktop as wide as two monitors: something also near its far corner, once.
+    corner: Option<(u16, u16)>,
 }
 
 const TILES: u16 = 10;
@@ -147,6 +152,9 @@ impl RdpServerDisplayUpdates for OneUpdate {
             // Out of the tiles' way.
             return Ok(Some(bitmap(400, 400, 8, 8)));
         }
+        if let Some((x, y)) = self.corner.take() {
+            return Ok(Some(bitmap(x, y, 64, 48)));
+        }
         let mut resized = self.resized.lock().await;
         loop {
             let now = self.suppressed.load(Ordering::Relaxed);
@@ -186,15 +194,56 @@ impl RdpServerDisplay for Display {
             suppressed: context.display_suppressed,
             was_suppressed: false,
             tiles: self.tiles,
+            corner: (self.size.width >= 1600)
+                .then(|| (self.size.width - 100, self.size.height - 100)),
         }))
     }
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
-        if let Some(m) = layout.monitors().first() {
-            let (width, height) = m.dimensions();
-            let _ = self.layouts.send(DesktopSize {
-                width: width as u16,
-                height: height as u16,
-            });
+        let monitors = layout.monitors();
+        if monitors.len() > 1 {
+            let list: Vec<String> = monitors
+                .iter()
+                .map(|m| {
+                    let ((w, h), (x, y)) = (m.dimensions(), m.position().unwrap_or((0, 0)));
+                    format!("{w}x{h}@{x},{y}")
+                })
+                .collect();
+            report(&format!("display layout {}", list.join(" ")));
+        }
+        // The desktop around all of them.
+        let (width, height) = layout.desktop_size();
+        self.size = DesktopSize {
+            width: width as u16,
+            height: height as u16,
+        };
+        let _ = self.layouts.send(DesktopSize {
+            width: width as u16,
+            height: height as u16,
+        });
+    }
+    async fn monitor_count(&mut self) -> u32 {
+        4
+    }
+    async fn offers_display_control(&mut self) -> bool {
+        self.display_control
+    }
+}
+
+/// Says which monitors the client named as it connected.
+struct Monitors;
+
+impl ironrdp_server::ConnectionHandler for Monitors {
+    fn on_connection_info(&mut self, info: &ironrdp_server::ConnectionInfo) {
+        if info.client_monitors.len() > 1 {
+            let list: Vec<String> = info
+                .client_monitors
+                .iter()
+                .map(|m| {
+                    let (w, h) = (m.right - m.left + 1, m.bottom - m.top + 1);
+                    format!("{w}x{h}@{},{}", m.left, m.top)
+                })
+                .collect();
+            report(&format!("display connect {}", list.join(" ")));
         }
     }
 }
@@ -635,8 +684,10 @@ async fn main() -> anyhow::Result<()> {
     let tiles = mode.as_deref() == Some("tiles");
     let drives = mode.as_deref() == Some("drives");
     let printer = mode.as_deref() == Some("printer");
+    // No display control: a new size only at a connect.
+    let fixed = mode.as_deref() == Some("fixed");
     let offer = match mode.as_deref() {
-        None | Some("tiles" | "drives" | "printer") => None,
+        None | Some("tiles" | "drives" | "printer" | "fixed" | "tls") => None,
         Some("files") => Some(Offer::Files),
         Some("image") => Some(Offer::Image),
         Some(other) => anyhow::bail!("unknown offer {other}"),
@@ -648,11 +699,17 @@ async fn main() -> anyhow::Result<()> {
     let acceptor = identity.make_acceptor()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], port))
-        .with_hybrid(acceptor, identity.pub_key)
+    let builder = RdpServer::builder().with_addr(([127, 0, 0, 1], port));
+    let secured = if mode.as_deref() == Some("tls") {
+        builder.with_tls(acceptor)
+    } else {
+        builder.with_hybrid(acceptor, identity.pub_key)
+    };
+    let mut server = secured
         .with_input_handler(Input)
-        .with_display_handler(Display::new(tiles))
+        .with_display_handler(Display::new(tiles, !fixed))
+        .with_connection_handler(Some(Box::new(Monitors)))
+        .with_honor_client_monitor_layout(true)
         // The protocol's largest desktop: the test chooses the size.
         .with_honor_client_desktop_size(Some(DesktopSize {
             width: 8192,

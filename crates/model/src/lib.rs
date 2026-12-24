@@ -167,11 +167,12 @@ pub struct Settings {
     /// Which RDP client draws the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_backend: Option<RdpBackend>,
-    /// RDP shares the clipboard (text) with the server; off: no clipboard channel at all.
+    /// RDP and VNC share the clipboard (text) with the server. Off: RDP opens no clipboard
+    /// channel, VNC passes nothing either way. VNC: off when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_clipboard: Option<bool>,
-    /// Seconds between keepalives (SSH keepalive, Telnet NOP, TCP keepalive for Telnet and
-    /// RDP, the Windows client's own); 0: off. See [`check_keepalive`].
+    /// Seconds between keepalives (SSH keepalive, Telnet NOP, TCP keepalive and the limit on
+    /// unacknowledged data, the Windows client's own); 0: off. See [`check_keepalive`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive: Option<u32>,
     /// Connect again by itself when the connection drops (not after the user closed it).
@@ -219,6 +220,10 @@ pub struct Settings {
     /// user's agreement).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_security_keys: Option<bool>,
+    /// RDP (host only, built-in client): a server without NLA is allowed, TLS only; it gets
+    /// the password after the certificate check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_without_nla: Option<bool>,
     /// RDP colour depth: 16, 24 or 32 bits; see [`check_rdp_colors`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_colors: Option<u8>,
@@ -268,6 +273,7 @@ impl Settings {
         self.proxmox_token = None;
         self.proxmox_host = None;
         self.proxmox_vm = None;
+        self.rdp_without_nla = None;
     }
 }
 
@@ -432,20 +438,19 @@ pub const MAX_FORWARDS: usize = 16;
 /// One SSH port forwarding rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
-    /// `-R`: the server listens and this computer connects; `-L` the other way round.
+    /// `-R`: the server listens and this computer connects; `-L` and `-D` the other way round.
     pub remote: bool,
     /// Where the listening side binds; `None`: this computer's loopback (`-L`), the server's
     /// default (`-R`, usually its loopback too).
     pub bind: Option<String>,
     pub bind_port: u16,
-    /// Where the other side connects to.
-    pub host: String,
-    pub port: u16,
+    /// Where the other side connects to; `None`: `-D`, a SOCKS proxy whose client names it.
+    pub target: Option<(String, u16)>,
 }
 
 impl Forward {
-    /// The rule as one line, `-L [bind:]port:host:port` (IPv6 in brackets): what the user
-    /// is shown and approves.
+    /// The rule as one line, `-L [bind:]port:host:port` or `-D [bind:]port` (IPv6 in
+    /// brackets): what the user is shown and approves.
     pub fn spec(&self) -> String {
         let br = |a: &str| {
             if a.contains(':') {
@@ -455,19 +460,21 @@ impl Forward {
             }
         };
         let bind = self.bind.as_deref().map(|b| format!("{}:", br(b)));
-        format!(
-            "-{} {}{}:{}:{}",
-            if self.remote { 'R' } else { 'L' },
-            bind.unwrap_or_default(),
-            self.bind_port,
-            br(&self.host),
-            self.port
-        )
+        let bind = bind.unwrap_or_default();
+        match &self.target {
+            Some((host, port)) => format!(
+                "-{} {bind}{}:{}:{port}",
+                if self.remote { 'R' } else { 'L' },
+                self.bind_port,
+                br(host),
+            ),
+            None => format!("-D {bind}{}", self.bind_port),
+        }
     }
 }
 
-/// `[bind:]port:host:hostport`, an address in brackets when it is IPv6 (`[::1]`).
-fn forward_spec(spec: &str) -> Option<(Option<String>, u16, String, u16)> {
+/// The parts of a rule between the colons, an address in brackets when it is IPv6 (`[::1]`).
+fn forward_parts(spec: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut rest = spec;
     while !rest.is_empty() {
@@ -496,16 +503,40 @@ fn forward_spec(spec: &str) -> Option<(Option<String>, u16, String, u16)> {
         parts.push(part);
         rest = after;
     }
-    // Written one way only: digits, no sign, no leading zero (what the host form shows is
-    // exactly what runs).
-    let port = |p: &str| {
-        (!p.is_empty()
-            && p.len() <= 5
-            && !p.starts_with('0')
-            && p.bytes().all(|b| b.is_ascii_digit()))
+    Some(parts)
+}
+
+/// Written one way only: digits, no sign, no leading zero (what the host form shows is
+/// exactly what runs).
+fn forward_port(p: &str) -> Option<u16> {
+    (!p.is_empty() && p.len() <= 5 && !p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
         .then(|| p.parse::<u16>().ok())
         .flatten()
+}
+
+/// `[bind:]port` of `-D`. A SOCKS proxy has no password: it listens on loopback only.
+fn socks_spec(spec: &str) -> Option<(Option<String>, u16)> {
+    // `forward_parts` drops a trailing colon.
+    if spec.ends_with(':') {
+        return None;
+    }
+    let (bind, port) = match forward_parts(spec)?[..] {
+        [port] => (None, port),
+        [bind, port] => (Some(bind), port),
+        _ => return None,
     };
+    let loopback =
+        |b: &str| b == "localhost" || b.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
+    if !bind.is_none_or(loopback) {
+        return None;
+    }
+    Some((bind.map(str::to_string), forward_port(port)?))
+}
+
+/// `[bind:]port:host:hostport` of `-L` and `-R`.
+fn forward_spec(spec: &str) -> Option<(Option<String>, u16, String, u16)> {
+    let parts = forward_parts(spec)?;
+    let port = forward_port;
     let ip = |h: &str| h.parse::<std::net::IpAddr>().is_ok();
     // A name ending in a number is no name: the system resolver reads `0` as 0.0.0.0 and
     // `2130706433` or `127.1` as 127.0.0.1, so the rule would not do what it shows.
@@ -544,7 +575,7 @@ fn forward_spec(spec: &str) -> Option<(Option<String>, u16, String, u16)> {
 /// The forwarding rules, one per line: `-L [bind:]port:host:hostport` (a port here leads to
 /// `host:hostport` as the server sees it) or `-R [bind:]port:host:hostport` (a port on the
 /// server leads to `host:hostport` as this computer sees it). `bind` is an IP address,
-/// `localhost` or `*`. Empty lines are skipped. `Err`: the number (from 1) of the first line
+/// `localhost` or `*`. `-D [bind:]port` is a SOCKS proxy here, loopback only. Empty lines are skipped. `Err`: the number (from 1) of the first line
 /// that is not a rule.
 pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, usize> {
     if text.len() > MAX_FORWARDS_TEXT {
@@ -556,14 +587,20 @@ pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, usize> {
         if line.is_empty() {
             continue;
         }
-        let (remote, spec) = if let Some(r) = line.strip_prefix("-L") {
-            (false, r)
-        } else if let Some(r) = line.strip_prefix("-R") {
-            (true, r)
+        let (remote, bind, bind_port, target) = if let Some(spec) = line.strip_prefix("-D") {
+            let (bind, bind_port) = socks_spec(spec.trim()).ok_or(i + 1)?;
+            (false, bind, bind_port, None)
         } else {
-            return Err(i + 1);
+            let (remote, spec) = if let Some(r) = line.strip_prefix("-L") {
+                (false, r)
+            } else if let Some(r) = line.strip_prefix("-R") {
+                (true, r)
+            } else {
+                return Err(i + 1);
+            };
+            let (bind, bind_port, host, port) = forward_spec(spec.trim()).ok_or(i + 1)?;
+            (remote, bind, bind_port, Some((host, port)))
         };
-        let (bind, bind_port, host, port) = forward_spec(spec.trim()).ok_or(i + 1)?;
         // One rule per listening port and direction: the server names an `-R` port only by
         // its number, and a second listener on the same port here could only fail.
         let twin = out
@@ -576,8 +613,7 @@ pub fn parse_forwards(text: &str) -> Result<Vec<Forward>, usize> {
             remote,
             bind,
             bind_port,
-            host,
-            port,
+            target,
         });
     }
     Ok(out)
@@ -718,6 +754,8 @@ pub enum Protocol {
     Ssh,
     Telnet,
     Rdp,
+    /// Last: sorting by protocol goes by this order.
+    Vnc,
 }
 
 impl Protocol {
@@ -726,13 +764,14 @@ impl Protocol {
             Protocol::Ssh => 22,
             Protocol::Telnet => 23,
             Protocol::Rdp => 3389,
+            Protocol::Vnc => 5900,
         }
     }
 
     pub fn group(self) -> Group {
         match self {
             Protocol::Rdp => Group::Rdp,
-            Protocol::Ssh | Protocol::Telnet => Group::Terminal,
+            Protocol::Ssh | Protocol::Telnet | Protocol::Vnc => Group::Terminal,
         }
     }
 }
@@ -815,6 +854,7 @@ pub struct Effective<'a> {
     pub rdp_printers: Inherited<bool>,
     pub rdp_smart_cards: Inherited<bool>,
     pub rdp_security_keys: Inherited<bool>,
+    pub rdp_without_nla: Inherited<bool>,
     pub rdp_colors: Inherited<u8>,
     pub rdp_speed: Inherited<RdpSpeed>,
     /// `None`: the protocol's own default (see [`Settings::terminal_type`]).
@@ -868,6 +908,7 @@ pub fn fill(own: &mut Settings, from: &Settings) {
     take(&mut own.rdp_printers, &from.rdp_printers);
     take(&mut own.rdp_smart_cards, &from.rdp_smart_cards);
     take(&mut own.rdp_security_keys, &from.rdp_security_keys);
+    take(&mut own.rdp_without_nla, &from.rdp_without_nla);
     take(&mut own.rdp_colors, &from.rdp_colors);
     take(&mut own.rdp_speed, &from.rdp_speed);
     take(&mut own.terminal_type, &from.terminal_type);
@@ -1116,9 +1157,10 @@ impl Document {
     /// protocol, port, user or password in the defaults (a program at 6 would give every host
     /// the SSH defaults and lose the moved values). 8: a folder's colour ([`Node::color`]; a
     /// program at 7 would drop it on its next save). 9: SSH certificates, Kerberos, the Proxmox
-    /// fields and notes about connections (a program at 8 would drop them). 1 to 8 are read
-    /// and upgraded.
-    pub const SCHEMA: u32 = 9;
+    /// fields and notes about connections (a program at 8 would drop them). 10: the VNC
+    /// protocol, `-D` forwards and RDP without NLA (a program at 9 cannot read the first, would
+    /// refuse to save the second and drop the third). 1 to 9 are read and upgraded.
+    pub const SCHEMA: u32 = 10;
 
     pub fn new() -> Self {
         Document {
@@ -1625,6 +1667,7 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
             from: Source::BuiltIn,
         }
     }
+    let vnc = protocol.value == Protocol::Vnc;
     Effective {
         protocol,
         port,
@@ -1659,7 +1702,8 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
             Group::Rdp => None,
         },
         rdp_backend: pick(chain, |s| s.rdp_backend).unwrap_or(builtin(RdpBackend::Builtin)),
-        rdp_clipboard: pick(chain, |s| s.rdp_clipboard).unwrap_or(builtin(true)),
+        // VNC: off unless switched on, the server is not checked and nothing is encrypted.
+        rdp_clipboard: pick(chain, |s| s.rdp_clipboard).unwrap_or(builtin(!vnc)),
         keepalive: pick(chain, |s| s.keepalive.filter(|k| check_keepalive(*k)))
             .unwrap_or(builtin(DEFAULT_KEEPALIVE)),
         auto_reconnect: pick(chain, |s| s.auto_reconnect).unwrap_or(builtin(false)),
@@ -1688,6 +1732,7 @@ fn resolve<'a>(chain: &[(Source, &'a Settings)], group: Group) -> Effective<'a> 
         rdp_smart_cards: pick(chain, |s| s.rdp_smart_cards).unwrap_or(builtin(false)),
         // On, as in Windows' own client: nothing is signed without the user's yes and a touch.
         rdp_security_keys: pick(chain, |s| s.rdp_security_keys).unwrap_or(builtin(true)),
+        rdp_without_nla: pick(chain, |s| s.rdp_without_nla).unwrap_or(builtin(false)),
         rdp_colors: pick(chain, |s| s.rdp_colors.filter(|c| check_rdp_colors(*c)))
             .unwrap_or(builtin(32)),
         rdp_speed: pick(chain, |s| s.rdp_speed).unwrap_or(builtin(RdpSpeed::Lan)),
@@ -1786,14 +1831,23 @@ mod tests {
     }
 
     #[test]
+    fn socks_rules_are_loopback_only_and_shown_in_one_form() {
+        let rules = parse_forwards("-D1080\n-D localhost:1081\n-D [::1]:1082").unwrap();
+        assert!(rules.iter().all(|f| !f.remote && f.target.is_none()));
+        let specs: Vec<String> = rules.iter().map(Forward::spec).collect();
+        assert_eq!(specs, ["-D 1080", "-D localhost:1081", "-D [::1]:1082"]);
+        // `-R` listens on the server: the same port there is no clash.
+        assert!(parse_forwards("-D 127.0.0.2:1080\n-R 1080:db:80").is_ok());
+    }
+
+    #[test]
     fn forwards_parse_like_openssh() {
         use super::{Forward, MAX_FORWARDS, parse_forwards};
         let f = |remote, bind: Option<&str>, bind_port, host: &str, port| Forward {
             remote,
             bind: bind.map(str::to_string),
             bind_port,
-            host: host.into(),
-            port,
+            target: Some((host.into(), port)),
         };
         assert_eq!(
             parse_forwards("-L 8080:db.internal:5432\n\n-R0.0.0.0:9000:localhost:3000\n-L [::1]:2222:[fe80::1]:22").unwrap(),
@@ -1814,7 +1868,15 @@ mod tests {
         for (bad, line) in [
             ("-L 8080:db", 1),
             ("ok\n", 1),
-            ("-L 8080:db:5432\n-D 1080", 2),
+            ("-L 8080:db:5432\n-D 0.0.0.0:1080", 2),
+            ("-D *:1080", 1),
+            ("-D [::]:1080", 1),
+            ("-D 10.0.0.1:1080", 1),
+            ("-D 1080:", 1),
+            ("-D db:1080", 1),
+            ("-D 1080:db:80", 1),
+            ("-D 0", 1),
+            ("-L 1080:db:80\n-D 1080", 2),
             ("-L 0:db:5432", 1),
             ("-L 8080:db:70000", 1),
             ("-L 8080:db host:5432", 1),
@@ -2720,6 +2782,7 @@ mod tests {
             rdp_printers: Some(true),
             rdp_smart_cards: Some(true),
             rdp_security_keys: Some(false),
+            rdp_without_nla: Some(true),
             rdp_colors: Some(16),
             rdp_speed: Some(RdpSpeed::Modem),
             terminal_type: Some("vt220".into()),
@@ -2783,6 +2846,7 @@ mod tests {
             rdp_printers,
             rdp_smart_cards,
             rdp_security_keys,
+            rdp_without_nla,
             rdp_colors,
             rdp_speed,
             terminal_type,
@@ -2835,6 +2899,7 @@ mod tests {
             rdp_printers,
             rdp_smart_cards,
             rdp_security_keys,
+            rdp_without_nla,
             rdp_colors,
             rdp_speed,
             screen,
@@ -2897,6 +2962,7 @@ mod tests {
         doc.add(Some(dc_id), in_dc).unwrap();
         doc.defaults = every_setting(ids[1]);
         doc.defaults.ssh_forwards = None; // newer than schema 6
+        doc.defaults.rdp_without_nla = None;
         doc.schema = 6;
         let file = doc.to_json();
 
@@ -3016,7 +3082,7 @@ mod tests {
         doc.defaults.strip_host_only();
         doc.schema = 8;
         let back = Document::from_json(&doc.to_json()).unwrap();
-        assert_eq!(back.schema, 9);
+        assert_eq!(back.schema, Document::SCHEMA);
         let again = Document::from_json(&back.to_json()).unwrap();
         let (was, is) = (doc.find(id).unwrap(), again.find(id).unwrap());
         assert_eq!(is.settings, was.settings);

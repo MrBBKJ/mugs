@@ -1,12 +1,17 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Own workspaces and lock files: IronRDP (picky) pins rsa =0.10.0-rc.18, which clashes with
-# russh's rsa ^0.10, and the RDP test server (ironrdp-server) can lag behind the IronRDP crates the client uses.
-exclude = ["crates/rdp", "crates/rdp-testserver"]
+# Own workspaces and lock files: IronRDP (picky) has pinned a pre-release rsa before, which clashed
+# with russh. Both take rsa 0.10 now, but such a clash can come back, and the RDP test server
+# (ironrdp-server) can lag behind the IronRDP crates the client uses.
+# vendor/vnc-rs: a changed copy of the crate (see its MUGS.md).
+exclude = ["crates/rdp", "crates/rdp-testserver", "vendor/vnc-rs"]
+
+[patch.crates-io]
+vnc-rs = { path = "vendor/vnc-rs" }
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

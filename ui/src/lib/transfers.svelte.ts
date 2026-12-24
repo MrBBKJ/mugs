@@ -41,6 +41,8 @@ export class Transfers {
   }
 
   answerReplace(yes: boolean) {
+    // Answered already: `indexOf` would give -1 and take another session's question.
+    if (!this.replaceAsk) return;
     this.replaceAsk = null;
     asking.splice(asking.indexOf(this), 1);
     const job = this.jobs[0];
