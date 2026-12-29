@@ -3562,7 +3562,8 @@ mod tests {
             &local,
             id_of(&local),
             link.to_str().unwrap().into(),
-            Some(target.to_str().unwrap().as_bytes()),
+            // As the question has it: the server's real path (on macOS the temp folder is a link).
+            Some(target.canonicalize().unwrap().to_str().unwrap().as_bytes()),
             &on,
             &mut |_, _| {},
         )
