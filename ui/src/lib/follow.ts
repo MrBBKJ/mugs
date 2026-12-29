@@ -58,10 +58,14 @@ export function follower<L extends { path: string }>(io: {
       lastAsked = path;
       return drain();
     },
-    /** A folder opened by hand; `same`: the one on screen, read again. */
-    byHand(same: boolean) {
+    /** A folder is being opened by hand: what the terminal asked for is dropped. The mark stays
+     *  while the reported folder is still on screen (the read may fail). */
+    byHand() {
       moves++;
       want = null;
+    },
+    /** It was read and is on screen; `same`: the folder that was there, read again. */
+    shownByHand(same: boolean) {
       if (!same) fromReport = null;
     },
     /** Following turned off or on again. */

@@ -1,6 +1,6 @@
 [package]
 name = "rdp"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,11 +13,12 @@ name = "mugs-rdp"
 path = "src/main.rs"
 
 [dependencies]
-h264 = { version = "0.7.1", path = "../h264" }
-lang = { version = "0.7.1", path = "../lang" }
-rdp-proto = { version = "0.7.1", path = "../rdp-proto" }
-scard = { version = "0.7.1", path = "../scard" }
-tcp = { version = "0.7.1", path = "../tcp" }
+h264 = { version = "0.8.0", path = "../h264" }
+lang = { version = "0.8.0", path = "../lang" }
+rdp-proto = { version = "0.8.0", path = "../rdp-proto" }
+scard = { version = "0.8.0", path = "../scard" }
+tcp = { version = "0.8.0", path = "../tcp" }
+wipe = { version = "0.8.0", path = "../wipe" }
 # One IronRDP release line (connector 0.14, session 0.15); bump them together.
 ironrdp-connector = "0.14"
 ironrdp-session = "0.15"
@@ -49,6 +50,10 @@ cap-std = "4.0"
 # setrlimit without unsafe code here (memory ceiling for this process, Linux and macOS).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rlimit = "0.12"
+
+# The quarantine mark on files of a shared folder (compiled there anyway, by cap-std).
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 # Security keys on Windows: the system's own webauthn.dll answers the server, as in mstsc.
 [target.'cfg(windows)'.dependencies]

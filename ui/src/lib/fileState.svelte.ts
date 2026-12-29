@@ -1,9 +1,18 @@
 // Vault file events, shared between App (which receives them) and Main (which shows them).
-export const fileState = $state({
+class FileState {
   /** Bumped when a version conflict needs the user's choice. */
-  conflict: 0,
+  conflict = $state(0);
   /** Bumped when a newer version from another device was loaded. */
-  reloaded: 0,
-  /** One-line notice for the status bar. */
-  notice: '',
-});
+  reloaded = $state(0);
+  #notice = $state('');
+  /** The button that repairs what the notice says; set after `notice`, any new one drops it. */
+  fix = $state<'lock' | 'update' | null>(null);
+
+  /** One-line notice under the tree (column collapsed: beside the tabs). */
+  get notice() { return this.#notice; }
+  set notice(text: string) {
+    this.#notice = text;
+    this.fix = null;
+  }
+}
+export const fileState = new FileState();

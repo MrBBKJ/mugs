@@ -190,26 +190,52 @@ pub fn known_keys_remove(
         _ => return Err(trs!("Nieznany rodzaj klucza.", "Unknown key type.").into()),
     };
     // The tree host the key was accepted for: without the pin it may be another server.
-    let tag = entries(kind, &read(path)?)
+    let name = entries(kind, &read(path)?)
         .into_iter()
         .find(|e| e.line == line)
-        .and_then(|e| Uuid::parse_str(&e.name?).ok());
+        .and_then(|e| e.name);
+    // A typed host's pin served no host of the tree.
+    let typed = name.as_deref() == Some(crate::store::QUICK_TAG);
+    let tag = name.and_then(|n| Uuid::parse_str(&n).ok());
     // An RDP line names no host of the tree: every RDP host at that server. A CA: every SSH
     // host (bastions too) it vouched for.
     let ids = match kind {
         "rdp" => store.with_open(|o| Ok(rdp_hosts_at(&o.doc, &host)))?,
         "proxmox" => store.with_open(|o| Ok(proxmox_hosts_at(&o.doc, &host)))?,
-        "ca" => store.with_open(|o| Ok(ssh_hosts_under(&o.doc, &host)))?,
+        "ca" => store.with_open(|o| {
+            Ok(ssh_hosts(&o.doc, |a, p| {
+                ssh::known_hosts::ca_covers(&host, a, p)
+            }))
+        })?,
+        // A line with no tag served every host at that address.
+        _ if tag.is_none() && !typed => store.with_open(|o| {
+            Ok(ssh_hosts(&o.doc, |a, p| {
+                ssh::known_hosts::covers(&host, a, p)
+            }))
+        })?,
         _ => tag.into_iter().collect(),
     };
+    // Typed hosts are in no tree: any of them may be at this server.
+    let quick = match kind {
+        "rdp" | "ca" => true,
+        "ssh" => tag.is_none(),
+        _ => false,
+    };
     remove(kind, path, line, &host, fingerprint.as_deref())?;
+    let failed_approvals = |e| {
+        tr!(
+            "Nie można zapisać ani odczytać zgód dla hostów: {e}",
+            "Cannot save or read the host approvals: {e}"
+        )
+    };
     for id in ids {
-        sessions.approved().revoke(id).map_err(|e| {
-            tr!(
-                "Nie można zapisać ani odczytać zgód dla hostów: {e}",
-                "Cannot save or read the host approvals: {e}"
-            )
-        })?;
+        sessions.approved().revoke(id).map_err(failed_approvals)?;
+    }
+    if quick {
+        sessions
+            .approved()
+            .revoke_quick()
+            .map_err(failed_approvals)?;
     }
     Ok(())
 }
@@ -240,17 +266,14 @@ fn proxmox_hosts_at(doc: &model::Document, server: &str) -> Vec<Uuid> {
         .collect()
 }
 
-/// The SSH hosts and bastions a CA with `pattern` vouches for.
-fn ssh_hosts_under(doc: &model::Document, pattern: &str) -> Vec<Uuid> {
+/// The SSH hosts and bastions whose address and port `at` picks.
+fn ssh_hosts(doc: &model::Document, at: impl Fn(&str, u16) -> bool) -> Vec<Uuid> {
     let mut ids: Vec<Uuid> = doc
         .host_names()
         .into_iter()
         .filter_map(|(id, _)| crate::store::connection_in(doc, id, "").ok())
         .flat_map(|c| c.ids.into_iter().zip(c.hops))
-        .filter(|(_, h)| {
-            h.protocol == model::Protocol::Ssh
-                && ssh::known_hosts::ca_covers(pattern, &h.address, h.port)
-        })
+        .filter(|(_, h)| h.protocol == model::Protocol::Ssh && at(&h.address, h.port))
         .map(|(id, _)| id)
         .collect();
     // A bastion of many hosts, once.
@@ -502,7 +525,7 @@ mod tests {
         let bastion = add("b", "gw.lan", 2222);
         let (inner, other) = (add("i", "10.0.0.2", 22), add("o", "a.wan", 22));
         doc.node_mut(inner).unwrap().settings.jump = Some(bastion);
-        let under = |p: &str| ssh_hosts_under(&doc, p);
+        let under = |p: &str| ssh_hosts(&doc, |a, port| ssh::known_hosts::ca_covers(p, a, port));
         // Without the port, and with it.
         assert_eq!(under("*.lan"), [bastion]);
         assert_eq!(under("[gw.lan]:2222"), [bastion]);

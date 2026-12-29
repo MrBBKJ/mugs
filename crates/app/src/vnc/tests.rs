@@ -431,7 +431,7 @@ fn a_macs_keys_are_as_no_vnc_maps_them() {
 }
 
 #[tokio::test]
-async fn a_hidden_tab_gets_no_old_clipboard_later() {
+async fn a_hidden_tab_gets_the_clipboard_at_once_and_no_picture() {
     let (client, mut server) = duplex(64 * 1024);
     server.write_all(&greeting(1, 4, 4)).await.unwrap();
     let mut c = connect(client, None, None, ())
@@ -440,14 +440,12 @@ async fn a_hidden_tab_gets_no_old_clipboard_later() {
         .expect("connects");
     c.commands.send(Cmd::Visible(false)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    server.write_all(&cut(false, b"old")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    c.commands.send(Cmd::Visible(true)).await.unwrap();
-    while let Ok(Some(message)) =
-        tokio::time::timeout(Duration::from_millis(200), c.output.recv()).await
-    {
-        assert!(!matches!(message, Msg::Clipboard(_)));
-    }
+    while c.output.try_recv().is_ok() {}
+    server.write_all(&cut(false, b"copied")).await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(5), c.output.recv())
+        .await
+        .expect("sent while hidden");
+    assert!(matches!(message, Some(Msg::Clipboard(t)) if t == "copied"));
 }
 
 /// Against a real server: `MUGS_TEST_VNC=127.0.0.1:5900` (`MUGS_TEST_VNC_PASSWORD`), through

@@ -33,7 +33,9 @@ pveum acl modify /vms --users mugs@pve --roles Mugs
 pveum user token add mugs@pve mugs --privsep 0`;
   let dialog: HTMLDialogElement;
   let saved = $state<ProxmoxSettings | null>(null);
-  let view = $state<'list' | 'settings'>('settings');
+  /** The connection's fold: open when there is nothing to list yet. */
+  let conn = $state(false);
+  let fold = $state<HTMLElement>();
   let vms = $state<ProxmoxVm[] | null>(null);
   let busy = $state(false);
   let error = $state('');
@@ -51,6 +53,11 @@ pveum user token add mugs@pve mugs --privsep 0`;
 
   /** What the list shows: the own server's machines, or the one this host is. */
   const target = $derived(saved?.url ? { host, vm: null } : saved?.proxmoxHost && saved.vm ? { host: saved.proxmoxHost, vm: saved.vm } : null);
+  /** A server with an address but no token cannot be asked yet. */
+  const ready = $derived(!!target && !!saved && (saved.hasToken || !saved.url));
+  /** What the closed fold says it holds. */
+  const where = $derived(saved?.url ?? (saved?.proxmoxHost
+    ? [servers.find((s) => s.id === saved!.proxmoxHost)?.name ?? '?', saved.vm].filter(Boolean).join(' · ') : ''));
 
   const ask = (q: ProxmoxQuestion) => new Promise<boolean>((answer) => (question = { q, answer }));
   function answered(yes: boolean) {
@@ -89,7 +96,7 @@ pveum user token add mugs@pve mugs --privsep 0`;
     if (!of || busy) return;
     clearTimeout(timer);
     busy = true;
-    error = '';
+    error = done = '';
     let did = false;
     try {
       did = !!(await answering((a) => api.proxmoxPower(of.host, v.vm, action, a), ask));
@@ -163,14 +170,16 @@ pveum user token add mugs@pve mugs --privsep 0`;
       return;
     }
     busy = false;
-    if (target && (saved.hasToken || !saved.url)) show('list');
+    clearTimeout(timer);
+    conn = !ready;
+    if (!ready) return;
+    fold?.focus();
+    void load();
   }
 
-  function show(v: 'list' | 'settings') {
-    clearTimeout(timer);
-    view = v;
-    error = done = '';
-    if (v === 'list') void load();
+  function refresh() {
+    done = '';
+    void load();
   }
 
   async function copy() {
@@ -187,7 +196,8 @@ pveum user token add mugs@pve mugs --privsep 0`;
     dialog.showModal();
     try {
       await read();
-      if (target && (saved!.hasToken || !saved!.url)) show('list');
+      conn = !ready;
+      if (ready) void load();
     } catch (e) {
       error = said(e);
     }
@@ -198,79 +208,77 @@ pveum user token add mugs@pve mugs --privsep 0`;
   });
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="proxmox-title" oncancel={(e) => { e.preventDefault(); if (menu) closeMenu(); else onclose(); }}>
+<dialog bind:this={dialog} aria-label={t('main.proxmox.title', { name })} oncancel={(e) => { e.preventDefault(); if (menu) closeMenu(); else onclose(); }}>
   <header>
-    <h2 id="proxmox-title">{t('main.proxmox.title', { name })}</h2>
-    {#if view === 'list'}
-      <button type="button" onclick={load} disabled={busy}><Icon name="refresh" size={14} />{t('main.proxmox.refresh')}</button>
-      <button type="button" onclick={() => show('settings')} disabled={busy}>{t('main.proxmox.settings')}</button>
-    {:else if target}
-      <button type="button" onclick={() => show('list')} disabled={busy}>{t('main.proxmox.machines')}</button>
+    <h2>{name}</h2>
+    {#if target}
+      <button type="button" class="icon" title={t('main.proxmox.refresh')} aria-label={t('main.proxmox.refresh')} onclick={refresh} disabled={busy}><Icon name="refresh" size={16} /></button>
     {/if}
-    <button type="button" class="icon" aria-label={t('main.proxmox.close')} title={t('main.proxmox.close')} onclick={onclose}><Icon name="x" size={16} /></button>
   </header>
 
-  {#if view === 'settings' && saved}
-    <form onsubmit={save}>
-      <label for="f-pve-url">{t('main.proxmox.url')}</label>
-      <input id="f-pve-url" bind:value={url} placeholder={urlHint(address)} spellcheck="false" autocomplete="off" autocapitalize="off" />
-      <label for="f-pve-token">{t('main.proxmox.token')}</label>
-      <input id="f-pve-token" type="password" bind:value={token} disabled={clearToken} autocomplete="off" spellcheck="false"
-        placeholder={saved.hasToken ? t('main.proxmox.token.saved') : 'mugs@pve!mugs=…'} />
-      {#if saved.hasToken}
-        <label class="check"><input type="checkbox" bind:checked={clearToken} onchange={() => (token = '')} />{t('main.proxmox.token.clear')}</label>
-      {/if}
-      <label for="f-pve-server">{t('main.proxmox.server')}</label>
-      <select id="f-pve-server" bind:value={server}>
-        <option value="">{t('main.proxmox.server.none')}</option>
-        {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-        <!-- A linked server that lost its address: kept, not silently dropped by a save. -->
-        {#if saved.proxmoxHost && !servers.some((s) => s.id === saved!.proxmoxHost)}<option value={saved.proxmoxHost}>?</option>{/if}
-      </select>
-      <label for="f-pve-vm">{t('main.proxmox.vm')}</label>
-      <input id="f-pve-vm" type="number" min="100" max="999999999" step="1" bind:value={vm} />
-      <details>
-        <summary>{t('main.proxmox.commands')}</summary>
-        <div class="versions" role="group" aria-label={t('main.proxmox.version')}>
-          {#each [9, 8] as const as n (n)}<button type="button" aria-pressed={pve === n} onclick={() => { pve = n; done = ''; }}>PVE {n}</button>{/each}
-        </div>
-        <pre>{commands(pve)}</pre>
-        <button type="button" onclick={copy}><Icon name="copy" size={14} />{t('main.proxmox.copy')}</button>
-      </details>
-      <button type="submit" class="primary" disabled={busy}>{t('main.proxmox.save')}</button>
-    </form>
-  {:else if view === 'list'}
-    <div class="list" aria-busy={busy}>
-      {#if vms?.length}
-        <table>
-          <thead><tr><th>{t('main.proxmox.no')}</th><th>{t('main.proxmox.name')}</th><th>{t('main.proxmox.node')}</th><th>{t('main.proxmox.status')}</th><th><span class="sr-only">{t('main.proxmox.actions')}</span></th></tr></thead>
-          <tbody>
+  <div class="body">
+    {#if target}
+      <div aria-busy={busy}>
+        {#if vms?.length}
+          <ul class="vms">
             <!-- Unkeyed: the server's numbers are not checked to be unique. -->
             {#each vms as v}
-              <tr>
-                <td class="num">{v.vm}</td>
-                <td class="name">{v.name || v.vm}<span class="kind">{v.type === 'lxc' ? 'LXC' : 'VM'}</span></td>
-                <td>{v.node}</td>
-                <td><span class={['state', v.status]}>{t(`main.proxmox.status.${v.status}`)}</span></td>
-                <td class="act">
-                  {#each ACTIONS[v.status] as a (a)}
-                    <button type="button" class={{ danger: a === 'stop' }} disabled={busy} onclick={() => power(v, a)}>{t(`main.proxmox.${a}`)}</button>
-                  {/each}
+              <li>
+                <span class={['dot', v.status]} aria-hidden="true"></span>
+                <div class="who"><b>{v.name || v.vm}</b><small>{v.vm} · {t(`main.proxmox.status.${v.status}`).toLocaleLowerCase()} · {v.type === 'lxc' ? 'LXC' : 'VM'} · {v.node}</small></div>
+                <div class="act" role="group" aria-label={v.name || String(v.vm)}>
                   <button type="button" aria-haspopup="menu" disabled={busy} onclick={(e) => connectMenu(e, v)}>{t('main.proxmox.connect')}<Icon name="chevronDown" size={14} /></button>
-                </td>
-              </tr>
+                  {#each ACTIONS[v.status] as a (a)}
+                    <button type="button" disabled={busy} onclick={() => power(v, a)}>{t(`main.proxmox.${a}`)}</button>
+                  {/each}
+                </div>
+              </li>
             {/each}
-          </tbody>
-        </table>
-      {:else if vms}
-        <p class="hint">{t('main.proxmox.empty')}</p>
-      {/if}
-    </div>
-  {/if}
+          </ul>
+        {:else if vms}
+          <p class="hint">{t('main.proxmox.empty')}</p>
+        {/if}
+      </div>
+    {/if}
+    {#if saved}
+      <details class="conn" bind:open={conn}>
+        <summary bind:this={fold}>{t('host.card.connection')}<small>{where}</small></summary>
+      <form onsubmit={save}>
+        <label for="f-pve-url">{t('main.proxmox.url')}</label>
+        <input id="f-pve-url" bind:value={url} placeholder={urlHint(address)} spellcheck="false" autocomplete="off" autocapitalize="off" />
+        <label for="f-pve-token">{t('main.proxmox.token')}</label>
+        <input id="f-pve-token" type="password" bind:value={token} disabled={clearToken} autocomplete="off" spellcheck="false"
+          placeholder={saved.hasToken ? t('main.proxmox.token.saved') : 'mugs@pve!mugs=…'} />
+        {#if saved.hasToken}
+          <label class="check"><input type="checkbox" bind:checked={clearToken} onchange={() => (token = '')} />{t('main.proxmox.token.clear')}</label>
+        {/if}
+        <label for="f-pve-server">{t('main.proxmox.server')}</label>
+        <select id="f-pve-server" bind:value={server}>
+          <option value="">{t('main.proxmox.server.none')}</option>
+          {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+          <!-- A linked server that lost its address: kept, not silently dropped by a save. -->
+          {#if saved.proxmoxHost && !servers.some((s) => s.id === saved!.proxmoxHost)}<option value={saved.proxmoxHost}>?</option>{/if}
+        </select>
+        <label for="f-pve-vm">{t('main.proxmox.vm')}</label>
+        <input id="f-pve-vm" type="number" min="100" max="999999999" step="1" bind:value={vm} />
+        <details>
+          <summary>{t('main.proxmox.commands')}</summary>
+          <div class="versions" role="group" aria-label={t('main.proxmox.version')}>
+            {#each [9, 8] as const as n (n)}<button type="button" aria-pressed={pve === n} onclick={() => { pve = n; done = ''; }}>PVE {n}</button>{/each}
+          </div>
+          <pre>{commands(pve)}</pre>
+          <button type="button" onclick={copy}><Icon name="copy" size={14} />{t('main.proxmox.copy')}</button>
+        </details>
+        <button type="submit" class="primary" disabled={busy}>{t('main.proxmox.save')}</button>
+      </form>
+      </details>
+    {/if}
+  </div>
 
-  {#if busy && view === 'list'}<p class="hint" role="status">{t('main.proxmox.loading')}</p>{/if}
+  {#if busy && ready}<p class="hint" role="status">{t('main.proxmox.loading')}</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if done}<p class="done" role="status">{done}</p>{/if}
+  <footer><button type="button" onclick={onclose}>{t('main.proxmox.close')}</button></footer>
   <!-- Inside the dialog: outside it the menu would lie under the modal layer. -->
   {#if menu}<ContextMenu x={menu.x} y={menu.y} items={menu.items} label={menu.label} onclose={closeMenu} />{/if}
 </dialog>
@@ -286,41 +294,45 @@ pveum user token add mugs@pve mugs --privsep 0`;
 
 <style>
   dialog {
-    width: min(800px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 64px)); padding: 20px; color: var(--fg);
+    width: min(560px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 64px)); padding: 20px; color: var(--fg);
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; flex-direction: column; }
-  form, .list { overflow: auto; min-height: 0; }
-  header { flex: none; display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
+  .body { flex: 1 1 auto; overflow: auto; min-height: 0; margin: 0 -4px; padding: 0 4px 4px; }
+  header, footer, dialog > p { flex: none; }
+  header { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+  header .icon { width: var(--control-h); }
   h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--text-lg); overflow-wrap: anywhere; }
-  header button:not(.icon), details button, form > button { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); height: var(--control-h); }
-  form { display: grid; grid-template-columns: minmax(120px, max-content) minmax(0, 1fr); gap: var(--space-2) var(--space-4); align-items: center; }
+  header button, footer button, details button, form > button { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); height: var(--control-h); }
+  form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  form label:not(.check) { margin-top: var(--space-2); color: var(--fg-muted); font-weight: 400; }
   form input:not([type='checkbox']), select { height: var(--control-h); min-width: 0; }
-  .check { grid-column: 2; display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-h); }
+  .check { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-h); }
   .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-  details { grid-column: 1 / -1; }
-  summary { cursor: pointer; min-height: var(--control-h); align-content: center; }
+  summary { outline-offset: -2px; cursor: pointer; min-height: 40px; display: flex; align-items: center; gap: var(--space-2); list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: '›'; content: '›' / ''; color: var(--fg-muted); transition: transform var(--dur-fast) var(--ease); }
+  details[open] > summary::before { transform: rotate(90deg); }
   pre {
     margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); overflow: auto; font: var(--text-sm) var(--font-mono); font-variant-ligatures: none;
     background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--line); border-radius: var(--radius); user-select: text;
   }
-  form > button { grid-column: 2; justify-self: end; }
-  table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
-  th, td { text-align: left; padding: var(--space-2); border-bottom: 1px solid var(--border); vertical-align: middle; }
-  th { color: var(--fg-muted); font-weight: 500; }
-  .num { font-variant-numeric: tabular-nums; }
-  .name { overflow-wrap: anywhere; }
-  .kind { margin-left: var(--space-2); color: var(--fg-muted); }
-  .state { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; }
-  .state::before { content: ''; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--fg-muted); }
-  .state.running::before { background: var(--ok); border-color: var(--ok); }
-  .state.stopped::before { background: var(--fg-muted); }
-  .act { text-align: right; white-space: nowrap; }
-  .act button { display: inline-flex; align-items: center; gap: var(--space-1); vertical-align: middle; height: var(--control-h); margin-left: var(--space-2); }
+  form > button { justify-self: end; margin-top: var(--space-2); }
+  .vms { list-style: none; margin: 0; padding: 0; }
+  .vms li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
+  .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--fg-muted); }
+  .dot.running { background: var(--ok); border-color: var(--ok); }
+  .who { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+  .who b { display: block; font-weight: 600; }
+  .who small { display: block; font-size: var(--text-sm); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+  .act { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-left: auto; }
+  .act button { display: inline-flex; align-items: center; gap: var(--space-1); height: var(--control-h); padding: 0 10px; font-size: var(--text-help); }
+  .conn > summary { border-top: 1px solid var(--line); margin-top: -1px; }
+  .conn > summary small { margin-left: auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
+  footer { display: flex; justify-content: flex-end; margin-top: var(--space-4); }
   .versions { display: flex; gap: var(--space-2); margin-bottom: var(--space-2); }
   .versions [aria-pressed='true'] { border-color: var(--accent); }
   .hint { margin: var(--space-3) 0 0; }
   .error { margin-top: var(--space-3); white-space: pre-line; overflow-wrap: anywhere; }
   .done { margin: var(--space-3) 0 0; color: var(--accent); }
-  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>

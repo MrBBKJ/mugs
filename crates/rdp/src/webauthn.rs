@@ -9,7 +9,9 @@
 //! go on, and the system's own `webauthn.dll` gets it here, as in mstsc: it shows the site, asks
 //! for the PIN and the touch, and makes the answer. The app can withdraw the request until then.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use ironrdp_core::ReadCursor;
 use ironrdp_dvc::{DvcChannelListener, DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -36,6 +38,15 @@ const NOTHING: u8 = 0x80;
 const MIN_TIMEOUT: u64 = 30_000;
 const MAX_TIMEOUT: u64 = 600_000;
 const DEFAULT_TIMEOUT: u64 = 120_000;
+/// Seconds no new request is taken after the first, second... refusal or timeout in a row; one
+/// more than these and none is taken until [`FORGET`] has passed.
+const QUIET: [u64; 4] = [0, 2, 8, 30];
+/// The refusals are forgotten after this long with neither a new one nor a request turned away.
+const FORGET: Duration = Duration::from_secs(5 * 60);
+/// What says "one of these is on the key already", no refusal: CTAP's status, and NTE_EXISTS
+/// should Windows tell it as an error of its own.
+const EXCLUDED: u8 = 0x19;
+const EXISTS: u32 = 0x8009_000f;
 
 /// Gives a whole request to the system and waits for its whole answer.
 type System = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
@@ -70,6 +81,8 @@ struct Asked {
     events: mpsc::UnboundedSender<Event>,
     /// Windows: what talks to the key instead of the app.
     system: Option<System>,
+    /// The hosts file is locked: what is refused then is not the user's no.
+    locked: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -84,6 +97,36 @@ struct State {
     running: Option<u32>,
     /// The message that cancels what the system has; used once.
     cancel: Option<Vec<u8>>,
+    /// The request whose end still counts (not a silent probe), until it has one.
+    asked: Option<u32>,
+    /// Requests refused in a row, until when the next one waits, and when they are forgotten.
+    refused: usize,
+    quiet: Option<Instant>,
+    forget: Option<Instant>,
+}
+
+impl State {
+    /// A request ended with a no (the user's, a timeout, or the server took it back).
+    fn refusal(&mut self) {
+        self.refused = self.refused.saturating_add(1);
+        let now = Instant::now();
+        let wait = QUIET.get(self.refused - 1);
+        self.quiet = wait.map(|s| now + Duration::from_secs(*s));
+        self.forget = Some(now + FORGET);
+    }
+
+    /// Whether a new request is turned away; a silent `probe` does not put off the forgetting.
+    fn silenced(&mut self, probe: bool) -> bool {
+        let now = Instant::now();
+        if self.forget.is_some_and(|t| now >= t) {
+            (self.refused, self.quiet, self.forget) = (0, None, None);
+        }
+        let silenced = self.refused > QUIET.len() || self.quiet.is_some_and(|t| now < t);
+        if silenced && !probe {
+            self.forget = Some(now + FORGET);
+        }
+        silenced
+    }
 }
 
 impl Asked {
@@ -125,8 +168,11 @@ impl Asked {
 }
 
 impl Keys {
-    pub fn new() -> Self {
-        Self::with(system())
+    /// `locked`: whether the hosts file is.
+    pub fn new(locked: Arc<AtomicBool>) -> Self {
+        let mut keys = Self::with(system());
+        keys.asked.locked = locked;
+        keys
     }
 
     fn with(system: Option<System>) -> Self {
@@ -136,6 +182,7 @@ impl Keys {
             state: Arc::default(),
             events: tx,
             system,
+            locked: Arc::default(),
         };
         Keys {
             asked,
@@ -188,7 +235,12 @@ impl Keys {
                     match without_path(&a.payload) {
                         Some(payload) => a.payload = payload,
                         None if a.payload.is_empty() => {}
-                        None => eprintln!("security key: an answer with no device path found"),
+                        // The path may be in there: nothing of it goes to the server.
+                        None => {
+                            eprintln!("security key: an answer that cannot be read, not sent");
+                            let why = if a.hresult == S_OK { E_FAIL } else { a.hresult };
+                            a = RdpewaResponse::from_hresult(why);
+                        }
                     }
                     a
                 });
@@ -214,6 +266,22 @@ impl Keys {
     /// The same for an answer ready to go.
     pub fn send(&self, id: u32, response: RdpewaResponse) -> Vec<SvcMessage> {
         let mut state = self.asked.state();
+        // A key's own no comes as success, its status in the first byte.
+        let status = WebAuthnResponsePayload::decode(&response.payload).ok();
+        let status = status.and_then(|p| p.response.first().copied());
+        // Once for each request, also when its channel is gone by now.
+        if state.asked.take_if(|a| *a == id).is_some() {
+            let done = response.hresult == S_OK;
+            // "No such credential" (0x2e) is what a site asks of key after key.
+            let excused = matches!(response.hresult, BUSY | EXISTS)
+                || matches!(status, Some(0x2e | EXCLUDED))
+                || self.asked.locked.load(Ordering::Acquire);
+            if done && status == Some(0) {
+                (state.refused, state.quiet, state.forget) = (0, None, None);
+            } else if (!done || status.is_some_and(|s| s != 0)) && !excused {
+                state.refusal();
+            }
+        }
         let Some((_, channel)) = state.waiting.take_if(|w| w.0 == id) else {
             return Vec::new();
         };
@@ -314,14 +382,17 @@ fn set(entries: &mut Vec<(String, Vec<u8>)>, key: &str, value: &CborValue) -> Op
     Some(())
 }
 
-/// The answer without where the key is plugged in; `None`: not found.
+/// The answer without where the key is plugged in; `None`: it cannot be read.
 fn without_path(payload: &[u8]) -> Option<Vec<u8>> {
     let mut all = entries(payload)?;
-    let (_, device) = all.iter_mut().find(|(k, _)| k == "deviceInfo")?;
-    let mut info = entries(device)?;
-    let (_, path) = info.iter_mut().find(|(k, _)| k == "devicePath")?;
-    *path = encode_to_vec(&CborValue::Text(String::new())).ok()?;
-    *device = map(&info)?;
+    let empty = encode_to_vec(&CborValue::Text(String::new())).ok()?;
+    for (_, device) in all.iter_mut().filter(|(k, _)| k == "deviceInfo") {
+        let mut info = entries(device)?;
+        for (_, path) in info.iter_mut().filter(|(k, _)| k == "devicePath") {
+            path.clone_from(&empty);
+        }
+        *device = map(&info)?;
+    }
     map(&all)
 }
 
@@ -353,6 +424,18 @@ fn for_system(
     unambiguous(whole)?;
 
     let mut all = entries(whole)?;
+    // Only what is read here: the system must not act on a field nobody looked at.
+    let outer = [
+        "command",
+        "flags",
+        "rpId",
+        "timeout",
+        "transactionId",
+        "clientDataJSON",
+        "webAuthNPara",
+        "request",
+    ];
+    all.retain(|(k, _)| outer.contains(&k.as_str()));
     let timeout = match u64::from(request.timeout_ms) {
         0 => DEFAULT_TIMEOUT,
         ms => ms.clamp(MIN_TIMEOUT, MAX_TIMEOUT),
@@ -397,6 +480,18 @@ fn cancel(id: Vec<u8>) -> Option<Vec<u8>> {
         raw: Default::default(),
     };
     request.encode().ok()
+}
+
+/// Sign in with `up: false`: only whether the key knows an account, with nobody asked.
+fn silent(ctap: &[u8]) -> bool {
+    let get = |map: CborValue, key| match map {
+        CborValue::Map(mut m) => m.remove(&key),
+        _ => None,
+    };
+    let up = unambiguous(ctap)
+        .and_then(|p| get(p, CborKey::Int(5)))
+        .and_then(|o| get(o, CborKey::text("up")));
+    matches!(up, Some(CborValue::Bool(false)))
 }
 
 /// Makes a [`Channel`] each time the server opens one.
@@ -460,10 +555,15 @@ impl Channel {
                 if state.waiting.is_some() || state.running.is_some() {
                     return error(BUSY);
                 }
+                let probe = !register && silent(&body.ctap_cbor);
+                if state.silenced(probe) {
+                    return error(E_FAIL);
+                }
                 state.whole = whole;
                 state.last = state.last.wrapping_add(1);
                 let id = state.last;
                 state.waiting = Some((id, channel));
+                state.asked = (!probe).then_some(id);
                 let _ = self.0.events.send(Event::SecurityKey(KeyRequest {
                     id,
                     register,
@@ -507,7 +607,12 @@ impl DvcProcessor for Channel {
     fn close(&mut self, channel: u32) {
         let mut state = self.0.state();
         state.open = state.open.saturating_sub(1);
-        if state.waiting.is_some_and(|w| w.1 == channel) {
+        if let Some((id, _)) = state.waiting.filter(|w| w.1 == channel) {
+            // Or a server would close the channel instead of waiting for the no.
+            if state.asked.take_if(|a| *a == id).is_some() && !self.0.locked.load(Ordering::Acquire)
+            {
+                state.refusal();
+            }
             drop(state);
             self.0.stop();
             let mut state = self.0.state();
@@ -558,6 +663,11 @@ mod tests {
         fn say(&mut self, id: u8, data: &[u8]) -> Vec<u8> {
             let out = self.client.process(&[&[0x30, id], data].concat()).unwrap();
             content(id, &bytes(out))
+        }
+
+        /// As if the pause after the refusals had passed.
+        fn later(&mut self) {
+            self.keys.asked.state().quiet = None;
         }
 
         fn next(&mut self) -> Event {
@@ -662,6 +772,7 @@ mod tests {
         assert_eq!(w.next(), Event::SecurityKeyStopped(2));
         assert!(w.keys.answer(2, cancelled).is_empty());
         // The connection was made anew.
+        w.later();
         w.say(2, &sign_in());
         assert!(matches!(w.next(), Event::SecurityKey(_)));
         let _ = w.keys.listener();
@@ -717,7 +828,7 @@ mod tests {
                 return None;
             }
             stopped.lock().unwrap().recv().unwrap();
-            Some([&0x8009_0036u32.to_le_bytes()[..], b"rest"].concat())
+            Some([&0x8009_0036u32.to_le_bytes()[..], &[0xa0]].concat())
         });
         (system, said)
     }
@@ -749,7 +860,7 @@ mod tests {
         assert_eq!(cancellation(&said.recv().unwrap()), cancellation(&got));
         let (id, response) = w.keys.done.blocking_recv().unwrap();
         let out = content(1, &bytes(w.keys.send(id, response)));
-        assert_eq!(out, b"\x36\x00\x09\x80rest");
+        assert_eq!(out, b"\x36\x00\x09\x80\xa0");
         assert!(said.try_recv().is_err(), "cancelled once");
         for _ in 0..2 {
             assert_eq!(w.next(), Event::SecurityKeyStopped(1));
@@ -763,6 +874,7 @@ mod tests {
         w.close(1);
         let (id, response) = w.keys.done.blocking_recv().unwrap();
         assert!(w.keys.send(id, response).is_empty(), "nobody waits");
+        w.later();
         assert!(w.say(2, &sign_in).is_empty(), "taken again");
     }
 
@@ -871,6 +983,8 @@ mod tests {
         want.device_info.device_path = String::new();
         assert_eq!(WebAuthnResponsePayload::decode(&out).unwrap(), want);
         assert!(without_path(b"").is_none() && without_path(&[0xa1, 0x61]).is_none());
+        // Nothing to take out is not the same as unreadable.
+        assert_eq!(without_path(&[0xa0]), Some(vec![0xa0]));
     }
 
     #[test]
@@ -882,5 +996,157 @@ mod tests {
         assert_ne!(w.open(100)[2..6], [0; 4], "refused");
         w.close(1);
         assert_eq!(w.open(101)[2..6], [0; 4]);
+    }
+
+    #[test]
+    fn refusals_make_the_server_wait_and_then_stop_the_questions() {
+        let mut w = Wire::new();
+        w.open(1);
+        let no = KeyAnswer {
+            hresult: 0x8009_0036,
+            ..KeyAnswer::default()
+        };
+        for n in 1..=QUIET.len() + 1 {
+            w.later();
+            assert!(w.say(1, &sign_in()).is_empty(), "asked");
+            let Event::SecurityKey(asked) = w.next() else {
+                panic!("a request");
+            };
+            assert!(!w.keys.answer(asked.id, no.clone()).is_empty());
+            // At once again: only after the first no.
+            let again = w.say(1, &sign_in());
+            assert_eq!(again.is_empty(), n == 1, "{n}");
+            if n == 1 {
+                assert!(matches!(w.next(), Event::SecurityKey(_)));
+                w.keys.asked.state().waiting = None;
+            }
+        }
+        w.later();
+        assert_eq!(w.say(1, &sign_in()), E_FAIL.to_le_bytes(), "no more");
+
+        // The key's own no (not touched in time) comes as success.
+        let mut w = Wire::new();
+        w.open(1);
+        let denied = KeyAnswer {
+            ctap: vec![0x27],
+            ..KeyAnswer::default()
+        };
+        for id in 1..=2 {
+            w.say(1, &sign_in());
+            w.keys.answer(id, denied.clone());
+        }
+        assert_eq!(w.say(1, &sign_in()), E_FAIL.to_le_bytes());
+
+        // Closing the channel instead of waiting for the no counts too.
+        let mut w = Wire::new();
+        for channel in 1..=2 {
+            w.open(channel);
+            w.say(channel, &sign_in());
+            w.close(channel);
+        }
+        w.open(3);
+        assert_eq!(w.say(3, &sign_in()), E_FAIL.to_le_bytes());
+    }
+
+    /// Asks, and ends the request with `answer`.
+    fn ask(w: &mut Wire, request: &[u8], answer: &KeyAnswer) {
+        w.later();
+        assert!(w.say(1, request).is_empty(), "asked");
+        let Event::SecurityKey(asked) = w.next() else {
+            panic!("a request");
+        };
+        assert!(!w.keys.answer(asked.id, answer.clone()).is_empty());
+    }
+
+    #[test]
+    fn what_the_user_did_not_refuse_is_not_counted() {
+        let hresult = |hresult| KeyAnswer {
+            hresult,
+            ..KeyAnswer::default()
+        };
+        let status = |status| KeyAnswer {
+            ctap: vec![status],
+            ..KeyAnswer::default()
+        };
+        let mut w = Wire::new();
+        w.open(1);
+        ask(&mut w, &sign_in(), &hresult(0x8009_0036));
+        for answer in [
+            hresult(BUSY),
+            hresult(EXISTS),
+            status(EXCLUDED),
+            status(0x2e),
+        ] {
+            ask(&mut w, &sign_in(), &answer);
+        }
+        w.keys.asked.locked.store(true, Ordering::Release);
+        ask(&mut w, &sign_in(), &hresult(0x8009_0036));
+        w.keys.asked.locked.store(false, Ordering::Release);
+        assert_eq!(w.keys.asked.state().refused, 1);
+
+        // A silent probe changes nothing, whatever it is answered with.
+        let probe = probe();
+        for answer in [status(0), hresult(0x8009_0036)] {
+            ask(&mut w, &probe, &answer);
+            assert_eq!(w.keys.asked.state().refused, 1);
+        }
+        ask(&mut w, &sign_in(), &status(0));
+        assert_eq!(w.keys.asked.state().refused, 0, "agreed to");
+    }
+
+    fn probe() -> Vec<u8> {
+        let options = CborValue::Map([(CborKey::text("up"), CborValue::Bool(false))].into());
+        let map = [(CborKey::Int(5), options)];
+        let body = WebAuthnRequestBody {
+            subcommand: WebAuthnSubcommand::GetAssertion,
+            ctap_cbor: encode_to_vec(&CborValue::Map(map.into())).unwrap(),
+        };
+        command(RpcCommand::WebAuthn, body.encode())
+    }
+
+    #[test]
+    fn refusals_are_forgotten_after_quiet_minutes() {
+        let mut w = Wire::new();
+        w.open(1);
+        let no = KeyAnswer {
+            hresult: 0x8009_0036,
+            ..KeyAnswer::default()
+        };
+        for _ in 0..=QUIET.len() {
+            ask(&mut w, &sign_in(), &no);
+        }
+        w.later();
+        let before = w.keys.asked.state().forget;
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(w.say(1, &probe()), E_FAIL.to_le_bytes());
+        assert_eq!(w.keys.asked.state().forget, before, "a probe");
+        assert_eq!(w.say(1, &sign_in()), E_FAIL.to_le_bytes());
+        assert!(w.keys.asked.state().forget > before);
+        w.keys.asked.state().forget = Some(Instant::now());
+        assert!(w.say(1, &sign_in()).is_empty(), "asked again");
+        assert_eq!(w.keys.asked.state().refused, 0);
+    }
+
+    #[test]
+    fn the_system_gets_no_field_nobody_read() {
+        let request = sign_in_to("example.com", "example.com");
+        let ctap = request.webauthn_body().unwrap().ctap_cbor;
+        let mut bytes = [&request.encode().unwrap()[..], b"\x66origin\x01"].concat();
+        bytes[0] += 1;
+        let (whole, _) = for_system(&bytes, &request, &ctap, false).unwrap();
+        assert!(entries(&whole).unwrap().iter().all(|(k, _)| k != "origin"));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_not_sent_on() {
+        let system: System = Arc::new(|_: &[u8]| Some([&[0; 4][..], b"\\\\?\\hid"].concat()));
+        let mut w = Wire::with(Some(system));
+        w.open(1);
+        let sign_in = sign_in_to("example.com", "example.com").encode().unwrap();
+        w.say(1, &sign_in);
+        w.keys.pass_on(1);
+        let (id, response) = w.keys.done.blocking_recv().unwrap();
+        let out = content(1, &bytes(w.keys.send(id, response)));
+        assert_eq!(out, E_FAIL.to_le_bytes());
     }
 }

@@ -103,6 +103,12 @@ pub fn sent_as_shown(charset: Charset, text: &str) -> bool {
         .eq(text.bytes().filter(u8::is_ascii))
 }
 
+/// `Some` when the bytes would not read as shown ([`sent_as_shown`]): `text` as decoded back,
+/// which may look the same (Shift_JIS `ポ` holds a `|` byte).
+pub fn read_as(charset: Charset, text: &str) -> Option<String> {
+    (!sent_as_shown(charset, text)).then(|| decode_whole(charset, &encode(charset, text)))
+}
+
 /// Keyboard text to server bytes. Characters the encoding cannot represent become `?`.
 pub fn encode(charset: Charset, text: &str) -> Vec<u8> {
     let encoding = match charset {
@@ -162,6 +168,12 @@ mod tests {
             assert!(!sent(label, text), "{label}");
             assert!(sent(label, "sudo -i\n\techo a|b"), "{label}: plain ASCII");
         }
+        let latin2 = Charset::for_label("iso-8859-2").unwrap();
+        assert_eq!(read_as(latin2, "a \u{20ac}").as_deref(), Some("a ?"));
+        assert_eq!(read_as(latin2, "zażółć"), None);
+        let sjis = Charset::for_label("shift_jis").unwrap();
+        let pipe = "echo \u{30dd}sh";
+        assert_eq!(read_as(sjis, pipe).as_deref(), Some(pipe));
         assert!(sent("iso-8859-2", "echo zażółć"));
         assert!(sent("utf-8", "echo zażółć \u{20ac}"));
     }

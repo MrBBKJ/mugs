@@ -2,10 +2,12 @@
   import { api, isOldPassword, when, type CopyView, type Status } from './api';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
+  import Mug from './Mug.svelte';
   import PasswordField from './PasswordField.svelte';
   import NewPassword from './NewPassword.svelte';
   import ForgotDialog from './ForgotDialog.svelte';
   import { t } from './i18n';
+  import { passwordChecks } from './validate';
 
   let { status, reason = '', onunlocked, onswitched }: {
     status: Status;
@@ -21,12 +23,22 @@
   /** The new password is strong enough and repeated (`NewPassword`). */
   let strong = $state(false);
   let busy = $state(false);
+  /** The mug fills with every requirement met; full when unlocking. */
+  const level = $derived(creating ? Object.values(passwordChecks(password)).filter(Boolean).length / 3 : 1);
+  /** Folder and file name; the full path is in `title`. */
+  const parts = $derived(status.path.split(/[\\/]/));
+  const shortPath = $derived(parts.length > 3 ? '…' + status.path.match(/[\\/][^\\/]*[\\/][^\\/]*$/)?.[0] : status.path);
+  const place = $derived(status.inAppFolder ? t('vault.thisComputer') : parts.at(-2) || status.path);
   let error = $state('');
   /** The password opened a copy sealed with a replaced password: the user must confirm. */
   let oldCopy = $state(false);
+  /** It was the YubiKey that hit the replaced password: "open anyway" asks for it again. */
+  let oldKey = false;
   /** The main file did not open, but these copies on this computer do (with this password). */
   let copies = $state<CopyView[]>([]);
   let restoring = $state<CopyView | null>(null);
+  /** A copy refused for a replaced password: "open anyway" then restores that copy. */
+  let oldRestore: CopyView | null = null;
 
   async function restore(yes: boolean) {
     const c = restoring;
@@ -34,6 +46,7 @@
     if (!yes || !c) return;
     busy = true;
     error = '';
+    oldKey = false;
     try {
       await api.restoreCopy(password, c.which);
       password = '';
@@ -41,12 +54,19 @@
       onunlocked();
     } catch (err) {
       error = String(err);
+      oldCopy = isOldPassword(error);
+      oldRestore = oldCopy ? c : null;
     } finally {
       busy = false;
     }
   }
   let first = $state<HTMLInputElement>();
-  $effect(() => first?.focus());
+  $effect(() => {
+    if (!first) return;
+    // The lock screen's dialog opens after this runs: `autofocus` is what showModal() then picks.
+    first.autofocus = true;
+    first.focus();
+  });
   /** A YubiKey added for this file (made for its current password). */
   let yubikey = $state(false);
   let touching = $state(false);
@@ -55,14 +75,17 @@
     api.yubikeyList().then((keys) => (yubikey = keys.some((k) => k.current)), () => (yubikey = false));
   });
 
-  async function withYubikey() {
+  async function withYubikey(acceptOld = false) {
     error = '';
+    oldCopy = oldKey = false;
+    oldRestore = null;
     busy = touching = true;
     try {
-      await api.unlockYubikey();
+      await api.unlockYubikey(acceptOld);
       onunlocked();
     } catch (err) {
       error = String(err);
+      oldCopy = oldKey = isOldPassword(error);
     } finally {
       busy = touching = false;
     }
@@ -105,9 +128,10 @@
   }
 
   async function openAnyway() {
+    if (oldKey) return withYubikey(true);
     busy = true;
     try {
-      await api.unlock(password, true);
+      await (oldRestore ? api.restoreCopy(password, oldRestore.which, true) : api.unlock(password, true));
       password = '';
       oldCopy = false;
       onunlocked();
@@ -121,13 +145,17 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     error = '';
-    oldCopy = false;
+    oldCopy = oldKey = false;
+    oldRestore = null;
     if (creating && !strong) return;
     busy = true;
     try {
-      await (creating ? api.create(password) : api.unlock(password));
+      const created = creating;
+      await (created ? api.create(password) : api.unlock(password));
       password = confirm = '';
-      onunlocked();
+      // A new file: nothing of the one that was locked (its tabs) may come back under it.
+      if (created) onswitched();
+      else onunlocked();
     } catch (err) {
       error = String(err);
       oldCopy = isOldPassword(error);
@@ -141,72 +169,81 @@
 
 <main class="unlock">
   <div class="box">
-    <span class="logo" aria-hidden="true"><Icon name="logo" size={30} stroke={1.75} /></span>
-    <h1>{creating ? t('vault.newFile') : 'Mugs'}</h1>
-    {#if reason}<p class="notice" role="status">{reason}</p>{/if}
-    {#if status.migrationError}<p class="error" role="alert">{status.migrationError}</p>{/if}
-
-    <form onsubmit={submit}>
+    <div class="side">
+      <Mug {level} steam={creating ? strong : !error} />
+      <h1>Mugs</h1>
       {#if creating}
-        <NewPassword idPrefix="new" bind:password bind:confirm bind:ok={strong} bind:first />
-        <p class="plain">{t('vault.noRecovery')}</p>
-        <div class="seg" role="radiogroup" aria-label={t('vault.where')}>
-          <button type="button" role="radio" aria-checked={status.inAppFolder} class={{ on: status.inAppFolder }} disabled={busy}
-            onclick={() => { if (!status.inAppFolder) newLocation(true); }}><Icon name="monitor" />{t('vault.thisComputer')}</button>
-          <button type="button" role="radio" aria-checked={!status.inAppFolder} class={{ on: !status.inAppFolder }} disabled={busy}
-            onclick={() => newLocation(false)}><Icon name="folder" />{t('vault.syncFolder')}</button>
+        <div class="choices">
+          <span class="current" aria-current="page">{t('vault.newFile')}</span>
+          <button type="button" class="link" onclick={openOther}>{t('vault.haveFile')}</button>
+          {#if status.backups}
+            <button type="button" class="link" onclick={() => (startingOver = true)}>{t('vault.newUnderOtherName')}</button>
+          {/if}
         </div>
-        <p class="path" title={status.path}>{status.path}</p>
-        {#if status.backups}
-          <p class="error" role="alert">{t('vault.backups')}</p>
-        {/if}
       {:else}
-        <PasswordField id="pw" label={t('vault.masterPassword')} autocomplete="current-password" invalid={!!error} bind:value={password} bind:input={first} />
-      {/if}
-
-      {#if error}<p class="error" role="alert">{error}</p>{/if}
-      {#if copies.length}
-        <div class="copies" role="status">
-          <p>{t('vault.copies')}</p>
-          {#each copies as c (c.which)}
-            <button type="button" disabled={busy} onclick={() => (restoring = c)}>
-              {t('vault.restoreCopy', { date: when(c.savedAt), by: c.savedBy, hosts: c.hosts })}
-            </button>
-          {/each}
+        <div class="file bottom">
+          <div class="where" title={status.path}><b>{parts.at(-1)}</b><small>{place}</small></div>
+          <button type="button" class="link change" onclick={openOther}>{t('vault.change')}</button>
         </div>
       {/if}
-      {#if oldCopy}
-        <button type="button" class="big" disabled={busy} onclick={openAnyway}>{t('vault.openAnyway')}</button>
-      {/if}
+    </div>
 
-      <button class="primary big" type="submit" disabled={busy || (creating && !strong)}>
-        {t(busy ? 'vault.wait' : creating ? 'vault.create' : 'vault.unlock')}
-      </button>
-      {#if yubikey && !creating}
-        <button type="button" class="big" disabled={busy} onclick={withYubikey}>
-          <Icon name="key" />{t(touching ? 'vault.touchKey' : 'vault.unlockYubikey')}
+    <div class="body">
+      {#if reason}<p class="notice" role="status">{reason}</p>{/if}
+      {#if status.migrationError}<p class="error" role="alert">{status.migrationError}</p>{/if}
+
+      <form onsubmit={submit}>
+        {#if creating}
+          <NewPassword idPrefix="new" label={t('vault.masterPassword')} bind:password bind:confirm bind:ok={strong} bind:first titled />
+          <p class="notice amber">{t('vault.noRecovery')}</p>
+          <div class="file">
+            <div class="where" title={status.path}><b>{place}</b><small>{shortPath}</small></div>
+            {#if !status.inAppFolder}
+              <button type="button" class="link change" disabled={busy} onclick={() => newLocation(true)}><Icon name="monitor" />{t('vault.thisComputer')}</button>
+            {/if}
+            <button type="button" class="link change" disabled={busy} onclick={() => newLocation(false)}>{t('vault.change')}</button>
+          </div>
+          {#if status.backups}
+            <p class="error" role="alert">{t('vault.backups')}</p>
+          {/if}
+        {:else}
+          <PasswordField id="pw" label={t('vault.masterPassword')} autocomplete="current-password" invalid={!!error} bind:value={password} bind:input={first} titled />
+        {/if}
+
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        {#if copies.length}
+          <div class="copies" role="status">
+            <p>{t('vault.copies')}</p>
+            {#each copies as c (c.which)}
+              <button type="button" disabled={busy} onclick={() => (restoring = c)}>
+                {t('vault.restoreCopy', { date: when(c.savedAt), by: c.savedBy, hosts: c.hosts })}
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#if oldCopy}
+          <button type="button" class="big" disabled={busy} onclick={openAnyway}>{t('vault.openAnyway')}</button>
+        {/if}
+
+        <button class="primary big" type="submit" disabled={busy || (creating && !strong)}>
+          {t(busy ? 'vault.wait' : creating ? 'vault.create' : 'vault.unlock')}
         </button>
-      {/if}
-    </form>
+        {#if yubikey && !creating}
+          <button type="button" class="big" disabled={busy} onclick={() => withYubikey()}>
+            <Icon name="key" />{t(touching ? 'vault.touchKey' : 'vault.unlockYubikey')}
+          </button>
+        {/if}
+      </form>
 
-    {#if !creating}
-      <div class="file">
-        <Icon name="folder" />
-        <span class="path" title={status.path}>{status.path}</span>
-        <button type="button" class="link" onclick={openOther}>{t('vault.change')}</button>
-      </div>
-      <button type="button" class="link" onclick={() => (forgot = true)}>{t('vault.forgot')}</button>
-    {:else}
-      <button type="button" class="link" onclick={openOther}>{t('vault.haveFile')}</button>
-      {#if status.backups}
-        <button type="button" class="link" onclick={() => (startingOver = true)}>{t('vault.newUnderOtherName')}</button>
+      {#if !creating}
+        <button type="button" class="link forgot" onclick={() => (forgot = true)}>{t('vault.forgot')}</button>
       {/if}
-    {/if}
+    </div>
   </div>
 </main>
 
 {#if forgot}
-  <ForgotDialog path={status.path} {yubikey} onback={() => (forgot = false)} onother={openOther} onfresh={() => (startingOver = true)}
+  <ForgotDialog path={status.path} {place} {yubikey} onback={() => (forgot = false)} onother={openOther} onfresh={() => (startingOver = true)}
     ondone={() => { forgot = false; onunlocked(); }} />
 {/if}
 
@@ -222,29 +259,38 @@
 
 <style>
   .unlock { height: 100%; display: grid; place-items: center; padding: var(--space-4); overflow: auto; }
-  /* The lock screen's card rises into place; the logo settles a moment later. */
-  .box { animation: rise-in var(--dur-enter) var(--ease-move); }
-  .logo { animation: logo-in var(--dur-enter) var(--ease-move) 60ms both; }
-  @keyframes logo-in { from { opacity: 0; transform: scale(0.85); } }
-  .box { width: min(400px, 100%); display: flex; flex-direction: column; align-items: center; gap: var(--space-6); }
-  .logo { width: 56px; height: 56px; display: grid; place-items: center; border-radius: var(--radius-xl); background: var(--accent); color: var(--on-accent); }
-  h1 { margin: -8px 0 0; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; text-align: center; }
-  form { width: 100%; display: flex; flex-direction: column; gap: var(--space-3); }
-  .big { height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); font-size: var(--text-md); }
-  .plain { margin: 0; padding: 0 var(--space-1); font-size: var(--text-help); color: var(--fg-muted); }
-  .seg { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius); }
-  .seg button { flex: 1; white-space: nowrap; height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-muted); }
-  .seg button.on { background: var(--muted); color: var(--fg); }
-  .seg button:hover:not(:disabled) { color: var(--fg); }
-  .notice { margin: 0; width: 100%; box-sizing: border-box; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); }
-  .error { margin: 0; color: var(--danger); }
+  .box {
+    width: min(720px, 100%); min-height: 380px; display: grid; grid-template-columns: 5fr 7fr; overflow: hidden;
+    border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--bg);
+    animation: rise-in var(--dur-enter) var(--ease-move);
+  }
+  .side, .body { min-width: 0; display: flex; flex-direction: column; padding: var(--space-6); }
+  .side { align-items: center; gap: var(--space-3); background: var(--surface); }
+  .body { justify-content: center; gap: var(--space-3); }
+  h1 { margin: 0; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; }
+  .choices { width: 100%; margin-top: auto; display: grid; gap: var(--space-1); }
+  .current, .choices .link { padding: var(--space-2) var(--space-3); border-radius: var(--radius); text-align: left; }
+  .current { background: var(--muted); font-weight: 600; }
+  .choices .link:hover:not(:disabled) { background: var(--muted); text-decoration: none; }
+  form { display: flex; flex-direction: column; gap: var(--space-3); }
+  .big { height: 42px; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); font-size: var(--text-md); }
+  .notice { margin: 0; overflow-wrap: anywhere; padding: var(--space-2) var(--space-3); border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-fg); }
+  .amber { border: 1px solid var(--warn); }
+  .error { overflow-wrap: anywhere; }
   .link { min-height: 32px; padding: 0 var(--space-2); height: auto; border: 0; background: none; color: var(--fg-muted); font-weight: 400; font-size: var(--text-help); }
   .link:hover:not(:disabled) { background: none; color: var(--fg); text-decoration: underline; }
-  .file { width: 100%; box-sizing: border-box; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); font-size: var(--text-help); color: var(--fg-muted); }
-  .file .path { flex: 1; }
-  .file .link { height: 32px; padding: 0 var(--space-2); color: var(--accent); font-weight: 500; }
+  .forgot { align-self: center; }
+  .file { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); }
+  .file.bottom { width: 100%; box-sizing: border-box; margin-top: auto; }
+  .where { flex: 1; min-width: 0; display: grid; }
+  .where > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-help); }
+  .where small { color: var(--fg-muted); }
+  .change { flex: none; display: inline-flex; align-items: center; gap: var(--space-1); color: var(--accent); font-weight: 500; }
   .copies { display: grid; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); }
   .copies p { margin: 0; font-size: var(--text-sm); }
   .copies button { text-align: left; height: auto; min-height: 28px; padding: var(--space-1) var(--space-3); }
-  .path { margin: 0; min-width: 0; font-size: var(--text-help); color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 620px) {
+    .box { grid-template-columns: minmax(0, 1fr); width: min(420px, 100%); min-height: 0; }
+    .side, .body { padding: var(--space-4); }
+  }
 </style>

@@ -14,6 +14,7 @@
   import { shortcuts } from './shortcuts.svelte';
   import { vncCombo } from './vncCombo';
   import WarningBar from './WarningBar.svelte';
+  import { windowVisible } from './windowVisible.svelte';
 
   // The server's desktop keeps its own size; it is shown fitted into the tab.
   let { host, active, keyboard = active, locked = false, full = false, onfull, onstatus, onopened, ongiveup }: {
@@ -122,7 +123,7 @@
   /** What the server was last told: a desktop nobody sees is not sent nor drawn. */
   let seen = true;
   function sight() {
-    const want = !locked && active;
+    const want = !locked && active && windowVisible();
     if (id === null || want === seen) return;
     seen = want;
     api.rdpVisible(id, want).catch(() => {});
@@ -130,6 +131,7 @@
   $effect(() => {
     void active;
     void locked;
+    void windowVisible();
     untrack(sight);
   });
 

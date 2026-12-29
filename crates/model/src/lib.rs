@@ -415,20 +415,13 @@ pub fn check_connect_timeout(seconds: u32) -> bool {
     (5..=300).contains(&seconds)
 }
 
-/// At most 1 KB, no control or hidden characters but new lines and tabs. Stricter than
-/// [`hidden_char`] (names may hold emoji): nothing that shows as nothing, because the user
-/// approves these commands by reading them.
+/// At most 1 KB, nothing [`invisible_char`] but new lines and tabs: the user approves these
+/// commands by reading them. Other spaces stay (0.7.1 ran them; the card shows their code).
 pub fn check_login_commands(text: &str) -> bool {
-    let blank = |c| {
-        matches!(c,
-            '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-            | '\u{2028}' | '\u{2029}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
-            | '\u{e0100}'..='\u{e01ef}')
-    };
     text.len() <= MAX_LOGIN_COMMANDS
         && text
             .chars()
-            .all(|c| c == '\n' || c == '\t' || !(hidden_char(c) || blank(c)))
+            .all(|c| c == '\n' || c == '\t' || !invisible_char(c))
 }
 
 /// Longest forwarding text, and most rules in it.
@@ -867,6 +860,59 @@ pub struct Effective<'a> {
     pub answerback: Option<Inherited<&'a str>>,
 }
 
+/// `value` as JSON in one buffer of the exact size: a growing one would leave copies of the
+/// passwords behind in freed memory.
+pub fn to_secret_json<T: Serialize>(value: &T) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Count(0);
+    serde_json::to_writer(&mut size, value)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(size.0));
+    serde_json::to_writer(&mut *out, value)?;
+    Ok(out)
+}
+
+/// Unsets text longer than the editor allows. For folders before their settings are copied
+/// into every host: one huge value times many hosts would take all the memory.
+fn drop_oversize(s: &mut Settings) {
+    let text = |v: &mut Option<String>, max: usize| drop(v.take_if(|v| v.len() > max));
+    drop(
+        s.username
+            .take_if(|u| u.chars().count() > MAX_USERNAME_CHARS),
+    );
+    drop(
+        s.password
+            .take_if(|p| p.expose().chars().count() > MAX_PASSWORD_CHARS),
+    );
+    drop(
+        s.proxmox_token
+            .take_if(|t| t.expose().len() > MAX_PROXMOX_TOKEN),
+    );
+    text(&mut s.encoding, 64);
+    text(&mut s.ssh_key, 4 * MAX_SSH_KEY_PATH);
+    text(&mut s.ssh_cert, 4 * MAX_SSH_KEY_PATH);
+    text(&mut s.kerberos_realm, MAX_KERBEROS_NAME);
+    // A name, brackets and a port.
+    text(&mut s.kerberos_kdc, MAX_KERBEROS_NAME + 8);
+    text(&mut s.kerberos_name, MAX_KERBEROS_NAME);
+    text(&mut s.proxmox_url, MAX_PROXMOX_URL);
+    text(&mut s.login_commands, MAX_LOGIN_COMMANDS);
+    text(&mut s.ssh_forwards, MAX_FORWARDS_TEXT);
+    text(&mut s.terminal_type, MAX_TERMINAL_TYPE);
+    text(&mut s.answerback, MAX_ANSWERBACK);
+    if s.appearance.check().is_err() {
+        s.appearance = Default::default();
+    }
+}
+
 /// Sets every field of `own` that is unset to the one from `from` (when that is set).
 pub fn fill(own: &mut Settings, from: &Settings) {
     fn take<T: Clone>(o: &mut Option<T>, f: &Option<T>) {
@@ -1033,6 +1079,28 @@ fn clean_names(nodes: &mut [Node]) {
     }
 }
 
+/// User names from another device stand before the address in login prompts: nothing
+/// [`invisible_char`] stays.
+fn clean_user(s: &mut Settings) {
+    if let Some(u) = &mut s.username
+        && u.chars().any(invisible_char)
+    {
+        u.retain(|c| !invisible_char(c));
+        if u.is_empty() {
+            s.username = None;
+        }
+    }
+}
+
+fn clean_users(nodes: &mut [Node]) {
+    for n in nodes {
+        clean_user(&mut n.settings);
+        if let Kind::Folder { children } = &mut n.kind {
+            clean_users(children);
+        }
+    }
+}
+
 /// Notes from another device: cleaned and cut to [`MAX_NOTES`].
 fn clean_notes(nodes: &mut [Node]) {
     for n in nodes {
@@ -1171,8 +1239,7 @@ impl Document {
     }
 
     pub fn to_json(&self) -> Zeroizing<Vec<u8>> {
-        // shortcut: serde_json may leave unzeroed copies while growing its buffer; acceptable until a fixed-capacity writer is needed.
-        Zeroizing::new(serde_json::to_vec(self).expect("document serializes"))
+        to_secret_json(self).expect("document serializes")
     }
 
     /// Parses a document. Schemas 1 to `SCHEMA - 1` are upgraded; a newer one keeps its
@@ -1211,6 +1278,10 @@ impl Document {
             .filter_map(Snippet::sanitized)
             .collect();
         clean_names(&mut doc.nodes);
+        // Before the user names are copied from folders and defaults to hosts.
+        clean_users(&mut doc.nodes);
+        clean_user(&mut doc.defaults);
+        clean_user(&mut doc.rdp_defaults);
         clean_notes(&mut doc.nodes);
         unique_ids(
             &mut doc.nodes,
@@ -1218,6 +1289,10 @@ impl Document {
             &mut Default::default(),
         );
         doc.flatten_folder_settings();
+        // Before 7 the defaults are copied into hosts too (`split_defaults`).
+        if (1..7).contains(&read) {
+            drop_oversize(&mut doc.defaults);
+        }
         // Before 8 the defaults could hold a tab colour (now a host's or a folder's): the hosts
         // that took it keep it. After the folders, as below.
         if (1..8).contains(&read) {
@@ -1245,7 +1320,9 @@ impl Document {
             for n in nodes {
                 match &mut n.kind {
                     Kind::Folder { children } => {
-                        above.push(std::mem::take(&mut n.settings));
+                        let mut own = std::mem::take(&mut n.settings);
+                        drop_oversize(&mut own);
+                        above.push(own);
                         walk(children, above);
                         above.pop();
                     }
@@ -1798,6 +1875,28 @@ impl Document {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_user_name_loses_invisible_characters_on_load() {
+        let mut doc = Document::new();
+        let mut host = Node::host("h", "h");
+        host.settings.username = Some("ro\u{202e}ot\u{fe0f}".into());
+        let id = host.id;
+        doc.add(None, host).unwrap();
+        doc.defaults.username = Some("\u{200b}".into());
+        let read = Document::from_json(&doc.to_json()).unwrap();
+        let user = |d: &Document| d.find(id).unwrap().settings.username.clone();
+        assert_eq!(user(&read).as_deref(), Some("root"));
+        assert_eq!(read.defaults.username, None);
+        assert!(invisible_char('\u{fe0f}') && !hidden_char('\u{fe0f}'));
+        assert!(unseen('\u{a0}') && !unseen(' ') && !invisible_char('\u{a0}'));
+    }
+
+    #[test]
+    fn login_commands_with_unusual_spaces_still_run() {
+        let text = "a\u{a0}b\u{202f}c\u{2000}d\u{200a}e\u{3000}f";
+        assert!(check_login_commands(text));
+    }
+
+    #[test]
     fn login_commands_hold_nothing_that_cannot_be_seen() {
         assert!(check_login_commands("sudo -i\n\techo zażółć"));
         for c in [
@@ -1806,6 +1905,12 @@ mod tests {
             '\u{202e}',
             '\u{2028}',
             '\u{3164}',
+            '\u{fe0f}',
+            '\u{34f}',
+            '\u{e0100}',
+            '\u{180b}',
+            '\u{fff0}',
+            '\u{1d173}',
             '\u{fe0f}',
             '\u{e0100}',
         ] {
@@ -3183,5 +3288,29 @@ mod tests {
     fn secrets_never_show_in_debug_output() {
         let (doc, ..) = sample();
         assert!(!format!("{doc:?}").contains("dc-pass"));
+    }
+
+    #[test]
+    fn an_oversized_folder_value_is_not_copied_into_the_hosts() {
+        let mut doc = Document::new();
+        let mut folder = Node::folder("f");
+        folder.settings.login_commands = Some("x".repeat(MAX_LOGIN_COMMANDS + 1));
+        folder.settings.terminal_type = Some("vt220".into());
+        let id = folder.id;
+        doc.add(None, folder).unwrap();
+        doc.add(Some(id), Node::host("h", "10.0.0.1")).unwrap();
+        let doc = doc.upgraded();
+        let host = &doc.nodes[0].children()[0];
+        assert_eq!(host.settings.login_commands, None);
+        assert_eq!(host.settings.terminal_type.as_deref(), Some("vt220"));
+    }
+
+    #[test]
+    fn the_json_is_written_into_one_buffer() {
+        let mut doc = Document::new();
+        doc.defaults.password = Some(Secret::new("p\"\n".repeat(100)));
+        let json = doc.to_json();
+        assert_eq!(json.len(), json.capacity());
+        assert_eq!(*json, serde_json::to_vec(&doc).unwrap());
     }
 }

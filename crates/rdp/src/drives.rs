@@ -34,13 +34,14 @@ use ironrdp_rdpdr::pdu::efs::{
 };
 use ironrdp_svc::SvcMessage;
 use rdp_proto::SharedFolder;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
 /// Device ids of the folders, one after another.
 pub const FIRST_DEVICE: u32 = 2;
 /// Longer reads get a shorter answer (the server asks again for the rest).
 const MAX_READ: usize = 1024 * 1024;
-/// Requests not answered yet, over all folders. Closing is never refused.
+/// Requests not answered yet, over all folders. Closing has room of its own above it.
 const MAX_QUEUED: usize = 64;
 /// Characters of a path and of a listing pattern (Windows' own limits).
 const MAX_PATH: usize = 32_767;
@@ -321,6 +322,8 @@ impl Drives {
                 next: 0,
                 open: Arc::clone(&open),
                 budget: self.budget.clone(),
+                locked: Arc::clone(&self.locked),
+                lock: lock_file(&folder.path),
             };
             let (replies, gone, locked) = (
                 Arc::clone(&self.refuser.replies),
@@ -371,7 +374,9 @@ impl Drives {
             let reply = refused(io, NtStatus::UNSUCCESSFUL);
             return self.refuser.replies.send(reply, None);
         };
-        if !close && self.budget.queued.load(Ordering::Acquire) >= MAX_QUEUED {
+        // Every open file may be closed on top of what is queued; more is not a real server.
+        let most = MAX_QUEUED + if close { MAX_OPEN } else { 0 };
+        if self.budget.queued.load(Ordering::Acquire) >= most {
             let reply = refused(io, NtStatus::INSUFFICIENT_RESOURCES);
             return self.refuser.replies.send(reply, None);
         }
@@ -454,18 +459,16 @@ fn ignorable(c: char) -> bool {
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Whether a part of `path` is a Windows short name (`NAME~1`) of something listed under
-/// another name: what would be changed through it is not what its name says.
+/// Whether a part of `path` is a short or mangled name (`NAME~1`: Windows, or a file server
+/// behind a network mount) of something listed under another name: what would be changed through it is not what its name says.
 fn short_alias(root: &Dir, path: &Path) -> bool {
     let mut at = PathBuf::from(".");
     path.components().any(|c| {
         let parent = at.clone();
         at.push(c);
         let name = c.as_os_str().to_string_lossy();
-        let short = name
-            .as_bytes()
-            .windows(2)
-            .any(|w| w[0] == b'~' && w[1].is_ascii_digit());
+        // shortcut: a Samba server set to another mangling character is not seen through.
+        let short = name.contains('~');
         let low = name.to_lowercase();
         short
             && root.symlink_metadata(&at).is_ok()
@@ -477,16 +480,16 @@ fn short_alias(root: &Dir, path: &Path) -> bool {
     })
 }
 
-/// `.git` or `.hg`, also as a file system could take it: any case, Windows' short name, or
+/// A folder of git, Mercurial, Sapling or Jujutsu, also as a file system could take it: any case, Windows' short name, or
 /// with characters macOS ignores in names.
 fn repository(path: &Path) -> bool {
     path.components().any(|c| {
         let name = plain(c.as_os_str());
-        let short = ["git~", "hg~"].iter().any(|p| {
+        let short = ["git~", "hg~", "sl~", "jj~"].iter().any(|p| {
             name.strip_prefix(p)
                 .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
         });
-        short || name == ".git" || name == ".hg"
+        short || [".git", ".hg", ".sl", ".jj"].contains(&name.as_str())
     })
 }
 
@@ -503,6 +506,111 @@ fn plain(name: &std::ffi::OsStr) -> String {
 /// for a bare repository and runs what its `config` says.
 fn head(path: &Path) -> bool {
     path.file_name().is_some_and(|n| plain(n) == "head")
+}
+
+/// How long another session is waited for before the request is refused.
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// The lock of one shared folder, the same file for every session that shares it (each a
+/// process of its own). `path`: the folder as approved, resolved.
+// shortcut: a folder shared inside another shared one has a lock of its own; lock the outer
+// ones too if sessions ever share nested folders at once.
+fn lock_file(path: &str) -> Option<PathBuf> {
+    let hash = Sha256::digest(path.to_lowercase());
+    let name: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Some(lock_dir()?.join(format!("mugs-shared-folder-{name}.lock")))
+}
+
+/// A folder of this user alone: never a `/tmp` shared with others.
+fn lock_dir() -> Option<PathBuf> {
+    // `temp_dir` is per user on Windows and macOS.
+    if cfg!(any(windows, target_os = "macos")) {
+        return Some(std::env::temp_dir());
+    }
+    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    run.filter(|d| d.is_absolute()).or_else(|| {
+        let home = std::env::home_dir().filter(|d| d.is_absolute())?;
+        let cache = home.join(".cache");
+        let _ = std::fs::create_dir_all(&cache);
+        Some(cache)
+    })
+}
+
+/// `stop`: asked while waiting, the request is refused then.
+fn wait_lock(
+    path: &Path,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Status<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    // Read too: Windows does not lock a file open only for appending.
+    options.read(true).append(true).create(true);
+    let Ok(file) = options.open(path) else {
+        return Ok(None);
+    };
+    let until = std::time::Instant::now() + limit;
+    loop {
+        if stop() {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
+        match file.try_lock() {
+            Ok(()) if stop() => return Err(NtStatus::ACCESS_DENIED),
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(NtStatus::ACCESS_DENIED),
+        }
+    }
+}
+
+/// What of `path` is below `from` (empty: the same). `any_case`: as Windows compares names.
+fn below(path: &Path, from: &Path, any_case: bool) -> Option<PathBuf> {
+    let lower = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let mut rest = path.components();
+    for part in from.components() {
+        let own = rest.next()?;
+        if own != part && !(any_case && lower(own) == lower(part)) {
+            return None;
+        }
+    }
+    Some(rest.as_path().to_path_buf())
+}
+
+/// Marks a file whose contents come from the server, as for other files from one
+/// (`rdp_files`): SmartScreen and Gatekeeper then ask. Best effort: a volume without
+/// alternate streams or attributes still gets the file. Nothing to do on Linux.
+/// `false`: the file is no longer at `path`.
+fn mark(root: &Dir, path: &Path, file: &File) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        // By path: not when another session has renamed the file (it would make a new one).
+        if root.symlink_metadata(path).is_err() {
+            return false;
+        }
+        // `.\`: a one-letter name before a colon would read as a drive.
+        let mut zone = Path::new(".").join(path).into_os_string();
+        zone.push(":Zone.Identifier");
+        let _ = root.write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (root, path);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs());
+        let _ = rustix::fs::fsetxattr(
+            file,
+            "com.apple.quarantine",
+            format!("0081;{secs:x};Mugs;").as_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (root, path, file);
+    true
 }
 
 /// Whether `path`, or a folder above it up to the shared one, is a bare repository.
@@ -608,6 +716,16 @@ fn facts(m: &Metadata, name: &str) -> Facts {
     }
 }
 
+/// A listing is read from the disk as the server asks, one name per request: nothing is
+/// collected, so a folder of any size costs the same memory.
+struct Listing {
+    pattern: Vec<char>,
+    /// `.` and `..` not told yet, last first.
+    dots: Vec<&'static str>,
+    /// `None` once read to the end.
+    entries: Option<cap_std::fs::ReadDir>,
+}
+
 struct Handle {
     /// Inside the folder; `.` is the folder itself.
     path: PathBuf,
@@ -616,8 +734,10 @@ struct Handle {
     /// Asked for with a right to change something.
     change: bool,
     delete: bool,
-    /// Names still to list, last first, and what they must match.
-    listing: Vec<String>,
+    /// A listing in progress.
+    listing: Option<Listing>,
+    /// The download mark is set (see [`mark`]).
+    marked: bool,
 }
 
 struct Folder {
@@ -631,6 +751,9 @@ struct Folder {
     /// Handles open over all folders.
     open: Arc<AtomicUsize>,
     budget: Budget,
+    /// The hosts file is locked.
+    locked: Arc<AtomicBool>,
+    lock: Option<PathBuf>,
 }
 
 impl Drop for Folder {
@@ -646,6 +769,22 @@ impl Folder {
         self.handles.clear();
     }
 
+    /// Nothing more is done: the hosts file was locked, or the folder reset or removed.
+    fn stopped(&self) -> bool {
+        self.locked.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire)
+    }
+
+    /// Held between the check of a path and what is done with it: another session must not
+    /// rename folders under it meanwhile. Refused when another holds it too long, or when
+    /// [`Folder::stopped`]. Best effort otherwise: without the lock file the request still
+    /// goes on. Never taken twice at once.
+    fn changing(&self) -> Status<Option<std::fs::File>> {
+        match &self.lock {
+            Some(path) => wait_lock(path, LOCK_WAIT, &|| self.stopped()),
+            None => Ok(None),
+        }
+    }
+
     /// Whether `path` may be created, changed or removed: the folder is shared for writing,
     /// it is not the folder itself and not in a repository, links followed.
     fn may_change(&self, path: &Path) -> Status<()> {
@@ -657,7 +796,7 @@ impl Folder {
             .ancestors()
             .filter(|a| !a.as_os_str().is_empty())
             .find_map(|a| self.root.canonicalize(a).ok());
-        let alias = cfg!(windows) && short_alias(&self.root, path);
+        let alias = short_alias(&self.root, path);
         if alias
             || path == Path::new(".")
             || repository(path)
@@ -686,6 +825,7 @@ impl Folder {
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
         let parts = parts(&r.path).ok_or(NtStatus::OBJECT_NAME_INVALID)?;
+        let _changing = self.write.then(|| self.changing()).transpose()?;
         let path: PathBuf = if parts.is_empty() {
             ".".into()
         } else {
@@ -781,17 +921,11 @@ impl Folder {
             if truncate {
                 file.set_len(0).map_err(status)?;
             }
-            // As for other files from a server (`rdp_files`): SmartScreen then asks.
-            // Best effort: a volume without alternate streams still gets the file.
-            #[cfg(windows)]
-            if found.is_none() || truncate {
-                // `.\`: a one-letter name before a colon would read as a drive.
-                let mut zone = Path::new(".").join(&path).into_os_string();
-                zone.push(":Zone.Identifier");
-                let _ = self.root.write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n");
-            }
             Some(file)
         };
+        // New contents: if the mark fails, the first write tries again.
+        let marked = (found.is_none() || truncate)
+            && file.as_ref().is_none_or(|f| mark(&self.root, &path, f));
         self.next = self.next.wrapping_add(1).max(1);
         while self.handles.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1).max(1);
@@ -801,7 +935,8 @@ impl Folder {
             file,
             change,
             delete,
-            listing: Vec::new(),
+            listing: None,
+            marked,
         };
         self.handles.insert(self.next, handle);
         self.open.fetch_add(1, Ordering::AcqRel);
@@ -817,6 +952,12 @@ impl Folder {
         let handle = self.handles.remove(&id).ok_or(NtStatus::INVALID_HANDLE)?;
         self.open.fetch_sub(1, Ordering::AcqRel);
         if handle.delete {
+            // The handle is gone, so a delete refused here would be lost: a lock held too
+            // long is gone without, as a missing lock file is.
+            let _changing = match self.changing() {
+                Err(e) if self.stopped() => return Err(e),
+                lock => lock.unwrap_or_default(),
+            };
             self.may_change(&handle.path)?;
             let dir = handle.file.is_none();
             drop(handle.file);
@@ -854,15 +995,37 @@ impl Folder {
         handle.file.as_mut().ok_or(NtStatus::INVALID_PARAMETER)
     }
 
+    /// The file is about to get the server's contents: not without the mark.
+    fn mark(&mut self, id: u32) -> Status<()> {
+        if self.handle(id)?.marked {
+            return Ok(());
+        }
+        // No rename by another session between finding the file and marking it. Only Windows
+        // marks by path.
+        let _changing = cfg!(windows).then(|| self.changing()).transpose()?;
+        let handle = self.handles.get_mut(&id).ok_or(NtStatus::INVALID_HANDLE)?;
+        if let Some(file) = &handle.file {
+            if !mark(&self.root, &handle.path, file) {
+                return Err(NtStatus::ACCESS_DENIED);
+            }
+            handle.marked = true;
+        }
+        Ok(())
+    }
+
     fn write_at(&mut self, id: u32, offset: u64, data: &[u8]) -> Status<u32> {
-        let budget = self.budget.clone();
         let file = self.writable(id)?;
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
         // A write far past the end grows the file by the gap too.
         let size = file.metadata().map_err(status)?.len();
-        budget.take(end.saturating_sub(size).max(data.len() as u64))?;
+        // Marked first: a write refused for the mark costs nothing.
+        self.mark(id)?;
+        self.budget
+            .take(end.saturating_sub(size).max(data.len() as u64))?;
+        let file = self.handle(id)?.file.as_mut();
+        let file = file.ok_or(NtStatus::INVALID_PARAMETER)?;
         file.seek(SeekFrom::Start(offset)).map_err(status)?;
         file.write_all(data).map_err(status)?;
         u32::try_from(data.len()).map_err(|_| NtStatus::INVALID_PARAMETER)
@@ -870,10 +1033,12 @@ impl Folder {
 
     fn resize(&mut self, id: u32, size: i64) -> Status<()> {
         let size = u64::try_from(size).map_err(|_| NtStatus::INVALID_PARAMETER)?;
-        let budget = self.budget.clone();
         let file = self.writable(id)?;
         let now = file.metadata().map_err(status)?.len();
-        budget.take(size.saturating_sub(now))?;
+        self.mark(id)?;
+        self.budget.take(size.saturating_sub(now))?;
+        let file = self.handle(id)?.file.as_mut();
+        let file = file.ok_or(NtStatus::INVALID_PARAMETER)?;
         file.set_len(size).map_err(status)
     }
 
@@ -881,6 +1046,7 @@ impl Folder {
         let from = self.handle(id)?.path.clone();
         let parts = parts(to).filter(|p| !p.is_empty());
         let to: PathBuf = parts.ok_or(NtStatus::OBJECT_NAME_INVALID)?.iter().collect();
+        let _changing = self.changing()?;
         self.may_change(&from)?;
         self.may_change(&to)?;
         if head(&to) {
@@ -895,7 +1061,16 @@ impl Folder {
             return Err(NtStatus::OBJECT_NAME_COLLISION);
         }
         self.root.rename(&from, &self.root, &to).map_err(status)?;
-        self.handle(id)?.path = to;
+        // Every handle of it, or below it: the download mark goes by path.
+        for handle in self.handles.values_mut() {
+            if let Some(rest) = below(&handle.path, &from, cfg!(windows)) {
+                handle.path.clone_from(&to);
+                // Joining nothing would add a separator.
+                if !rest.as_os_str().is_empty() {
+                    handle.path.push(rest);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -986,35 +1161,50 @@ impl Folder {
     }
 
     /// The names of `dir` that may be shown and match, in reverse order.
-    fn list(&self, dir: &Path, pattern: &str) -> Status<Vec<String>> {
+    fn list(&self, dir: &Path, pattern: &str) -> Status<Listing> {
         if pattern.len() > MAX_PATTERN {
             return Err(NtStatus::OBJECT_NAME_INVALID);
         }
-        let folded = folded(pattern);
-        let mut names = Vec::new();
-        for entry in self.root.read_dir(dir).map_err(status)? {
+        Ok(Listing {
+            pattern: folded(pattern),
+            dots: if pattern == "*" {
+                vec!["..", "."]
+            } else {
+                Vec::new()
+            },
+            entries: Some(self.root.read_dir(dir).map_err(status)?),
+        })
+    }
+
+    /// The next name to tell, with what is known about it.
+    fn next_listed(&self, dir: &Path, listing: &mut Listing) -> Status<Option<(String, Metadata)>> {
+        // `..` is told as the folder itself: nothing outside is looked at.
+        if let Some(dot) = listing.dots.pop() {
+            return Ok(Some((dot.into(), self.root.metadata(dir).map_err(status)?)));
+        }
+        let Some(entries) = &mut listing.entries else {
+            return Ok(None);
+        };
+        for entry in entries {
             if self.dead.load(Ordering::Acquire) {
                 return Err(NtStatus::CANCELLED);
             }
             let Ok(name) = entry.map_err(status)?.file_name().into_string() else {
                 continue;
             };
+            if !name_ok(&name) || !matches(&listing.pattern, &name) {
+                continue;
+            }
             // Links are followed here: one leading out of the folder has no metadata.
-            let shown = name_ok(&name)
-                && matches(&folded, &name)
-                && self
-                    .root
-                    .metadata(dir.join(&name))
-                    .is_ok_and(|m| m.is_file() || m.is_dir());
-            if shown {
-                names.push(name);
+            let Ok(m) = self.root.metadata(dir.join(&name)) else {
+                continue;
+            };
+            if m.is_file() || m.is_dir() {
+                return Ok(Some((name, m)));
             }
         }
-        names.sort_unstable_by(|a, b| b.cmp(a));
-        if pattern == "*" {
-            names.extend(["..".into(), ".".into()]);
-        }
-        Ok(names)
+        listing.entries = None;
+        Ok(None)
     }
 
     fn entry(
@@ -1024,30 +1214,30 @@ impl Folder {
         query: Option<&str>,
     ) -> Status<FileInformationClass> {
         let dir = self.handle(id)?.path.clone();
+        let new = query.is_some();
         if let Some(query) = query {
             if query.len() > MAX_PATH {
                 return Err(NtStatus::OBJECT_NAME_INVALID);
             }
             // Only the last part says what to list; the folder is the one that was opened.
             let pattern = query.rsplit('\\').next().filter(|p| !p.is_empty());
+            // A new listing replaces the old one; the other handles keep theirs.
+            self.handle(id)?.listing = None;
             let listing = self.list(&dir, pattern.unwrap_or("*"))?;
-            if listing.is_empty() {
-                return Err(NtStatus::NO_SUCH_FILE);
-            }
-            self.handle(id)?.listing = listing;
+            self.handle(id)?.listing = Some(listing);
         }
-        let (name, m) = loop {
-            let name = self.handle(id)?.listing.pop();
-            let name = name.ok_or(NtStatus::NO_MORE_FILES)?;
-            // `..` is told as the folder itself: nothing outside is looked at.
-            let at = if name == "." || name == ".." {
-                dir.clone()
+        let mut listing = self.handle(id)?.listing.take();
+        let next = match &mut listing {
+            Some(listing) => self.next_listed(&dir, listing),
+            None => Ok(None),
+        };
+        self.handle(id)?.listing = listing;
+        let Some((name, m)) = next? else {
+            return Err(if new {
+                NtStatus::NO_SUCH_FILE
             } else {
-                dir.join(&name)
-            };
-            if let Ok(m) = self.root.metadata(at) {
-                break (name, m);
-            }
+                NtStatus::NO_MORE_FILES
+            });
         };
         let f = facts(&m, &name);
         Ok(match *class {
@@ -1316,6 +1506,8 @@ mod tests {
             next: 0,
             open: Arc::default(),
             budget: budget(limit),
+            locked: Arc::default(),
+            lock: Some(dir.path().join("lock")),
         };
         (dir, folder, shared)
     }
@@ -1341,6 +1533,16 @@ mod tests {
     fn delete(f: &mut Folder, id: u32) -> Status<()> {
         let yes = FileDispositionInformation { delete_pending: 1 };
         f.set(id, &FileInformationClass::Disposition(yes))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_the_server_writes_is_quarantined() {
+        let (dir, mut f, _) = folder(true, 1 << 20);
+        open(&mut f, r"\new.command", WRITE, Disposition::FILE_CREATE).unwrap();
+        let mut value = [0u8; 64];
+        let made = dir.path().join("share/new.command");
+        rustix::fs::getxattr(made, "com.apple.quarantine", &mut value).unwrap();
     }
 
     #[test]
@@ -1464,7 +1666,7 @@ mod tests {
             let config = open(&mut f, r"\link\config", WRITE, Disposition::FILE_OPEN);
             let written = config.and_then(|id| f.write_at(id, 0, b"x"));
             assert_eq!(written, Err(NtStatus::ACCESS_DENIED));
-            let listed = f.list(Path::new("."), "*").unwrap();
+            let listed = names(&f, "*");
             assert!(listed.contains(&"a.txt".to_string()));
             assert!(!listed.iter().any(|n| ["abs", "rel", "up"].contains(&&**n)));
 
@@ -1594,7 +1796,14 @@ mod tests {
         std::fs::write(dir.path().join("share/long~1"), "x").unwrap();
         assert!(!short_alias(&f.root, Path::new("long~1")));
         assert!(!short_alias(&f.root, Path::new("new~1")));
-        for path in [".g\u{ad}it", ".git\u{2060}", ".h\u{e0001}g"] {
+        for path in [
+            r".sl",
+            ".JJ",
+            "sl~1",
+            ".g\u{ad}it",
+            ".git\u{2060}",
+            ".h\u{e0001}g",
+        ] {
             assert!(repository(Path::new(path)), "{path:?}");
         }
     }
@@ -1667,5 +1876,139 @@ mod tests {
         }
         drives.refuser().refuse(&piece);
         assert_eq!(status(&answers(1)[0]), over);
+    }
+
+    /// As a file server's mangled name: another name for the same file, not listed as such.
+    /// Every name of a listing of the shared folder itself.
+    fn names(f: &Folder, pattern: &str) -> Vec<String> {
+        let mut listing = f.list(Path::new("."), pattern).unwrap();
+        std::iter::from_fn(|| f.next_listed(Path::new("."), &mut listing).unwrap())
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn a_listing_is_read_as_it_is_asked_for() {
+        let (dir, f, _) = folder(false, 0);
+        for i in 0..300 {
+            std::fs::write(dir.path().join(format!("share/{i}.log")), "x").unwrap();
+        }
+        assert_eq!(names(&f, "*.log").len(), 300);
+        let all = names(&f, "*");
+        assert_eq!(all[..2], [".", ".."]);
+        assert!(all.len() >= 302);
+        assert!(names(&f, "none.*").is_empty());
+    }
+
+    #[test]
+    fn a_tilde_name_that_is_listed_as_written_is_no_alias() {
+        let (dir, f, _) = folder(true, 0);
+        std::fs::write(dir.path().join("share/a~b"), "x").unwrap();
+        assert!(!short_alias(&f.root, Path::new("a~b")));
+    }
+
+    #[test]
+    fn an_old_file_is_marked_once_the_server_changes_it() {
+        let (_dir, mut f, _) = folder(true, 1 << 20);
+        let id = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        assert!(!f.handles[&id].marked, "opening alone changes nothing");
+        f.write_at(id, 0, b"x").unwrap();
+        assert!(f.handles[&id].marked);
+        let id = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        f.resize(id, 0).unwrap();
+        assert!(f.handles[&id].marked);
+    }
+
+    #[test]
+    fn a_rename_moves_the_other_handles_too() {
+        let (_dir, mut f, _) = folder(true, 1 << 20);
+        let other = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        let id = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        rename(&mut f, id, r"\b.txt").unwrap();
+        assert_eq!(f.handles[&other].path, Path::new("b.txt"));
+        f.write_at(other, 0, b"x").unwrap();
+    }
+
+    #[test]
+    fn another_session_does_not_rename_between_the_check_and_the_open() {
+        let (_dir, mut f, _) = folder(true, 1 << 20);
+        let other = f.changing().unwrap().expect("the lock file");
+        let thread = std::thread::spawn(move || {
+            open(&mut f, "a.txt", WRITE, Disposition::FILE_OVERWRITE).map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!thread.is_finished(), "waits for the other session");
+        drop(other);
+        assert_eq!(thread.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_held_lock_is_waited_for_only_so_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let limit = Duration::from_millis(50);
+        let go = || false;
+        let held = wait_lock(&path, limit, &go)
+            .unwrap()
+            .expect("the lock file");
+        assert_eq!(
+            wait_lock(&path, limit, &go).unwrap_err(),
+            NtStatus::ACCESS_DENIED
+        );
+        // Told to stop: not waited for to the end.
+        let since = std::time::Instant::now();
+        assert!(wait_lock(&path, Duration::from_secs(60), &|| true).is_err());
+        assert!(since.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(wait_lock(&path, limit, &go).unwrap().is_some());
+    }
+
+    #[test]
+    fn each_shared_folder_has_a_lock_of_its_own() {
+        assert_eq!(lock_file("/a"), lock_file("/A"));
+        assert_ne!(lock_file("/a"), lock_file("/b"));
+    }
+
+    #[test]
+    fn a_lock_held_too_long_does_not_forget_a_delete() {
+        let (dir, mut f, _) = folder(true, 1 << 20);
+        let id = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        delete(&mut f, id).unwrap();
+        let _other = f.changing().unwrap().expect("the lock file");
+        f.close(id).unwrap();
+        assert!(!dir.path().join("share/a.txt").exists());
+    }
+
+    #[test]
+    fn a_file_locked_while_waiting_for_another_session_is_not_changed() {
+        let (_dir, mut f, _) = folder(true, 1 << 20);
+        let locked = Arc::clone(&f.locked);
+        let other = f.changing().unwrap().expect("the lock file");
+        let thread = std::thread::spawn(move || {
+            open(&mut f, "a.txt", WRITE, Disposition::FILE_OVERWRITE).map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        locked.store(true, Ordering::Release);
+        drop(other);
+        assert_eq!(thread.join().unwrap(), Err(NtStatus::ACCESS_DENIED));
+    }
+
+    #[test]
+    fn paths_below_a_renamed_one_are_found() {
+        let below = |path, from, any| below(Path::new(path), Path::new(from), any);
+        assert_eq!(below("a/b", "a", false), Some("b".into()));
+        assert_eq!(below("a", "a", false), Some("".into()));
+        assert_eq!(below("ab", "a", true), None);
+        assert_eq!(below("Dir/x", "dir", false), None);
+        assert_eq!(below("Dir/x", "dir", true), Some("x".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_marked_is_not_written() {
+        let (_dir, mut f, _) = folder(true, 1 << 20);
+        let id = open(&mut f, "a.txt", WRITE, Disposition::FILE_OPEN).unwrap();
+        f.handles.get_mut(&id).unwrap().path = "gone.txt".into();
+        assert_eq!(f.write_at(id, 0, b"x"), Err(NtStatus::ACCESS_DENIED));
     }
 }

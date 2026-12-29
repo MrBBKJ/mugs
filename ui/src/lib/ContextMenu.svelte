@@ -53,7 +53,8 @@
     top = y;
     await tick();
     // Keep the whole menu on screen.
-    const r = menu.getBoundingClientRect();
+    // Layout size: a bounding box would be of the menu still scaled down, so too small.
+    const r = { width: menu.offsetWidth, height: menu.offsetHeight };
     const fits = x + r.width + 4 <= window.innerWidth;
     left = Math.max(4, sub && !fits ? sub.flip - r.width : Math.min(x, window.innerWidth - r.width - 4));
     top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4));
@@ -93,9 +94,9 @@
   /** Opens item `i`'s submenu next to its button; `focus`: from the keyboard or a click. */
   function show(i: number, button: HTMLElement, focus: boolean) {
     if (open?.i === i && !focus) return;
-    const r = button.getBoundingClientRect();
-    const m = menu.getBoundingClientRect();
-    open = { i, x: m.right - 2, y: r.top - 5, flip: m.left + 2, focus };
+    // Layout numbers, as above: this menu may still be growing when the submenu opens.
+    const y = top + menu.clientTop + button.offsetTop - menu.scrollTop - 5;
+    open = { i, x: left + menu.offsetWidth - 2, y, flip: left + 2, focus };
   }
 
   /** Back from a submenu: focus returns to the item that opened it. */
@@ -179,7 +180,8 @@
   .heading { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
   /* Under a heading in a menu without icons; with icons the empty icon column already sets them in line. */
   .indent { padding-left: calc(var(--space-3) + 12px); }
-  .rich { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 12px; white-space: normal; }
+  /* Grows with a help text that wraps. */
+  .rich { height: auto; min-height: 48px; display: flex; align-items: center; gap: 12px; padding: 6px 12px; white-space: normal; }
   .rich.checked { background: var(--selection); }
   .rich .text { flex: 1; display: flex; flex-direction: column; gap: 2px; }
   .rich .label { font-weight: 500; }

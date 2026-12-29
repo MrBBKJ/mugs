@@ -1,19 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, AUTO_LOCK_CHOICES, type FileSettings, type YubiKeyView } from './api';
+  import { api, AUTO_LOCK_CHOICES, type BackupView, type FileSettings, type YubiKeyView } from './api';
+  import BackupsPanel from './BackupsPanel.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import ExportDialog from './ExportDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
   import PasswordWindow from './PasswordWindow.svelte';
   import { t } from './i18n';
 
-  let { onswitched, folders, dirty, onimported }: {
+  let { onswitched, folders, dirty, onimported, onstale }: {
     /** Folders an import can go into. */
     folders: { id: string; label: string }[];
     /** The dialog holds unsaved changes. */
     dirty: boolean;
-    /** An export file was imported: everything shown here is out of date. */
+    /** An export file was imported or a copy restored: everything shown here is out of date. */
     onimported: () => void;
+    /** The file was found changed under the dialog: the tree is read again, settings stay. */
+    onstale: () => void;
     /** Another vault file was opened: the app is locked now. */
     onswitched: () => void;
   } = $props();
@@ -23,6 +26,7 @@
   let error = $state('');
   let done = $state('');
   let keys = $state<YubiKeyView[]>([]);
+  let backups = $state<BackupView[] | null>(null);
   /** Asking before the previous version's folder is removed. */
   let removingOld = $state(false);
   /** Which password window is open. */
@@ -35,6 +39,17 @@
   async function load() {
     settings = await api.fileSettings();
     keys = await api.yubikeyList().catch(() => []);
+    // Its own catch: a change already made (a new password) must not be reported as failed.
+    await loadBackups();
+  }
+
+  async function loadBackups() {
+    try {
+      return (backups = await api.vaultBackups());
+    } catch (e) {
+      error = String(e);
+      return (backups = null);
+    }
   }
 
   onMount(async () => {
@@ -99,6 +114,8 @@
       <button type="button" disabled={busy} onclick={() => (dirty ? (askOther = true) : openOther())}>{t('settings.file.openOther')}</button>
     </div>
   </section>
+
+  <BackupsPanel {backups} disabled={dirty || busy} reload={loadBackups} onrestored={onimported} onmoved={onstale} />
 
   <section class="set">
     <h3>{t('settings.file.transfer')}</h3>

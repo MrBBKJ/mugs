@@ -10,6 +10,9 @@ type Work =
     /** Dragged into the page: its files, held until the job ends. */
     files?: (File | undefined)[] };
 export type Job = Work & { n: number };
+/** A job that ended (without its files: they are not held any longer). */
+export type Finished = { n: number; kind: Job['kind']; label: string; ok: boolean };
+const KEPT = 50;
 
 export class Transfers {
   /** The first one is running (or asks about replacing). */
@@ -22,6 +25,8 @@ export class Transfers {
   /** Counts finished uploads, with the folder of the last: the panel reads it again. */
   uploaded = $state({ n: 0, dir: '' });
   waiting = $derived(this.jobs.slice(1));
+  /** Newest last. */
+  finished = $state<Finished[]>([]);
   private next = 1;
   private running = false;
 
@@ -38,6 +43,22 @@ export class Transfers {
     const job = this.jobs.find((j, i) => i > 0 && j.n === n);
     if (job) api.sftpForget(this.id, job.batch).catch(() => {});
     this.jobs = this.jobs.filter((j, i) => i === 0 || j.n !== n);
+  }
+
+  /** Stops the running job (or answers its question with "no"). */
+  stop() {
+    if (this.replaceAsk) this.answerReplace(false);
+    else if (this.jobs.length) api.sftpCancel(this.id).catch(() => {});
+  }
+
+  /** The waiting ones first, so that none of them starts. */
+  cancelAll() {
+    for (const job of [...this.waiting]) this.remove(job.n);
+    this.stop();
+  }
+
+  private end({ n, kind, label }: Job, ok: boolean) {
+    this.finished = [...this.finished, { n, kind, label, ok }].slice(-KEPT);
   }
 
   answerReplace(yes: boolean) {
@@ -81,6 +102,8 @@ export class Transfers {
           this.done = t('session.sftp.downloaded', { n: r.saved, folder: r.folder }) + (r.skipped.length ? ' ' + t('session.sftp.skipped', { list: r.skipped.join(', ') }) : '');
         } else {
           const r = await api.sftpUpload(this.id, job.dir, job.batch, job.replace, feed);
+          // Forgotten meanwhile (another file): nothing left to ask about.
+          if (this.jobs[0] !== job) break;
           if (r.total) {
             this.replaceAsk = { names: r.exists, total: r.total };
             asking.push(this);
@@ -89,7 +112,9 @@ export class Transfers {
           this.done = t('session.sftp.uploaded', { n: r.sent });
           this.uploaded = { n: this.uploaded.n + 1, dir: job.dir };
         }
+        this.end(job, true);
       } catch (e) {
+        this.end(job, false);
         // This one failed; the ones behind it still get their turn.
         this.error += (this.error ? '\n' : '') + `${job.label}: ${unreadable ? t('session.sftp.unreadable', { name: unreadable }) : String(e)}`;
       } finally {
@@ -107,6 +132,16 @@ export class Transfers {
 export const asking = $state<Transfers[]>([]);
 
 const all = new Map<number, Transfers>();
+
+/** Another file was opened: no queue, name or question of the old sessions stays. */
+export function forgetTransfers() {
+  for (const q of all.values()) {
+    q.jobs = [];
+    q.replaceAsk = null;
+  }
+  all.clear();
+  asking.length = 0;
+}
 
 /** The queue of session `id` (session ids are never used twice). */
 export function transfers(id: number): Transfers {

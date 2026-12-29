@@ -1,8 +1,9 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { isDesktop, PROTOCOLS, type TreeNode } from './api';
+  import Mug from './Mug.svelte';
+  import { api, PROTOCOLS, type TreeNode } from './api';
   import { TAB_COLORS } from './vt';
-  import { when, type Recent } from './recent';
+  import { ago, when, type Recent } from './recent';
   import type { Workspace } from './workspaces';
   import { shortcuts, type ActionId } from './shortcuts.svelte';
   import { t, type Key } from './i18n';
@@ -10,25 +11,44 @@
   /** What the start screen shows of a host. */
   export type HostBrief = { name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor'] };
 
-  /** The session area with no tab open: hosts used last, tabs to open again, saved layouts, shortcuts. */
-  let { recent, reopen, host, sidebarOpen, onsidebar, empty, onnew, onimport, onconnect, onrestore, ondismiss, workspaces, onworkspace }: {
+  /** The session area with no tab open: quick connect, hosts used last, tabs to open again, saved layouts, shortcuts. */
+  let { recent, first, reopen, host, sidebarOpen, onsidebar, empty, onnew, onimport, onconnect, onquick, onrestore, ondismiss, workspaces, onworkspace }: {
     recent: Recent[];
+    /** The first hosts of the tree, shown while none was used yet. */
+    first: string[];
     /** Hosts of the tabs open last time (offered once after unlocking). */
     reopen: string[];
     host: (id: string) => HostBrief;
     sidebarOpen: boolean;
     onsidebar: () => void;
-    /** No host at all: offer a new one or an import. */
+    /** No host at all: offer quick connect, a new one or an import. */
     empty: boolean;
     onnew: () => void;
     onimport: () => void;
     onconnect: (id: string) => void;
+    onquick: (text: string) => Promise<'done' | 'bad' | 'failed'>;
     onrestore: () => void;
     ondismiss: () => void;
     /** Saved working layouts that have something to open. */
     workspaces: Workspace[];
     onworkspace: (w: Workspace) => void;
   } = $props();
+
+  const rows: { id: string; at?: number }[] = $derived(recent.length ? recent : first.map((id) => ({ id })));
+  // The tree has no user names: each shown row asks for its own.
+  let users = $state<Record<string, string>>({});
+  $effect(() => {
+    for (const { id } of rows) api.details(id).then((d) => (users[id] = d.own.username ?? ''), () => {});
+  });
+
+  let text = $state('');
+  let bad = $state(false);
+  let field: HTMLInputElement | undefined = $state();
+  async function quick(e: SubmitEvent) {
+    e.preventDefault();
+    if (!text.trim()) return field?.focus();
+    if ((await onquick(text)) === 'bad') bad = !!text.trim();
+  }
 
   /** Up and down move between the rows of the recent hosts (Tab enters the list, Enter connects). */
   function arrows(e: KeyboardEvent) {
@@ -45,41 +65,47 @@
 <section class="start" aria-labelledby="start-title">
   <div class="start-in">
     {#if empty}
-      <h1 id="start-title">{t('main.noHosts')}</h1>
-      <div class="actions">
-        <button type="button" class="primary" onclick={onnew}><Icon name="plus" size={15} /> {t('main.newHost')}</button>
-        <button type="button" onclick={onimport}><Icon name="download" size={15} /> {t('main.importHosts')}</button>
-      </div>
+      <Mug level={1} steam />
+      <h1 id="start-title" class="sr-only">{t('main.noHosts')}</h1>
     {:else}
-      <h1 id="start-title">{t(recent.length ? 'main.start.recent' : 'main.start.noRecent')}</h1>
-      {#if !sidebarOpen}<p><button type="button" onclick={onsidebar}>{t('main.showTree')}</button></p>{/if}
-      {#if reopen.length}
-        <div class="reopen">
-          <span><Icon name="history" size={16} /> {t('main.start.lastOpen', { names: reopen.map((h) => host(h).name).join(', ') })}</span>
-          <button type="button" class="primary" onclick={onrestore}>{t('main.start.reopen', { n: reopen.length })}</button>
-          <button type="button" onclick={ondismiss}>{t('main.start.notNow')}</button>
-        </div>
-      {/if}
-      {#if recent.length}
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <ul class="recent" aria-label={t('main.start.recentList')} onkeydown={arrows}>
-          {#each recent as r (r.id)}
-            {const n = $derived(host(r.id))}
-            {const color = $derived(n.tabColor ? TAB_COLORS[n.tabColor] : null)}
-            <li>
-              <button type="button" class={['recent-host', { colored: !!color?.css }]} onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
-                aria-label={t('main.start.connect', { name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address: n.address ?? '', color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '', when: when(r.at) })}>
-                <span class="recent-icon" aria-hidden="true"><Icon name={isDesktop(n.protocol) ? 'monitor' : 'terminal'} size={16} /></span>
-                <span class="recent-name"><span class="ellipsis">{n.name}</span></span>
-                <span class="recent-addr ellipsis">{n.address}</span>
-                <span class="recent-proto">{PROTOCOLS[n.protocol ?? 'ssh'].label}</span>
-                <span class="recent-when ellipsis">{when(r.at)}</span>
-              </button>
-            </li>
-          {/each}
-        </ul>
-      {/if}
+      <h1 id="start-title" class="sr-only">{t(recent.length ? 'main.start.recent' : 'main.start.hosts')}</h1>
+      {#if !sidebarOpen}<button type="button" onclick={onsidebar}>{t('main.showTree')}</button>{/if}
     {/if}
+    <form class={['quick', { bad }]} onsubmit={quick}>
+      <input bind:this={field} bind:value={text} placeholder="user@host" aria-label={t('main.quick')} aria-invalid={bad} title={t('main.quick')}
+        maxlength="400" autocomplete="off" autocapitalize="off" spellcheck="false" oninput={() => (bad = false)} />
+      <button type="submit" class="primary">{t('main.connect')}</button>
+    </form>
+    {#if !empty && reopen.length}
+      <div class="reopen">
+        <span><Icon name="history" size={16} /> {t('main.start.lastOpen', { names: reopen.map((h) => host(h).name).join(', ') })}</span>
+        <button type="button" class="primary" onclick={onrestore}>{t('main.start.reopen', { n: reopen.length })}</button>
+        <button type="button" onclick={ondismiss}>{t('main.start.notNow')}</button>
+      </div>
+    {/if}
+    {#if !empty && rows.length}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <ul class="recent" aria-label={t(recent.length ? 'main.start.recentList' : 'main.start.hosts')} onkeydown={arrows}>
+        {#each rows as r (r.id)}
+          {const n = $derived(host(r.id))}
+          {const color = $derived(n.tabColor ? TAB_COLORS[n.tabColor] : null)}
+          {const address = $derived(users[r.id] ? `${users[r.id]}@${n.address}` : (n.address ?? ''))}
+          {const about = $derived({ name: n.name, protocol: PROTOCOLS[n.protocol ?? 'ssh'].label, address, color: color?.css ? `, ${t('main.colorOf', { color: color.label.toLowerCase() })}` : '' })}
+          <li>
+            <button type="button" class={['recent-host', { colored: !!color?.css }]} onclick={() => onconnect(r.id)} style:--host-color={color?.css ?? null}
+              aria-label={r.at === undefined ? t('main.start.connectHost', about) : t('main.start.connect', { ...about, when: when(r.at) })}>
+              <span class="tile" aria-hidden="true">{about.protocol}</span>
+              <span class="recent-text"><span class="recent-name ellipsis">{n.name}</span><span class="recent-addr ellipsis">{address}</span></span>
+              {#if r.at !== undefined}<span class="recent-when" title={when(r.at)}>{ago(r.at)}</span>{/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <div class="actions">
+      <button type="button" onclick={onnew}>{t('main.newHost')}</button>
+      <button type="button" onclick={onimport}>{t('main.start.import')}</button>
+    </div>
     {#if workspaces.length}
       <h2 id="start-workspaces">{t('main.workspace.title')}</h2>
       <ul class="workspaces" aria-labelledby="start-workspaces">
@@ -98,37 +124,56 @@
 
 <style>
   .start > :global(*) { animation: rise-in var(--dur-enter) var(--ease-move); }
-  .start { height: 100%; overflow: auto; display: flex; justify-content: center; padding: 96px 32px 32px; }
-  .start-in { width: 100%; max-width: 640px; display: flex; flex-direction: column; gap: 8px; }
-  .start h1 { margin: 0 0 16px 16px; font-size: var(--text-xl); font-weight: 600; letter-spacing: 0; }
-  .actions { display: flex; gap: 8px; margin-left: 16px; }
-  .actions button { display: flex; align-items: center; gap: 8px; }
-  .start p { margin: 0 0 0 16px; }
+  .start { height: 100%; overflow: auto; display: flex; justify-content: center; padding: 32px; }
+  /* One centred column (`margin: auto`, so a small window still scrolls to its top). */
+  .start-in { --control-h: 36px; width: 100%; max-width: 420px; margin: auto; display: flex; flex-direction: column; align-items: center; gap: 18px; }
+  .start-in > :global(.mug) { width: 72px; height: 72px; flex: none; }
+  .start-in > :global(.mug .fill) { opacity: 0.4; }
+  .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  .actions button { height: var(--control-h); padding: 0 14px; }
+  .actions button:not(:hover) { background: none; }
   .reopen {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px;
+    width: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px;
     border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
   }
-  .reopen span { flex: 1; min-width: 200px; display: flex; align-items: center; gap: 8px; color: var(--fg-muted); }
-  /* The last hosts as a list: one 44 px row each, columns line up from row to row. */
-  .recent { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-  .recent-host {
-    width: 100%; height: 44px; display: grid; grid-template-columns: 20px minmax(72px, 1.2fr) minmax(0, 1fr) 52px 104px; align-items: center;
-    gap: 12px; padding: 0 16px; text-align: left; border: 1px solid transparent; border-radius: var(--radius); background: none; font-weight: 400;
+  .reopen span { flex: 1 0 100%; min-width: 0; display: flex; align-items: center; gap: 8px; color: var(--fg-muted); }
+  .recent { width: 100%; list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  /* A low window keeps the shortcuts in view: a shorter list, tighter gaps. */
+  @media (max-height: 560px) {
+    .start { padding: 16px; }
+    .start-in { gap: 12px; }
+    .recent li:nth-child(n + 4) { display: none; }
   }
-  .recent-host:hover:not(:disabled) { background: var(--muted); }
-  /* The host's colour, as in the tree (red ones also get the warning icon). */
+  .recent-host {
+    width: 100%; height: auto; display: flex; align-items: center; gap: 12px; padding: 8px 10px; text-align: left;
+    border: 1px solid transparent; border-radius: 10px; background: none; font-weight: 400;
+  }
+  .recent li:first-child .recent-host, .recent-host:hover:not(:disabled) { background: var(--muted); }
+  /* The host's colour, as in the tree. */
   .recent-host.colored { box-shadow: inset 3px 0 0 var(--host-color); }
-  .recent-name { display: flex; align-items: center; gap: 4px; min-width: 0; font-weight: 500; }
+  .tile {
+    flex: none; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px;
+    background: var(--plate); color: var(--plate-ink); font-size: 11px; font-weight: 600;
+  }
+  /* The first row is on --muted, close to --plate: its tile keeps an edge. */
+  .recent li:first-child .tile { box-shadow: 0 0 0 1px var(--border); }
+  .recent-text { flex: 1; min-width: 0; display: grid; }
+  .recent-name { font-weight: 500; }
   .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .recent-icon { display: grid; place-items: center; color: var(--fg-muted); }
-  .recent-addr, .recent-proto, .recent-when { color: var(--fg-muted); font-size: var(--text-sm); }
-  .recent-when { text-align: right; font-variant-numeric: tabular-nums; }
-  .start h2 { margin: 16px 0 0 16px; font-size: var(--text-md); font-weight: 600; }
-  .workspaces { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 0 16px; padding: 0; }
+  .recent-addr, .recent-when { color: var(--fg-muted); }
+  .recent-when { flex: none; font-size: var(--text-sm); }
+  .start h2 { margin: 0 0 -10px; font-size: var(--text-md); font-weight: 600; }
+  .workspaces { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 0; padding: 0; }
   .workspaces li { max-width: 100%; }
   .workspaces button { display: flex; align-items: center; gap: 8px; max-width: 100%; }
-  .chips { list-style: none; display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 24px 0 0 16px; padding: 0; color: var(--fg-muted); font-size: var(--text-sm); }
-  .chips li { display: inline-flex; align-items: center; gap: 8px; }
+  .chips { list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 18px; margin: 0; padding: 0; color: var(--fg-muted); font-size: var(--text-help); }
+  .chips li { display: inline-flex; align-items: center; gap: 4px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); }
+  .quick { width: 100%; display: flex; gap: 8px; padding: 6px 6px 6px 14px; border: 1px solid var(--border); border-radius: 10px; }
+  .quick:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .quick.bad { border-color: var(--danger); }
+  .quick input { flex: 1; min-width: 0; height: var(--control-h); padding: 0; border: 0; background: none; }
+  .quick button { height: var(--control-h); padding: 0 14px; }
   kbd {
     font: 500 12px var(--font-ui); color: var(--fg-muted); border: 1px solid var(--border); border-radius: var(--radius-sm);
     padding: 1px 6px; white-space: nowrap;

@@ -5,6 +5,7 @@
   import Unlock from './lib/Unlock.svelte';
   import ConfirmDialog from './lib/ConfirmDialog.svelte';
   import { t } from './lib/i18n';
+  import { forgetTransfers } from './lib/transfers.svelte';
 
   // A chunk of its own: the unlock screen paints without the terminals' code.
   const mainView = import('./lib/Main.svelte');
@@ -20,11 +21,18 @@
   let shown = $state(false);
   let mainKey = $state(0);
   $effect(() => { if (status?.unlocked) shown = true; });
-  function switched() {
+  /** Drops the main window with everything of its sessions. */
+  function forgetMain() {
     shown = false;
     mainKey++;
+    forgetTransfers();
+  }
+  function switched() {
+    forgetMain();
     refresh();
   }
+  // Another file: a new lock screen, so no password, warning or copy of the previous one stays.
+  const vaultKey = $derived(`${status?.exists} ${status?.path}`);
   let lockDialog = $state<HTMLDialogElement>();
   // A modal dialog: on top of everything (also the page's own dialogs), the rest inert.
   $effect(() => {
@@ -35,7 +43,10 @@
 
   async function refresh() {
     try {
-      status = await api.status();
+      const next = await api.status();
+      // Unlocked as another vault: the backend closed the sessions, their tabs go too.
+      if (status && next.sessionsEpoch !== status.sessionsEpoch) forgetMain();
+      status = next;
     } catch (e) {
       error = String(e);
     }
@@ -59,9 +70,14 @@
         break;
       case 'foreign':
         fileState.notice = t('main.file.foreign');
+        fileState.fix = 'lock';
         break;
       case 'otherVersion':
         fileState.notice = t('main.file.otherVersion');
+        fileState.fix = 'update';
+        break;
+      case 'oldCopies':
+        fileState.notice = t('main.file.oldCopies', { count: e.count });
         break;
       case 'quitAsked':
         quitAsk = e.sessions;
@@ -113,11 +129,15 @@
          (Chromium lets a second Esc close it despite preventDefault): opened again at once. -->
     <dialog class="lock-screen" bind:this={lockDialog} aria-label={t('main.locked')} oncancel={(e) => e.preventDefault()}
       onclose={() => { if (status && !status.unlocked) lockDialog?.showModal(); }}>
-      <Unlock {status} reason={lockReason} onunlocked={() => { lockReason = ''; lastPing = 0; refresh(); }} onswitched={(note) => { lockReason = note ?? ''; switched(); }} />
+      {#key vaultKey}
+        <Unlock {status} reason={lockReason} onunlocked={() => { lockReason = ''; lastPing = 0; refresh(); }} onswitched={(note) => { lockReason = note ?? ''; switched(); }} />
+      {/key}
     </dialog>
   {/if}
 {:else if status}
-  <Unlock {status} reason={lockReason} onunlocked={() => { lockReason = ''; lastPing = 0; refresh(); }} onswitched={(note) => { lockReason = note ?? ''; switched(); }} />
+  {#key vaultKey}
+    <Unlock {status} reason={lockReason} onunlocked={() => { lockReason = ''; lastPing = 0; refresh(); }} onswitched={(note) => { lockReason = note ?? ''; switched(); }} />
+  {/key}
 {/if}
 
 <style>

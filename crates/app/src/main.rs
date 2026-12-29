@@ -38,6 +38,10 @@ mod vnc;
 mod window_state;
 mod yubikey;
 
+/// Small freed blocks are wiped (crate `wipe`).
+#[global_allocator]
+static ALLOC: wipe::Wiping = wipe::Wiping(std::alloc::System);
+
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -94,16 +98,50 @@ fn window_notify_test<R: tauri::Runtime>(window: tauri::Window<R>) {
 }
 
 fn show_notification<R: tauri::Runtime>(window: &tauri::Window<R>, title: String, body: String) {
-    use tauri_plugin_notification::NotificationExt as _;
     let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     let short = |s: String| s.chars().take(200).collect::<String>();
-    let _ = window
-        .app_handle()
-        .notification()
-        .builder()
-        .title(short(title))
-        .body(short(body))
-        .show();
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .summary(&short(title))
+        .body(&short(body))
+        .auto_icon();
+    // The installed program's id (its shortcut carries it); a build in target/ has none, and
+    // Windows shows no toast for an unknown one.
+    #[cfg(windows)]
+    if let Ok(exe) = tauri::utils::platform::current_exe()
+        && let Some(dir) = exe.parent()
+        && !(dir.ends_with("target/debug") || dir.ends_with("target/release"))
+    {
+        notification.app_id(&window.config().identifier);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = notify_rust::set_application(if tauri::is_dev() {
+        "com.apple.Terminal"
+    } else {
+        &window.config().identifier
+    });
+    // Sending blocks, and commands run on the UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _sent = notification.show();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Ok(handle) = _sent {
+            keep(handle);
+        }
+    });
+}
+
+/// GNOME closes a notification once the D-Bus connection that sent it is gone, and each handle
+/// owns one.
+/// shortcut: only the last 8 stay open, older ones close; share one connection if that matters.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn keep(handle: notify_rust::NotificationHandle) {
+    use std::collections::VecDeque;
+    static SHOWN: Mutex<VecDeque<notify_rust::NotificationHandle>> = Mutex::new(VecDeque::new());
+    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    shown.push_back(handle);
+    if shown.len() > 8 {
+        shown.pop_front();
+    }
 }
 
 /// Only the app's own pages may load in the webview. Stops e.g. an HTML file dropped
@@ -174,6 +212,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         store::quick_host,
         sessions::serial_ports,
         sessions::session_write,
+        sessions::session_send_shown,
+        sessions::session_as_sent,
         sessions::clipboard_text,
         sessions::clipboard_set,
         sessions::session_resize,
@@ -189,6 +229,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         yubikey::vault_unlock_yubikey,
         file::vault_copies,
         file::vault_restore,
+        file::vault_backups,
+        file::vault_restore_backup,
         sessions::session_log,
         store::keymaps_get,
         store::keymap_save,
@@ -205,6 +247,9 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         import::import_apply,
         export::export_save,
         sftp::sftp_list,
+        sftp::sftp_mkdir,
+        sftp::sftp_rename,
+        sftp::sftp_remove,
         sftp::sftp_cwd,
         sftp::sftp_pick_download,
         sftp::sftp_download,
@@ -230,6 +275,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         rdp::rdp_graphics_cards,
         embed::rdp_embed_place,
         file::vault_events,
+        rdp_window::minimized_events,
         file::vault_activity,
         file::vault_conflict,
         file::vault_resolve,
@@ -262,7 +308,6 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         rdp_window::rdp_window_scaling,
         rdp_window::rdp_monitors,
         rdp_window::rdp_monitors_open,
-        file::settings_rdp_monitors,
         file::app_quit,
         sessions::session_log_auto,
         file::vault_move,
@@ -282,6 +327,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .build();
     builder
         .plugin(guard)
+        .manage(rdp_window::Minimized::default())
+        .on_window_event(rdp_window::tell_minimized)
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started
                 && let Some(s) = webview.try_state::<sessions::Sessions>()
@@ -350,7 +397,6 @@ fn main() {
     with_commands(tauri::Builder::default())
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             if let Some(root) = sessions::staging_root(app.handle()) {
                 rdp_files::clear_staging(&root);
@@ -591,6 +637,18 @@ mod ipc_tests {
             Some("2x".into())
         );
         call(&own, "vault_activity", json!({})).unwrap();
+        // The page hears that its window was minimized, and no other events.
+        let events = json!({ "events": "__CHANNEL__:2" });
+        call(&own, "minimized_events", events).unwrap();
+        for window in [&own, &w] {
+            let listen = json!({
+                "event": "tauri://drag-drop",
+                "target": { "kind": "Any" },
+                "handler": 1,
+            });
+            let err = call(window, "plugin:event|listen", listen).unwrap_err();
+            assert!(err.to_string().contains("not allowed"), "{err}");
+        }
         call(&own, "rdp_visible", json!({ "id": id, "visible": true })).unwrap();
         call(&own, "rdp_keygrab", json!({ "id": null })).unwrap();
 
@@ -608,11 +666,7 @@ mod ipc_tests {
         denied("session_close", json!({ "id": id }));
         denied("rdp_window_open", json!({ "id": id }));
         denied("rdp_monitors_open", json!({ "id": id }));
-        denied("rdp_monitors", json!({ "host": host }));
-        denied(
-            "settings_rdp_monitors",
-            json!({ "host": host, "all": true }),
-        );
+        denied("rdp_monitors", json!({}));
         denied(
             "settings_rdp_scaling",
             json!({ "host": host, "mode": "fit" }),
@@ -915,6 +969,12 @@ mod ipc_tests {
                 json!({ "id": id, "path": null, "child": null }),
             ),
             ("sftp_cwd", json!({ "id": id })),
+            ("sftp_mkdir", json!({ "id": id, "dir": "", "name": "a" })),
+            (
+                "sftp_rename",
+                json!({ "id": id, "dir": "", "from": "", "to": "a" }),
+            ),
+            ("sftp_remove", json!({ "id": id, "dir": "", "name": "" })),
             ("addons_list", json!({})),
             (
                 "addon_preview",
@@ -1040,6 +1100,34 @@ mod ipc_tests {
         assert_eq!(get()["approved"], false);
         approve(&get()["digest"]).unwrap();
         assert_eq!(get()["approved"], true);
+
+        // A form loaded before another device's version arrived approves nothing.
+        let edit = |version: Value, name: &str, text: &str| {
+            call(
+                &w,
+                "snippet_save",
+                json!({ "snippet": { "id": id, "name": name, "text": text, "enter": true,
+                    "target": null, "version": version } }),
+            )
+            .unwrap();
+        };
+        let version = get()["version"].clone();
+        store
+            .change_with(|doc| {
+                doc.snippets[0].text = "halt".into();
+                Ok(())
+            })
+            .unwrap();
+        store.replaced();
+        edit(version, "dysk2", "reboot");
+        assert_eq!(get()["approved"], false);
+        edit(get()["version"].clone(), "dysk2", "uptime");
+        assert_eq!(get()["approved"], true);
+        edit(get()["version"].clone(), "dysk2", "w\u{2028}df\u{2029}ps");
+        assert_eq!(
+            (get()["text"].clone(), get()["approved"].clone()),
+            (json!("w\ndf\nps"), json!(true))
+        );
     }
 
     #[test]
@@ -1660,6 +1748,62 @@ mod ipc_tests {
         )
         .unwrap();
         assert_eq!(open(Value::Null)["kind"], "confirmRun", "key removed");
+        // A line with no tag served every host at its address.
+        let digest = open(Value::Null)["digest"].clone();
+        open(digest);
+        assert_ne!(open(Value::Null)["kind"], "confirmRun");
+        std::fs::write(
+            dir.path().join("known_hosts"),
+            "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDFTPYb4wG7bevSXeoaW3FCr6tsqHuK3EnTqBVW9t2fo\n",
+        )
+        .unwrap();
+        let listed = call(&w, "known_keys_list", json!({})).unwrap();
+        call(
+            &w,
+            "known_keys_remove",
+            json!({ "kind": "ssh", "line": 1, "host": listed[0]["host"],
+                "fingerprint": listed[0]["fingerprint"] }),
+        )
+        .unwrap();
+        assert_eq!(
+            open(Value::Null)["kind"],
+            "confirmRun",
+            "untagged key removed"
+        );
+        // A typed host's key served no host of the tree.
+        let digest = open(Value::Null)["digest"].clone();
+        open(digest);
+        std::fs::write(
+            dir.path().join("known_hosts"),
+            "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDFTPYb4wG7bevSXeoaW3FCr6tsqHuK3EnTqBVW9t2fo mrm-host=quick\n",
+        )
+        .unwrap();
+        let approvals = dir.path().join("approvals");
+        let typed = format!(
+            "{} legacy-ssh {} quick",
+            uuid::Uuid::new_v4(),
+            "0".repeat(64)
+        );
+        let lines = std::fs::read_to_string(&approvals).unwrap();
+        std::fs::write(&approvals, format!("{lines}{typed}\n")).unwrap();
+        let listed = call(&w, "known_keys_list", json!({})).unwrap();
+        call(
+            &w,
+            "known_keys_remove",
+            json!({ "kind": "ssh", "line": 1, "host": listed[0]["host"],
+                "fingerprint": listed[0]["fingerprint"] }),
+        )
+        .unwrap();
+        assert!(
+            !std::fs::read_to_string(&approvals)
+                .unwrap()
+                .contains(&typed)
+        );
+        assert_ne!(
+            open(Value::Null)["kind"],
+            "confirmRun",
+            "typed host's key removed"
+        );
         call(
             &w,
             "node_save",

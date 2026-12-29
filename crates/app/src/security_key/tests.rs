@@ -160,7 +160,7 @@ fn a_probe_and_a_bad_request_ask_nothing() {
     s.keys.asked(sign_in(1, false), true);
     assert_eq!(s.answer().1.ctap, [0x2e], "no key, no account");
     // A key without the account looks the same: the server does not learn there is one.
-    let mut other = session(true, SimKey::default);
+    let mut other = session(true, jan);
     other.keys.asked(sign_in(1, false), true);
     let (_, answer) = other.answer();
     assert_eq!((answer.ctap, answer.product), (vec![0x2e], String::new()));

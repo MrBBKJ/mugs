@@ -16,6 +16,6 @@ test('empty lines and long gaps are folded, nothing after them is lost', () => {
 test('tabs, odd spaces and other letters are told apart from plain text', () => {
   assert.deepEqual(commandRows('a\tb  c е')[0].parts, [
     { text: 'a', kind: '' }, { text: '⇥', kind: 'odd' }, { text: 'b', kind: '' },
-    { text: '⍽×2', kind: 'odd' }, { text: 'c ', kind: '' }, { text: 'е', kind: 'odd' },
+    { text: '<U+00A0><U+00A0>', kind: 'odd' }, { text: 'c ', kind: '' }, { text: 'е', kind: 'odd' },
   ]);
 });

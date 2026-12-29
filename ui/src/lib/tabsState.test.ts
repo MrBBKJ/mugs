@@ -66,6 +66,20 @@ test('connecting again: a terminal keeps its view, a desktop gets a new one', ()
 test('a second session made by splitting does not reconnect the first one', () => {
   const { tabs, keys: [a] } = make('a');
   tabs.find(a)!.again = () => {};
+  tabs.find(a)!.pasteTrusted = true;
   tabs.split('row');
   assert.equal(tabs.list[1].again, undefined);
+  assert.equal(tabs.list[1].pasteTrusted, undefined);
+});
+
+test('every monitor is the wish of one tab: kept on reconnect, not copied to another', () => {
+  const { tabs } = make();
+  const key = tabs.connect('r1', true);
+  tabs.reconnect(key);
+  assert.equal(tabs.find(key)!.allMonitors, true);
+  // No other tab: the split makes a second session to the same host.
+  tabs.split('row');
+  tabs.duplicate(key, false);
+  tabs.connect('r1');
+  assert.deepEqual(tabs.list.map((t) => !!t.allMonitors), [true, false, false, false]);
 });

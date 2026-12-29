@@ -430,6 +430,7 @@ fn unknown(fingerprint: String) -> Error {
     Error::UnknownHostKey {
         fingerprint,
         key_type: "ED25519".into(),
+        other_key: false,
     }
 }
 
@@ -561,10 +562,12 @@ async fn unknown_key_is_asked_then_trusted_and_the_shell_works() {
 
     let Some(HopError {
         hop: 0,
-        error: Error::UnknownHostKey {
-            fingerprint,
-            key_type,
-        },
+        error:
+            Error::UnknownHostKey {
+                fingerprint,
+                key_type,
+                ..
+            },
     }) = connect(vec![hop(port, Some("secret"))], opts(&kh))
         .await
         .err()
@@ -1247,6 +1250,60 @@ async fn a_key_learned_for_one_tree_host_is_not_used_for_another_with_the_same_a
         err(0, unknown(fp)),
         "same address, another host in the tree: asked again, not accepted"
     );
+    // Another entry pinned a different key for this address: the question says so.
+    std::fs::write(&kh, "").unwrap();
+    let theirs = host_key("host_b").public_key().clone();
+    known_hosts::learn(&kh, "127.0.0.1", port, &theirs, Some("aaa")).unwrap();
+    let other = connect(vec![as_host("bbb")], opts(&kh)).await;
+    let Some(HopError {
+        error: Error::UnknownHostKey { other_key, .. },
+        ..
+    }) = other.err()
+    else {
+        panic!("a first-use question");
+    };
+    assert!(other_key);
+    // A revocation without the port covers this one too.
+    let ours = host_key("host_a").public_key().to_openssh().unwrap();
+    std::fs::write(&kh, format!("@revoked 127.0.0.1 {ours}\n")).unwrap();
+    let revoked = connect(vec![as_host("bbb")], opts(&kh)).await;
+    assert!(matches!(
+        revoked.err().map(|e| e.error),
+        Some(Error::Protocol(why)) if why.contains("@revoked")
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_lines_of_other_entries_do_not_block_the_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let fp = host_key("host_a")
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let host = || {
+        let mut h = hop(port, Some("secret"));
+        h.id = Some("bbb".into());
+        h
+    };
+    let failed = |why: Option<HopError>| matches!(why.map(|e| e.error), Some(Error::Protocol(_)));
+    // Another tree host's, and one of port 22: the usual first-use question.
+    let others =
+        format!("[127.0.0.1]:{port} ssh-ed25519 AAAA! mrm-host=aaa\n127.0.0.1 ssh-ed25519 AAAA!\n");
+    std::fs::write(&kh, &others).unwrap();
+    let first = connect(vec![host()], opts(&kh)).await;
+    assert_eq!(first.err(), err(0, unknown(fp.clone())));
+    let mut s = connect(vec![trusting(host(), &fp)], opts(&kh))
+        .await
+        .expect("trusted");
+    read_until(&mut s.output, "ready").await;
+    s.input.close().await;
+    // A damaged revocation on port 22, or a damaged line of this entry: refused.
+    std::fs::write(&kh, "@revoked 127.0.0.1 ssh-ed25519 AAAA!\n").unwrap();
+    assert!(failed(connect(vec![host()], opts(&kh)).await.err()));
+    std::fs::write(&kh, format!("[127.0.0.1]:{port} ssh-ed25519 AAAA!\n")).unwrap();
+    assert!(failed(connect(vec![host()], opts(&kh)).await.err()));
 }
 
 async fn echo_server() -> u16 {
@@ -1333,6 +1390,23 @@ async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
     );
     ping(local).await;
     ping(remote).await;
+    // -L has no limit of its own: many held at once are all served.
+    let mut held = Vec::new();
+    for _ in 0..150 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut back = [0; 4];
+        let read = c.read_exact(&mut back);
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("served")
+            .unwrap();
+        held.push(c);
+    }
+    drop(held);
     let refused = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(r) = *FOREIGN_REFUSED.lock().unwrap() {
@@ -1532,6 +1606,127 @@ async fn socks_forward_connects_refuses_the_rest_and_ends_with_the_session() {
             .await
             .is_err()
     );
+}
+
+/// Linux only: macOS allows 256 descriptors by default.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_forward_refuses_over_the_limit_until_one_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    let echo = echo_server().await;
+    let fp = match connect(vec![hop(port, Some("secret"))], opts(&kh)).await {
+        Err(HopError {
+            error: Error::UnknownHostKey { fingerprint, .. },
+            ..
+        }) => fingerprint,
+        _ => panic!("first use asks for the key"),
+    };
+    let remote = free_port();
+    let o = Options {
+        forwards: vec![Forward {
+            remote: true,
+            bind: None,
+            bind_port: remote,
+            target: Some(("127.0.0.1".into(), echo)),
+        }],
+        ask: None,
+        ..opts(&kh)
+    };
+    let mut s = connect(vec![trusting(hop(port, Some("secret")), &fp)], o)
+        .await
+        .unwrap();
+    read_until(&mut s.output, "-R localhost").await;
+
+    // A connection that answers, or `None`: closed.
+    let open = || async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", remote))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        let talk = async {
+            s.write_all(b"ping").await?;
+            s.read_exact(&mut buf).await
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(5), talk)
+            .await
+            .expect("neither answered nor closed");
+        answered.is_ok().then_some(s)
+    };
+    let mut held = Vec::new();
+    for _ in 0..ssh::MAX_REMOTE {
+        held.push(open().await.expect("within the limit"));
+    }
+    assert!(open().await.is_none(), "over the limit, yet served");
+    held.pop();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while open().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the place was not given back");
+}
+
+/// Linux only: whether the socket at this end is still held is read from `/proc`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_forward_connections_end_with_the_session() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let port = server(host_key("host_a")).await;
+    // What `-R` leads to: it says nothing and never closes.
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = target.local_addr().unwrap().port();
+    let fp = match connect(vec![hop(port, Some("secret"))], opts(&kh)).await {
+        Err(HopError {
+            error: Error::UnknownHostKey { fingerprint, .. },
+            ..
+        }) => fingerprint,
+        _ => panic!("first use asks for the key"),
+    };
+    let remote = free_port();
+    let o = Options {
+        forwards: vec![Forward {
+            remote: true,
+            bind: None,
+            bind_port: remote,
+            target: Some(("127.0.0.1".into(), to)),
+        }],
+        ask: None,
+        ..opts(&kh)
+    };
+    let mut s = connect(vec![trusting(hop(port, Some("secret")), &fp)], o)
+        .await
+        .unwrap();
+    read_until(&mut s.output, "-R localhost").await;
+    let _far = tokio::net::TcpStream::connect(("127.0.0.1", remote))
+        .await
+        .unwrap();
+    let (mut near, from) = tokio::time::timeout(Duration::from_secs(5), target.accept())
+        .await
+        .expect("not forwarded")
+        .unwrap();
+    // The forward's own socket has an inode until it is closed, not only shut down.
+    let row = format!("0100007F:{:04X} 0100007F:{to:04X} ", from.port());
+    let held = || {
+        std::fs::read_to_string("/proc/net/tcp")
+            .unwrap()
+            .lines()
+            .any(|l| l.contains(&row) && l.split_whitespace().nth(9) != Some("0"))
+    };
+    assert!(held());
+    s.input.close().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(near.read(&mut [0; 1]).await.unwrap_or(0), 0);
+        while held() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    ended.await.expect("the forward kept its socket");
 }
 
 #[tokio::test(flavor = "multi_thread")]

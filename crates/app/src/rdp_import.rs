@@ -191,8 +191,7 @@ fn node(path: &Path, bytes: &[u8]) -> Result<Node, String> {
             _ => user.to_string(),
         })
         .filter(|u| {
-            u.chars().count() <= model::MAX_USERNAME_CHARS
-                && !u.chars().any(|c| c.is_control() || model::hidden_char(c))
+            u.chars().count() <= model::MAX_USERNAME_CHARS && !u.chars().any(model::invisible_char)
         });
     let settings = Settings {
         protocol: Some(Protocol::Rdp),

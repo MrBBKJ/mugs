@@ -128,3 +128,6 @@ export function insetOf([l, t, r, b]: Rect): string {
   const side = (v: number, inner: boolean) => `calc(${v * 100}% + ${inner ? 0.5 : 0}px)`;
   return [side(t, t > e), side(1 - r, r < 1 - e), side(1 - b, b < 1 - e), side(l, l > e)].join(' ');
 }
+
+/** Shared typing goes past the pane with the keyboard only when it is one of at least two chosen. */
+export const reachesMany = (chosen: number[], key: number) => chosen.length > 1 && chosen.includes(key);

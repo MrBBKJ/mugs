@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { isDesktop, api, PROTOCOLS, type ImportPreview, type ImportSource, type RdpImported } from './api';
   import Icon from './Icon.svelte';
   import { dash, selectAll, state as pickState, toggleRow } from './importSelect';
@@ -19,6 +19,15 @@
   } = $props();
 
   let dialog: HTMLDialogElement;
+  /** 1: the source, 2: what to take, 3: done. From Settings there is no step 1. */
+  // svelte-ignore state_referenced_locally
+  let step = $state<1 | 2 | 3>(mugs ? 2 : 1);
+  const STEPS = $derived([...(mugs ? [] : [[1, 'host.import.source'] as const]), [2, 'host.import.step.pick'], [3, 'host.import.step.done']] as const);
+  /** What step 3 says and hands to `onclose`. */
+  let applied = $state<{ folder: string | null; message: string } | null>(null);
+  /** Closed while an import was still running: its result must still reach the tree. */
+  let gone = false;
+  onDestroy(() => (gone = true));
   onMount(() => {
     dialog.showModal();
     if (mugs) pick('mugs');
@@ -48,6 +57,14 @@
   let picked = $state<Set<number>>(new Set());
 
   const hostsN = (n: number) => t('host.import.hosts', { n });
+  /** What stands at the right of a host's row. */
+  const meta = (r: ImportPreview['rows'][number]) => [
+    r.protocol && PROTOCOLS[r.protocol].label,
+    r.address && `${r.address}${r.port ? `:${r.port}` : ''}`,
+    r.user,
+    r.hasPassword && t('host.password').toLocaleLowerCase(),
+    r.via && `${t('host.import.jump')}: ${r.via}`,
+  ].filter(Boolean).join(' · ');
 
   /** `.rdp` files: no preview, the chosen ones become new hosts at once. */
   let rdp = $state(false);
@@ -55,13 +72,14 @@
   let rdpInto = $state('');
   let imported = $state<RdpImported | null>(null);
   const importedNote = (r: RdpImported) => t('host.import.done', { hosts: hostsN(r.added.length), folder: folders.find((f) => f.id === rdpInto)?.label ?? t('host.import.top') });
-  /** Closing, also after an import that left some files out. */
+  const result = $derived(applied ?? (imported?.added.length ? { folder: rdpInto || imported.added[0], message: importedNote(imported) } : null));
+  /** ×, Esc and the buttons; also after an import that left some files out. */
   function close() {
-    if (imported?.added.length) onclose(rdpInto || imported.added[0], importedNote(imported));
-    else onclose(null);
+    onclose(result?.folder ?? null, result?.message);
   }
   function rdpSource() {
     rdp = true;
+    step = 2;
     source = path = preview = null;
     error = '';
   }
@@ -73,7 +91,8 @@
       if (!r) return;
       // Kept over another try: what was added before is still reported.
       imported = { added: [...(imported?.added ?? []), ...r.added], failed: r.failed };
-      if (!r.failed.length) close();
+      if (gone) return close();
+      if (imported.added.length) step = 3;
     } catch (e) {
       error = String(e);
     } finally {
@@ -99,6 +118,7 @@
     busy = true;
     try {
       preview = await api.importPreview(s, p !== null, password || null);
+      step = 2;
       picked = selectAll(preview.rows);
       takeDefaults = takeProgram = takeUi = takeSnippets = false;
       folder ||= t('host.import.from', { source: { mremoteng: 'mRemoteNG', 'ssh-config': '~/.ssh/config', mugs: 'Mugs', putty: 'PuTTY', rdcman: 'RDCMan' }[s] });
@@ -143,7 +163,9 @@
       });
       if (ui && takeUi) applyPrefs(ui);
       const into = parent === TOP ? t('host.import.top') : parent ? folders.find((f) => f.id === parent)?.label ?? '' : folder.trim();
-      onclose(id, noHosts ? t('host.import.imported') : t('host.import.done', { hosts: hostsN(count), folder: into }));
+      applied = { folder: id, message: noHosts ? t('host.import.imported') : t('host.import.done', { hosts: hostsN(count), folder: into }) };
+      if (gone) return close();
+      step = 3;
     } catch (e) {
       error = String(e);
     } finally {
@@ -177,45 +199,41 @@
   </details>
 {/snippet}
 
-<dialog bind:this={dialog} class={{ loaded: !!preview }} aria-labelledby="import-title" oncancel={(e) => { e.preventDefault(); close(); }}>
-  <header>
-    <h2 id="import-title">{t(bundle ? 'host.import.fileTitle' : 'host.import.title')}</h2>
-    <button type="button" class="icon x" aria-label={t('host.import.close')} title={t('host.import.closeEsc')} onclick={close}><Icon name="x" size={16} /></button>
-  </header>
+<dialog bind:this={dialog} class={{ loaded: !!preview }} aria-label={t(bundle ? 'host.import.fileTitle' : 'host.import.title')} oncancel={(e) => { e.preventDefault(); close(); }} onclose={close}>
+  <ol class="steps">
+    {#each STEPS as [n, key] (n)}
+      <li class={{ done: n < step, now: n === step }} aria-current={n === step ? 'step' : undefined}>{t(key)}</li>
+    {/each}
+  </ol>
   <div class="body">
-    {#if !mugs}
-    <div class="sources" role="radiogroup" aria-label={t('host.import.source')}>
-      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !path} class="src" disabled={busy} onclick={() => start('ssh-config', null)}>
+    {#if step === 1}
+    <div class="sources" role="group" aria-label={t('host.import.source')}>
+      <button type="button" aria-pressed={source === 'ssh-config' && !path} class="src" disabled={busy} onclick={() => start('ssh-config', null)}>
         ~/.ssh/config<small>{source === 'ssh-config' && !path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.defaultFile')}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'ssh-config' && !!path} class="src" disabled={busy} onclick={() => pick('ssh-config')}>
+      <button type="button" aria-pressed={source === 'ssh-config' && !!path} class="src" disabled={busy} onclick={() => pick('ssh-config')}>
         {t('host.import.otherFile')}<small>{source === 'ssh-config' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.pickFile')}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'mremoteng'} class="src" disabled={busy} onclick={() => pick('mremoteng')}>
+      <button type="button" aria-pressed={source === 'mremoteng'} class="src" disabled={busy} onclick={() => pick('mremoteng')}>
         mRemoteNG…<small>{source === 'mremoteng' && preview?.hosts ? hostsN(preview.hosts) : 'confCons.xml'}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'putty' && !!path} class="src" disabled={busy} onclick={() => pick('putty')}>
+      <button type="button" aria-pressed={source === 'putty' && !!path} class="src" disabled={busy} onclick={() => pick('putty')}>
         PuTTY…<small>{source === 'putty' && path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.puttyReg')}</small></button>
       {#if !WINDOWS}
-        <button type="button" role="radio" aria-checked={source === 'putty' && !path} class="src" disabled={busy} onclick={() => start('putty', null)}>
+        <button type="button" aria-pressed={source === 'putty' && !path} class="src" disabled={busy} onclick={() => start('putty', null)}>
           ~/.putty/sessions<small>{source === 'putty' && !path && preview?.hosts ? hostsN(preview.hosts) : t('host.import.puttySessions')}</small></button>
       {/if}
-      <button type="button" role="radio" aria-checked={source === 'rdcman'} class="src" disabled={busy} onclick={() => pick('rdcman')}>
+      <button type="button" aria-pressed={source === 'rdcman'} class="src" disabled={busy} onclick={() => pick('rdcman')}>
         RDCMan…<small>{source === 'rdcman' && preview?.hosts ? hostsN(preview.hosts) : '.rdg'}</small></button>
-      <button type="button" role="radio" aria-checked={source === 'mugs'} class="src" disabled={busy} onclick={() => pick('mugs')}>
+      <button type="button" aria-pressed={source === 'mugs'} class="src" disabled={busy} onclick={() => pick('mugs')}>
         Mugs…<small>{source === 'mugs' && preview?.hosts ? hostsN(preview.hosts) : t('host.import.exportFile')}</small></button>
-      <button type="button" role="radio" aria-checked={rdp} class="src" disabled={busy} onclick={rdpSource}>
+      <button type="button" aria-pressed={rdp} class="src" disabled={busy} onclick={rdpSource}>
         .rdp<small>{t('host.import.rdpFiles')}</small></button>
     </div>
     {/if}
 
     {#if busy}<p class="hint" role="status">{t('host.import.loading')}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#if rdp && imported?.failed.length}
-      <div role="alert">
-        <strong>{t('host.import.failed', { n: imported.failed.length })}</strong>
-        <ul class="skipped">{#each imported.failed as f, i (i)}<li><bdi>{f.file}</bdi>: {f.reason}</li>{/each}</ul>
-      </div>
-    {/if}
-
-    {#if preview && source}
+    {#if step === 3 && result}
+      <p class="result" id="import-result"><span class="mark" aria-hidden="true"><Icon name="check" size={16} /></span>{result.message}</p>
+    {:else if step === 2 && preview && source}
       {#if preview.passwords === 'needPassword' || preview.passwords === 'wrongPassword'}
         <form class="ask" onsubmit={(e) => { e.preventDefault(); load(source!, path); }}>
           <input type="password" aria-label={t(bundle ? 'host.import.filePassword' : 'host.import.password')} placeholder={t(bundle ? 'host.import.filePassword' : 'host.import.password')} bind:this={passwordInput} bind:value={password} autocomplete="off" />
@@ -230,31 +248,22 @@
 
       {#if preview.rows.length}
         <div class="table">
-          <table>
-            <thead><tr>
-              <th class="cb"><input type="checkbox" {@attach fromAction(dash, () => all)} checked={all === true} aria-label={t('host.import.all')} disabled={more}
-                onchange={(e) => (picked = e.currentTarget.checked ? selectAll(preview!.rows) : new Set())} /></th>
-              <th>{t('host.name')}</th><th>{t('host.address')}</th><th>{t('host.protocol')}</th><th>{t('host.user')}</th>{#if withPassword}<th>{t('host.password')}</th>{/if}<th>{t('host.import.jump')}</th>
-            </tr></thead>
-            <tbody>
-              {#each preview.rows as r, i (i)}
-                {const st = $derived(pickState(preview.rows, picked, i))}
-                <tr class={{ folder: r.folder, off: st === false }}>
-                  <td class="cb"><input type="checkbox" {@attach fromAction(dash, () => st)} checked={st === true} aria-label={r.name} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} /></td>
-                  <td style:padding-left="{8 + r.depth * 16}px">
-                    <span class="nm"><Icon name={r.folder ? 'folder' : isDesktop(r.protocol) ? 'monitor' : 'terminal'} size={14} />{r.name}
-                      {#if r.exists}<span class="dup">{t('host.import.exists')}</span>{/if}
-                      {#if r.hasNotes}<span class="muted" title={t('host.import.hasNote')}><Icon name="notes" size={12} /></span>{/if}</span>
-                  </td>
-                  <td class="mono">{r.address ?? ''}{r.port ? `:${r.port}` : ''}</td>
-                  <td class="mono">{r.protocol ? PROTOCOLS[r.protocol].label : ''}</td>
-                  <td class="mono">{r.user ?? ''}</td>
-                  {#if withPassword}<td class="mono">{r.hasPassword ? t('host.yes') : ''}</td>{/if}
-                  <td class="mono">{r.via ?? ''}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+          <label class="pick all">
+            <input type="checkbox" {@attach fromAction(dash, () => all)} checked={all === true} disabled={more}
+              onchange={(e) => (picked = e.currentTarget.checked ? selectAll(preview!.rows) : new Set())} />
+            {t('host.import.all')}
+          </label>
+          {#each preview.rows as r, i (i)}
+            {const st = $derived(pickState(preview.rows, picked, i))}
+            <label class="pick" style:padding-left="{r.depth * 20}px">
+              <input type="checkbox" {@attach fromAction(dash, () => st)} checked={st === true} disabled={more} onchange={() => (picked = toggleRow(preview!.rows, picked, i))} />
+              {#if r.folder}<Icon name="folder" size={14} />{/if}
+              <b>{r.name}</b>
+              {#if r.exists}<span class="dup">{t('host.import.exists')}</span>{/if}
+              {#if r.hasNotes}<span class="muted" role="img" title={t('host.import.hasNote')} aria-label={t('host.import.hasNote')}><Icon name="notes" size={12} /></span>{/if}
+              <small>{meta(r)}</small>
+            </label>
+          {/each}
           {#if preview.more}<p class="hint pad">{t('host.import.firstRows', { n: preview.rows.length })}</p>{/if}
         </div>
       {/if}
@@ -306,22 +315,22 @@
         </details>
       {/if}
     {/if}
-  </div>
-  {#if rdp}
-    <footer>
-      <label for="imp-rdp">{t('host.import.into')}</label>
-      <select id="imp-rdp" bind:value={rdpInto} disabled={busy || !!imported?.added.length}>
-        <option value="">{t('host.import.top')}</option>
-        {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
-      </select>
-      <span class="actions">
-        <button type="button" onclick={close}>{t(imported ? 'host.import.close' : 'host.cancel')}</button>
-        <button type="button" class="primary" disabled={busy} onclick={importRdp}>{t('host.import.pickFiles')}</button>
-      </span>
-    </footer>
-  {:else if preview?.hosts || preview?.mugs}
-    <footer>
-      {#if !noHosts}
+    {#if rdp && imported?.failed.length}
+      <div role="alert">
+        <strong>{t('host.import.failed', { n: imported.failed.length })}</strong>
+        <ul class="skipped">{#each imported.failed as f, i (i)}<li><bdi>{f.file}</bdi>: {f.reason}</li>{/each}</ul>
+      </div>
+    {/if}
+    {#if step === 2 && rdp}
+      <div class="dest">
+        <label for="imp-rdp">{t('host.import.into')}</label>
+        <select id="imp-rdp" bind:value={rdpInto} disabled={busy}>
+          <option value="">{t('host.import.top')}</option>
+          {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
+        </select>
+      </div>
+    {:else if step === 2 && (preview?.hosts || preview?.mugs) && !noHosts}
+      <div class="dest">
         <label for="imp-parent">{t('host.import.into')}</label>
         <select id="imp-parent" bind:value={parent}>
           <option value="">{t('host.newFolder')}</option>
@@ -329,10 +338,28 @@
           {#each folders as f (f.id)}<option value={f.id}>{f.label}</option>{/each}
         </select>
         {#if !parent}<input id="imp-folder" aria-label={t('host.import.folderName')} placeholder={t('host.newFolder')} bind:value={folder} required maxlength="200" />{/if}
-      {/if}
+      </div>
+    {/if}
+  </div>
+  {#if step === 1}
+    <footer><span class="actions"><button type="button" onclick={close}>{t('host.cancel')}</button></span></footer>
+  {:else if step === 3}
+    <footer>
       <span class="actions">
-      <button type="button" onclick={() => onclose(null)}>{t('host.cancel')}</button>
-      <button type="button" class="primary" disabled={busy || (!noHosts && !parent && !folder.trim()) || (!count && !bundle)} onclick={apply}>{noHosts ? t('host.import.plain') : t('host.import.apply', { hosts: hostsN(count) })}</button>
+        {#if rdp && imported?.failed.length}<button type="button" disabled={busy} onclick={importRdp}>{t('host.import.pickFiles')}</button>{/if}
+        <button type="button" class="primary" aria-describedby="import-result" {@attach (el: HTMLButtonElement) => el.focus()} onclick={close}>{t('host.import.close')}</button>
+      </span>
+    </footer>
+  {:else if step === 2}
+    <footer>
+      <button type="button" onclick={close}>{t(imported ? 'host.import.close' : 'host.cancel')}</button>
+      <span class="actions">
+        {#if !mugs}<button type="button" disabled={busy} onclick={() => { step = 1; error = ''; imported = null; }}>{t('host.import.back')}</button>{/if}
+        {#if rdp}
+          <button type="button" class="primary" disabled={busy} onclick={importRdp}>{t('host.import.pickFiles')}</button>
+        {:else if preview?.hosts || preview?.mugs}
+          <button type="button" class="primary" disabled={busy || (!noHosts && !parent && !folder.trim()) || (!count && !bundle)} onclick={apply}>{noHosts ? t('host.import.plain') : t('host.import.apply', { hosts: hostsN(count) })}</button>
+        {/if}
       </span>
     </footer>
   {/if}
@@ -340,56 +367,55 @@
 
 <style>
   dialog {
-    width: min(820px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; color: var(--fg);
+    width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; color: var(--fg);
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; flex-direction: column; }
-  /* Fits its content; a long table scrolls inside. */
-  header { display: flex; align-items: center; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6); border-bottom: 1px solid var(--line); }
-  header h2 { margin: 0; flex: 1; font-size: var(--text-lg); font-weight: 600; }
-  .x { width: var(--control-h); height: var(--control-h); }
   /* flex-basis auto: with basis 0 WebKit (the macOS app) squeezes the body to nothing in an auto-height dialog. */
-  .body { flex: 1 1 auto; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
+  .body { flex: 1 1 auto; padding: 14px var(--space-5) 4px; display: flex; flex-direction: column; gap: var(--space-4); overflow: auto; min-height: 0; }
   .hint { margin: 0; }
+  .steps { display: flex; gap: var(--space-2); list-style: none; margin: 0; padding: var(--space-5) var(--space-5) 0; }
+  .steps li { flex: 1; padding-top: var(--space-1); border-top: 3px solid var(--line); font-size: var(--text-help); color: var(--fg-muted); }
+  .steps li.done { border-color: var(--logo-mug, var(--ok)); }
+  .steps li.now { border-color: var(--fg); color: var(--fg); font-weight: 600; }
+  .result { display: flex; align-items: center; gap: var(--space-3); margin: 0; overflow-wrap: anywhere; }
+  .mark { display: inline-grid; color: var(--ok); }
   .pad { padding: var(--space-2) var(--space-3); }
-  .sources { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
+  .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
   .src {
     height: auto; min-height: 56px; padding: var(--space-3) var(--space-4); display: grid; align-content: center; gap: 2px; text-align: left; border-radius: var(--radius); overflow: hidden;
   }
   .src small { font-size: var(--text-sm); font-weight: 400; color: var(--fg-muted); }
-  .src[aria-checked='true'] { border-color: var(--accent); background: var(--selection); }
+  .src[aria-pressed='true'] { border-color: var(--accent); background: var(--selection); }
   .ask { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
   .ask input { width: 280px; max-width: 100%; height: var(--control-h); }
-  .ask button, footer button, footer input { height: var(--control-h); }
+  .ask button, footer button { height: var(--control-h); }
   .warn { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); font-size: var(--text-help); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; }
-  .chk input, td input[type='checkbox'], th input[type='checkbox'] { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
-  .table { flex: none; max-height: 40vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius-lg); }
-  table { border-collapse: collapse; width: 100%; font-size: var(--text-help); }
-  th, td { text-align: left; padding: 0 var(--space-2); height: var(--control-h); border-bottom: 1px solid var(--line); white-space: nowrap; }
-  th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--fg-muted); font-weight: 500; }
-  .cb { width: 36px; padding-left: var(--space-3); }
-  tr:last-child td { border-bottom: 0; }
-  tr.folder td { font-weight: 500; }
-  tr.off td:not(.cb) { color: var(--fg-muted); }
-  .mono { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--fg-muted); }
-  .nm { display: inline-flex; align-items: center; gap: var(--space-2); }
+  .chk input, .pick input { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
+  .table { flex: none; max-height: 40vh; overflow: auto; margin: 0 -4px; padding: 0 4px; }
+  .pick { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-height: var(--control-h); padding: 2px 0; font-weight: 400; cursor: pointer; }
+  .pick input { flex: none; }
+  .pick b { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .pick small { margin-left: auto; min-width: 0; font-size: var(--text-sm); color: var(--fg-muted); overflow-wrap: anywhere; }
+  summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: var(--space-2); }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: '›'; color: var(--fg-muted); transition: transform var(--dur-fast) var(--ease); }
+  details[open] > summary::before { transform: rotate(90deg); }
+  .dest { display: grid; gap: var(--space-1); }
+  .dest label { font-weight: 400; color: var(--fg-muted); }
+  .dest :is(input, select) { width: 100%; height: var(--control-h); }
   summary .dup { margin-left: var(--space-2); }
   .skipped kbd { margin-left: var(--space-2); }
   pre { margin: 2px 0 var(--space-2); white-space: pre-wrap; word-break: break-all; font-family: var(--font-mono); color: var(--fg); }
   .dup { font-size: var(--text-sm); font-weight: 400; padding: 0 6px; border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn-fg); }
   .muted { color: var(--fg-muted); display: inline-grid; }
-  footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--line); }
-  footer input, footer select { width: 200px; max-width: 100%; font-size: var(--text-md); }
-  footer label { margin-right: var(--space-1); }
-  footer select { height: var(--control-h); }
-  footer label { font-weight: 400; white-space: nowrap; }
+  footer { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 10px var(--space-5) var(--space-5); }
   footer button { white-space: nowrap; }
   .actions { display: flex; gap: var(--space-2); margin-left: auto; }
   /* Under its box, lined up with the box's text. */
   .diff { margin: calc(-1 * var(--space-2)) 0 0 26px; font-size: var(--text-sm); }
   .diff li { overflow-wrap: anywhere; }
   .group { margin-right: var(--space-2); font-weight: 600; }
-  @media (max-width: 640px) { .sources { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .skipped { margin: var(--space-2) 0 0; padding-left: 18px; font-size: var(--text-sm); color: var(--fg-muted); }
 </style>

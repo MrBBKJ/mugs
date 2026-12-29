@@ -6,9 +6,10 @@
 
   /** A new master password: the field, the three requirements (as the backend counts them) and
    *  the repeat. `ok` is true when the password is strong enough and repeated the same. */
-  let { password = $bindable(''), confirm = $bindable(''), ok = $bindable(false), first = $bindable(), idPrefix, label = '' }: {
+  let { password = $bindable(''), confirm = $bindable(''), ok = $bindable(false), first = $bindable(), idPrefix, label = '', titled = false }: {
     /** Of the first field, when it is not the master password. */
     label?: string;
+    titled?: boolean;
     password: string;
     confirm: string;
     ok?: boolean;
@@ -26,7 +27,7 @@
   const mismatch = $derived(confirm !== '' && !password.startsWith(confirm) || confirm.length > password.length);
 </script>
 
-<PasswordField id={`${idPrefix}-pw`} label={label || t('vault.newPassword')} autocomplete="new-password" bind:value={password} bind:input={first} />
+<PasswordField id={`${idPrefix}-pw`} label={label || t('vault.newPassword')} autocomplete="new-password" bind:value={password} bind:input={first} {titled} />
 <ul class="rules" aria-label={t('vault.rules')}>
   {#each rules as r (r.text)}
     <li class={{ met: r.met }}>
@@ -35,7 +36,7 @@
     </li>
   {/each}
 </ul>
-<PasswordField id={`${idPrefix}-pw2`} label={t('vault.repeat')} autocomplete="new-password" toggle={false} invalid={mismatch} bind:value={confirm} />
+<PasswordField id={`${idPrefix}-pw2`} label={t('vault.repeat')} autocomplete="new-password" toggle={false} invalid={mismatch} bind:value={confirm} {titled} />
 {#if mismatch}<p class="mismatch" role="alert">{t('vault.mismatch')}</p>{/if}
 
 <style>

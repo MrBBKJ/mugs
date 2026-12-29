@@ -418,12 +418,12 @@ fn ours() -> MutexGuard<'static, Ours> {
     OURS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Minimizes, without activating anything, the visible windows of the process `pid` not yet
-/// in `done`, and adds them there. A no-op outside Windows.
+/// Minimizes, without activating anything, the visible windows of the process `pid` that are
+/// not minimized (also one restored since the last look). A no-op outside Windows.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub fn minimize_windows(pid: u32, done: &mut std::collections::HashSet<isize>) {
+pub fn minimize_windows(pid: u32) {
     #[cfg(windows)]
-    win::minimize_windows(pid, done);
+    win::minimize_windows(pid);
 }
 
 /// Removes the `.rdp` file and our credential (if this session stored one); runs once
@@ -546,7 +546,8 @@ mod win {
         CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWMINNOACTIVE, ShowWindowAsync,
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE,
+        ShowWindowAsync,
     };
     use windows_sys::core::BOOL;
     use zeroize::Zeroize;
@@ -611,7 +612,7 @@ mod win {
         }
     }
 
-    pub fn minimize_windows(pid: u32, done: &mut std::collections::HashSet<isize>) {
+    pub fn minimize_windows(pid: u32) {
         struct Found {
             pid: u32,
             windows: Vec<isize>,
@@ -638,9 +639,9 @@ mod win {
             EnumWindows(Some(visit), (&raw mut found) as LPARAM);
         }
         for window in found.windows {
-            if done.insert(window) {
-                // SAFETY: any value is a safe HWND here. Async: a hung client does not hold us.
-                unsafe {
+            // SAFETY: any value is a safe HWND here. Async: a hung client does not hold us.
+            unsafe {
+                if IsIconic(window as HWND) == 0 {
                     ShowWindowAsync(window as HWND, SW_SHOWMINNOACTIVE);
                 }
             }

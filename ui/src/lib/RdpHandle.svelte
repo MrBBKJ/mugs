@@ -44,7 +44,7 @@
     onescape: () => void;
     /** The desktop fills the screen. */
     full?: boolean;
-    /** What the server has of this computer's disks: said here while the status bar is away. */
+    /** What the server has of this computer's disks: said here while the host bar is away. */
     shares?: 'drives' | 'folders';
     onfull: (on: boolean) => void;
     /** This is a desktop's own window: back to its tab. */

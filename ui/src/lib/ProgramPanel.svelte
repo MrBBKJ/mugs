@@ -77,13 +77,15 @@
     }
   }
 
-  async function confirmQuit(on: boolean) {
+  async function confirmQuit(el: HTMLInputElement) {
     if (!settings) return;
+    const on = el.checked;
     errors.general = '';
     try {
       await api.setConfirmQuit(on);
       settings.confirmQuit = on;
     } catch (e) {
+      el.checked = settings.confirmQuit;
       errors.general = String(e);
     }
   }
@@ -109,7 +111,8 @@
 {#snippet folderRow(kind: 'log' | 'download', name: string, path: string | null | undefined, none: string)}
   {const pick = $derived(t(path ? 'settings.change' : 'settings.choose'))}
   <div class="set-row">
-    <span class="name">{name}<span class="sub">{path ?? (settings ? none : '')}</span></span>
+    <span class="name keep">{name}</span>
+    <span class="path" title={path}>{path ?? (settings ? none : '')}</span>
     {#if path}<button type="button" disabled={busy} onclick={() => folder(kind, true)} aria-label="{t('settings.folder.unset')}: {name}">{t('settings.folder.unset')}</button>{/if}
     <button type="button" disabled={busy || !settings} onclick={() => folder(kind, false)} aria-label="{pick} {name}">{pick}</button>
   </div>
@@ -131,65 +134,25 @@
       </select>
     </div>
     <div class="set-row">
-      <label class="name" for="pp-quit">{t('settings.quit')}<span class="sub">{t('settings.quit.about')}</span></label>
-      <select id="pp-quit" disabled={!settings} value={settings?.confirmQuit ?? true ? 'ask' : 'now'}
-        onchange={(e) => confirmQuit(e.currentTarget.value === 'ask')}>
-        <option value="ask">{t('settings.quit.ask')}</option>
-        <option value="now">{t('settings.quit.now')}</option>
-      </select>
+      <label class="name" for="pp-hosts-on">{t('settings.hostStatus.on')}</label>
+      <input id="pp-hosts-on" type="checkbox" role="switch" disabled={!settings} checked={!!settings?.hostCheckMinutes}
+        onchange={async (e) => { const el = e.currentTarget; await hostCheck(el.checked ? 5 : 0); el.checked = !!settings?.hostCheckMinutes; }} />
+    </div>
+    {#if settings?.hostCheckMinutes}
+      <div class="set-row">
+        <label class="name" for="pp-hosts">{t('settings.hostStatus.every')}</label>
+        <select id="pp-hosts" value={String(settings.hostCheckMinutes)} onchange={(e) => hostCheck(Number(e.currentTarget.value))}>
+          {#each [1, 5, 15] as m (m)}<option value={String(m)}>{m} min</option>{/each}
+        </select>
+      </div>
+    {/if}
+    {@render failed('status')}
+    <div class="set-row">
+      <label class="name" for="pp-quit">{t('settings.quit')}</label>
+      <input id="pp-quit" type="checkbox" role="switch" disabled={!settings} checked={settings?.confirmQuit ?? true}
+        onchange={(e) => confirmQuit(e.currentTarget)} />
     </div>
     {@render failed('general')}
-  </section>
-
-  <section class="set">
-    <h3>Terminal</h3>
-    <div class="set-row">
-      <label class="name" for="pp-paste">{t('settings.paste')}</label>
-      <select id="pp-paste" value={pasting.ask ? 'ask' : 'now'} onchange={(e) => pasting.set(e.currentTarget.value === 'ask')}>
-        <option value="ask">{t('settings.paste.ask')}</option>
-        <option value="now">{t('settings.paste.now')}</option>
-      </select>
-    </div>
-    <div class="set-row">
-      <label class="name" for="pp-gpu">{t('settings.gpu')}</label>
-      <select id="pp-gpu" value={gpu.on ? 'on' : 'off'} onchange={(e) => gpu.set(e.currentTarget.value === 'on')}>
-        <option value="on">{t('settings.gpu.on')}</option>
-        <option value="off">{t('settings.gpu.off')}</option>
-      </select>
-    </div>
-  </section>
-
-  <section class="set">
-    <h3>RDP</h3>
-    <div class="set-row">
-      <label class="name" for="pp-rdp-files">{t('host.files')}{#if settings?.rdpFilesClipboard}<span class="sub">{t('host.files.auto')}</span>{/if}</label>
-      <select id="pp-rdp-files" disabled={!settings} value={settings?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
-        <option value="ask">{t('host.files.ask')}</option>
-        <option value="clip">{t('host.files.clip', { keys: MAC ? '⌘V' : 'Ctrl V' })}</option>
-      </select>
-    </div>
-    <div class="set-row">
-      <label class="name" for="pp-rdp-max-file">{t('host.files.maxFile')}</label>
-      <input id="pp-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!settings} value={settings?.rdpMaxFileGb ?? 4}
-        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
-    </div>
-    <div class="set-row">
-      <label class="name" for="pp-rdp-max-total">{t('host.files.maxTotal')}</label>
-      <input id="pp-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!settings} value={settings?.rdpMaxTotalGb ?? 16}
-        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
-    </div>
-    {#each cards as c, i (i)}
-      <div class="set-row">
-        <span class="name">{c.name}<span class="sub">{t('settings.gpu.plugin', { name: c.plugin })}: {t(c.present ? 'settings.gpu.present' : 'settings.gpu.missing')}</span></span>
-      </div>
-      {#if !c.present}
-        <div class="set-row">
-          <code>{c.command ?? c.package}</code>
-          <button type="button" onclick={() => copy(i, c.command ?? c.package)} aria-label="{t('settings.gpu.copy')}: {c.name}">{t(copied === i ? 'settings.gpu.copied' : 'settings.gpu.copy')}</button>
-        </div>
-      {/if}
-    {/each}
-    {@render failed('rdp')}
   </section>
 
   <section class="set">
@@ -197,10 +160,7 @@
     {#each ['ended', 'waiting', 'bell', 'quiet'] as const as kind (kind)}
       <div class="set-row">
         <label class="name" for="pp-notify-{kind}">{t(`settings.notify.${kind}`)}</label>
-        <select id="pp-notify-{kind}" value={notify[kind] ? 'on' : 'off'} onchange={(e) => setNotify({ [kind]: e.currentTarget.value === 'on' })}>
-          <option value="on">{t('settings.notify.on')}</option>
-          <option value="off">{t('settings.notify.off')}</option>
-        </select>
+        <input id="pp-notify-{kind}" type="checkbox" role="switch" checked={notify[kind]} onchange={(e) => setNotify({ [kind]: e.currentTarget.checked })} />
       </div>
     {/each}
     <div class="set-row">
@@ -217,16 +177,49 @@
   </section>
 
   <section class="set">
-    <h3>{t('settings.hostStatus')}</h3>
+    <h3>Terminal</h3>
     <div class="set-row">
-      <label class="name" for="pp-hosts">{t('settings.hostStatus.every')}</label>
-      <select id="pp-hosts" disabled={!settings} value={String(settings?.hostCheckMinutes ?? 0)}
-        onchange={(e) => hostCheck(Number(e.currentTarget.value))}>
-        <option value="0">{t('settings.hostStatus.off')}</option>
-        {#each [1, 5, 15] as m (m)}<option value={String(m)}>{m} min</option>{/each}
+      <label class="name" for="pp-paste">{t('settings.paste')}</label>
+      <input id="pp-paste" type="checkbox" role="switch" checked={pasting.ask} onchange={(e) => pasting.set(e.currentTarget.checked)} />
+    </div>
+    <div class="set-row">
+      <label class="name" for="pp-gpu">{t('settings.gpu')}</label>
+      <input id="pp-gpu" type="checkbox" role="switch" checked={gpu.on} onchange={(e) => gpu.set(e.currentTarget.checked)} />
+    </div>
+  </section>
+
+  <section class="set">
+    <h3>RDP</h3>
+    <div class="set-row">
+      <label class="name" for="pp-rdp-files">{t('host.files')}</label>
+      <select id="pp-rdp-files" title={settings?.rdpFilesClipboard ? t('host.files.auto') : undefined} disabled={!settings} value={settings?.rdpFilesClipboard ? 'clip' : 'ask'} onchange={(e) => filesMode(e.currentTarget)}>
+        <option value="ask">{t('host.files.ask')}</option>
+        <option value="clip">{t('host.files.clip', { keys: MAC ? '⌘V' : 'Ctrl V' })}</option>
       </select>
     </div>
-    {@render failed('status')}
+    <div class="set-row">
+      <label class="name" for="pp-rdp-max-file">{t('host.files.maxFile')}</label>
+      <input id="pp-rdp-max-file" type="number" required min="1" max="64" step="1" disabled={!settings} value={settings?.rdpMaxFileGb ?? 4}
+        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxFileGb')} />
+    </div>
+    <div class="set-row">
+      <label class="name" for="pp-rdp-max-total">{t('host.files.maxTotal')}</label>
+      <input id="pp-rdp-max-total" type="number" required min="1" max="256" step="1" disabled={!settings} value={settings?.rdpMaxTotalGb ?? 16}
+        onchange={(e) => filesLimit(e.currentTarget, 'rdpMaxTotalGb')} />
+    </div>
+    {#each cards as c, i (i)}
+      <div class="set-row">
+        <span class="name">{c.name}</span>
+        <span class="value">{t('settings.gpu.plugin', { name: c.plugin })}: {t(c.present ? 'settings.gpu.present' : 'settings.gpu.missing')}</span>
+      </div>
+      {#if !c.present}
+        <div class="set-row">
+          <code>{c.command ?? c.package}</code>
+          <button type="button" onclick={() => copy(i, c.command ?? c.package)} aria-label="{t('settings.gpu.copy')}: {c.name}">{t(copied === i ? 'settings.gpu.copied' : 'settings.gpu.copy')}</button>
+        </div>
+      {/if}
+    {/each}
+    {@render failed('rdp')}
   </section>
 
   <section class="set">
@@ -238,7 +231,16 @@
 </div>
 
 <style>
+  /* One line per setting: the name keeps its width, the control or the path gives way. */
+  .set-row > label.name, .keep { flex: 1 0 auto; }
+  /* The one column may be narrower than a long path (which is then cut). */
+  .cards { grid-template-columns: minmax(0, 1fr); }
+  button { flex: none; }
   code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }
-  .set-row > input { width: 160px; }
+  .set-row > input[type='number'] { width: 160px; }
+  .path {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--fg-muted); font-size: var(--text-sm);
+  }
   .error { margin: 0; padding: var(--space-2) var(--space-4) var(--space-3); }
 </style>

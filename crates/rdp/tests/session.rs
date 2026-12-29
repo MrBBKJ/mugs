@@ -1313,3 +1313,120 @@ async fn a_hidden_session_still_has_clipboard_and_sound() {
     p.send(Request::Visible(false)).await;
     while !matches!(p.next().await, Event::Audio { .. }) {}
 }
+
+/// A TCP relay to the server that, while `room` is 0, takes nothing more from the client; what
+/// the server sends still passes. A small receive buffer, so the client's write soon waits.
+fn relay(server: u16) -> (u16, Arc<AtomicUsize>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(4).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let room = Arc::new(AtomicUsize::new(usize::MAX));
+    let shared = room.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = tokio::net::TcpStream::connect(("127.0.0.1", server))
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = upstream.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let room = shared.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                loop {
+                    let most = room.load(Ordering::SeqCst).min(buf.len());
+                    if most == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    let Ok(n @ 1..) = from_client.read(&mut buf[..most]).await else {
+                        break;
+                    };
+                    if to_server.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    if room.load(Ordering::SeqCst) != usize::MAX {
+                        room.fetch_sub(n, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    (port, room)
+}
+
+/// A server that does not read during a large paste: the session goes on answering, and the
+/// keys and buttons let go meanwhile reach the server once it reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_paste_the_server_does_not_read_blocks_nothing() {
+    let (srv, mut seen, _clip) = server_with(Some(Offer::Image)).await;
+    let (port, room) = relay(srv.port);
+    let mut p = signed_in(port).await;
+    while !matches!(p.next().await, Event::ClipboardImage(_)) {}
+
+    // Room for the offer of the picture, not for the picture itself (12 MB as a bitmap).
+    room.store(64 * 1024, Ordering::SeqCst);
+    let (width, height) = (2048, 1536);
+    let picture = rdp_proto::image::Rgba {
+        width,
+        height,
+        pixels: vec![0x80; (width * height * 4) as usize],
+    };
+    p.send(Request::ClipboardImage(
+        rdp_proto::image::to_png(&picture).unwrap(),
+    ))
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while room.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the paste began");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    for down in [true, false] {
+        p.send(Request::Input(vec![
+            Input::Key {
+                scancode: 0x1E,
+                down,
+            },
+            Input::MouseButton { button: 0, down },
+        ]))
+        .await;
+    }
+    // Answered by the session loop itself (no such file): it is not stuck in a write.
+    p.send(Request::FileChunkWanted {
+        index: 99,
+        position: 0,
+    })
+    .await;
+    while !matches!(
+        p.next().await,
+        Event::FileChunk {
+            index: 99,
+            data: None
+        }
+    ) {}
+
+    room.store(usize::MAX, Ordering::SeqCst);
+    let mut got = Vec::new();
+    while !got
+        .iter()
+        .any(|g: &String| g.ends_with("button: Left, pressed: false }"))
+    {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(30), seen.recv())
+                .await
+                .unwrap_or_else(|_| panic!("releases lost: {got:?}"))
+                .unwrap(),
+        );
+    }
+    assert!(
+        got.contains(&"Released { code: 30, extended: false, extended1: false }".to_string()),
+        "{got:?}"
+    );
+}

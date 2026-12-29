@@ -134,6 +134,11 @@
     flex: none; width: 320px; max-width: 70%; display: flex; flex-direction: column; min-height: 0;
     background: var(--surface); color: var(--fg); border-left: 1px solid var(--line); font-size: var(--text-help);
   }
+  /* A narrow pane: over the view, which keeps its width. Not over an embedded Windows client:
+     that is a window of its own and would cover the notes; nor while not connected (the sign-in question) or under a warning bar. */
+  @container (max-width: 700px) {
+    :global(.pane-body.over) > .notes { position: absolute; inset: 0 0 0 auto; width: min(320px, 85%); max-width: 100%; z-index: 2; border-left-color: var(--border); box-shadow: var(--shadow-pop); }
+  }
   .bar { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2); border-bottom: 1px solid var(--line); }
   .bar strong { flex: 1; min-width: 0; padding-left: var(--space-1); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .icon { width: var(--control-h); height: var(--control-h); flex: none; }

@@ -162,9 +162,10 @@ fn change(
     })?;
     let now = views(&folders);
     if !folders.is_empty() {
-        config.rdp_folders.insert(key, folders);
+        config.rdp_folders.insert(key, folders.clone());
     }
     config.save(&store.data)?;
+    sessions.stop_sharing(host, &folders);
     Ok(now)
 }
 

@@ -59,7 +59,7 @@
         </ul>
       {/if}
       <ol dir="ltr">
-        {#each commandRows(c.lines.join('\n')) as r (r.from)}
+        {#each commandRows(c.lines.join('\n'), true) as r (r.from)}
           <li>
             <span class="n">{r.from}</span>
             {#if r.parts.length}<code>{#each r.parts as p, k (k)}<span class={p.kind}>{p.text}</span>{/each}</code>

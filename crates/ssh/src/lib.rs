@@ -18,6 +18,7 @@ use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::Algorithm;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
+use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{
     Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
@@ -33,6 +34,8 @@ use zeroize::Zeroizing;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `-D`: connections served at once per rule; more are closed right away.
 pub const MAX_SOCKS: usize = 128;
+/// `-R`: connections served at once per SSH connection; more are refused.
+pub const MAX_REMOTE: usize = 128;
 /// `-D`: how long a client has to say where it wants to go.
 const SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Terminal type when the host sets none.
@@ -177,6 +180,9 @@ pub enum Error {
         fingerprint: String,
         /// As `ssh-keygen -l` names it ("ED25519", "RSA"...), to compare with the admin's.
         key_type: String,
+        /// Another entry with this address has a different key pinned: warn, do not refuse
+        /// (equal private addresses behind different bastions are different machines).
+        other_key: bool,
     },
     /// known_hosts has a different key for this host: possible interception. Never auto-accepted.
     HostKeyChanged {
@@ -213,6 +219,7 @@ impl fmt::Display for Error {
             Error::UnknownHostKey {
                 fingerprint,
                 key_type,
+                ..
             } => write!(f, "unknown {key_type} host key {fingerprint}"),
             Error::HostKeyChanged {
                 fingerprint, line, ..
@@ -261,6 +268,10 @@ struct Client {
     trust: Option<String>,
     verdict: KeyVerdict,
     remote: Remote,
+    /// Free places for `-R` connections ([`MAX_REMOTE`]).
+    remote_places: Arc<tokio::sync::Semaphore>,
+    /// The `-R` connections being served: ended with the session, as this is dropped with it.
+    remote_tasks: tokio::task::JoinSet<()>,
     /// The server's identification line, once keys are exchanged.
     server: Server,
 }
@@ -343,13 +354,20 @@ impl client::Handler for Client {
             .chain(user.iter().map(|r| (r, true)))
             .collect();
         let same = |r: &known_hosts::Recorded| r.key.key_data() == key.key_data();
-        if let Some((r, _)) = recorded.iter().find(|(r, _)| r.revoked && same(r)) {
-            self.reject(Error::Protocol(tr!(
-                "klucz hosta jest odwołany (@revoked, wiersz {})",
-                "the host key is revoked (@revoked, line {})",
-                r.line
-            )));
-            return Ok(false);
+        match self.revoked(&[key.key_data()]) {
+            Ok(None) => {}
+            Ok(Some(line)) => {
+                self.reject(Error::Protocol(tr!(
+                    "klucz hosta jest odwołany (@revoked, wiersz {})",
+                    "the host key is revoked (@revoked, line {})",
+                    line
+                )));
+                return Ok(false);
+            }
+            Err(e) => {
+                self.reject(Error::Protocol(format!("known_hosts: {e}")));
+                return Ok(false);
+            }
         }
         let live: Vec<_> = recorded.into_iter().filter(|(r, _)| !r.revoked).collect();
         let changed = |(r, user_file): &(&known_hosts::Recorded, bool)| Error::HostKeyChanged {
@@ -390,7 +408,21 @@ impl client::Handler for Client {
                 }
             };
         }
+        // Every line about this entry was looked at above: what is left is other entries'.
+        let others =
+            known_hosts::lookup_others(&self.known_hosts, &self.host, self.port, None, false);
+        let other_key = match others {
+            Ok(all) => {
+                let mut pinned = all.iter().filter(|r| !r.revoked).peekable();
+                pinned.peek().is_some() && !pinned.any(same)
+            }
+            Err(e) => {
+                self.reject(Error::Protocol(format!("known_hosts: {e}")));
+                return Ok(false);
+            }
+        };
         self.reject(Error::UnknownHostKey {
+            other_key,
             fingerprint,
             key_type: key_type(&key.algorithm()).into(),
         });
@@ -441,8 +473,13 @@ impl client::Handler for Client {
         let Some((host, port)) = to else {
             return refuse(reply).await;
         };
+        let Ok(place) = self.remote_places.clone().try_acquire_owned() else {
+            return refuse(reply).await;
+        };
         reply.accept().await;
-        tokio::spawn(async move {
+        while self.remote_tasks.try_join_next().is_some() {}
+        self.remote_tasks.spawn(async move {
+            let _place = place;
             let connect = tcp::connect(&host, port);
             if let Ok(Ok(mut local)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
                 let mut remote = channel.into_stream();
@@ -517,31 +554,50 @@ impl Client {
         )
     }
 
+    /// The line of a `@revoked` entry for one of `keys`, with the port or without (as for a
+    /// CA, a line without the port covers a server on another one).
+    fn revoked(&self, keys: &[&KeyData]) -> Result<Option<usize>, String> {
+        // The user's file knows no tree hosts: every line of it counts.
+        let files = [
+            (Some(&self.known_hosts), self.id.as_deref()),
+            (self.user_known_hosts.as_ref(), None),
+        ];
+        for (path, id) in files {
+            let Some(path) = path else { continue };
+            for port in [self.port, 22] {
+                // A line for port 22 is another server's: one that cannot be read refuses
+                // the connect only when it revokes a key.
+                let found = if port == self.port {
+                    known_hosts::lookup(path, &self.host, port, id)?
+                } else {
+                    known_hosts::lookup_others(path, &self.host, port, id, true)?
+                };
+                let hit =
+                    |r: &&known_hosts::Recorded| r.revoked && keys.contains(&r.key.key_data());
+                if let Some(r) = found.iter().find(hit) {
+                    return Ok(Some(r.line));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// A certificate stands on its CA alone: `trust` and recorded plain keys play no part.
     fn check_certificate(
         &self,
         cert: &Certificate,
         authorities: &[known_hosts::Recorded],
     ) -> Result<(), String> {
-        // A `@revoked` line, with the port or without, for the key or for the CA.
-        let files = [Some(&self.known_hosts), self.user_known_hosts.as_ref()];
-        for path in files.into_iter().flatten() {
-            for port in [self.port, 22] {
-                if known_hosts::lookup(path, &self.host, port, self.id.as_deref())?
-                    .iter()
-                    .any(|r| {
-                        r.revoked
-                            && (r.key.key_data() == cert.public_key()
-                                || r.key.key_data() == cert.signature_key())
-                    })
-                {
-                    return Err(trs!(
-                        "klucz jest odwołany (@revoked)",
-                        "the key is revoked (@revoked)"
-                    )
-                    .into());
-                }
-            }
+        // For the key or for the CA.
+        if self
+            .revoked(&[cert.public_key(), cert.signature_key()])?
+            .is_some()
+        {
+            return Err(trs!(
+                "klucz jest odwołany (@revoked)",
+                "the key is revoked (@revoked)"
+            )
+            .into());
         }
         if !authorities
             .iter()
@@ -812,7 +868,8 @@ async fn start_forwards(
 }
 
 /// `-L`: listens here; each connection becomes a direct-tcpip channel to `host:port` from the
-/// server. The listener holds the connection only weakly: closing the tab ends it.
+/// server. The listener holds the connection only weakly: closing the tab ends it. The
+/// connections live in the listener's task and end with it.
 async fn local_forward(
     handle: &Arc<client::Handle<Client>>,
     f: &Forward,
@@ -827,6 +884,7 @@ async fn local_forward(
     let weak = Arc::downgrade(handle);
     let (host, port) = (host.to_string(), u32::from(port));
     Ok(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let (mut local, peer) = match listener.accept().await {
                 Ok(c) => c,
@@ -838,8 +896,9 @@ async fn local_forward(
                 }
             };
             let Some(handle) = weak.upgrade() else { break };
+            while connections.try_join_next().is_some() {}
             let host = host.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let open = handle.channel_open_direct_tcpip(
                     host,
                     port,
@@ -1214,6 +1273,8 @@ async fn connect_hop(
         trust: hop.trust.clone(),
         verdict: verdict.clone(),
         remote,
+        remote_places: Arc::new(tokio::sync::Semaphore::new(MAX_REMOTE)),
+        remote_tasks: Default::default(),
         server,
     };
     // `client::Config` is non-exhaustive since russh 0.67.

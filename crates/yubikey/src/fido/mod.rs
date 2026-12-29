@@ -154,7 +154,8 @@ pub struct Operation {
     /// The account being registered, as the server calls it (not cleaned for display).
     pub account: Option<String>,
     verify: Verify,
-    /// The key is only asked whether it knows the account: no touch, no question.
+    /// Only whether the key knows the account, with no touch and no question: always refused,
+    /// the server must not learn that without the user (Windows' path does the same).
     pub probe: bool,
     client_data_hash: Vec<u8>,
     /// Register: excluded credentials; sign in: allowed ones.
@@ -399,7 +400,7 @@ pub fn run(
     ask: &mut dyn Ask,
 ) -> Result<Vec<u8>, Error> {
     if op.probe {
-        return probe(key, info, op, ask);
+        return Err(Error::Key(status::NO_CREDENTIALS));
     }
     let check = info.always_verify
         || op.verify != Verify::Discouraged
@@ -538,26 +539,6 @@ fn descriptor(id: &[u8]) -> Value {
     ])
 }
 
-/// Whether the key knows one of the accounts. The server gets no signature it could use: the
-/// user was not asked, and some programs accept one made without a touch.
-fn probe(key: &mut dyn Key, info: &Info, op: &Operation, ask: &dyn Ask) -> Result<Vec<u8>, Error> {
-    for part in fitting(info, &op.list) {
-        if ask.stopped() {
-            return Err(Error::Stopped);
-        }
-        match silent(key, op, part, None) {
-            Ok(answer) => {
-                let mut out = assertion(&answer, part)?;
-                out[2].1 = Value::Bytes(vec![0x30, 6, 2, 1, 1, 2, 1, 1]);
-                return encode(0, Some(out));
-            }
-            Err(Error::Key(status::NO_CREDENTIALS)) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Err(Error::Key(status::NO_CREDENTIALS))
-}
-
 /// The list in parts the key takes, without credentials it cannot have made.
 fn fitting<'a>(info: &Info, list: &'a [Value]) -> impl Iterator<Item = &'a [Value]> {
     let (max_id, max_list) = (info.max_id, info.max_list.unwrap_or(list.len()).max(1));
@@ -618,12 +599,7 @@ fn silent(
     };
     let options = vec![("up".into(), Value::Bool(false))];
     // A hash of nothing: this answer is not for the server.
-    let hash = if op.probe {
-        &op.client_data_hash[..]
-    } else {
-        &[0; 32]
-    };
-    let params = asked.params(list.to_vec(), options, hash, token);
+    let params = asked.params(list.to_vec(), options, &[0; 32], token);
     command(key, GET_ASSERTION, Some(params), &|| false, &mut || {})
 }
 

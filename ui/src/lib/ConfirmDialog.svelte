@@ -19,6 +19,15 @@
   } = $props();
 
   let remembered = $state(false);
+  /** Every row was on the screen. */
+  let read = $state(false);
+  function whole(el: HTMLElement) {
+    const look = () => { if (el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight < 4) read = true; };
+    el.addEventListener('scroll', look, { passive: true });
+    const size = new ResizeObserver(look);
+    size.observe(el);
+    return () => { el.removeEventListener('scroll', look); size.disconnect(); };
+  }
   let dialog: HTMLDialogElement;
   let cancel: HTMLButtonElement;
   onMount(() => {
@@ -35,7 +44,7 @@
     {#if code}<pre>{code}</pre>{/if}
     {#if rows}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrolled with the keyboard) -->
-      <div class="what" tabindex="0" role="region" aria-label={t('settings.snippets.text')}>
+      <div class="what" tabindex="0" role="region" aria-label={t('settings.snippets.text')} {@attach whole}>
         <ol dir="ltr">
           {#each rows as r (r.from)}
             <li>
@@ -46,12 +55,13 @@
           {/each}
         </ol>
       </div>
+      <p class={['hint scroll', { done: read }]} id="confirm-scroll" aria-hidden={read}>{t('session.confirm.scroll')}</p>
     {/if}
   </div>
   {#if remember}<label class="remember"><input type="checkbox" bind:checked={remembered} />{remember}</label>{/if}
   <div class="row">
     <button type="button" bind:this={cancel} onclick={() => onanswer(false, false)}>{t('vault.cancel')}</button>
-    <button type="button" class="danger" onclick={() => onanswer(true, remembered)}>{ok}</button>
+    <button type="button" class="danger" disabled={!!rows && !read} aria-describedby={rows && !read ? 'confirm-scroll' : undefined} onclick={() => onanswer(true, remembered)}>{ok}</button>
   </div>
 </dialog>
 
@@ -69,6 +79,9 @@
   }
   /* As the question about login commands (SessionOverlay). */
   .what { margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3); max-height: 40vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
+  .what:has(+ .scroll) { margin-bottom: var(--space-1); }
+  .scroll { text-align: center; }
+  .scroll.done { visibility: hidden; }
   ol { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
   li { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   code { min-width: 0; padding: 0; border: 0; background: none; font: var(--text-sm) var(--font-mono); color: var(--fg); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; }

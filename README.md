@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.7.1-3cc8b4" alt="version 0.7.1">
+<img src="https://img.shields.io/badge/version-0.8.0-3cc8b4" alt="version 0.8.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP%20%7C%20VNC-5b6b7d" alt="protocols SSH, Telnet, RDP, VNC">
@@ -33,7 +33,7 @@ Packages are on the [Releases](../../releases) page, with SHA-256 checksums.
 
 The system warns on first start because the packages are not code-signed.
 
-**Updating to 0.7.1:** the hosts file gets a new format, and older versions cannot open it
+**Updating from a version older than 0.7.1:** the hosts file gets a new format, and older versions cannot open it
 afterwards. Update every computer that shares the file.
 
 **How far it is tested:** Mugs is developed on Linux. Automated tests run on all three systems, but
@@ -174,6 +174,7 @@ by hand, and on a `v*` tag also publishes them with checksums as a GitHub releas
 ### Hosts file
 
 - The file can live in a shared folder. When two copies differ, you pick the version host by host.
+- Mugs keeps the last three versions of the file. Settings shows what restoring one would change.
 - Hosts, folders and settings you choose can be exported to a file and imported on another computer.
 
 ### Updates, error log and package origin

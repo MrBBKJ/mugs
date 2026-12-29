@@ -26,7 +26,7 @@ RUN set -eux; \
     librsvg2-dev:$TARGET libsoup-3.0-dev:$TARGET; \
   rm -rf /var/lib/apt/lists/*
 
-# Node LTS and Rust stable, as in .github/workflows/package.yml.
+# Node LTS and Rust stable, as in .github/workflows/package-one.yml.
 RUN set -eux; \
   case $(uname -m) in aarch64) n=arm64 ;; x86_64) n=x64 ;; esac; \
   v=$(curl -fsSL https://nodejs.org/dist/index.json | grep -v '"lts":false' | grep '"lts":"' | head -1 | sed 's/.*"version":"\(v[^"]*\)".*/\1/'); \

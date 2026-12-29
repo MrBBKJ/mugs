@@ -5,9 +5,11 @@
   import type { Connection } from './connection.svelte';
   import { answersRevision } from './revision.svelte';
   import Icon from './Icon.svelte';
+  import Message from './Message.svelte';
   import PasswordField from './PasswordField.svelte';
-  import { api, type RdpFolder, type RdpResource } from './api';
+  import { api, PROTOCOLS, type Protocol, type RdpFolder, type RdpResource } from './api';
   import { commandRows } from './commandRows';
+  import { written } from './paste';
   import { inOwnNotes, typingElsewhere } from './focus';
   import { exposed, parseForwards } from './forwards';
   import { t, type Key } from './i18n';
@@ -26,6 +28,8 @@
     /** What ran here cannot be started again: no "Połącz ponownie". */
     once?: boolean;
   } = $props();
+  /** Several panes ask at once: a label must reach its own field. */
+  const uid = $props.id();
   let user = $state('');
   let password = $state('');
   let save = $state(false);
@@ -33,22 +37,33 @@
   let overlayEl: HTMLDivElement | undefined = $state();
   let userEl: HTMLInputElement | undefined = $state();
   let pwEl: HTMLInputElement | undefined = $state();
-  /** `user@address` of the host a login window asks about (like the address under the key window's title). */
+  /** `user@address` under the name in a login window. */
   let who = $state('');
+  /** The protocol of the host asked about (a bastion's own); `null` when not known. */
+  let proto = $state<Protocol | null>(null);
   /** The login asked for is a VNC server's: unencrypted, and the server was not checked. */
   let vnc = $state(false);
   $effect(() => {
     const p = conn.problem;
+    who = '';
+    proto = null;
     vnc = false;
-    if (p?.kind !== 'needUser' && p?.kind !== 'authFailed' && p?.kind !== 'keyPassphrase') { who = ''; return; }
-    if (quickHosts.has(p.hostId)) { who = quickHosts.get(p.hostId)!.name; return; }
+    if (p?.kind !== 'needUser' && p?.kind !== 'authFailed' && p?.kind !== 'keyPassphrase' && p?.kind !== 'unknownHostKey') return;
+    const quick = quickHosts.get(p.hostId);
+    if (quick) { who = quick.name; proto = quick.protocol; return; }
     let current = true;
     api.details(p.hostId).then((d) => {
       if (!current) return;
+      proto = d.own.protocol ?? 'ssh';
       // A bastion on the way is SSH: only the VNC server itself has this protocol.
-      vnc = d.own.protocol === 'vnc';
-      who = (p.kind === 'needUser' && p.address) || `${d.own.username ? `${d.own.username}@` : ''}${d.address ?? ''}`;
-    }).catch(() => (who = ''));
+      vnc = proto === 'vnc';
+      const h = d.address ?? '';
+      // The host's own port, else the defaults' of its group, else the protocol's (as HostCard).
+      const under = proto === 'rdp' ? d.inheritedRdp : d.inheritedTerminal;
+      const port = d.own.port ?? (under.portBuiltin ? PROTOCOLS[proto].port : under.port.value);
+      const server = h && `${h.includes(':') ? `[${h}]` : h}:${port}`;
+      who = (p.kind === 'needUser' && p.address) || `${d.own.username ? `${d.own.username}@` : ''}${server}`;
+    }).catch(() => {});
     return () => (current = false);
   });
   let trustEl: HTMLDivElement | undefined = $state();
@@ -99,7 +114,7 @@
     }
   }
   /** What of this computer an RDP server gets, by the host form's own names for it. */
-  const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers', 'vnc-account': 'session.confirm.vncAccount', 'rdp-without-nla': 'session.confirm.withoutNla' } as const satisfies Record<RdpResource, string>;
+  const SHARED = { 'rdp-client': 'session.confirm.client', 'smart-cards': 'host.smartCards', drives: 'host.drives', printers: 'host.printers', 'vnc-account': 'session.confirm.vncAccount', 'vnc-clipboard': 'session.confirm.vncClipboard', 'rdp-without-nla': 'session.confirm.withoutNla' } as const satisfies Record<RdpResource, string>;
   /** The parts of what a host runs by itself that have been on screen to their end: only then can it be allowed. */
   type Part = 'commands' | 'ports' | 'keys';
   const read: Record<Part, boolean> = $state({ commands: false, ports: false, keys: false });
@@ -188,18 +203,26 @@
   <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" type="submit">{label}</button></div>
 {/snippet}
 
+<!-- The header of a login and of a new host key: protocol, name, address. -->
+{#snippet server(protocol: Protocol | null, host: string, address: string)}
+  <div class="server-head">
+    <span class="tile">{#if protocol}{PROTOCOLS[protocol].label}{:else}<Icon name="terminal" size={18} />{/if}</span>
+    <div><bdi class="name" id="{uid}-n" title={host}>{host}</bdi>{#if address}<bdi class="addr">{address}</bdi>{/if}</div>
+  </div>
+{/snippet}
+
 <!-- A title with the host's name set apart: its text direction must not reorder the sentence. -->
 {#snippet named(key: Key, host: string)}{t(key).split('{host}')[0]}<bdi>{host}</bdi>{t(key).split('{host}')[1]}{/snippet}
 
 {#snippet section(part: Part, title: string, list: Snippet)}
   <section>
-    <h4 id="ov-{part}">{title}</h4>
+    <h4 id="{uid}-{part}">{title}</h4>
     <div class="box">
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrolled with the keyboard) -->
-      <div class={['what', part, { more: !read[part] }]} role="region" tabindex="0" aria-labelledby="ov-{part}" {@attach fromAction(readToEnd, () => part)}>
+      <div class={['what', part, { more: !read[part] }]} role="region" tabindex="0" aria-labelledby="{uid}-{part}" {@attach fromAction(readToEnd, () => part)}>
         {@render list()}
       </div>
-      {#if !read[part]}<p class="hint scroll" id="ov-h-{part}">{t('session.confirm.scroll')}</p>{/if}
+      {#if !read[part]}<p class="hint scroll" id="{uid}-h-{part}">{t('session.confirm.scroll')}</p>{/if}
     </div>
   </section>
 {/snippet}
@@ -211,8 +234,8 @@
   <div class="overlay" role="status" bind:this={overlayEl} transition:fade>
     {#if conn.stage === 'connecting' && conn.question}
       {const q = $derived(conn.question)}
-      <form class="card login" aria-labelledby="ov-t" onsubmit={answer}>
-        <div><h3 id="ov-t">{@render named('session.login.title', q.host)}</h3><p class="sub"><bdi>{q.address}</bdi></p></div>
+      <form class="card login" aria-label={t('session.login.title', { host: q.host })} onsubmit={answer}>
+        {@render server('ssh', q.host, q.address)}
         <!-- The server's own words: plain text, set apart, scrolling. -->
         {#if q.name || q.instructions}
           <div class="server message">{#if q.name}<p><bdi>{q.name}</bdi></p>{/if}{#if q.instructions}<p dir="auto">{q.instructions}</p>{/if}</div>
@@ -220,11 +243,11 @@
         {#each q.prompts as p, i (i)}
           {const label = $derived(p.text || t('session.ask.answer'))}
           <div class="ask">
-            <label for="ov-q{i}" dir="auto">{label}</label>
+            <label for="{uid}-q{i}" dir="auto">{label}</label>
             {#if p.echo}
-              <input id="ov-q{i}" class="field" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
+              <input id="{uid}-q{i}" class="field" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
             {:else}
-              <input id="ov-q{i}" class="field" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
+              <input id="{uid}-q{i}" class="field" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="1024" bind:value={answers[i]} />
             {/if}
           </div>
         {/each}
@@ -237,17 +260,29 @@
         <button type="button" onclick={() => conn.cancel()}>{t('session.stop')}</button>
       </div>
     {:else if conn.stage === 'trust' && problem?.kind === 'unknownHostKey'}
-      <div class="card" role="dialog" tabindex="-1" aria-labelledby="ov-t" bind:this={trustEl}>
-        <div class="head">
-          <span class="badge"><Icon name="key" size={16} /></span>
-          <div><h3 id="ov-t">{t('session.trust.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
-        </div>
+      <!-- An RDP certificate keeps its own look; a bastion on the way to it is SSH. -->
+      {const rdp = $derived(proto === 'rdp' || (!proto && cert))}
+      <div class="card trust" role="dialog" tabindex="-1" aria-labelledby={rdp ? `${uid}-t` : `${uid}-t ${uid}-n`} bind:this={trustEl}>
+        {#if rdp}
+          <div class="head">
+            <span class="badge"><Icon name="key" size={16} /></span>
+            <div><h3 id="{uid}-t">{t('session.trust.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi> · <bdi>{problem.address}</bdi></p></div>
+          </div>
+        {:else}
+          {@render server(proto, problem.host, problem.address)}
+          <h3 id="{uid}-t">{t('session.trust.newKey')}</h3>
+        {/if}
         <div class="fp">
-          <span class="chip">{problem.keyType}</span>
-          <code>{problem.fingerprint}</code>
+          <!-- "SHA256:" is said in the caption; any other form is shown whole (the copy button takes all). -->
+          {const sha = $derived(problem.fingerprint.startsWith('SHA256:'))}
+          <div class="key">
+            <small>{problem.keyType}{sha ? ', SHA256' : ''}</small>
+            <code>{sha ? problem.fingerprint.slice(7) : problem.fingerprint}</code>
+          </div>
           <button type="button" class="icon" aria-label={t('session.trust.copy')} title={t(copied ? 'session.trust.copied' : 'session.trust.copy')}
             onclick={() => copy(problem.fingerprint)}><Icon name={copied ? 'check' : 'copy'} size={16} /></button>
         </div>
+        {#if problem.otherKey}<p class="plain" role="alert"><Icon name="alert" size={16} />{t('session.trust.otherKey')}</p>{/if}
         <div class="row"><button type="button" onclick={giveUp}>{t('session.cancel')}</button><button class="primary" onclick={() => conn.trustAndRetry()}>{t('session.trust.ok')}</button></div>
       </div>
     {:else if conn.stage === 'confirm' && problem?.kind === 'confirmRun'}
@@ -266,13 +301,13 @@
       {const onlyFolders = $derived(folders.length > 0 && !commands.length && !rules.length && !keys.length && !legacy.length && !login && !resources.length)}
       {const title = $derived(!commands.length && !rules.length && !keys.length && !legacy.length && !login && (shared.length || folders.length) ? 'session.confirm.shareTitle'
         : (commands.length || rules.length) && !keys.length && !legacy.length && !login && !resources.length && !folders.length ? 'session.confirm.title' : 'session.confirm.allowTitle')}
-      <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="ov-t" aria-describedby={onlyFolders ? 'ov-folders' : 'ov-d'} bind:this={trustEl}>
+      <div class="card wide" role="dialog" tabindex="-1" aria-labelledby="{uid}-t" aria-describedby={onlyFolders ? `${uid}-folders` : `${uid}-d`} bind:this={trustEl}>
         <div class="head">
           <span class="badge"><Icon name="alert" size={16} /></span>
-          <div><h3 id="ov-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address}{' · '}<bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)}{i ? ' → ' : ' · '}<bdi>{v}</bdi>{/each}</p></div>
+          <div><h3 id="{uid}-t">{t(title)}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi>{#if problem.address}{' · '}<bdi>{problem.user ? `${problem.user}@` : ''}{problem.address}</bdi>{/if}{#each problem.via ?? [] as v, i (i)}{i ? ' → ' : ' · '}<bdi>{v}</bdi>{/each}</p></div>
         </div>
         <!-- Folders alone are this computer's settings, not the hosts file's. -->
-        {#if !onlyFolders}<p id="ov-d">{t('session.confirm.text')}</p>{/if}
+        {#if !onlyFolders}<p id="{uid}-d">{t('session.confirm.text')}</p>{/if}
         {#if shared.length || folders.length}
           <section>
             <h4>{t('session.confirm.shared')}</h4>
@@ -284,7 +319,7 @@
               </ul>
             {/if}
             {#if folders.length}
-              <ul class="shared folders" id="ov-folders">
+              <ul class="shared folders" id="{uid}-folders">
                 {#each folders as f (f.path)}
                   <li><Icon name="folder" size={14} /><code><bdi>{f.path}</bdi></code><span class={['chip', { write: f.write }]}>{t(f.write ? 'host.share.write' : 'host.share.read')}</span></li>
                 {/each}
@@ -344,7 +379,7 @@
           {#snippet list()}
             <ul>
               {#each keys as k, i (i)}
-                <li><span class="chip"><bdi>{k.on}</bdi></span><code><bdi>{k.text}</bdi></code></li>
+                <li><span class="chip"><bdi>{k.on}</bdi></span><code><bdi>{written(k.text)}</bdi></code></li>
               {/each}
             </ul>
           {/snippet}
@@ -387,7 +422,7 @@
         <div class="row">
           <button type="button" onclick={giveUp}>{t('session.cancel')}</button>
           <button type="button" onclick={() => conn.approveAndRetry(false)}>{t('session.confirm.skip')}</button>
-          <button class="primary" type="button" disabled={!allRead} aria-describedby="ov-h-keys ov-h-commands ov-h-ports" onclick={() => conn.approveAndRetry(true)}>{t('session.confirm.ok')}</button>
+          <button class="primary" type="button" disabled={!allRead} aria-describedby="{uid}-h-keys {uid}-h-commands {uid}-h-ports" onclick={() => conn.approveAndRetry(true)}>{t('session.confirm.ok')}</button>
         </div>
       </div>
     {:else if conn.stage === 'changed' && problem?.kind === 'hostKeyChanged'}
@@ -403,29 +438,32 @@
       </div>
     {:else if (conn.stage === 'user' && problem?.kind === 'needUser') || (conn.stage === 'password' && problem?.kind === 'authFailed')}
       {const both = $derived(problem.kind === 'needUser')}
-      <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">{@render named('session.login.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+      <form class="card login" aria-label={t('session.login.title', { host: problem.host })} onsubmit={submit}>
+        {@render server(proto, problem.host, who)}
         {#if vnc || (problem.kind === 'needUser' && problem.address)}<p class="plain" role="note"><Icon name="lockOpen" size={13} />{t('session.vnc.plain')}</p>{/if}
         {#if problem.kind === 'authFailed' && problem.triedPassword}<p class="error" role="alert">{t('session.login.failed')}</p>{/if}
         {#if problem.kind === 'authFailed' && problem.note}<p class="error" role="alert">{problem.note}</p>{/if}
         {#if both}
-          <input class="field" aria-label={t('session.login.user')} placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
+          <label class="lbl" for="{uid}-user">{t('session.login.user')}</label>
+          <input id="{uid}-user" class="field" placeholder={t('session.login.user')} autocomplete="off" spellcheck="false" maxlength="256" required bind:this={userEl} bind:value={user} />
         {/if}
-        <PasswordField id="ov-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both || !!(problem.kind === 'needUser' && problem.address)} bind:value={password} bind:input={pwEl} />
+        <label class="lbl" for="{uid}-pw">{t('session.login.password')}</label>
+        <PasswordField id="{uid}-pw" label={t('session.login.password')} autocomplete="current-password" maxlength={1024} required={!both || !!(problem.kind === 'needUser' && problem.address)} bind:value={password} bind:input={pwEl} />
         {#if !quickHosts.has(problem.hostId)}<label class="chk"><input type="checkbox" bind:checked={save} />{t('session.login.save')}</label>{/if}
         {@render actions(t('session.connect'))}
       </form>
     {:else if conn.stage === 'passphrase' && problem?.kind === 'keyPassphrase'}
-      <form class="card login" aria-labelledby="ov-t" onsubmit={submit}>
-        <div><h3 id="ov-t">{@render named('session.passphrase.title', problem.host)}</h3>{#if who}<p class="sub">{who}</p>{/if}</div>
+      <form class="card login" aria-label={t('session.passphrase.title', { host: problem.host })} onsubmit={submit}>
+        {@render server(proto, problem.host, who)}
         {#if problem.wrong}<p class="error" role="alert">{t('session.passphrase.wrong')}</p>{/if}
-        <PasswordField id="ov-pk" label={t('session.passphrase')} autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
+        <label class="lbl" for="{uid}-pk">{t('session.passphrase')}</label>
+        <PasswordField id="{uid}-pk" label={t('session.passphrase')} autocomplete="current-password" maxlength={1024} bind:value={password} bind:input={pwEl} />
         {@render actions(t('session.connect'))}
       </form>
     {:else if conn.stage === 'key' && problem?.kind === 'chooseKey'}
-      <form class="card login" aria-labelledby="ov-t" onsubmit={chooseKey}>
-        <div><h3 id="ov-t">{t('session.key.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi></p></div>
-        <div class="keys" role="radiogroup" aria-labelledby="ov-t" bind:this={keysEl}>
+      <form class="card login" aria-labelledby="{uid}-t" onsubmit={chooseKey}>
+        <div><h3 id="{uid}-t">{t('session.key.title')}</h3><p class="sub"><bdi title={problem.host}>{problem.host}</bdi></p></div>
+        <div class="keys" role="radiogroup" aria-labelledby="{uid}-t" bind:this={keysEl}>
           {#each problem.keys as k (k)}
             <label class="chk"><input type="radio" value={k} bind:group={key} /><code><bdi>{k}</bdi></code></label>
           {/each}
@@ -455,20 +493,14 @@
 {/if}
 
 {#if conn.stage === 'open' && conn.saveError}
-  <div class="save-error" role="alert">
-    <span>{conn.saveError}</span>
-    <button type="button" class="icon" aria-label={t('session.close')} title={t('session.close')} onclick={() => (conn.saveError = '')}><Icon name="x" size={16} /></button>
+  <div class="save-error">
+    <Message kind="err" role="alert" text={conn.saveError} closeLabel={t('session.close')} onclose={() => (conn.saveError = '')} />
   </div>
 {/if}
 
 <style>
-  .save-error {
-    position: absolute; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); display: flex; align-items: center; gap: var(--space-2);
-    padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); background: var(--surface); color: var(--danger);
-    border: 1px solid var(--danger); border-radius: var(--radius); font-size: var(--text-help); overflow-wrap: anywhere;
-  }
-  .save-error span { flex: 1; min-width: 0; max-height: 72px; overflow: auto; }
-  .save-error .icon { width: var(--control-h); height: var(--control-h); flex: none; }
+  .save-error { position: absolute; left: var(--space-3); right: var(--space-3); bottom: var(--space-3); }
+  .save-error :global(.text) { max-height: 72px; overflow: auto; }
   .overlay {
     position: absolute; inset: 0; display: grid; place-items: center; padding: var(--space-3);
     background: var(--scrim-strong);
@@ -479,18 +511,30 @@
   .card { animation: rise-in var(--dur-enter) var(--ease-move); }
   .connecting { animation: fade-in var(--dur-pop) var(--ease) 250ms both; }
   .card {
-    width: min(420px, 100%); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); padding: var(--space-6); margin: auto;
+    width: min(420px, 100%); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); padding: var(--space-5); margin: auto;
     background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-xl);
     /* Inside a pane, over the dark terminal: a small shadow, the hairline gives the edge. */
     box-shadow: var(--shadow-pop);
   }
   .card:focus { outline: none; }
-  .login { width: min(380px, 100%); gap: var(--space-3); }
+  .login, .trust { width: min(380px, 100%); }
+  .login { gap: var(--space-3); }
+  .login .server-head { margin-bottom: var(--space-1); }
+  .login :global(label:not(.chk)) { color: var(--fg-muted); font-weight: 400; font-size: var(--text-help); }
+  .lbl { margin-bottom: calc(-1 * var(--space-2)); }
+  .login :global(.pw) { height: 36px; padding-left: var(--space-1); }
+  .login :global(.pw .lock) { display: none; }
+  .card .row { --control-h: 36px; }
   .wide { width: min(480px, 100%); }
   .danger-card { border-color: var(--danger); }
   .danger-card h3 { color: var(--danger); }
   .head { display: flex; align-items: center; gap: var(--space-3); }
   .head > div { min-width: 0; }
+  .server-head { display: flex; align-items: center; gap: var(--space-3); }
+  .server-head > div { display: grid; min-width: 0; }
+  .server-head .name { overflow-wrap: anywhere; font-size: var(--text-lg); font-weight: 600; }
+  .server-head .addr { font-size: var(--text-help); color: var(--fg-muted); overflow-wrap: anywhere; }
+  .tile { flex: none; min-width: 42px; height: 42px; padding: 0 var(--space-1); display: grid; place-items: center; border-radius: 10px; background: var(--plate); color: var(--plate-ink); font-size: var(--text-sm); font-weight: 600; }
   .badge { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: var(--radius); background: var(--muted); color: var(--accent); }
   .badge.danger { color: var(--danger); }
   h3 { margin: 0; font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; }
@@ -503,8 +547,10 @@
   .sub { margin-top: 2px; font-size: var(--text-help); color: var(--fg-muted); overflow-wrap: anywhere; }
   .connecting { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
   /* The whole fingerprint, wrapped (never cut): it is what the user compares with the administrator's. */
-  .fp { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
-  .fp code { flex: 1; min-width: 0; padding: 0; border: 0; background: none; font-size: var(--text-help); line-height: 1.5; }
+  .fp { display: flex; align-items: flex-start; gap: var(--space-2); padding: 10px var(--space-3); background: var(--bg); border-radius: var(--radius); }
+  .key { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .key small { font-size: var(--text-sm); color: var(--fg-muted); }
+  .fp code { min-width: 0; padding: 0; border: 0; background: none; font-size: var(--text-sm); line-height: 1.5; }
   .fp .icon { width: var(--control-h); height: var(--control-h); margin: -6px -10px -6px 0; flex: none; }
   /* What the host runs by itself, in a box that scrolls; its bar always shows (macOS hides it otherwise). */
   .what { max-height: min(184px, 30vh); overflow: auto; overscroll-behavior: contain; padding: var(--space-2) var(--space-3); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
@@ -548,7 +594,7 @@
   .server { display: grid; gap: var(--space-1); white-space: pre-wrap; }
   .ask { display: grid; gap: var(--space-1); }
   .ask label { max-height: 72px; overflow: auto; overflow-wrap: anywhere; }
-  .field { height: 40px; width: 100%; padding: 0 var(--space-3); }
+  .field { height: 36px; width: 100%; padding: 0 var(--space-3); background: var(--surface); }
   .chk { display: flex; align-items: center; gap: 10px; font-weight: 400; min-height: var(--control-h); }
   .chk input { height: 16px; width: 16px; margin: 0; accent-color: var(--accent); }
   .keys { max-height: min(220px, 40vh); overflow: auto; }

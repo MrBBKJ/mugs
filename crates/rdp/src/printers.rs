@@ -2,7 +2,7 @@
 //! a job is a PDF: it is collected in memory and, once closed, handed to CUPS' `lp`.
 //! Every job that is lost on the way is reported by its printer's name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -42,6 +42,8 @@ pub struct Budget {
     open: Arc<AtomicUsize>,
     bytes: Arc<AtomicUsize>,
     jobs: Arc<AtomicUsize>,
+    /// Printers whose refusal was reported; again only after a job they take.
+    told: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl Budget {
@@ -193,9 +195,12 @@ impl Printers {
         if budget.open.load(Ordering::Acquire) >= MAX_OPEN
             || budget.jobs.load(Ordering::Acquire) >= MAX_JOBS
         {
-            let _ = self.failed.send(printer.clone());
+            if held(&budget.told).insert(io.device_id) {
+                let _ = self.failed.send(printer.clone());
+            }
             return refused(io, NtStatus::INSUFFICIENT_RESOURCES);
         }
+        held(&budget.told).remove(&io.device_id);
         budget.open.fetch_add(1, Ordering::AcqRel);
         budget.jobs.fetch_add(1, Ordering::AcqRel);
         let file_id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -418,6 +423,8 @@ mod tests {
         let files: Vec<u32> = (0..MAX_OPEN).map(|_| create(&p).1).collect();
         assert_ne!(create(&p).0, 0);
         assert_eq!(fails.try_recv().unwrap(), "office");
+        assert_ne!(create(&p).0, 0);
+        assert!(fails.try_recv().is_err(), "told once, not on every refusal");
         p.budget.bytes.store(MAX_BYTES - 4, Ordering::Release);
         assert_ne!(write(&p, files[0], b"%PDF-1.7"), 0);
         assert_eq!(fails.try_recv().unwrap(), "office");

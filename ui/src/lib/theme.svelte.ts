@@ -1,7 +1,7 @@
 // The program's colour theme: chosen on each computer (kept in this window's storage, not
 // in the hosts file). Terminals with the "Jak motyw programu" colours follow it.
 import { parseTheme } from './prefKeys';
-import { appScheme, SCHEMES, type Palette } from './vt';
+import { appScheme, PLAIN_ANSI, SCHEMES, type Palette } from './vt';
 import { t } from './i18n';
 
 export type ThemeName = 'system' | 'dark' | 'light' | 'dracula' | 'graphite' | 'custom';
@@ -41,6 +41,9 @@ export function contrast(a: string, b: string): number {
   return (x + 0.05) / (y + 0.05);
 }
 
+/** Text on a solid folder colour: white or near black, whichever reads better. */
+export const onColor = (colour: string) => (contrast(colour, '#ffffff') >= contrast(colour, '#0b0b0b') ? '#ffffff' : '#0b0b0b');
+
 /** `a` mixed with `b`, `t` of the way (0 to 1). */
 function mix(a: string, b: string, t: number): string {
   const ch = (h: string, i: number) => parseInt(h.slice(i, i + 2), 16);
@@ -53,7 +56,7 @@ const shown = () => (theme.name === 'system' ? (theme.systemDark ? 'dark' : 'lig
 /** Terminal colours worked out from a theme's four colours. */
 function paletteOf(c: CustomTheme): Palette {
   const dark = luminance(c.bg) < 0.4;
-  return { background: c.bg, foreground: c.fg, cursor: c.accent, selection: mix(c.bg, c.accent, 0.35), ansi: SCHEMES[dark ? 'dark' : 'light'].ansi };
+  return { background: c.bg, foreground: c.fg, cursor: c.accent, selection: mix(c.bg, c.accent, 0.35), ansi: PLAIN_ANSI[dark ? 'dark' : 'light'] };
 }
 
 /** Terminal colours for "Jak motyw programu". */
@@ -67,7 +70,9 @@ appScheme.palette = (): Palette => {
 /** CSS variables of an own theme, everything else worked out from its four colours. */
 export function customVars(c: CustomTheme): Record<string, string> {
   const dark = luminance(c.bg) < 0.4;
+  const plate = mix(c.surface, c.fg, 0.2);
   return {
+    '--plate': plate, '--plate-ink': contrast(c.fg, plate) >= 4.5 ? c.fg : onColor(plate),
     '--bg': c.bg, '--surface': c.surface, '--fg': c.fg, '--accent': c.accent,
     '--muted': mix(c.surface, c.fg, 0.1), '--fg-muted': mix(c.fg, c.bg, 0.35), '--border': mix(c.bg, c.fg, 0.4), '--line': mix(c.bg, c.fg, 0.15),
     '--ring': c.fg, '--selection': mix(c.surface, c.accent, 0.25), '--term-bg': c.bg, '--term-fg': c.fg,

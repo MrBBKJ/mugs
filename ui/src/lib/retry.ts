@@ -2,6 +2,8 @@
 const SHORT = [5, 10, 20, 30, 60];
 const STEADY = 90;
 const GIVE_UP_MS = 3_600_000;
+/** Open this long, a later drop starts the waits over. Below `SLEPT_MS`: `ticked` is that old. */
+export const STABLE_MS = 60_000;
 // A hidden window's timers may tick only once a minute: that is not a sleep.
 const SLEPT_MS = 150_000;
 

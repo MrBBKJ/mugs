@@ -278,33 +278,15 @@ fn a_list_longer_than_the_key_takes_is_asked_in_parts() {
 }
 
 #[test]
-fn a_probe_ends_when_the_server_gives_up() {
-    let mut key = SimKey::with("ssh:", &["jan"]);
-    let params = sign_in("ssh:", &["jan"], &[("up", false)]);
-    let mut u = user(&[]);
-    u.stopped.set(true);
-    let r = go(&mut key, &op(false, &params, Verify::Preferred), &mut u);
-    assert_eq!(r, Err(Error::Stopped));
-}
-
-#[test]
-fn a_probe_asks_nobody_and_gives_no_signature() {
+fn a_probe_is_refused_without_asking_the_user_or_the_key() {
     let mut key = SimKey::with("ssh:", &["jan"]);
     let params = sign_in("ssh:", &["x", "jan"], &[("up", false)]);
     let request = op(false, &params, Verify::Preferred);
     assert!(request.probe);
     let mut u = user(&[]);
-    let a = go(&mut key, &request, &mut u).unwrap();
-    assert!(u.log.is_empty() && key.touches == 0);
-    assert_eq!(get(&a, 3).unwrap().as_bytes().unwrap().len(), 8);
-    // Which accounts are on the key is not for a server to look up without a list.
-    let params = sign_in("ssh:", &[], &[("up", false)]);
-    let r = go(
-        &mut key,
-        &op(false, &params, Verify::Preferred),
-        &mut user(&[]),
-    );
+    let r = go(&mut key, &request, &mut u);
     assert_eq!(r, Err(Error::Key(status::NO_CREDENTIALS)));
+    assert!(u.log.is_empty() && key.touches == 0);
 }
 
 #[test]

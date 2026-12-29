@@ -1,7 +1,7 @@
 // Run with `npm run test:ui`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lastTabs, recentHosts, remember, rememberTabs, when } from './recent.ts';
+import { ago, lastTabs, recentHosts, remember, rememberTabs, when } from './recent.ts';
 
 test('the newest host comes first, once, and the list stays short', () => {
   const store = new Map<string, string>();
@@ -25,6 +25,14 @@ test('times read as today, yesterday or a date', () => {
   assert.match(when(new Date(2026, 11, 3, 14, 12).getTime(), now), /^dziś, 14:12$/);
   assert.match(when(new Date(2026, 11, 2, 9, 5).getTime(), now), /^wczoraj, 09:05$/);
   assert.match(when(new Date(2026, 10, 28, 9, 5).getTime(), now), /^28 listopada$/);
+});
+
+test('the start screen says how long ago', () => {
+  const now = new Date(2026, 11, 30, 15, 0).getTime();
+  assert.equal(ago(new Date(2026, 11, 30, 1, 0).getTime(), now), 'dzisiaj');
+  assert.equal(ago(new Date(2026, 11, 29, 23, 0).getTime(), now), 'wczoraj');
+  assert.equal(ago(new Date(2026, 11, 27).getTime(), now), '3 dni temu');
+  assert.equal(ago(new Date(2026, 9, 28).getTime(), now), '28 października');
 });
 
 test('the tabs open last time come back in order, without junk', () => {

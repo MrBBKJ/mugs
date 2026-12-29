@@ -157,13 +157,30 @@ pub(crate) fn clean_user(user: &str) -> Result<Option<String>, &'static str> {
     if user.is_empty() {
         return Ok(None);
     }
-    if user.chars().count() > model::MAX_USERNAME_CHARS || user.chars().any(char::is_control) {
+    if user.chars().count() > model::MAX_USERNAME_CHARS || user.chars().any(model::invisible_char) {
         return Err(trs!(
-            "nazwa użytkownika za długa albo ze znakami sterującymi",
-            "user name too long or with control characters"
+            "nazwa użytkownika za długa albo ze znakami sterującymi lub niewidocznymi",
+            "user name too long or with control or invisible characters"
         ));
     }
     Ok(Some(user.to_string()))
+}
+
+/// Attributes of one XML element at most; the programs imported from write about a hundred.
+const MAX_ATTRIBUTES: usize = 2000;
+
+/// The XML parser compares each attribute of an element with all the earlier ones: a file
+/// with huge elements would keep it busy for minutes. An attribute value cannot hold `<`, so
+/// a tag never spans two of these pieces.
+pub(crate) fn crowded_xml(text: &str) -> bool {
+    text.split('<').any(|piece| {
+        piece
+            .split('=')
+            .skip(1)
+            .filter(|after| after.trim_start().starts_with(['"', '\'']))
+            .count()
+            > MAX_ATTRIBUTES
+    })
 }
 
 /// The file picked in [`import_pick`]: the page only says whether to use it, it never names

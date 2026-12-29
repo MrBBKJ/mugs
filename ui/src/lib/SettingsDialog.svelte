@@ -19,7 +19,7 @@
   import { DEFAULT_TABS, type DefaultsView } from './hostSections';
   import { t } from './i18n';
 
-  let { start = 'hosty', hosts, targets, onclose, onswitched }: {
+  let { start = 'hosty', hosts, targets, onclose, onswitched, onstale }: {
     start?: SettingsTab;
     /** Candidates for the bastion field of the defaults. */
     hosts: { id: string; name: string }[];
@@ -29,6 +29,8 @@
     onclose: (changed: boolean) => void;
     /** Another vault file was opened: the app is locked now. */
     onswitched: () => void;
+    /** The hosts file changed under the dialog. */
+    onstale: () => void;
   } = $props();
 
   let dialog = $state() as HTMLDialogElement;
@@ -145,8 +147,11 @@
     {#if tab === 'dodatki' || query}<AddonsPanel />{/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-plik" aria-labelledby="settings-tab-plik" hidden={tab !== 'plik'}>
-    <FilePanel {onswitched} folders={targets.filter((x) => x.folder).map((x) => ({ id: x.id, label: x.name }))}
-      {dirty} onimported={() => onclose(true)} />
+    <!-- Read anew each time it is looked at: saves made on other tabs move the backups along. -->
+    {#if tab === 'plik' || query}
+      <FilePanel {onswitched} folders={targets.filter((x) => x.folder).map((x) => ({ id: x.id, label: x.name }))}
+        {dirty} onimported={() => onclose(true)} {onstale} />
+    {/if}
   </div>
   <div class="panel" role="tabpanel" id="settings-panel-serwery" aria-labelledby="settings-tab-serwery" hidden={tab !== 'serwery'}>
     {#if tab === 'serwery' || query}<KeysPanel />{/if}
@@ -189,7 +194,7 @@
   .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 240px minmax(0, 1fr); border-top: 1px solid var(--line); }
   .layout.compact:not(.stacked) { grid-template-columns: 64px minmax(0, 1fr); }
   .compact:not(.stacked) .side { padding-inline: 8px; }
-  .side { padding: 16px 12px; border-right: 1px solid var(--line); overflow: auto; }
+  .side { padding: 12px; border-right: 1px solid var(--line); overflow: auto; }
   .layout.stacked { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .stacked .side { padding: 4px 12px 0; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
   .stacked .side :global(.tabs) { border-bottom: 0; }

@@ -1,4 +1,4 @@
-# dmgbuild and everything it needs, for the macOS disk image (.github/workflows/package.yml).
+# dmgbuild and everything it needs, for the macOS disk image (.github/workflows/package-one.yml).
 # Wheels only, checked by hash. To update: versions and wheel sha256 from pypi.org.
 dmgbuild==1.6.7 \
     --hash=sha256:37ee5771c377beb3203d9164aae8046ffed8531c06edf9227f5788b3c599b1bf

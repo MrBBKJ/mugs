@@ -52,21 +52,50 @@ pub fn integrate_appimage() {
     let _ = write(&data, &image);
 }
 
-/// This process's user and group: `/proc/self` belongs to them (Linux).
+/// This process's user (`/proc/self` belongs to it, on Linux) and its group, if only that user
+/// is in it.
 #[cfg(unix)]
-fn me() -> Option<(u32, u32)> {
+fn me() -> Option<(u32, Option<u32>)> {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata("/proc/self").ok()?;
-    Some((m.uid(), m.gid()))
+    // An old full name need not be UTF-8.
+    let read = |p| String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned();
+    let private = private_group(m.uid(), m.gid(), &read("/etc/passwd"), &read("/etc/group"));
+    Some((m.uid(), private.then_some(m.gid())))
+}
+
+/// Whether nobody but `uid` is in the group `gid`, by the texts of `/etc/passwd` and
+/// `/etc/group`. An account or group that is not in them (a domain's) is not taken as private.
+#[cfg(unix)]
+fn private_group(uid: u32, gid: u32, passwd: &str, group: &str) -> bool {
+    let (uid, gid) = (uid.to_string(), gid.to_string());
+    let (mut mine, mut others) = (Vec::new(), false);
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() > 3 && f[2] == uid {
+            mine.push(f[0]);
+        } else if f.len() > 3 && f[3] == gid {
+            others = true;
+        }
+    }
+    let mut found = false;
+    for line in group.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() > 3 && f[2] == gid {
+            found = true;
+            others |= f[3].split(',').any(|m| !m.is_empty() && !mine.contains(&m));
+        }
+    }
+    found && !mine.is_empty() && !others
 }
 
 /// The AppImage at `image` as the menu may start it at every login: its real path (links
 /// resolved, so a link changed later does not redirect the menu), if that is a regular file
 /// only `me` or root can replace. The file and every folder above it (up to `top`) must be
 /// owned by root or `me`, not writable by others, and writable by the group only when it is
-/// `me`'s own group. A file that is gone is refused (anyone allowed to make it again could).
+/// `me`'s private group. A file that is gone is refused (anyone allowed to make it again could).
 #[cfg(unix)]
-fn trusted(image: &Path, me: (u32, u32), top: &Path) -> Option<PathBuf> {
+fn trusted(image: &Path, me: (u32, Option<u32>), top: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     let real = std::fs::canonicalize(image).ok()?;
     if !std::fs::metadata(&real).ok()?.is_file() {
@@ -77,7 +106,7 @@ fn trusted(image: &Path, me: (u32, u32), top: &Path) -> Option<PathBuf> {
         let mode = m.mode();
         if !(m.uid() == 0 || m.uid() == me.0)
             || mode & 0o002 != 0
-            || (mode & 0o020 != 0 && m.gid() != me.1)
+            || (mode & 0o020 != 0 && Some(m.gid()) != me.1)
         {
             return None;
         }
@@ -249,7 +278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path();
         let m = std::fs::metadata(top).unwrap();
-        let me = (m.uid(), m.gid());
+        let me = (m.uid(), Some(m.gid()));
         let apps = top.join("Apps");
         std::fs::create_dir(&apps).unwrap();
         let image = apps.join("Mugs.AppImage");
@@ -265,10 +294,11 @@ mod tests {
         let link = top.join("mugs");
         std::os::unix::fs::symlink(&image, &link).unwrap();
         assert_eq!(trusted(&link, me, top), Some(real.clone()));
-        // The user's own group may write (a common umask 002 setup), another may not.
+        // The user's private group may write (a common umask 002 setup), no other may.
         mode(&apps, 0o775);
         assert!(trusted(&image, me, top).is_some());
-        assert_eq!(trusted(&image, (me.0, me.1 + 1), top), None);
+        assert_eq!(trusted(&image, (me.0, Some(m.gid() + 1)), top), None);
+        assert_eq!(trusted(&image, (me.0, None), top), None, "a shared group");
         // Others may write: the folder, a folder further up, the file itself.
         mode(&apps, 0o777);
         assert_eq!(trusted(&image, me, top), None);
@@ -301,6 +331,20 @@ mod tests {
         std::fs::write(&entry, format!("Exec=\"{}\"\n", real.display())).unwrap();
         forget(&data, &real);
         assert!(entry.exists(), "not ours");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_is_private_only_when_nobody_else_is_in_it() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nbob:x:1000:1000::/home/bob:/bin/sh\n";
+        let private = |passwd: &str, group: &str| private_group(1000, 1000, passwd, group);
+        assert!(private(passwd, "bob:x:1000:\n"));
+        assert!(private(passwd, "bob:x:1000:bob\n"));
+        assert!(!private(passwd, "bob:x:1000:eve\n"), "a member");
+        let shared = format!("{passwd}eve:x:1001:1000::/home/eve:/bin/sh\n");
+        assert!(!private(&shared, "users:x:1000:\n"), "a primary group");
+        assert!(!private(passwd, ""), "a domain group");
+        assert!(!private("", "bob:x:1000:\n"), "a domain account");
     }
 
     #[test]

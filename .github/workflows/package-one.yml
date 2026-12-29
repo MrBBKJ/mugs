@@ -1,0 +1,96 @@
+name: Package one
+
+# The installer of one system, for package.yml.
+on:
+  workflow_call:
+    inputs:
+      name:
+        type: string
+        required: true
+      os:
+        type: string
+        required: true
+      bundles:
+        type: string
+        required: true
+    outputs:
+      sums:
+        value: ${{ jobs.build.outputs.sums }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    # Checksums of what was built: an artifact can be replaced by any job of the run, this cannot.
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux system libraries for Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - run: npm ci
+
+      # Without this Tauri downloads its AppImage tools unchecked, some from moving releases.
+      - name: Pinned AppImage tools
+        if: inputs.bundles == 'appimage'
+        run: |
+          runtime=$(packaging/linux/appimage-tools.sh x86_64)
+          echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
+
+      # Builds the RDP process as the sidecar (scripts/sidecar.mjs, which follows --target), the
+      # UI, then the bundles. After the second `--` the arguments go to cargo: the app is built
+      # from Cargo.lock as is.
+      - run: npm run package -- --bundles ${{ inputs.bundles }} -- --locked
+        shell: bash # PowerShell's npm wrapper could drop the second `--` on Windows
+
+      # The disk image comes from dmgbuild, not Tauri (see packaging/macos/dmg-settings.py).
+      - name: Disk image
+        if: runner.os == 'macOS'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --quiet --require-hashes --only-binary :all: -r packaging/macos/dmg-requirements.txt
+          PATH="$RUNNER_TEMP/dmgbuild/bin:$PATH" packaging/macos/build-dmg.sh
+
+      - name: Collect the packages
+        shell: bash
+        run: |
+          mkdir dist
+          shopt -s nullglob
+          cp target/{,*/}release/bundle/{deb/*.deb,appimage/*.AppImage,nsis/*.exe,dmg/*.dmg} dist/
+          ls -l dist
+          [ -n "$(ls dist)" ]
+
+      - name: Checksums of the packages
+        id: sums
+        shell: bash
+        working-directory: dist
+        # Git Bash marks binary files with `*`: left out, so that the lines compare.
+        run: |
+          command -v sha256sum >/dev/null || sha256sum() { shasum -a 256 "$@"; }
+          {
+            echo "sums<<END"
+            sha256sum -- * | sed 's/ \*/  /'
+            echo END
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mugs-${{ inputs.name }}
+          path: dist/*
+          if-no-files-found: error

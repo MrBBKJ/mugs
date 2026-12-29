@@ -1,8 +1,11 @@
 name: CI
 
+# Tags are left out: package.yml calls this workflow for them, once, before it publishes.
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -41,7 +44,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version-file: .nvmrc
           cache: npm
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -93,5 +96,5 @@ jobs:
       - run: cargo audit --file crates/rdp-testserver/Cargo.lock
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: lts/*
+          node-version-file: .nvmrc
       - run: npm audit --audit-level=moderate

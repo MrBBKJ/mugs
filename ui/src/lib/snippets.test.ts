@@ -6,7 +6,7 @@ import { approveAndSend, snippetSend, type Session } from './snippets.ts';
 
 function sessions() {
   const got: string[] = [];
-  const open = (key: number): Session => ({ status: 'open', write: (d) => got.push(`${key}:${d}`) });
+  const open = (key: number): Session => ({ status: 'open', write: (d, how) => got.push(how === 'exact' ? `${key}:${d}` : `unchecked ${key}`) });
   const tabs = new Map([1, 2].map((k) => [k, open(k)]));
   return { got, tabs, open, find: (k: number) => tabs.get(k) };
 }
@@ -45,5 +45,5 @@ test('the preview of a saved command shows what a trailing blank or hidden chara
   const shown = (text: string) => commandRows(text, true).map((r) => r.parts.map((p) => p.text).join(''));
   assert.deepEqual(shown('rm x\n\n'), ['rm x', '']);
   assert.deepEqual(shown('a \nb\t'), ['a␣', 'b⇥']);
-  assert.deepEqual(shown('a\u200b\u202eb\u00a0c' + ' '.repeat(9)), ['a<200b><202e>b⍽c␣×9']);
+  assert.deepEqual(shown('a\u200b\u202eb\u00a0c' + ' '.repeat(9)), ['a<U+200B><U+202E>b<U+00A0>c␣×9']);
 });

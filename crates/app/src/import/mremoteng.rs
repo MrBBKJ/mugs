@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::{
     Host, Item, ItemKind, MAX_ITEMS, MAX_LEVELS, Parsed, Passwords, Skipped, bad_address, bad_name,
-    clean_name, clean_user, skip_into,
+    clean_name, clean_user, crowded_xml, skip_into,
 };
 
 /// mRemoteNG's password when the user set none.
@@ -119,6 +119,16 @@ struct Inherited {
     password: Option<Zeroizing<String>>,
 }
 
+/// A value as it is kept for the hosts below: every one of them copies and checks it, so an
+/// over-long one becomes a single character `clean_user` refuses all the same.
+fn clip(v: &str, max: usize) -> &str {
+    if v.chars().nth(max).is_some() {
+        "\u{1}"
+    } else {
+        v
+    }
+}
+
 fn protocol(name: &str) -> Result<Protocol, String> {
     match name {
         "RDP" => Ok(Protocol::Rdp),
@@ -141,6 +151,13 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
         nodes_limit: MAX_XML_NODES,
         entity_resolver: None,
     };
+    if crowded_xml(text) {
+        return Err(trs!(
+            "Element XML ma za dużo atrybutów.",
+            "An XML element has too many attributes."
+        )
+        .into());
+    }
     let xml = roxmltree::Document::parse_with_options(text, options()).map_err(|e| {
         tr!(
             "To nie jest plik połączeń mRemoteNG (XML): {e}",
@@ -228,6 +245,13 @@ pub(crate) fn parse(bytes: &[u8], password: Option<&str>) -> Result<Parsed, Stri
             "Could not decrypt the file's contents."
         ))?;
         let wrapped = Zeroizing::new(format!("<r>{}</r>", inner.as_str()));
+        if crowded_xml(&wrapped) {
+            return Err(trs!(
+                "Element XML ma za dużo atrybutów.",
+                "An XML element has too many attributes."
+            )
+            .into());
+        }
         let inner = roxmltree::Document::parse_with_options(&wrapped, options()).map_err(|e| {
             tr!(
                 "Odszyfrowana zawartość nie jest poprawnym XML: {e}",
@@ -312,12 +336,20 @@ fn nodes(
             user: if inherit("Username") {
                 up.user.clone()
             } else {
-                n.attribute("Username").unwrap_or("").into()
+                clip(
+                    n.attribute("Username").unwrap_or("").trim(),
+                    model::MAX_USERNAME_CHARS,
+                )
+                .into()
             },
             domain: if inherit("Domain") {
                 up.domain.clone()
             } else {
-                n.attribute("Domain").unwrap_or("").into()
+                clip(
+                    n.attribute("Domain").unwrap_or("").trim(),
+                    model::MAX_USERNAME_CHARS,
+                )
+                .into()
             },
             password: None,
         };
@@ -333,7 +365,16 @@ fn nodes(
                 Some(p) => {
                     let plain = d.decrypt(p);
                     bad_password = plain.is_none() && !d.spent;
-                    plain.filter(|p| !p.is_empty())
+                    // One character over the limit is enough to be refused below, per host.
+                    plain.filter(|p| !p.is_empty()).map(|mut p| {
+                        if let Some((at, _)) = p
+                            .char_indices()
+                            .nth(crate::store::MAX_HOST_PASSWORD_CHARS + 1)
+                        {
+                            p.truncate(at);
+                        }
+                        p
+                    })
                 }
             }
         };
@@ -567,5 +608,26 @@ mod tests {
         );
         let p = parse(deep.as_bytes(), None).unwrap();
         assert!(p.skipped.iter().any(|s| s.why.contains("głębiej")));
+    }
+
+    #[test]
+    fn an_over_long_inherited_value_is_refused_without_being_carried() {
+        let long = "u".repeat(100_000);
+        let xml = format!(
+            r#"<Connections ConfVersion="2.6"><Node Type="Container" Name="f" Username="{long}" Domain="d" Protocol="RDP"><Node Type="Connection" Name="h" Hostname="10.0.0.1" InheritUsername="true" InheritProtocol="true"/></Node></Connections>"#
+        );
+        let p = parse(xml.as_bytes(), None).unwrap();
+        assert_eq!(host(&p.items, "h").user, None);
+        assert!(p.skipped.iter().any(|s| s.name == "h"));
+    }
+
+    #[test]
+    fn an_element_with_very_many_attributes_is_refused() {
+        let attributes: String = (0..2001).map(|i| format!(" a{i}=\"\"")).collect();
+        let xml = format!("<Connections{attributes}/>");
+        assert!(crowded_xml(&xml));
+        assert!(parse(xml.as_bytes(), None).is_err());
+        // Text with many `=` is no attribute.
+        assert!(!crowded_xml(&format!("<a b=\"{}\"/>", "=".repeat(5000))));
     }
 }

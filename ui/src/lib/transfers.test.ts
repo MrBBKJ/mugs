@@ -1,7 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { backend, called, settle } from './runesHooks.mjs';
-const { asking, transfers } = await import('./transfers.svelte.ts');
+const { asking, forgetTransfers, transfers } = await import('./transfers.svelte.ts');
 
 /** The backend's running job: answered by hand. */
 let running: { args: any; ok: (v: unknown) => void; fail: (e: unknown) => void }[] = [];
@@ -95,4 +95,58 @@ test('dragged files are sent when asked for; an unreadable one ends the upload w
   await settle();
   assert.match(q.error, /bad\.txt/);
   assert.equal(q.progress, null);
+});
+
+test('what ended is listed, without its files; a failure too', async () => {
+  const q = transfers(++id);
+  q.add(down('first'));
+  q.add(up('second', []));
+  running[0].fail('no space');
+  await settle();
+  running[1].ok(sent);
+  await settle();
+  assert.deepEqual(q.finished.map(({ label, ok }) => [label, ok]), [['first', false], ['second', true]]);
+  assert.ok(!('files' in q.finished[1]));
+});
+
+test('cancel all: what waits is let go of before the running one is stopped, and nothing starts', async () => {
+  const q = transfers(++id);
+  for (const label of ['a', 'b', 'c']) q.add(down(label));
+  q.cancelAll();
+  assert.deepEqual(called(), ['sftp_download', 'sftp_forget', 'sftp_forget', 'sftp_cancel']);
+  running[0].fail('cancelled');
+  await settle();
+  assert.equal(running.length, 1);
+  assert.equal(q.jobs.length, 0);
+});
+
+test('cancel all during the replace question answers "no" and leaves other questions alone', async () => {
+  const q = transfers(++id);
+  const other = transfers(++id);
+  for (const x of [q, other]) {
+    x.add(up('up'));
+    running.at(-1)!.ok({ sent: 0, exists: ['a'], total: 1 });
+    await settle();
+  }
+  q.add(down('next'));
+  q.cancelAll();
+  await settle();
+  assert.ok(!called().includes('sftp_cancel'));
+  assert.equal(q.jobs.length, 0);
+  assert.equal(running.length, 2);
+  assert.deepEqual([asking.length, asking[0] === other], [1, true]);
+});
+
+test('another file opened: questions and queues are gone, also one answered late', async () => {
+  const q = transfers(++id);
+  const late = transfers(++id);
+  q.add(up('up'));
+  running[0].ok({ sent: 0, exists: ['a'], total: 1 });
+  late.add(up('up'));
+  await settle();
+  forgetTransfers();
+  running[1].ok({ sent: 0, exists: ['b'], total: 1 });
+  await settle();
+  assert.deepEqual([asking.length, q.jobs.length, q.replaceAsk, late.replaceAsk], [0, 0, null, null]);
+  assert.notEqual(transfers(id), late);
 });

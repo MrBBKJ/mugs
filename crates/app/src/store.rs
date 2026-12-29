@@ -12,7 +12,7 @@ use model::{
     Secret, Settings, Source, TreeError,
 };
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Manager, State};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -64,6 +64,10 @@ pub struct Store {
     external: AtomicU64,
     /// Counts locks: tells one unlocked session of a file from the next.
     session: AtomicU64,
+    /// A probe sealed with the key that was open at the last lock (no data in it).
+    locked_key: Mutex<Option<Vec<u8>>>,
+    /// Grows each time another key's unlock ends the sessions: the page starts afresh.
+    pub(crate) sessions_epoch: AtomicU64,
     /// Hosts typed into the quick connect field: never written to the file.
     quick: Mutex<std::collections::HashMap<Uuid, model::Node>>,
 }
@@ -78,7 +82,14 @@ pub(crate) struct Open {
     pub(crate) conflict: Option<crate::file::Conflict>,
     /// The edited document while its file is being written (outside the lock); taken in when
     /// the write is done. Here, not with the writer, so locking drops it with the key.
-    pub(crate) pending: Option<Document>,
+    pub(crate) pending: Option<Pending>,
+}
+
+/// An edit on its way to the disk: the edited document, and the one before it when the caller
+/// compares them afterwards.
+pub(crate) struct Pending {
+    next: Document,
+    before: Option<Document>,
 }
 
 impl Store {
@@ -96,6 +107,8 @@ impl Store {
             writing: Mutex::new(()),
             external: AtomicU64::new(0),
             session: AtomicU64::new(0),
+            locked_key: Mutex::default(),
+            sessions_epoch: AtomicU64::new(0),
             quick: Default::default(),
             data,
         }
@@ -163,7 +176,32 @@ impl Store {
     pub(crate) fn end_session(&self) -> Option<Open> {
         let mut open = self.lock();
         self.session.fetch_add(1, Ordering::SeqCst);
+        if let Some(o) = open.as_ref() {
+            // An empty probe (sealing failed) opens with no key: sessions then end.
+            *self.locked_key() = Some(o.key.seal(b"locked").unwrap_or_default());
+        }
         open.take()
+    }
+
+    fn locked_key(&self) -> MutexGuard<'_, Option<Vec<u8>>> {
+        self.locked_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The one way an unlock (or a new file) becomes the open one. Sessions left running
+    /// behind the lock belong to its key: with another key they end first, before the page
+    /// can see them. The key itself is compared, not the salt, which anyone can copy.
+    pub(crate) fn install(&self, open: Open, sessions: &Sessions) {
+        let other = self
+            .locked_key()
+            .as_ref()
+            .is_some_and(|probe| open.key.open(probe).is_err());
+        if other {
+            sessions.close_all();
+            self.sessions_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        *self.lock() = Some(open);
     }
 
     pub(crate) fn with_open<T>(&self, f: impl FnOnce(&mut Open) -> Res<T>) -> Res<T> {
@@ -185,6 +223,24 @@ impl Store {
 
     /// [`Store::change`] for edits with their own error messages.
     pub(crate) fn change_with<T>(&self, edit: impl FnOnce(&mut Document) -> Res<T>) -> Res<T> {
+        Ok(self.change_keeping(false, false, edit)?.0)
+    }
+
+    /// [`Store::change_with`] for an edit that brings in another version of the document:
+    /// [`Store::version`] moves on as the new one takes its place in memory.
+    pub(crate) fn change_replacing(&self, edit: impl FnOnce(&mut Document) -> Res<()>) -> Res<()> {
+        self.change_keeping(false, true, edit)?;
+        Ok(())
+    }
+
+    /// [`Store::change_with`] that also gives back the document before and after the edit,
+    /// when `keep`. Neither is held by the writer while it writes: locking drops both.
+    fn change_keeping<T>(
+        &self,
+        keep: bool,
+        replacing: bool,
+        edit: impl FnOnce(&mut Document) -> Res<T>,
+    ) -> Res<(T, Option<(Document, Document)>)> {
         let _writing = self.writer();
         // Read after an edit before this one has landed (`writing`), so that it is not taken
         // for an older version from elsewhere; but before `open`: a slow share must not hold
@@ -198,7 +254,8 @@ impl Store {
             let mut next = open.doc.clone();
             let out = edit(&mut next)?;
             let write = self.seal(open, &mut next, None)?;
-            open.pending = Some(next);
+            let before = keep.then(|| open.doc.clone());
+            open.pending = Some(Pending { next, before });
             Ok((out, write))
         })?;
         // The disk work without the lock: locking meanwhile drops the key and `pending`.
@@ -212,9 +269,14 @@ impl Store {
             .and_then(|o| o.pending.is_some().then_some(()));
         match (written, open, pending) {
             (Ok(()), Some(open), Some(())) => {
-                open.doc = open.pending.take().expect("checked");
+                let Pending { next, before } = open.pending.take().expect("checked");
+                let both = before.map(|b| (b, next.clone()));
+                open.doc = next;
                 open.disk = crate::file::Disk::of(&write.path, &write.bytes);
-                Ok(out)
+                if replacing {
+                    self.replaced();
+                }
+                Ok((out, both))
             }
             (Err(e), Some(open), _) => {
                 open.pending = None;
@@ -290,16 +352,14 @@ impl Store {
         from: Option<u64>,
         edit: impl FnOnce(&mut Document) -> Res<T>,
     ) -> Res<T> {
-        let mut seen = None;
-        let out = self.change_with(|doc| {
-            // In here: a newer version from another device has just been taken.
-            let before = doc.clone();
+        let mut current = false;
+        let (out, both) = self.change_keeping(true, false, |doc| {
             let out = edit(doc)?;
-            let current = from.is_none_or(|v| v == self.version());
-            seen = Some((before, doc.clone(), current));
+            // In here: a newer version from another device has just been taken.
+            current = from.is_none_or(|v| v == self.version());
             Ok(out)
         })?;
-        if let Some((before, after, current)) = seen {
+        if let Some((before, after)) = both {
             // shortcut: a failure is not reported. A new approval is then asked for at the next
             // connect; one that should have gone stays until that connect prunes it.
             let _ = approved.record(&before, &after, &self.file_tag(), cfg!(windows), current);
@@ -334,6 +394,7 @@ pub struct Status {
     /// `.bak` copies exist (relevant when the main file is missing).
     backups: bool,
     unlocked: bool,
+    sessions_epoch: u64,
     /** The file is (or will be made) in the app's own folder, not one the user picked. */
     in_app_folder: bool,
     /// Copying the previous version's data failed at this start (shown on the unlock screen).
@@ -348,6 +409,7 @@ pub fn vault_status(store: State<'_, Store>) -> Res<Status> {
         exists: path.exists(),
         backups: vault::has_backups(&store.backups(&path)),
         unlocked: store.lock().is_some(),
+        sessions_epoch: store.sessions_epoch.load(Ordering::SeqCst),
         in_app_folder: path.parent() == Some(store.data.as_path()),
         migration_error: crate::migrate::failure(),
     })
@@ -368,7 +430,11 @@ pub(crate) fn create_for_test(store: &Store, password: &str) {
 }
 
 #[tauri::command]
-pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> {
+pub async fn vault_create(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    password: String,
+) -> Res<()> {
     let password = Zeroizing::new(password);
     check_master_password(&password)?;
     let path = store.path();
@@ -408,7 +474,7 @@ pub async fn vault_create(store: State<'_, Store>, password: String) -> Res<()> 
     store.save(&mut open, Document::new(), None)?;
     store.mark_active(&open.key);
     store.file.touch();
-    *store.lock() = Some(open);
+    store.install(open, &sessions);
     Ok(())
 }
 
@@ -423,13 +489,16 @@ pub async fn vault_unlock<R: tauri::Runtime>(
     let password = Zeroizing::new(password);
     // All of it on a blocking thread: the key, up to 8 more derivations for replaced-password
     // markers, and the scan of conflict copies.
+    let handle = app.clone();
     crate::file::blocking(app, move |store| {
         let bytes = vault::read(&store.path()).map_err(vault_error)?;
         let (key, plain) = vault::open(&bytes, password.as_bytes()).map_err(vault_error)?;
         let doc = parse(&plain)?;
         let is_old = || store.is_retired_password(password.as_bytes());
+        let retired = store.retired_salts();
         let open = store.unlocked(key, doc, &bytes, accept_old.unwrap_or(false), is_old)?;
-        *store.lock() = Some(open);
+        store.install(open, &handle.state::<Sessions>());
+        store.warn_old_copies(&retired);
         store.scan_copies(Some(crate::file::MAX_COPIES));
         Ok(())
     })
@@ -811,6 +880,8 @@ pub struct TreeNode {
     has_notes: bool,
     /// Has a Proxmox API address: its machines can be listed.
     proxmox: bool,
+    /// Linked to a machine on a Proxmox server.
+    proxmox_linked: bool,
     children: Vec<TreeNode>,
 }
 
@@ -832,6 +903,7 @@ fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) ->
                     legacy_ssh: false,
                     has_notes: !n.notes.is_empty(),
                     proxmox: false,
+                    proxmox_linked: false,
                     children: tree_nodes(children, doc, own.or(above)),
                 }
             }
@@ -858,6 +930,8 @@ fn tree_nodes(nodes: &[Node], doc: &Document, above: Option<model::TabColor>) ->
                     legacy_ssh,
                     has_notes: !n.notes.is_empty(),
                     proxmox: n.settings.proxmox_url.is_some(),
+                    proxmox_linked: n.settings.proxmox_host.is_some()
+                        && n.settings.proxmox_vm.is_some(),
                     children: vec![],
                 }
             }
@@ -1534,12 +1608,12 @@ fn check_login(username: Option<&str>, password: &PasswordChange) -> Result<(), 
             ),
         ));
     }
-    if username.is_some_and(|u| u.chars().any(char::is_control)) {
+    if username.is_some_and(|u| u.chars().any(model::invisible_char)) {
         return Err(SaveError::at(
             "f-user",
             trs!(
-                "Nazwa użytkownika nie może zawierać znaków sterujących.",
-                "The user name cannot contain control characters."
+                "Nazwa użytkownika nie może zawierać znaków sterujących ani niewidocznych.",
+                "The user name cannot contain control or invisible characters."
             ),
         ));
     }
@@ -1579,8 +1653,8 @@ fn check(input: &SettingsInput) -> Result<(), SaveError> {
         return Err(SaveError::at(
             "f-login-commands",
             tr!(
-                "Polecenia po zalogowaniu: najwyżej {} bajtów, bez znaków sterujących.",
-                "Commands after login: at most {} bytes, no control characters.",
+                "Polecenia po zalogowaniu: najwyżej {} bajtów, bez znaków sterujących i niewidocznych.",
+                "Commands after login: at most {} bytes, no control or invisible characters.",
                 model::MAX_LOGIN_COMMANDS
             ),
         ));
@@ -2012,6 +2086,8 @@ pub struct ShownSnippet {
     approved: bool,
     /// For `snippet_approve`.
     digest: String,
+    /// [`Store::version`] it was read at: the edit form sends it back to `snippet_save`.
+    version: u64,
 }
 
 #[tauri::command(async)]
@@ -2031,6 +2107,7 @@ pub fn snippets_get(
                     // Unreadable approvals: asked again.
                     approved: sessions.approved().has(&need).unwrap_or(false),
                     digest: need.digest().into(),
+                    version: store.version(),
                 }
             })
             .collect())
@@ -2078,6 +2155,9 @@ pub struct SnippetInput {
     text: String,
     enter: bool,
     target: Option<Uuid>,
+    /// [`ShownSnippet::version`] the form was loaded from.
+    #[serde(default)]
+    version: Option<u64>,
 }
 
 #[tauri::command(async)]
@@ -2089,7 +2169,11 @@ pub fn snippet_save(
     let s = model::Snippet {
         id: snippet.id.unwrap_or_else(Uuid::new_v4),
         name: snippet.name.trim().to_string(),
-        text: snippet.text.replace("\r\n", "\n"),
+        // Line separators are new lines, as `clean_text` reads them.
+        text: snippet
+            .text
+            .replace("\r\n", "\n")
+            .replace(['\u{2028}', '\u{2029}'], "\n"),
         enter: snippet.enter,
         target: snippet.target,
     };
@@ -2109,13 +2193,18 @@ pub fn snippet_save(
     let file = store.file_tag();
     let need = snippet_need(&s, &file);
     // Saving approves what was written here. A form sends every field back, so one that
-    // changes nothing of an unapproved command (a new name only) approves nothing.
+    // changes nothing of an unapproved command (a new name only) approves nothing; neither
+    // does one loaded before another version arrived, which sends old text back.
     let mut approve = true;
     store.change_with(|doc| {
         if let Some(x) = doc.snippets.iter().find(|x| x.id == id) {
             let old = snippet_need(x, &file);
-            approve = (&x.text, x.enter, x.target) != (&s.text, s.enter, s.target)
-                || sessions.approved().has(&old).unwrap_or(false);
+            approve = if (&x.text, x.enter, x.target) == (&s.text, s.enter, s.target) {
+                sessions.approved().has(&old).unwrap_or(false)
+            } else {
+                // Read in here: a newer version from another device has just been taken.
+                snippet.version == Some(store.version())
+            };
         }
         if s.target.is_some_and(|t| doc.find(t).is_none()) {
             return Err(trs!(
@@ -2585,6 +2674,8 @@ mod tests {
     fn a_user_name_with_control_characters_is_refused() {
         let err = super::check_login(Some("root\nx"), &PasswordChange::Keep).unwrap_err();
         assert_eq!(err.field, Some("f-user"));
+        assert!(super::check_login(Some("ro\u{202e}ot"), &PasswordChange::Keep).is_err());
+        assert!(crate::import::clean_user("ro\u{202e}ot").is_err());
         assert!(super::check_login(Some("root"), &PasswordChange::Keep).is_ok());
     }
 

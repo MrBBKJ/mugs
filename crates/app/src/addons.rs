@@ -38,12 +38,12 @@ const OFFICIAL: [Official; 7] = [
     },
     Official {
         name: "services",
-        sha256: "d5d8dafc014c1939a271559964abe5515202c105577fe79048757543f30b58e9",
+        sha256: "59f3dfc0eac733d92690aa3044e5502ee48be5ee787793a5c500da7380ef4e65",
         label: ("Usługi i logi", "Services and logs"),
     },
     Official {
         name: "docker",
-        sha256: "bf0bd5feaa8641cfc924a6dc4420a41028d67c09a1cc96cf321dc2e0f5d66872",
+        sha256: "424af23b482a28b79e2e28971ec0b3df8e994d3abbac9fefeb26405f25cd8d38",
         label: ("Docker", "Docker"),
     },
     Official {
@@ -63,7 +63,7 @@ const OFFICIAL: [Official; 7] = [
     },
     Official {
         name: "security",
-        sha256: "53a23d6567276062808c0fdd9f4ce55ed044d8a7a8467df32bbede1c0961e8a0",
+        sha256: "5905e8074694163770c4e6417653e110c0289a700581413a936bdf84bcbfe49b",
         label: ("Bezpieczeństwo", "Security"),
     },
 ];
@@ -249,6 +249,12 @@ impl Entry {
         let Some(text) = self.text() else {
             return Ok(None);
         };
+        // An official one runs only as this version of the program has it: an approval of an
+        // older version's text does not carry over.
+        if self.commit.is_none() && official(&self.source).is_none_or(|o| sha256(text) != o.sha256)
+        {
+            return Ok(None);
+        }
         let yes = approved.has(&self.need(text)).map_err(|e| {
             tr!(
                 "Nie udało się odczytać zgód: {e}",
@@ -284,17 +290,6 @@ fn sha256(text: &str) -> String {
 
 fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Also what reads as a space or as nothing, but is not one to the shell.
-fn invisible(c: char) -> bool {
-    !matches!(c, ' ' | '\n' | '\t')
-        && (c.is_whitespace()
-            || model::hidden_char(c)
-            || matches!(
-                c,
-                '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
-            ))
 }
 
 /// Ids, each of its kind and only once.
@@ -378,7 +373,7 @@ fn describe(text: &str) -> Res<Descriptor> {
     };
     let label = |l: &Label| plain(&l.pl) && plain(&l.en);
     let command =
-        |c: &str| !c.trim().is_empty() && c.len() <= MAX_COMMAND && !c.chars().any(invisible);
+        |c: &str| !c.trim().is_empty() && c.len() <= MAX_COMMAND && !c.chars().any(model::unseen);
     if !label(&d.name) {
         return Err(bad("label"));
     }
@@ -494,7 +489,7 @@ fn missing(view: &View, out: &[u8]) -> Option<Vec<String>> {
 fn readable(out: &[u8]) -> String {
     let mut text = String::new();
     for c in String::from_utf8_lossy(out).replace("\r\n", "\n").chars() {
-        if !matches!(c, '\n' | '\t') && (c.is_control() || invisible(c)) {
+        if !matches!(c, '\n' | '\t') && (c.is_control() || model::unseen(c)) {
             text.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
             text.push(c);
@@ -1034,7 +1029,9 @@ fn addon(e: &Entry, approved: &Approved) -> Res<Addon> {
         id: e.id.to_string(),
         name: None,
         source: e.source.clone(),
-        verified: official(&e.source).is_some(),
+        // Not the text of an older version.
+        verified: official(&e.source)
+            .is_some_and(|o| e.text().is_none_or(|t| sha256(t) == o.sha256)),
         version: None,
         commit: e.commit.clone(),
         state: if ready { "ready" } else { "needsApproval" },
@@ -1653,7 +1650,7 @@ mod tests {
         refused(|v| v["view"]["command"] = json!("ls\r"));
         refused(|v| v["view"]["command"] = json!("ls \u{200b}"));
         refused(|v| v["view"]["command"] = json!("x".repeat(MAX_COMMAND + 1)));
-        for c in "\u{a0}\u{3000}\u{2028}\u{2800}\u{3164}\u{ffa0}\u{115f}\u{1160}".chars() {
+        for c in "\u{a0}\u{3000}\u{2028}\u{2800}\u{3164}\u{ffa0}\u{115f}\u{1160}\u{fe0f}\u{34f}\u{e0100}\u{180b}\u{fff0}\u{1d173}".chars() {
             for at in ["view", "action"] {
                 let mut v = docker();
                 let command = json!(format!("echo a{c}b"));
@@ -2324,6 +2321,98 @@ mod tests {
                 ["x sshd: y", "10.0.0.1"]
             ]
         );
+    }
+
+    #[test]
+    fn an_official_addon_of_an_older_text_waits_for_approval_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let approved = Approved::new(data.join("approvals"));
+        let old = text("docker").replace("docker ps", "docker  ps");
+        let entry = Entry {
+            id: Uuid::new_v4(),
+            source: "docker".into(),
+            commit: None,
+            sha256: sha256(&old),
+            control: true,
+            text: Some(old.clone()),
+        };
+        save(data, std::slice::from_ref(&entry)).unwrap();
+        approved.approve(&[entry.need(&old)]).unwrap();
+        let id = entry.id.to_string();
+        assert!(prepare(data, &approved, &id, None, None).is_err());
+        let shown = addon(&entry, &approved).unwrap();
+        assert_eq!((shown.state, shown.verified), ("needsApproval", false));
+    }
+
+    /// The labels of an image, as the template of the Compose view prints them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_label_cannot_forge_compose_rows() {
+        let docker = r#"docker() { printf '%s\t%s\t%s\t%s\n' \
+            '"web"' running Up '"/srv/web"' \
+            '"evil"' running Up '"x\nweb\trunning\tUp\t/forged"' \
+            '"bad\nweb"' dead x '"/y"' \
+            '""' running Up '""'; }"#;
+        let data = run_view("docker", "compose", docker, &[]);
+        let rows: Vec<_> = data.rows.iter().map(|r| &r.cells[..]).collect();
+        assert_eq!(
+            rows,
+            [
+                ["evil", "1/1", r"x\\nweb\\trunning\\tUp\\t/forged"],
+                ["web", "1/1", "/srv/web"]
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tab_in_a_login_host_does_not_fail_the_view() {
+        let who = r"who() { printf 'bob pts/1 2026-01-01 10:00 (a\tb)\n'; }";
+        let data = run_view("security", "users", who, &[]);
+        assert_eq!(data.rows[0].cells[2], "a b");
+    }
+
+    /// `logger -t sshd` of any user writes to the journal under that name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_roots_journal_entries_are_failed_logins() {
+        let journalctl = r#"journalctl() { u=mallory; case " $* " in *" _UID=0 "*) u=bob ;; esac
+            echo "2026-01-01T10:00:00+01:00 h sshd[1]: Failed password for $u from 10.0.0.1 port 5"; }"#;
+        let data = run_view("security", "failed", journalctl, &[]);
+        assert_eq!(data.rows[0].cells[1], "bob");
+    }
+
+    /// Long schedules in one crontab must not make the answer too large for the program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_cron_schedules_keep_the_answer_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let minutes: Vec<String> = (0..60).map(|m| m.to_string()).collect();
+        let line = format!("{} * * * * {}\n", minutes.join(","), "x".repeat(300));
+        // As long as a user name can be: it is in the source's path too.
+        let crontab = dir.path().join("m".repeat(200));
+        std::fs::write(&crontab, line.repeat(300)).unwrap();
+        // Quoted: the temporary folder may have a space in its path.
+        let none = format!("'{}/none'", dir.path().display());
+        let spool = format!("'{}'", crontab.display());
+        let data = run_view(
+            "services",
+            "cron",
+            "id() { echo 0; }",
+            &[
+                ("/etc/crontab /etc/cron.d/*", &none),
+                ("/var/spool/cron/crontabs/* /var/spool/cron/*", &spool),
+            ],
+        );
+        assert_eq!(data.rows.len(), MAX_ROWS);
+        // 201 rows come, each with "row", its id, its state and the tabs.
+        let longest = data.rows.iter().map(|r| {
+            let cells: usize = r.cells.iter().map(|c| c.len() + 1).sum();
+            "row\tc:201\tok\n".len() + cells
+        });
+        let size = longest.max().unwrap() * (MAX_ROWS + 1);
+        assert!(size <= MAX_OUT, "{size}");
     }
 
     #[cfg(target_os = "linux")]

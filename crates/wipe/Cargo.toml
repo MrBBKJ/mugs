@@ -1,0 +1,13 @@
+[package]
+name = "wipe"
+version = "0.8.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+zeroize = "1.9.2"
+
+# Not the workspace's `forbid`: an allocator is unsafe by definition.
+[lints.rust]
+unsafe_code = "deny"

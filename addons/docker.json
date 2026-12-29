@@ -4,7 +4,7 @@
     "pl": "Docker",
     "en": "Docker"
   },
-  "version": "3",
+  "version": "4",
   "interval": 10,
   "views": [
     {
@@ -95,7 +95,7 @@
           "docker"
         ]
       },
-      "command": "o=$(docker ps -a --format '{{.Label \"com.docker.compose.project\"}}\\t{{.State}}\\t{{.Status}}\\t{{.Label \"com.docker.compose.project.working_dir\"}}') || { case \"$(docker ps 2>&1)\" in *\"ermission denied\"*) exit 77 ;; esac; exit 1; }\nprintf '%s\\n' \"$o\" | awk -F'\\t' '$1 ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ && length($1)<=128 {\n  t[$1]++; d[$1]=$4\n  if ($2==\"running\") up[$1]++\n  if ($2==\"dead\" || $2==\"restarting\" || $3 ~ /unhealthy/ || ($2==\"exited\" && $3 !~ /^Exited \\((0|137|143)\\)/)) bad[$1]=1\n}\nEND { for (p in t) { s=\"warn\"; if (up[p]+0==t[p]) s=\"ok\"; if (up[p]+0==0) s=\"off\"; if (p in bad) s=\"bad\"\n  printf \"row\\t%s\\t%s\\t%s\\t%d/%d\\t%s\\n\", p, s, p, up[p], t[p], d[p] } }' | sort | head -n 201",
+      "command": "o=$(docker ps -a --format '{{printf \"%.160s\" (printf \"%q\" (.Label \"com.docker.compose.project\"))}}\\t{{.State}}\\t{{.Status}}\\t{{printf \"%.200s\" (printf \"%q\" (.Label \"com.docker.compose.project.working_dir\"))}}') || { case \"$(docker ps 2>&1)\" in *\"ermission denied\"*) exit 77 ;; esac; exit 1; }\nprintf '%s\\n' \"$o\" | awk -F'\\t' '\n# the labels are the image author text: printed quoted (no tab or new line) and cut\n{ sub(/^\"/, \"\", $1); sub(/\"$/, \"\", $1); sub(/^\"/, \"\", $4); sub(/\"$/, \"\", $4) }\n$1 ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ && length($1)<=128 {\n  t[$1]++; d[$1]=$4\n  if ($2==\"running\") up[$1]++\n  if ($2==\"dead\" || $2==\"restarting\" || $3 ~ /unhealthy/ || ($2==\"exited\" && $3 !~ /^Exited \\((0|137|143)\\)/)) bad[$1]=1\n}\nEND { for (p in t) { s=\"warn\"; if (up[p]+0==t[p]) s=\"ok\"; if (up[p]+0==0) s=\"off\"; if (p in bad) s=\"bad\"\n  printf \"row\\t%s\\t%s\\t%s\\t%d/%d\\t%s\\n\", p, s, p, up[p], t[p], d[p] } }' | sort | head -n 201",
       "columns": [
         {
           "pl": "Projekt",

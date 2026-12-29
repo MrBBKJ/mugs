@@ -7,30 +7,34 @@
 
 /* Reachable host; follows the theme's light or dark scheme, custom themes too. */
 :root, [data-theme] { --ok: light-dark(#15803d, #4ade80); }
+/* Darker on cream; own themes keep the one above. */
+:root:not([data-theme]), [data-theme='light'], [data-theme='system'] { --ok: light-dark(#166534, #4ade80); }
 
 /* Colours: one set of variables per theme; components use only these. Checked for contrast:
    text 4.5:1 or more, borders of fields 3:1 or more, in every theme. */
 :root, [data-theme='light'] {
   color-scheme: light dark;
-  --bg: #f5f7fa;
-  --surface: #ffffff;
-  --muted: #e7ecf1;
-  --fg: #111a24;
-  --fg-muted: #4a5868;
-  --border: #7b8898;
+  --bg: #fbf7ee;
+  --surface: #f2ecde;
+  --muted: #e6deca;
+  --fg: #16213a;
+  --fg-muted: #4d586f;
+  --border: #857a60;
   /* Lines between parts of the window (not around fields: those use --border). */
-  --line: #d6dde5;
-  --accent: #0f766e;
-  --on-accent: #ffffff;
-  --ring: #111a24;
-  --selection: rgb(15 118 110 / 0.14);
-  --term-bg: #0b1016;
-  --term-fg: #d7dee6;
+  --line: #d9d0b9;
+  --accent: #1f3157;
+  --plate: #45577d;
+  --plate-ink: #ffffff;
+  --on-accent: #fbf7ee;
+  --ring: #16213a;
+  --selection: rgb(31 49 87 / 0.12);
+  --term-bg: #fbf7ee;
+  --term-fg: #1d2740;
   --danger: #b42318;
-  /* Waiting for the user and unencrypted connections (amber); text on it is dark. */
-  --warn: #b45309;
-  --warn-bg: #fdf0d2;
-  --warn-fg: #6b4500;
+  /* Waiting for the user and unencrypted connections (amber, also as text); text on --warn-bg is --warn-fg. */
+  --warn: #8f4300;
+  --warn-bg: #f8e3ae;
+  --warn-fg: #5a3800;
   --font-ui: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', 'Noto Sans', sans-serif;
   --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'DejaVu Sans Mono', ui-monospace, monospace;
   --space-1: 4px;
@@ -71,23 +75,30 @@
    only <html>, so the theme tiles preview each theme from these same variables. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]), :root[data-theme='system'] {
-    --bg: #0f151c;
-    --surface: #131a22;
-    --muted: #1e2a37;
-    --fg: #e4e9ef;
-    --fg-muted: #9aa8b8;
-    --border: #5d6b7d;
-    --line: #253141;
+    --bg: #1b1d21;
+    --surface: #24272c;
+    --muted: #32363d;
+    --fg: #edeef1;
+    --fg-muted: #aeb3bc;
+    --border: #747b88;
+    --line: #383c44;
     --accent: #3cc8b4;
-    --on-accent: #0b1a18;
-    --ring: #e4e9ef;
+    --plate: #464c57;
+    --plate-ink: #edeef1;
+    /* The program icon in its own colours (icons/app-icon.svg). */
+    --logo-bg: #0f151c;
+    --logo-ink: #e4e9ef;
+    --logo-mug: #3cc8b4;
+    --logo-steam: #9aa8b8;
+    --on-accent: #0f151c;
+    --ring: #3cc8b4;
     --selection: rgb(60 200 180 / 0.2);
-    --term-bg: #0b1016;
-    --term-fg: #d7dee6;
-    --danger: #f0706a;
+    --term-bg: #1b1d21;
+    --term-fg: #dfe2e7;
+    --danger: #f88b85;
     --warn: #f2b84b;
-    --warn-bg: #3a2a0c;
-    --warn-fg: #f6d58e;
+    --warn-bg: #46371a;
+    --warn-fg: #ffdf9c;
     --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
     --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
     --scrim-strong: rgb(6 10 14 / 0.72);
@@ -95,23 +106,30 @@
   }
 }
 [data-theme='dark'] {
-  --bg: #0f151c;
-  --surface: #131a22;
-  --muted: #1e2a37;
-  --fg: #e4e9ef;
-  --fg-muted: #9aa8b8;
-  --border: #5d6b7d;
-  --line: #253141;
+  --bg: #1b1d21;
+  --surface: #24272c;
+  --muted: #32363d;
+  --fg: #edeef1;
+  --fg-muted: #aeb3bc;
+  --border: #747b88;
+  --line: #383c44;
   --accent: #3cc8b4;
-  --on-accent: #0b1a18;
-  --ring: #e4e9ef;
+  --plate: #464c57;
+  --plate-ink: #edeef1;
+  /* The program icon in its own colours (icons/app-icon.svg). */
+  --logo-bg: #0f151c;
+  --logo-ink: #e4e9ef;
+  --logo-mug: #3cc8b4;
+  --logo-steam: #9aa8b8;
+  --on-accent: #0f151c;
+  --ring: #3cc8b4;
   --selection: rgb(60 200 180 / 0.2);
-  --term-bg: #0b1016;
-  --term-fg: #d7dee6;
-  --danger: #f0706a;
+  --term-bg: #1b1d21;
+  --term-fg: #dfe2e7;
+  --danger: #f88b85;
   --warn: #f2b84b;
-  --warn-bg: #3a2a0c;
-  --warn-fg: #f6d58e;
+  --warn-bg: #46371a;
+  --warn-fg: #ffdf9c;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
   --shadow-modal: 0 16px 40px rgb(0 0 0 / 0.3);
     --scrim-strong: rgb(6 10 14 / 0.72);
@@ -127,6 +145,8 @@
   --border: #7b8bbd;
   --line: #44475a;
   --accent: #bd93f9;
+  --plate: #44475a;
+  --plate-ink: #f8f8f2;
   --on-accent: #282a36;
   --ring: #f8f8f2;
   --selection: rgb(189 147 249 / 0.25);
@@ -150,6 +170,8 @@
   --border: #6f6f73;
   --line: #3e3e40;
   --accent: #e49c19;
+  --plate: #464646;
+  --plate-ink: #e4e4ef;
   --on-accent: #0b0b0b;
   --ring: #e4e4ef;
   --selection: #4c3a19;
@@ -178,7 +200,7 @@ button {
 button:active:not(:disabled) { transform: scale(0.98); }
 button:hover:not(:disabled) { background: var(--muted); }
 button:disabled { opacity: 0.5; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 500; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
 button.danger { color: var(--danger); }
 /* Row actions in long lists: no frame until hover or focus (still a 28 px target). */
@@ -199,8 +221,52 @@ input, select, textarea { transition: border-color var(--dur-fast) var(--ease); 
 input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 /* Keyboard focus always has the ring, not only the accent border (the accent can be a pale tint on a custom theme). */
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
-input::placeholder, textarea::placeholder { color: var(--fg-muted); opacity: 0.8; }
+/* A field drawn around its input (lock, icon, button inside) is the one frame: no second ring within it. */
+.pw input:focus-visible, .search input:focus-visible, .quick input:focus-visible { outline: none; }
+input::placeholder, textarea::placeholder { color: var(--fg-muted); opacity: 1; }
 label { font-weight: 500; }
+/* Drop-down lists look like the fields: our own arrow (gradients, so it follows the theme)... */
+select {
+  appearance: none; cursor: pointer; padding-right: 28px; text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg-muted) 50%), linear-gradient(135deg, var(--fg-muted) 50%, transparent 50%);
+  background-position: right 13px center, right 8px center; background-size: 5px 5px; background-repeat: no-repeat;
+}
+select:disabled { opacity: 0.5; cursor: default; }
+/* ...and where the engine can style the open list too, it looks like a menu with the pick ticked. */
+@supports (appearance: base-select) {
+  select, ::picker(select) { appearance: base-select; }
+  select {
+    display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: 0;
+    white-space: nowrap; line-height: normal; overflow: clip; overflow-clip-margin: content-box;
+  }
+  /* The arrow stays the background one: a long label cannot push it out of the field. */
+  select::picker-icon { display: none; }
+  ::picker(select) {
+    margin-block: 4px; padding: 4px; max-width: calc(100vw - 16px); border: 1px solid var(--line); border-radius: var(--radius-lg);
+    background: var(--surface); color: var(--fg); box-shadow: var(--shadow-pop);
+  }
+  select option {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-4);
+    min-height: 30px; padding: 0 10px; border-radius: var(--radius-sm); font-weight: 400; white-space: nowrap;
+  }
+  select option:checked, select option:hover, select option:focus-visible { background: var(--muted); }
+  select option:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+  select option:disabled { opacity: 0.5; }
+  select option::checkmark { order: 1; margin-left: auto; content: '✓'; }
+  select optgroup { color: var(--fg-muted); font-size: var(--text-sm); }
+  select optgroup option { color: var(--fg); font-size: var(--text-md); }
+}
+/* Yes/no settings. */
+input[type='checkbox'][role='switch'] {
+  appearance: none; flex: none; position: relative; width: 36px; height: 20px; margin: 0; padding: 0; border-radius: 10px; cursor: pointer;
+}
+input[type='checkbox'][role='switch']::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--fg-muted);
+  transition: transform var(--dur-fast) var(--ease-move);
+}
+input[type='checkbox'][role='switch']:checked { background: var(--accent); border-color: var(--accent); }
+input[type='checkbox'][role='switch']:checked::after { transform: translateX(16px); background: var(--on-accent); }
+input[type='checkbox'][role='switch']:disabled { opacity: 0.5; cursor: default; }
 .hint { font-size: var(--text-help); color: var(--fg-muted); }
 .error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
 .spacer { flex: 1; }
@@ -254,16 +320,20 @@ details[open] > :not(summary) { animation: unfold var(--dur-enter) var(--ease-mo
   button:active:not(:disabled) { transform: none; }
 }
 
-/* Settings panels (Ustawienia): cards made of rows, the name on the left, the control on the right. */
+/* Settings panels (Ustawienia): flat rows, the name on the left, the control on the right. */
 :root { --control-h: 32px; }
 .cards { display: grid; gap: var(--space-4); padding: var(--space-4) var(--space-5) var(--space-6); align-content: start; max-width: 720px; }
-.set { border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--bg) 55%, var(--surface)); }
-.set > h3 { margin: 0; padding: var(--space-3) var(--space-4) var(--space-1); font-size: var(--text-md); font-weight: 500; }
-.set-row { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: var(--space-2) var(--space-4); }
+.set + .set { border-top: 1px solid var(--line); }
+.set > h3 { margin: 0; padding: var(--space-2) var(--space-4) 0; font-size: var(--text-sm); font-weight: 500; color: var(--fg-muted); }
+.set-row { display: flex; align-items: center; gap: var(--space-3); min-height: 50px; padding: var(--space-2) var(--space-4); }
 .set-row + .set-row { border-top: 1px solid var(--line); }
-.set-row .name { flex: 1; min-width: 0; font-weight: 500; }
+.set-row .name { flex: 1; min-width: 0; font-weight: 400; }
 .set-row .value { min-width: 0; color: var(--fg-muted); font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .set :is(button, select, input:not([type='checkbox'], [type='radio'])) { height: var(--control-h); }
 /* Choices at the end of a row share one width, so their edges line up down the card. */
 .set-row > select { min-width: 160px; }
 .set-row .sub { display: block; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; overflow-wrap: anywhere; }
+
+/* The logo's parts (icons.ts): two lines of steam, the mug and its handle, the prompt. */
+.logo path:nth-child(-n+2) { stroke: var(--logo-steam, currentColor); }
+.logo path:nth-child(3), .logo path:nth-child(4) { stroke: var(--logo-mug, currentColor); }

@@ -33,6 +33,10 @@ pub struct Approved {
 pub const FORWARDS: &str = "forwards";
 pub const COMMANDS: &str = "commands";
 pub const KEYMAP: &str = "keymap";
+/// The RDP (and VNC) key remaps of an own map; asked apart from what it types in terminals.
+pub const KEYMAP_RDP: &str = "keymap-rdp";
+/// The text sent when the server asks with ENQ.
+pub const ANSWERBACK: &str = "answerback";
 pub const LEGACY: &str = "legacy-ssh";
 pub const SSH_KEY: &str = "ssh-key";
 pub const SSH_CERT: &str = "ssh-cert";
@@ -53,6 +57,8 @@ pub const ADDON: &str = "addon";
 /// A VNC host's user name and password given to whoever answers at its address: macOS login
 /// is neither encrypted as a whole nor is the server checked.
 pub const VNC_ACCOUNT: &str = "vnc-account";
+/// This computer's clipboard shared with a VNC server, over a connection nothing checks.
+pub const VNC_CLIPBOARD: &str = "vnc-clipboard";
 /// The address a Proxmox entry's API token is sent to.
 pub const PROXMOX: &str = "proxmox";
 
@@ -141,7 +147,11 @@ pub fn default_needs(doc: &Document, file: &str) -> Vec<Need> {
         .filter(|b| *b != RdpBackend::Builtin)
         .map(|b| need(RDP_CLIENT, &format!("{b:?}")));
     let cert = t.ssh_cert.as_deref().map(|c| need(SSH_CERT, c));
-    [legacy, key, cert, client].into_iter().flatten().collect()
+    let answerback = t.answerback.as_deref().map(|a| need(ANSWERBACK, a));
+    [legacy, key, cert, client, answerback]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// What a connection needs approved, the key map aside. `windows`: this is Windows, where the
@@ -170,6 +180,12 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                 KERBEROS,
                 &serde_json::to_string(k).expect("plain data"),
             ));
+        }
+        if target
+            && matches!(h.protocol, Protocol::Ssh | Protocol::Telnet)
+            && let Some(a) = conn.answerback.as_deref().filter(|a| !a.is_empty())
+        {
+            out.push(need(ANSWERBACK, a));
         }
         match h.protocol {
             Protocol::Ssh => {
@@ -233,8 +249,13 @@ pub fn host_needs(conn: &Connection, windows: bool) -> Vec<Need> {
                     }
                 }
             }
-            Protocol::Vnc if target && h.user.is_some() => {
-                out.push(need(VNC_ACCOUNT, ""));
+            Protocol::Vnc if target => {
+                if h.user.is_some() {
+                    out.push(need(VNC_ACCOUNT, ""));
+                }
+                if conn.rdp_clipboard {
+                    out.push(need(VNC_CLIPBOARD, ""));
+                }
             }
             _ => {}
         }
@@ -274,6 +295,31 @@ fn guarded(map: &KeyMapDef) -> Vec<(String, &Action)> {
 pub fn keymap_need(map: &KeyMapDef, file: &str) -> Option<Need> {
     let all = guarded(map);
     (!all.is_empty()).then(|| Need::new(map.id, KEYMAP, 0, &[], &all, file))
+}
+
+/// The approval of a map's RDP key remaps.
+pub fn rdp_keymap_need(map: &KeyMapDef, file: &str) -> Option<Need> {
+    let all: Vec<(&str, &str)> = map.rdp.iter().map(|r| (&*r.from, &*r.to)).collect();
+    (!all.is_empty()).then(|| Need::new(map.id, KEYMAP_RDP, 0, &[], &all, file))
+}
+
+/// [`shown_sends`] for the remaps: the key pressed and the key the server gets.
+pub fn shown_remaps(map: &KeyMapDef) -> Vec<ShownSend> {
+    map.rdp
+        .iter()
+        .map(|r| ShownSend {
+            on: shown(&r.from),
+            text: format!("→ {}", shown(&r.to)),
+        })
+        .collect()
+}
+
+/// The answerback as a row of the same list.
+pub fn shown_answerback(text: &str) -> ShownSend {
+    ShownSend {
+        on: "ENQ".into(),
+        text: shown(text),
+    }
 }
 
 pub fn sends_as_shown(map: &KeyMapDef, charset: crate::codec::Charset) -> bool {
@@ -318,7 +364,7 @@ pub fn shown(text: &str) -> String {
             '^' => out.push_str("\\^"),
             '\x7f' => out.push_str("^?"),
             c if c < ' ' => out.extend(['^', char::from(c as u8 + 64)]),
-            c if model::hidden_char(c) => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c if model::unseen(c) => out.push_str(&format!("<U+{:04X}>", c as u32)),
             c => out.push(c),
         }
     }
@@ -411,6 +457,7 @@ fn all_needs(
         .chain(proxmox)
         .chain(default_needs(doc, file))
         .chain(doc.keymaps.iter().filter_map(|m| keymap_need(m, file)))
+        .chain(doc.keymaps.iter().filter_map(|m| rdp_keymap_need(m, file)))
         .chain(doc.snippets.iter().map(|s| snippet_need(s, file)))
         .map(|n| ((n.id, n.kind), n))
         .collect()
@@ -422,7 +469,9 @@ fn set_here(before: &Document, after: &Document, n: &Need) -> bool {
     let value = |s: &Settings| match n.kind {
         LEGACY => s.legacy_ssh.map(|v| v.to_string()),
         WITHOUT_NLA => s.rdp_without_nla.map(|v| v.to_string()),
+        VNC_CLIPBOARD => s.rdp_clipboard.map(|v| v.to_string()),
         SSH_KEY => s.ssh_key.clone(),
+        ANSWERBACK => s.answerback.clone(),
         SSH_CERT => s.ssh_cert.clone(),
         PROXMOX => s.proxmox_url.clone(),
         // Kerberos never: its approval joins several values, inherited ones too, so changing
@@ -524,6 +573,11 @@ impl Approved {
         self.update(|i, _, _, _| i == id, &[])
     }
 
+    /// Every approval of typed (quick) hosts goes.
+    pub fn revoke_quick(&self) -> std::io::Result<()> {
+        self.update(|_, _, file, _| file == QUICK, &[])
+    }
+
     /// The folders shared with this host changed: what was approved of them goes.
     pub fn forget_folders(&self, id: Uuid) -> std::io::Result<()> {
         self.update(|i, kind, _, _| i == id && kind == FOLDERS, &[])
@@ -568,6 +622,13 @@ impl Approved {
     /// so that putting it back asks again. A bastion is only judged by what it is used for.
     pub fn prune(&self, conn: &Connection, needs: &[Need]) -> std::io::Result<()> {
         let map = conn.keymap.as_ref().map(|m| m.id);
+        let map_lines: Vec<String> = conn
+            .keymap
+            .iter()
+            .flat_map(|m| [keymap_need(m, &conn.file), rdp_keymap_need(m, &conn.file)])
+            .flatten()
+            .map(|n| n.line())
+            .collect();
         let last = conn.ids.last().copied();
         let quick = conn
             .hops
@@ -583,13 +644,11 @@ impl Approved {
                 if id.is_nil() {
                     return !conn.defaults.iter().any(|d| d.line() == line);
                 }
-                let judged = if kind == KEYMAP {
-                    Some(id) == map
-                        && conn
-                            .hops
-                            .last()
-                            .is_some_and(|h| matches!(h.protocol, Protocol::Ssh | Protocol::Telnet))
-                } else {
+                // A map's two approvals are judged by the map, whatever the protocol.
+                if kind == KEYMAP || kind == KEYMAP_RDP {
+                    return Some(id) == map && !map_lines.iter().any(|m| m == line);
+                }
+                let judged = {
                     Some(id) == last
                         || (conn.ids.contains(&id)
                             && matches!(kind, LEGACY | SSH_KEY | SSH_CERT | KERBEROS))
@@ -635,9 +694,10 @@ impl Approved {
                 if matches!(n.kind, KEYMAP | FOLDERS | VNC_ACCOUNT) {
                     continue;
                 }
+                // Nor the clipboard of a VNC host, unless it was turned on by this edit.
                 let carried = match old.get(key) {
-                    Some(o) => o.payload == n.payload && self.has(o)?,
-                    None => false,
+                    Some(o) if n.kind != VNC_CLIPBOARD => o.payload == n.payload && self.has(o)?,
+                    _ => false,
                 };
                 if carried || set_here(before, after, n) {
                     add.push(n);
@@ -652,6 +712,22 @@ impl Approved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_hosts_approvals_go_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Approved::new(dir.path().join("approvals"));
+        let need = |file| Need::new(Uuid::new_v4(), LEGACY, 0, &[], &"", file);
+        let (typed, tree) = (need(QUICK), need("f"));
+        a.approve(&[need(QUICK)]).unwrap();
+        a.approve(&[typed, tree]).unwrap();
+        a.revoke_quick().unwrap();
+        let left = std::fs::read_to_string(dir.path().join("approvals")).unwrap();
+        assert!(
+            left.lines().count() == 1 && left.ends_with(" f\n"),
+            "{left}"
+        );
+    }
 
     #[test]
     fn rdp_without_nla_asks_unless_set_here_and_again_for_another_address() {
@@ -680,6 +756,42 @@ mod tests {
         };
         *address = "other.lan".into();
         assert!(!a.has(&needs(&doc)[0]).unwrap());
+    }
+
+    #[test]
+    fn the_vnc_clipboard_asks_unless_set_here_and_again_for_another_address() {
+        let mut doc = Document::new();
+        let mut node = Node::host("vm", "vm.lan");
+        node.settings.protocol = Some(Protocol::Vnc);
+        let before = node.clone();
+        node.settings.rdp_clipboard = Some(true);
+        let id = node.id;
+        doc.add(None, node).unwrap();
+        let needs =
+            |doc: &Document| host_needs(&crate::store::connection_in(doc, id, "f").unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let a = Approved::new(dir.path().join("approvals"));
+        let n = needs(&doc);
+        assert_eq!(
+            n.iter().map(|n| n.kind).collect::<Vec<_>>(),
+            [VNC_CLIPBOARD]
+        );
+        assert!(!a.has(&n[0]).unwrap());
+        let mut old = Document::new();
+        old.add(None, before).unwrap();
+        a.record(&old, &doc, "f", false, true).unwrap();
+        assert!(a.has(&needs(&doc)[0]).unwrap());
+        // Another server, though the address was typed here: asked again.
+        let same = doc.clone();
+        let Kind::Host { address } = &mut doc.node_mut(id).unwrap().kind else {
+            panic!("a host");
+        };
+        *address = "other.lan".into();
+        a.record(&same, &doc, "f", false, true).unwrap();
+        assert!(!a.has(&needs(&doc)[0]).unwrap());
+        // RDP has its own channel and server check: nothing to ask.
+        doc.node_mut(id).unwrap().settings.protocol = Some(Protocol::Rdp);
+        assert!(needs(&doc).is_empty());
     }
 
     #[test]

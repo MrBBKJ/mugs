@@ -14,6 +14,61 @@ const WAIT: Duration = Duration::from_millis(300);
 /// packets must not use up the whole connect, leaving IPv4 untried).
 const PER_ADDRESS: Duration = Duration::from_secs(5);
 
+/// One spelling per server, so that another spelling in the (synced) hosts file cannot pass
+/// for a server not seen before.
+pub fn canonical(host: &str) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim_end_matches('.');
+    // `IpAddr` takes no zone (`fe80::1%eth0`).
+    let (ip, zone) = match host.split_once('%') {
+        Some((ip, zone)) => (ip, Some(zone)),
+        None => (host, None),
+    };
+    // A v4-mapped address connects to the IPv4 server, and so do the resolver's other forms.
+    let ip = ip
+        .parse()
+        .ok()
+        .or_else(|| inet_aton(ip).map(std::net::IpAddr::V4));
+    match (ip, zone) {
+        (Some(ip), None) => ip.to_canonical().to_string(),
+        (Some(ip), Some(zone)) => format!("{}%{}", ip.to_canonical(), zone.to_ascii_lowercase()),
+        (None, _) => host.to_ascii_lowercase(),
+    }
+}
+
+/// IPv4 as `inet_aton`, and so the system resolver, reads it: one to four numbers, decimal,
+/// octal (leading `0`) or hex (`0x`), the last one filling the bytes left.
+fn inet_aton(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts = host
+        .split('.')
+        .map(|p| {
+            let (digits, radix) = match p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+                Some(hex) => (hex, 16),
+                None if p.len() > 1 && p.starts_with('0') => (&p[1..], 8),
+                None => (p, 10),
+            };
+            // `from_str_radix` alone would take a `+`.
+            if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(digits, radix).ok()
+        })
+        .collect::<Option<Vec<u32>>>()?;
+    let (&last, first) = parts.split_last()?;
+    if first.len() > 3 || first.iter().any(|&n| n > 255) {
+        return None;
+    }
+    let free = 32 - 8 * first.len();
+    if u64::from(last) >> free != 0 {
+        return None;
+    }
+    let high = first
+        .iter()
+        .enumerate()
+        .fold(0, |a, (i, &n)| a | n << (24 - 8 * i));
+    Some(std::net::Ipv4Addr::from(high | last))
+}
+
 /// Connects, trying the name's addresses in the system's order. No time limit of its own for
 /// the last address: the caller has one.
 pub async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
@@ -136,6 +191,18 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_spelling_per_server() {
+        for (a, b) in [
+            ("Server.Example.", "server.example"),
+            ("[::ffff:10.0.0.5]", "10.0.0.5"),
+            ("012.0.0.5", "10.0.0.5"),
+            ("FE80::1%Eth0", "fe80::1%eth0"),
+        ] {
+            assert_eq!(super::canonical(a), b);
+        }
+    }
+
     use super::*;
 
     /// Answers in turn, then "connected"; how many times it was asked and what came out.

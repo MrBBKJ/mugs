@@ -2,9 +2,9 @@
   import { onMount, tick } from 'svelte';
   import { api, when, type ConflictView, type HostConflict, type ImportChange, type Side, type VersionView } from './api';
   import Icon from './Icon.svelte';
-  import { allPicked, hiddenValue, oneSide } from './conflictPicks';
+  import { changeLine as line, hostName } from './conflictLines';
+  import { allPicked, oneSide } from './conflictPicks';
   import { t } from './i18n';
-  import { fileLine } from './importChanges';
 
   let { onclose }: {
     /** `resolved`: a version was picked (the tree must be reloaded). */
@@ -54,23 +54,6 @@
   const here = $derived(t('vault.thisComputer'));
   const there = $derived(t(view?.copy ? 'vault.conflict.copy' : 'vault.conflict.sync'));
   const side = (label: string, path: string | null) => (path === null ? `${label} (${t('vault.conflict.absent')})` : label);
-  /** Renamed or moved: both paths. */
-  const hostName = ({ ours, theirs }: HostConflict) =>
-    ours === null || theirs === null || ours === theirs ? (ours ?? theirs ?? '') : `${ours} \u2192 ${theirs}`;
-
-  function line(c: ImportChange, only: 'from' | 'to' | null = null) {
-    const l = fileLine(c);
-    const name = c.section === 'rdp' ? `RDP · ${l.name}` : l.name;
-    const hidden = hiddenValue(c);
-    if (only) {
-      if (!hidden) return `${name}: ${l[only]}`;
-      return `${name}: ${t('vault.conflict.set')}`;
-    }
-    if (!hidden) return `${name}: ${l.from} \u2192 ${l.to}`;
-    if (hidden === 'differs') return `${name}: ${t('vault.conflict.differs')}`;
-    const word = (v: unknown) => t(v ? 'vault.conflict.set' : 'vault.conflict.absent');
-    return `${name}: ${word(c.from)} \u2192 ${word(c.to)}`;
-  }
 </script>
 
 {#snippet version(title: string, icon: 'monitor' | 'folder', v: VersionView, which: Side, older: boolean)}

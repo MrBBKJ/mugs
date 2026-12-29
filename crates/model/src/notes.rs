@@ -87,12 +87,15 @@ impl Document {
     }
 }
 
-/// Line ends become `\n`; hidden and control characters other than new lines and tabs go
+/// Line ends (the Unicode line and paragraph separators too) become `\n`; hidden and control characters other than new lines and tabs go
 /// (no bidi tricks, nothing a terminal would act on when a note is shown).
 pub fn clean_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
-        .map(|c| if c == '\r' { '\n' } else { c })
+        .map(|c| match c {
+            '\r' | '\u{2028}' | '\u{2029}' => '\n',
+            c => c,
+        })
         .filter(|&c| c == '\n' || c == '\t' || !hidden_char(c))
         .collect()
 }
@@ -180,6 +183,10 @@ mod tests {
         let dirty = "a\r\nb\rc\u{202e}d\u{1b}[31m\te";
         assert_eq!(clean_text(dirty), "a\nb\ncd[31m\te");
         assert_eq!(cut("żółw".into(), 3), "ż");
+        assert_eq!(clean_text("a\u{2028}b\u{2029}c"), "a\nb\nc");
+        let variant = "葛\u{e0100}\u{fe0f}";
+        assert_eq!(clean_text(variant), variant);
+        assert!(crate::unseen('\u{e0100}') && !hidden_char('\u{e01ef}'));
     }
 
     #[test]
@@ -198,6 +205,8 @@ mod tests {
             .sanitized()
             .unwrap();
         assert_eq!(s.name.chars().count(), MAX_SNIPPET_NAME);
+        let lines = snippet("df", "a\u{2028}b").sanitized().unwrap();
+        assert_eq!(lines.text, "a\nb");
         assert_eq!(s.text, "ls\nwho");
         assert_eq!(snippet("\u{202e}", "x").sanitized(), None);
     }

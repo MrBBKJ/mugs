@@ -14,10 +14,15 @@ mod dib;
 mod drives;
 mod graphics;
 mod kerberos;
+mod outbox;
 mod printers;
 mod sound;
 mod tls;
 mod webauthn;
+
+/// Small freed blocks are wiped (crate `wipe`).
+#[global_allocator]
+static ALLOC: wipe::Wiping = wipe::Wiping(std::alloc::System);
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +46,7 @@ use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, fast_path};
-use ironrdp_tokio::{FramedWrite as _, NetworkClient, split_tokio_framed};
+use ironrdp_tokio::{NetworkClient, split_tokio_framed};
 use rdp_proto::{Connect, Event, Input, MAX_FRAME_BYTES, Monitor, Quality, Request};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -218,7 +223,7 @@ async fn run(
     };
     // Print jobs that were lost, by their printer's name.
     let (failed_tx, mut failed) = mpsc::unbounded_channel();
-    let mut keys = webauthn::Keys::new();
+    let mut keys = webauthn::Keys::new(Arc::clone(&locked));
     let mut reconnecting = false;
     // Not shown in the app (kept over a reconnect).
     let mut hidden = false;
@@ -863,6 +868,10 @@ const MAX_FOLDER_MESSAGE: usize = 4 * 1024 * 1024;
 /// shortcut: a server's own larger size is announced back; raise this if a real one passes it.
 const MAX_FRAGMENTS: usize = 2048;
 
+/// Longest a deactivation-reactivation sequence may take: the session loop does nothing else
+/// meanwhile (a lock of the hosts file waits for it too).
+const REACTIVATION_WAIT: Duration = Duration::from_secs(60);
+
 /// What IronRDP holds while joining static channel messages, counted before it sees each piece:
 /// `ironrdp-svc` appends pieces up to the length the first one declares (up to 4 GiB). Dynamic
 /// channels are limited by `ironrdp-dvc` itself ([`MAX_DYNAMIC_MESSAGE`], after decompression).
@@ -1332,7 +1341,10 @@ async fn session(
     ),
     events: &mpsc::Sender<Event>,
 ) -> ironrdp_session::SessionResult<Flow> {
-    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let (mut reader, writer) = split_tokio_framed(framed);
+    // Everything for the server from here on goes through this, in order.
+    let mut outbox = outbox::Outbox::new(writer.into_inner_no_leftover(), MAX_CHANNEL_MESSAGE);
+    let unwritten = |e: std::io::Error| ironrdp_session::custom_err!("write", e);
     let size = result.desktop_size;
     if !desktop_ok(size.width, size.height) {
         return Err(ironrdp_session::general_err!(
@@ -1411,10 +1423,9 @@ async fn session(
     let mut drawn = false;
     let mut suppressible = result.suppress_output_support;
     if *hidden && suppressible {
-        writer
-            .write_all(&stage.encode_suppress_output(None)?)
-            .await
-            .map_err(|e| ironrdp_session::custom_err!("write", e))?;
+        outbox
+            .push(stage.encode_suppress_output(None)?)
+            .map_err(unwritten)?;
     }
     let closed_by_app =
         || trs!("Aplikacja zamknęła sesję.", "The app closed the session.").to_string();
@@ -1610,7 +1621,7 @@ async fn session(
                             Some(d) if d.len() <= rdp_proto::FILE_CHUNK as usize => R::new_data_response(stream_id, d),
                             _ => R::new_error(stream_id),
                         };
-                        cliprdr(&mut stage, ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(response))?
+                        cliprdr(&mut stage, outbox.bounded(ironrdp_cliprdr::backend::ClipboardMessage::SendFileContentsResponse(response)))?
                     }
                     Request::Quality(q) if q != quality => {
                         // At the size last asked for, even if the server has not answered yet.
@@ -1688,6 +1699,7 @@ async fn session(
                     }
                     Request::Visible(_) | Request::Connect(_) | Request::Reconnect(_) => Vec::new(),
                 },
+                e = outbox.failed() => return Err(unwritten(e)),
                 // Never `None`: `keys` holds a sender.
                 Some((id, response)) = keys.done.recv() => {
                     let messages = keys.send(id, response);
@@ -1720,7 +1732,7 @@ async fn session(
                 // What waited for its turn goes even when the server has gone quiet.
                 () = tokio::time::sleep_until(sent + every), if changed.is_some() && !every.is_zero() => Vec::new(),
                 note = notes.recv() => match note {
-                    Some(clipboard::Note::Cliprdr(m)) => cliprdr(&mut stage, m)?,
+                    Some(clipboard::Note::Cliprdr(m)) => cliprdr(&mut stage, outbox.bounded(m))?,
                     Some(clipboard::Note::RemoteText(text)) => {
                         let _ = events.send(Event::ClipboardText(text)).await;
                         Vec::new()
@@ -1735,16 +1747,11 @@ async fn session(
                         });
                         Vec::new()
                     }
-                    Some(clipboard::Note::ServeImage) => {
-                        let mut l = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        l.serving = false;
-                        let response = match &l.image {
-                            Some(bits) => ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_data(bits.clone()),
-                            None => ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error(),
-                        };
-                        drop(l);
-                        cliprdr(&mut stage, ironrdp_cliprdr::backend::ClipboardMessage::SendFormatData(response))?
+                    Some(clipboard::Note::Serve(format)) => {
+                        let response = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner).serve(format);
+                        cliprdr(&mut stage, outbox.bounded(ironrdp_cliprdr::backend::ClipboardMessage::SendFormatData(response)))?
                     }
+                    Some(clipboard::Note::Advertise) => cliprdr(&mut stage, clipboard::TextClipboard::advertise(local))?,
                     Some(clipboard::Note::LocalImage(offer, bits)) => {
                         let mut l = local.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if l.offer == offer {
@@ -1812,10 +1819,7 @@ async fn session(
 
         for out in outputs {
             match out {
-                ActiveStageOutput::ResponseFrame(frame) => writer
-                    .write_all(&frame)
-                    .await
-                    .map_err(|e| ironrdp_session::custom_err!("write", e))?,
+                ActiveStageOutput::ResponseFrame(frame) => outbox.push(frame).map_err(unwritten)?,
                 ActiveStageOutput::GraphicsUpdate(region) => {
                     drawn = true;
                     if *hidden {
@@ -1850,17 +1854,25 @@ async fn session(
                     // PDUs around the sequence (updates held, channel data handled): a server
                     // that sends only those never finishes it, so their number is bounded.
                     let mut around = 0u32;
+                    let end = tokio::time::Instant::now() + REACTIVATION_WAIT;
                     loop {
-                        let written = match reactivation_step(
+                        let step = reactivation_step(
                             &mut reader,
                             &mut seq,
                             &mut buf,
                             &mut stage,
                             &mut image,
                             &mut guard,
-                        )
-                        .await
-                        {
+                        );
+                        let step = tokio::time::timeout_at(end, step)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(ironrdp_session::general_err!(trs!(
+                                    "serwer nie dokończył zmiany rozmiaru",
+                                    "the server did not finish the resize"
+                                )))
+                            });
+                        let written = match step {
                             Ok(Step::Activation(w)) => w,
                             Ok(Step::FastPath(_) | Step::Channel(_)) if around >= 4096 => {
                                 return Err(ironrdp_session::general_err!(
@@ -1882,9 +1894,7 @@ async fn session(
                             Ok(Step::Channel(frames)) => {
                                 around += 1;
                                 for frame in frames {
-                                    writer.write_all(&frame).await.map_err(|e| {
-                                        ironrdp_session::custom_err!("reactivation write", e)
-                                    })?;
+                                    outbox.push(frame).map_err(unwritten)?;
                                 }
                                 continue;
                             }
@@ -1897,9 +1907,7 @@ async fn session(
                             },
                         };
                         if written.size().is_some() {
-                            writer.write_all(buf.filled()).await.map_err(|e| {
-                                ironrdp_session::custom_err!("reactivation write", e)
-                            })?;
+                            outbox.push(buf.filled().to_vec()).map_err(unwritten)?;
                         }
                         // A broker sending the session to another host: not followed (as when
                         // connecting); said plainly instead of IronRDP's "consumed" error.
@@ -1980,10 +1988,9 @@ async fn session(
                                 .await;
                             // The server starts anew: ask again.
                             if *hidden && suppressible {
-                                writer
-                                    .write_all(&stage.encode_suppress_output(None)?)
-                                    .await
-                                    .map_err(|e| ironrdp_session::custom_err!("write", e))?;
+                                outbox
+                                    .push(stage.encode_suppress_output(None)?)
+                                    .map_err(unwritten)?;
                             }
                             if kept && !*hidden {
                                 let all = InclusiveRectangle {
@@ -2036,6 +2043,8 @@ async fn session(
             }
         }
     };
+    // The last answer to a server that ended the session.
+    outbox.finish(Duration::from_secs(1)).await;
     Ok(Flow::Ended(reason))
 }
 

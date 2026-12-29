@@ -403,19 +403,37 @@ fn open_regular(path: &Path) -> Result<fs::File, Error> {
     // No symlink in the last component; a FIFO without a writer opens at once (fstat refuses it).
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    // shortcut: on Windows the type is checked before the open too, so a swap in between can
-    // reach a link's target; FILE_FLAG_OPEN_REPARSE_POINT would close it but also opens cloud
-    // placeholders (OneDrive Files On-Demand) unhydrated, and unreadable reads end in "damaged,
-    // overwrite". Upgrade after a live test on OneDrive.
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(Error::NotAVaultFile);
     }
+    // On Windows the path is first held by a handle that does not follow a link and, not
+    // sharing delete access, keeps it from being swapped; the read is a usual open beside it
+    // (a cloud placeholder is filled in as always), of the same file.
+    // shortcut: not tried on OneDrive Files On-Demand.
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE.
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)?;
+        if !guard.metadata()?.is_file() {
+            return Err(Error::NotAVaultFile);
+        }
+        guard
+    };
     let file = match opts.open(path) {
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(Error::NotAVaultFile),
         r => r?,
     };
+    #[cfg(windows)]
+    if file_id(&file) != file_id(&guard) {
+        return Err(Error::NotAVaultFile);
+    }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::NotAVaultFile);

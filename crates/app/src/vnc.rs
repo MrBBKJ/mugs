@@ -282,7 +282,8 @@ async fn run(
     let mut deaf: Option<Instant> = None;
     let reason = loop {
         flush &= screen.waiting();
-        let waiting = visible && flush;
+        // Hidden (a minimized window), only the server's clipboard goes to the page.
+        let waiting = visible && flush || !visible && screen.clipboard.is_some();
         // Something to do: a tick soon, else the slow pace (nothing wakes an idle session).
         if visible && (changed || screen.waiting() && !flush) {
             next = next.min(due_after(ticked, Instant::now()));
@@ -304,11 +305,6 @@ async fn run(
                 Some(Cmd::Visible(shown)) => {
                     visible = shown;
                     changed |= shown;
-                    // As with RDP: what the server copies reaches only a session on screen,
-                    // never later over what the user has copied since.
-                    if !shown {
-                        screen.clipboard = None;
-                    }
                     Vec::new()
                 }
                 None => break None,
@@ -318,7 +314,7 @@ async fn run(
                 Ok(VncEvent::CutText(extended, bytes)) => {
                     let mut events = Vec::new();
                     let text = clipboard.receive(extended, &bytes, &mut events);
-                    if let Some(text) = text.filter(|_| visible) {
+                    if let Some(text) = text {
                         screen.clipboard = Some(text);
                     }
                     events
@@ -335,7 +331,12 @@ async fn run(
             },
             permit = output.reserve(), if waiting => {
                 let Ok(permit) = permit else { break None };
-                if let Some(message) = screen.next() {
+                let message = if visible {
+                    screen.next()
+                } else {
+                    screen.clipboard.take().map(Msg::Clipboard)
+                };
+                if let Some(message) = message {
                     permit.send(message);
                 }
                 Vec::new()

@@ -41,6 +41,14 @@ export function when(at: number, now = Date.now()): string {
   return d.toLocaleDateString(locale(), { day: 'numeric', month: 'long' });
 }
 
+/** "dzisiaj", "wczoraj", "3 dni temu"; a date after a month. */
+export function ago(at: number, now = Date.now()): string {
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day(new Date(now)) - day(new Date(at))) / 86_400_000);
+  if (days > 30) return new Date(at).toLocaleDateString(locale(), { day: 'numeric', month: 'long' });
+  return new Intl.RelativeTimeFormat(locale(), { numeric: 'auto' }).format(-days, 'day');
+}
+
 const LAST = 'lastTabs';
 
 /** Hosts of the tabs open last time (to offer opening them again), in tab order. */

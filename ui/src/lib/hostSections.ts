@@ -1,31 +1,43 @@
 import type { Group, Protocol } from './api';
-import type { IconName } from './icons';
 import { t } from './i18n.ts';
 
-export type SectionId = 'ogolne' | 'terminal' | 'wyglad' | 'pulpit' | 'zasoby' | 'zaawansowane';
+export type FoldId = 'klucz' | 'przez' | 'terminal' | 'pulpit' | 'zasoby' | 'polaczenie' | 'folder';
 
-const ALL: Record<SectionId, { label: string; icon: IconName }> = {
-  ogolne: { get label() { return t('common.section.ogolne'); }, icon: 'pencil' },
-  terminal: { get label() { return t('common.section.terminal'); }, icon: 'terminal' },
-  wyglad: { get label() { return t('common.section.wyglad'); }, icon: 'palette' },
-  pulpit: { get label() { return t('common.section.pulpit'); }, icon: 'monitor' },
-  zasoby: { get label() { return t('common.section.zasoby'); }, icon: 'plug' },
-  zaawansowane: { get label() { return t('common.section.zaawansowane'); }, icon: 'sliders' },
+const BY_PROTOCOL: Record<Protocol, FoldId[]> = {
+  ssh: ['klucz', 'przez', 'terminal', 'polaczenie', 'folder'],
+  telnet: ['przez', 'terminal', 'polaczenie', 'folder'],
+  rdp: ['pulpit', 'zasoby', 'polaczenie', 'folder'],
+  vnc: ['przez', 'pulpit', 'zasoby', 'polaczenie', 'folder'],
 };
 
-const BY_PROTOCOL: Record<Protocol, SectionId[]> = {
-  ssh: ['ogolne', 'terminal', 'wyglad', 'zaawansowane'],
-  telnet: ['ogolne', 'terminal', 'wyglad', 'zaawansowane'],
-  rdp: ['ogolne', 'pulpit', 'zasoby', 'zaawansowane'],
-  vnc: ['ogolne', 'zasoby', 'zaawansowane'],
-};
+/** The folded sections under a host's main fields (those of other protocols stay hidden, not erased). */
+export const foldsFor = (p: Protocol): FoldId[] => BY_PROTOCOL[p];
 
-/** The sections of a host's editor for its protocol (the fields of the others stay hidden, not erased). */
-export const sectionsFor = (p: Protocol) => BY_PROTOCOL[p].map((id) => ({ id, ...ALL[id] }));
+export function foldLabel(id: FoldId, p: Protocol): string {
+  if (id === 'klucz') return t('common.section.klucz');
+  if (id === 'przez') return t(p === 'ssh' ? 'common.section.przez.ssh' : 'common.section.przez');
+  if (id === 'terminal') return t('common.section.terminalWyglad');
+  if (id === 'polaczenie') return t('common.section.polaczenie');
+  if (id === 'folder') return t('common.section.folder');
+  return t(`common.section.${id}`);
+}
 
-/** A section that does not exist for the protocol just picked: back to the first one. */
-export const keepSection = (current: string, p: Protocol): SectionId =>
-  BY_PROTOCOL[p].includes(current as SectionId) ? (current as SectionId) : 'ogolne';
+/** Whether the host sets anything of its own among the settings a section shows for this protocol
+ * (the form's values, as the backend takes them: nothing set is `null`). */
+export function hasOwn(id: 'terminal' | 'pulpit' | 'polaczenie', p: Protocol, input: object, builtin = true): boolean {
+  const values = input as Record<string, unknown> & { appearance?: Record<string, unknown> };
+  const look = values.appearance ?? {};
+  const keys = {
+    terminal: ['encoding', 'terminalType', 'screen', 'columnSwitch', 'bell', 'keymap', 'copyOnSelect', 'rightClickPaste',
+      'autoLog', 'udk', 'nrcs', 'answerback'],
+    pulpit: p === 'rdp' ? ['rdpBackend', 'rdpColors', 'rdpSpeed', 'keymap'] : [],
+    polaczenie: ['connectTimeout', 'keepalive', ...(p === 'vnc' || p === 'rdp' && !builtin ? [] : ['autoReconnect']),
+      ...(p === 'ssh' ? ['sshCompression', 'userKnownHosts', 'legacySsh', 'loginCommands'] : []),
+      ...(p === 'rdp' && builtin ? ['kerberos', 'kerberosRealm', 'kerberosKdc', 'kerberosName', 'kerberosFallback'] : [])],
+  }[id];
+  const looks = id === 'terminal' ? Object.values(look) : id === 'pulpit' ? [look.tabColor] : [];
+  return [...keys.map((k) => values[k]), ...looks].some((v) => v != null);
+}
 
 /** Which defaults a protocol takes (SSH and Telnet share the terminals'). */
 export const groupOf = (p: Protocol): Group => (p === 'rdp' ? 'rdp' : 'terminal');

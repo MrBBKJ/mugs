@@ -37,18 +37,43 @@ pub fn lookup(
     port: u16,
     id: Option<&str>,
 ) -> Result<Vec<Recorded>, String> {
-    scan(path, &[name_of(host, port)], id, false)
+    scan(path, &names(host, port), id, false, |_| true)
+}
+
+/// [`lookup`] for lines that may be about other servers: one that cannot be read is left out,
+/// unless `or_revoked` and it is a `@revoked` line.
+pub fn lookup_others(
+    path: &Path,
+    host: &str,
+    port: u16,
+    id: Option<&str>,
+    or_revoked: bool,
+) -> Result<Vec<Recorded>, String> {
+    scan(path, &names(host, port), id, false, |revoked| {
+        revoked && or_revoked
+    })
+}
+
+/// As written, and in the one spelling every other way of writing it has.
+fn names(host: &str, port: u16) -> [String; 2] {
+    [name_of(host, port), name_of(&tcp::canonical(host), port)]
 }
 
 /// The `@cert-authority` keys for `host`:`port`. As OpenSSH does, a pattern without the port
 /// covers a server on another port too.
 pub fn authorities(path: &Path, host: &str, port: u16) -> Result<Vec<Recorded>, String> {
-    scan(path, &ca_names(host, port), None, true)
+    scan(path, &ca_names(host, port), None, true, |_| true)
 }
 
 /// Whether a CA line with `patterns` is one of [`authorities`] for `host`:`port`.
 pub fn ca_covers(patterns: &str, host: &str, port: u16) -> bool {
     ca_names(host, port).iter().any(|n| matches(patterns, n))
+}
+
+/// Whether a plain (not CA) line with `patterns` is one [`lookup`] finds for `host`:`port`.
+pub fn covers(patterns: &str, host: &str, port: u16) -> bool {
+    matches(patterns, &name_of(host, port))
+        || matches(&tidy(patterns), &name_of(&tcp::canonical(host), port))
 }
 
 fn ca_names(host: &str, port: u16) -> [String; 2] {
@@ -70,6 +95,8 @@ fn scan(
     names: &[String],
     id: Option<&str>,
     ca: bool,
+    // Whether a line that cannot be read fails it all (given: is the line `@revoked`).
+    refuses: impl Fn(bool) -> bool,
 ) -> Result<Vec<Recorded>, String> {
     let text = match read(path) {
         Ok(t) => t,
@@ -101,7 +128,11 @@ fn scan(
         let (Some(_kind), Some(base64)) = (fields.next(), fields.next()) else {
             continue;
         };
-        if !names.iter().any(|n| matches(first, n)) {
+        // CA lines stay as written: a CA is trusted for no more than the line says.
+        let tidied = (!ca).then(|| tidy(first));
+        let covered =
+            |n: &String| matches(first, n) || tidied.as_ref().is_some_and(|t| matches(t, n));
+        if !names.iter().any(covered) {
             continue;
         }
         // A line learned for another tree host with the same address (e.g. the same private
@@ -113,14 +144,18 @@ fn scan(
         {
             continue;
         }
-        let key = parse_public_key_base64(base64).map_err(|e| {
-            tr!(
-                "{}, wiersz {}: {e}",
-                "{}, line {}: {e}",
-                path.display(),
-                i + 1
-            )
-        })?;
+        let key = match parse_public_key_base64(base64) {
+            Ok(key) => key,
+            Err(e) if refuses(revoked) => {
+                return Err(tr!(
+                    "{}, wiersz {}: {e}",
+                    "{}, line {}: {e}",
+                    path.display(),
+                    i + 1
+                ));
+            }
+            Err(_) => continue,
+        };
         found.push(Recorded {
             line: i + 1,
             key,
@@ -298,6 +333,21 @@ fn read(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// `patterns` with each plain name in its one spelling (hashed names cannot be read).
+fn tidy(patterns: &str) -> String {
+    let one = |p: &str| {
+        if p.starts_with('|') {
+            return p.to_string();
+        }
+        let (not, p) = p.strip_prefix('!').map_or(("", p), |p| ("!", p));
+        match p.strip_prefix('[').and_then(|p| p.split_once("]:")) {
+            Some((host, port)) => format!("{not}[{}]:{port}", tcp::canonical(host)),
+            None => format!("{not}{}", tcp::canonical(p)),
+        }
+    };
+    patterns.split(',').map(one).collect::<Vec<_>>().join(",")
+}
+
 /// OpenSSH host patterns: a list of names, `*` and `?` wildcards, `!` negations (a matching
 /// negation wins), and hashed names (`|1|salt|hash`, HMAC-SHA1).
 fn matches(patterns: &str, name: &str) -> bool {
@@ -372,6 +422,33 @@ mod tests {
         let path = dir.path().join("known_hosts");
         std::fs::write(&path, text).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn an_untagged_line_covers_only_its_port() {
+        assert!(covers("10.0.0.1", "10.0.0.1", 22));
+        assert!(!covers("10.0.0.1", "10.0.0.1", 2222));
+        assert!(covers("[h]:2222,other", "H", 2222));
+    }
+
+    #[test]
+    fn another_spelling_of_a_pinned_address_finds_its_key() {
+        for (pinned, asked) in [
+            ("server.example", "Server.Example."),
+            ("server.example.", "server.example"),
+            ("10.0.0.5", "::ffff:10.0.0.5"),
+            ("[::ffff:10.0.0.5]:2222", "10.0.0.5"),
+        ] {
+            let port = if pinned.starts_with('[') { 2222 } else { 22 };
+            let (_d, path) = file(&format!("{pinned} ssh-ed25519 {ED}\n"));
+            assert_eq!(
+                lookup(&path, asked, port, None).unwrap().len(),
+                1,
+                "{asked}"
+            );
+            assert!(covers(pinned, asked, port), "{pinned} {asked}");
+        }
+        assert!(!covers("10.0.0.5", "10.0.0.6", 22));
     }
 
     #[test]

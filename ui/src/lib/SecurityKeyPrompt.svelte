@@ -115,6 +115,7 @@
 <style>
   /* As the questions of a connection (SessionOverlay). */
   .overlay {
+    z-index: 3;
     position: absolute; inset: 0; display: grid; place-items: center; padding: var(--space-3);
     background: var(--scrim-strong); overflow: auto;
   }

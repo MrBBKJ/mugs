@@ -28,7 +28,7 @@ interface S {
 const strongEnough = passwordOk;
 const WEAK_PASSWORD = 'Hasło główne musi mieć co najmniej 8 znaków, w tym wielką literę i znak specjalny (np. ! ? # % -).';
 let maps: KeyMapDef[] = [];
-type StoredSnippet = Omit<Snippet, 'approved' | 'digest'>;
+type StoredSnippet = Omit<Snippet, 'approved' | 'digest' | 'version'>;
 let snippets: StoredSnippet[] = [];
 /** Saved commands agreed to on this computer: id to digest. */
 const snippetApprovals = new Map<string, string>();
@@ -44,6 +44,11 @@ const sftpFs: Record<string, FakeEntry[]> = {
 };
 /** This computer's own settings (config.json). */
 const device = { logFolder: null as string | null, downloadFolder: null as string | null, confirmQuit: true, updateCheck: true, rdpFilesClipboard: false, rdpMaxFileGb: 4, rdpMaxTotalGb: 16, hostCheckMinutes: 0 };
+/** Names and paths as the backend sends them: UTF-8 bytes in base64. */
+const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+const unb64 = (s: string) => new TextDecoder().decode(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)));
+/** Stops a slow download (`__sftpMs`). */
+let stopDownload: (() => void) | null = null;
 let sftpPicked: { name: string; size: number; dir?: boolean }[] = [];
 let dropped: typeof sftpPicked = [];
 let dropToken = 0;
@@ -120,6 +125,26 @@ let oldFolder: string | null = '/home/ja/.local/share/dev.multiremotemanager.app
 let autoLock = 15;
 let fileEvents: { onmessage: (e: unknown) => void } | null = null;
 const now = () => Math.floor(Date.now() / 1000);
+/** The mock backups keep their dates between reads, as files do. */
+const backupsFrom = now();
+function mockBackups() {
+  const saved: number = (window as any).__saved ?? 0;
+  const none = { returns: [] as string[], disappears: [] as string[], changes: [] as string[], rest: [] as string[], restChanges: [], folders: [], more: false };
+  return [
+    {
+      ...none, which: 'bak1', savedAt: backupsFrom - 2 * 3600 + saved, savedBy: 'ten-laptop', hosts: 12, seen: `bak1-${saved}`,
+      returns: ['DC/web-stary'], changes: ['DC/web', 'AIX/aix07'],
+    },
+    {
+      ...none, which: 'bak2', savedAt: backupsFrom - 3 * 86400, savedBy: 'biuro-pc', hosts: 11, seen: 'bak2',
+      returns: ['Lab/pi', 'Lab/nas'], disappears: ['DC/web-nowy'], changes: ['DC/baza'],
+      rest: ['Ustawienia domyślne', 'Polecenia', 'Mapy klawiszy', 'Foldery', 'Kolejność'],
+      restChanges: [{ section: 'terminal', field: 'keepalive', from: 60, to: 30 }, { section: 'rdp', field: 'rdp_clipboard', from: true, to: false }],
+      folders: [{ id: 'f1', ours: 'DC', theirs: 'DC', changes: [{ section: 'terminal', field: 'username', from: 'admin', to: 'root' }] }],
+    },
+    { ...none, which: 'bak3', savedAt: backupsFrom - 9 * 86400, savedBy: null, hosts: null, seen: null },
+  ];
+}
 /** Dev helpers: `__conflict()` simulates another computer's edit, `__fileEvent(e)` any event. */
 (window as any).__fileEvent = (e: unknown) => fileEvents?.onmessage(e);
 (window as any).__dropFiles = (x: number, y: number, items: typeof dropped = [{ name: 'zdjecia', size: 0, dir: true }, { name: 'notatki.txt', size: 120 }]) => {
@@ -481,6 +506,7 @@ function view(nodes: N[], above?: TabColor): TreeNode[] {
       legacySsh: !n.folder && (n.settings.protocol ?? 'ssh') === 'ssh' && (n.settings.legacySsh ?? defaultsOf('terminal').legacySsh ?? false),
       hasNotes: !!n.notes,
       proxmox: !n.folder && !!proxmox.get(n.id)?.url,
+      proxmoxLinked: !n.folder && !!proxmox.get(n.id)?.proxmoxHost && proxmox.get(n.id)?.vm != null,
       children: view(n.children, (n.color !== 'none' ? n.color : undefined) ?? above),
     }));
 }
@@ -685,7 +711,7 @@ function openSession(a: Record<string, any>): unknown {
       }
       const fp = 'SHA256:mock' + n.address;
       if (!trusted.has(fp)) {
-        if (a.trust[id] !== fp) throw { kind: 'unknownHostKey', host: n.name, hostId: id, fingerprint: fp, keyType: 'ED25519', address: addressPort(n.address!, he.port.value) };
+        if (a.trust[id] !== fp) throw { kind: 'unknownHostKey', host: n.name, hostId: id, fingerprint: fp, keyType: 'ED25519', address: addressPort(n.address!, he.port.value), otherKey: !!(window as any).__otherKey };
         trusted.add(fp);
       }
       if (!n.settings.password && a.passwords[id] !== 'test') {
@@ -893,7 +919,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   if (fail) { (window as any).__rdpFail = undefined; throw { kind: 'failed', message: fail }; }
   const fp = 'SHA256:mockcert' + host.address;
   if (!trusted.has(fp)) {
-    if (a.trust[a.host] !== fp) throw { kind: 'unknownHostKey', host: host.name, hostId: a.host, fingerprint: fp, keyType: 'Certyfikat', address: addressPort(host.address!, e.port.value) };
+    if (a.trust[a.host] !== fp) throw { kind: 'unknownHostKey', host: host.name, hostId: a.host, fingerprint: fp, keyType: 'Certyfikat', address: addressPort(host.address!, e.port.value), otherKey: false };
     trusted.add(fp);
   }
   if (!host.settings.password && a.passwords[a.host] !== 'test') {
@@ -902,6 +928,15 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   const id = nextSession++;
   const d: Desk = { out: (b) => a.output.onmessage(b.buffer), w: Math.max(200, a.cols), h: Math.max(200, a.rows), mouse: { x: 0, y: 0 } };
   desks.set(id, d);
+  // `__drop(id)`, as in a terminal.
+  const w = window as any;
+  (w.__dropped ??= new Map()).set(id, () => {
+    // Its windows close first, as the backend's do.
+    d.tab?.(msg(11, 0, 0, 0, 0));
+    desks.delete(id);
+    a.closed.onmessage('Połączenie zostało zerwane.');
+  });
+  w.__drop = (sid: number) => w.__dropped.get(sid)?.();
   setTimeout(() => {
     paint(d);
     // A 12x12 green pointer with its click point in the middle.
@@ -909,7 +944,7 @@ function openRdp(a: Record<string, any>, host: N, e: EffectiveView): unknown {
     d.out(msg(2, 6, 6, 12, 12, p));
     if (navigator.platform.startsWith('Linux')) d.out(msg(7, 0, 0, 0, 0, new TextEncoder().encode('gstreamer1.0-plugins-bad')));
   }, (window as any).__rdpPaintDelay ?? 30);
-  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], drives: folders.length > 0 && a.approve !== 'skip', rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
+  return { id, protocol: 'rdp', keymap: 'standard', legacySsh: false, via: [], width: d.w, height: d.h, external: false, embed: null, terminalType: null, screen: null, columnSwitch: false, ...rdpExtras(e), passwordUsed: [a.host], autoReconnect: e.autoReconnect.value, drives: folders.length > 0 && a.approve !== 'skip', rdpSpeed: e.rdpSpeed.value, rdpScaling: rdpScalings.get(a.host) ?? null };
 }
 
 /** VNC: as RDP's fake desktop. A bastion logs in by itself. An address with "mac" wants a user
@@ -919,10 +954,11 @@ function openVnc(a: Record<string, any>, host: N, e: EffectiveView): unknown {
   const jump = e.jump && e.jump.value.id !== a.host ? e.jump.value.id : null;
   const user = e.username?.value ?? a.users?.[a.host]?.trim();
   if (!user && host.address!.includes('mac')) throw { kind: 'needUser', host: host.name, hostId: a.host, address };
-  if (e.username && !jump && a.approve !== 'skip') {
-    const digest = JSON.stringify([address, 'vnc-account']);
+  const resources = [e.username && !jump && 'vnc-account', host.settings.rdpClipboard && 'vnc-clipboard'].filter(Boolean);
+  if (resources.length && a.approve !== 'skip') {
+    const digest = JSON.stringify([address, resources]);
     if (a.approve === digest) approvals.set(a.host, digest);
-    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources: ['vnc-account'], digest };
+    else if (approvals.get(a.host) !== digest) throw { kind: 'confirmRun', host: host.name, hostId: a.host, address, rules: [], commands: null, resources, digest };
   }
   if (!host.settings.password && a.passwords[a.host] !== 'test') {
     throw { kind: 'authFailed', host: host.name, hostId: a.host, triedPassword: a.passwords[a.host] != null, note: null };
@@ -978,6 +1014,8 @@ const addonDef = (from: AddonFrom): AddonDef => {
   return { ...base, name: L('Miejsce na dysku', 'Disk space'), source: repo, verified: false, version: newer ? '2' : '1', commit: (newer ? 'b' : 'a').repeat(40), interval: 30,
     views: [view('main', L('Miejsce na dysku', 'Disk space'), { meters: [{ id: 'disk', label: L('Dysk /', 'Disk /') }] })] };
 };
+const oldPassword = 'Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono już nowszym. Może to być przywrócona stara kopia (np. z historii wersji synchronizacji). Odblokuj aktualnym hasłem albo otwórz mimo to, jeśli to zamierzone.';
+
 /** As the backend: what the page names must be in the approved add-on. */
 function addonTarget(a: Record<string, any>, terminal: boolean) {
   const x = addonList.find((y) => y.id === a.id);
@@ -1001,7 +1039,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
   const need = () => { if (!unlocked) throw 'Plik z hostami jest zablokowany.'; };
   switch (cmd) {
     case 'diagnostics_report': return 'Mugs 0.0.0\n1 ssh.network\n';
-    case 'app_version': return (window as any).__version ?? '0.6.0-dev';
+    case 'app_version': return (window as any).__version ?? '0.8.0';
     // `window.__fullscreenFail = 'text'` refuses; `window.__leaveFullscreen()`: the system's own exit.
     case 'window_is_fullscreen': return !!(window as any).__fullscreen;
     case 'window_set_fullscreen':
@@ -1011,7 +1049,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return;
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
-    case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null };
+    case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null, sessionsEpoch: (window as any).__sessionsEpoch ?? 0 };
     case 'vault_create':
       if (!strongEnough(a.password)) throw WEAK_PASSWORD;
       masterPassword = a.password; exists = unlocked = true; return;
@@ -1041,6 +1079,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return new Promise((resolve, reject) => setTimeout(() => {
         if ((window as any).__noYubikey) return reject('YubiKey: nie znaleziono YubiKeya (podłącz klucz)');
         if (!ykKeys.length) return reject('Do tego pliku nie dodano YubiKeya. Odblokuj hasłem.');
+        if ((window as any).__oldCopy && !a.acceptOld) return reject(oldPassword);
         unlocked = true;
         resolve(undefined);
       }, 800));
@@ -1051,12 +1090,27 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     case 'vault_restore':
       if (a.password !== masterPassword) throw 'Ta kopia już się nie otwiera tym hasłem.';
       (window as any).__damaged = false; unlocked = true; return;
+    // `window.__noBackups = true`: a file never saved twice.
+    // `window.__saved = 1`: another save moved the copies along.
+    case 'vault_backups': {
+      need();
+      if ((window as any).__noBackups) return [];
+      return mockBackups();
+    }
+    case 'vault_restore_backup': {
+      need();
+      if (a.password !== masterPassword) throw 'Obecne hasło jest nieprawidłowe.';
+      const copy = mockBackups().find((b) => b.which === a.which);
+      if (!copy?.seen) throw 'Tej kopii nie da się otworzyć.';
+      if (copy.seen !== a.seen) throw 'Plik z hostami lub kopie zmieniły się w międzyczasie. Wybierz jeszcze raz.';
+      return;
+    }
     case 'vault_unlock':
       if ((window as any).__damaged) throw 'Nieprawidłowe hasło albo uszkodzony plik.';
       if (a.password !== masterPassword) throw 'Nieprawidłowe hasło albo uszkodzony plik.';
       // `window.__oldCopy = true` simulates a copy sealed with a replaced password.
       if ((window as any).__oldCopy && !a.acceptOld) {
-        throw 'Ten plik jest zaszyfrowany hasłem, które na tym komputerze zastąpiono już nowszym. Może to być przywrócona stara kopia (np. z historii wersji synchronizacji). Odblokuj aktualnym hasłem albo otwórz mimo to, jeśli to zamierzone.';
+        throw oldPassword;
       }
       unlocked = true; return;
     case 'vault_lock':
@@ -1067,6 +1121,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return;
     case 'session_open': {
       need();
+      ((window as any).__multimon ??= []).push(a.multimon);
       // A host whose address has "wolny" takes 30 s to connect, unless cancelled.
       const n = path(a.host)?.at(-1);
       if (!n?.address?.includes('wolny')) return openSession(a);
@@ -1088,6 +1143,15 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     case 'clipboard_text': return (window as any).__clip ?? navigator.clipboard.readText();
     case 'clipboard_set': (window as any).__clip = a.text; return;
     case 'session_write': need(); shells.get(a.id)?.(a.data); return;
+    // `window.__notShown = true`: the session's encoding changes anything beyond ASCII.
+    case 'session_as_sent':
+      need();
+      return (window as any).__notShown && /[^\x00-\x7f]/.test(a.text) ? a.text.replace(/[^\x00-\x7f]/g, '?') : null;
+    case 'session_send_shown':
+      need();
+      if ((window as any).__notShown && /[^\x00-\x7f]/.test(a.text)) throw 'Kodowanie tej sesji zmieniłoby tekst przy wysyłaniu.';
+      shells.get(a.id)?.(a.text);
+      return;
     case 'session_resize': {
       ((window as any).__sizes ??= []).push([a.cols, a.rows]);
       const d = desks.get(a.id);
@@ -1150,9 +1214,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return { id, title: 'ts-01', host: '', rdp: [], rdpSpeed: 'lan', rdpScaling: null, filesClipboard: device.rdpFilesClipboard,
         drives: false, maxFileGb: device.rdpMaxFileGb, maxTotalGb: device.rdpMaxTotalGb };
     }
-    // `window.__monitors = true | false`: two monitors, and what is remembered for the host.
-    case 'rdp_monitors': need(); return (window as any).__monitors ?? null;
-    case 'settings_rdp_monitors': need(); (window as any).__monitors = a.all; return;
+    // `window.__monitors = true`: this computer has two monitors.
+    case 'rdp_monitors': need(); return !!(window as any).__monitors;
     case 'rdp_monitors_open': {
       need();
       const d = desks.get(a.id);
@@ -1438,22 +1501,27 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     // SFTP: a small fake server folder tree; names are plain UTF-8 here (base64 like the real thing).
     case 'sftp_list': {
       if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
-      const path = (a.path ? atob(a.path) : '/home/admin') + (a.child ? (a.path === btoa('/') ? '' : '/') + atob(a.child) : '');
+      const path = (a.path ? unb64(a.path) : '/home/admin') + (a.child ? (a.path === btoa('/') ? '' : '/') + unb64(a.child) : '');
       const entries = sftpFs[path];
       if (!entries) throw 'Nie ma takiego pliku albo folderu.';
       const parent = path === '/' ? null : path.slice(0, path.lastIndexOf('/')) || '/';
       return {
-        path: btoa(path), shown: path, parent: parent && btoa(parent), more: false,
-        entries: entries.map((e) => ({ raw: btoa(e.name), name: e.name, dir: !!e.dir, link: false, size: e.dir ? null : (e.size ?? 0), modified: 1764770000 })),
+        path: b64(path), shown: path, parent: parent && b64(parent), more: false,
+        entries: entries.map((e) => ({ raw: b64(e.name), name: e.name, dir: !!e.dir, link: false, size: e.dir ? null : (e.size ?? 0), modified: 1764770000 })),
       };
     }
     case 'sftp_pick_download': return 1;
     case 'sftp_download': {
-      for (let i = 0; i < a.names.length; i++) a.progress.onmessage({ file: atob(a.names[i]), index: i, count: a.names.length, done: 1, total: 1 });
+      // A slow one stays half way through its first file.
+      const slow = !!(window as any).__sftpMs;
+      for (let i = 0; i < (slow ? 1 : a.names.length); i++) a.progress.onmessage({ file: unb64(a.names[i]), index: i, count: a.names.length, ...(slow ? { done: 671088640, total: 1073741824 } : { done: 1, total: 1 }) });
       const result = { saved: a.names.length, folder: '/home/ja/Pobrane', skipped: [] };
       // `__sftpMs`: a slow transfer, to see the queue.
       const ms = (window as any).__sftpMs;
-      return ms ? new Promise((done) => setTimeout(() => done(result), ms)) : result;
+      return ms ? new Promise((done, stop) => {
+        const timer = setTimeout(() => done(result), ms);
+        stopDownload = () => { clearTimeout(timer); stopDownload = null; stop('Przerwano.'); };
+      }) : result;
     }
     case 'sftp_pick_upload': sftpPicked = [{ name: 'raport.txt', size: 2048 }]; return { batch: 1, name: 'raport.txt', count: 1 };
     // `__dropFiles(x, y, items)`: what was dropped, taken by the panel under the point.
@@ -1482,7 +1550,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
     }
     case 'sftp_forget': offers.delete(a.batch); return null;
     case 'sftp_upload': {
-      const dir = atob(a.dir);
+      const dir = unb64(a.dir);
       const list = sftpFs[dir] ?? [];
       const offered = offers.get(a.batch);
       const picked = offered?.filter((p) => !p.name.includes('/')) ?? sftpPicked;
@@ -1517,7 +1585,40 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
         }
       })();
     }
-    case 'sftp_cancel': feed?.stop('Przerwano.'); return null;
+    case 'sftp_cancel': feed?.stop('Przerwano.'); stopDownload?.(); return null;
+    case 'sftp_mkdir':
+    case 'sftp_rename':
+    case 'sftp_remove': {
+      if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
+      const dir = unb64(a.dir);
+      const list = sftpFs[dir];
+      if (!list) throw 'Nie ma takiego pliku albo folderu.';
+      const at = (name: string) => `${dir === '/' ? '' : dir}/${name}`;
+      const made: string | null = cmd === 'sftp_mkdir' ? a.name : cmd === 'sftp_rename' ? a.to : null;
+      if (made !== null && (!made || made === '.' || made === '..' || made.includes('/'))) throw 'Niedozwolona nazwa.';
+      if (made !== null && list.some((e) => e.name === made)) throw 'Taka nazwa już istnieje.';
+      if (cmd === 'sftp_mkdir') {
+        list.push({ name: a.name, dir: true });
+        sftpFs[at(a.name)] = [];
+        return null;
+      }
+      const name = unb64(cmd === 'sftp_rename' ? a.from : a.name);
+      const entry = list.find((e) => e.name === name);
+      if (!entry) throw 'Nie ma takiego pliku albo folderu.';
+      if (cmd === 'sftp_remove') {
+        if (sftpFs[at(name)]?.length) throw 'Folder nie jest pusty.';
+        list.splice(list.indexOf(entry), 1);
+        delete sftpFs[at(name)];
+        return null;
+      }
+      entry.name = a.to;
+      for (const key of Object.keys(sftpFs)) {
+        if (key !== at(name) && !key.startsWith(at(name) + '/')) continue;
+        sftpFs[at(a.to) + key.slice(at(name).length)] = sftpFs[key];
+        delete sftpFs[key];
+      }
+      return null;
+    }
     case 'addons_list': need(); return {
       installed: structuredClone(addonList),
       builtin: (['monitor', 'docker'] as const).filter((n) => !addonList.some((x) => x.source === n)).map((name) => ({ name, label: addonDef({ kind: 'builtin', name }).name })),
@@ -1598,7 +1699,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return { ...opened, protocol: 'addon' };
     }
     case 'sftp_cwd': return (window as any).__sftpCwd ?? null;
-    case 'snippets_get': need(); return snippets.map((s) => ({ ...s, approved: snippetApproved(s), digest: snippetDigest(s) }));
+    case 'snippets_get': need(); return snippets.map((s) => ({ ...s, approved: snippetApproved(s), digest: snippetDigest(s), version: 1 }));
     case 'snippet_approve': {
       need();
       const s = snippets.find((y) => y.id === a.id);
@@ -1618,9 +1719,11 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       const id = x.id ?? crypto.randomUUID();
       const def = { id, name: x.name.trim(), text: x.text.replace(/\r\n/g, '\n'), enter: x.enter, target: x.target };
       const i = snippets.findIndex((y) => y.id === id);
-      // As the backend: a rename alone does not approve a command not agreed to.
+      // As the backend: a rename alone does not approve a command not agreed to, and a change
+      // approves only from a form loaded from this version (the mock has one).
       const old = snippets[i];
-      const approve = !old || old.text !== def.text || old.enter !== def.enter || (old.target ?? null) !== (def.target ?? null) || snippetApproved(old);
+      const changed = !!old && (old.text !== def.text || old.enter !== def.enter || (old.target ?? null) !== (def.target ?? null));
+      const approve = !old || (changed ? x.version === 1 : snippetApproved(old));
       if (i >= 0) snippets[i] = def;
       else if (x.id) throw 'To polecenie już nie istnieje.';
       else snippets.push(def);

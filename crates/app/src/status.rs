@@ -124,14 +124,14 @@ fn targets(doc: &Document) -> BTreeSet<Target> {
     hosts(&doc.nodes, &mut |n, address| {
         all.extend(direct(doc, n, address))
     });
-    let (mut last, mut ports) = (String::new(), 0);
+    // Counted by the server, however the file spells it.
+    // shortcut: several DNS names of one IP still count apart; resolve here if that is abused.
+    let mut ports = HashMap::<String, usize>::new();
     all.into_iter()
         .filter(|(address, _)| {
-            if *address != last {
-                (last, ports) = (address.clone(), 0);
-            }
-            ports += 1;
-            ports <= PORTS_PER_ADDRESS
+            let n = ports.entry(tcp::canonical(address)).or_default();
+            *n += 1;
+            *n <= PORTS_PER_ADDRESS
         })
         .take(PER_ROUND)
         .collect()
@@ -367,6 +367,14 @@ mod tests {
         for port in 1..=20 {
             add("a.example", port);
         }
+        // Other spellings of one server share its cap.
+        for port in 1..=20 {
+            add(
+                ["10.0.0.1", "::ffff:10.0.0.1", "10.1", "012.0.0.1"][port % 4],
+                port as u16,
+            );
+            add(["A.Example", "a.example."][port % 2], 100 + port as u16);
+        }
         add("bad address", 22);
         add("x.example/../", 22);
         for i in 0..PER_ROUND {
@@ -375,7 +383,15 @@ mod tests {
         let got = targets(&doc);
         assert_eq!(got.len(), PER_ROUND);
         assert_eq!(
-            got.iter().filter(|t| t.0 == "a.example").count(),
+            got.iter()
+                .filter(|t| tcp::canonical(&t.0) == "a.example")
+                .count(),
+            PORTS_PER_ADDRESS
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|t| tcp::canonical(&t.0) == "10.0.0.1")
+                .count(),
             PORTS_PER_ADDRESS
         );
         assert!(got.iter().all(|t| model::check_address(&t.0).is_ok()));

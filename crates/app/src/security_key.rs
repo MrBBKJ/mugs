@@ -390,6 +390,10 @@ impl SecurityKeys {
             if !(self.unlocked)() {
                 return Err(Error::Stopped);
             }
+            // Nobody would be asked: the key is not even looked for.
+            if run.op.probe {
+                return Err(Error::Key(status::NO_CREDENTIALS));
+            }
             let (mut key, name) = self.key(run)?;
             let info = Info::read(&mut *key)?;
             about = describe(&info, &name);
@@ -417,8 +421,6 @@ impl SecurityKeys {
         loop {
             let missing = match (self.find)() {
                 Ok(Plugged::One(key, name)) => return Ok((key, name)),
-                // Only asked whether it knows an account: no key, no account.
-                _ if run.op.probe => return Err(Error::Key(status::NO_CREDENTIALS)),
                 Ok(Plugged::Nothing) => Some(Step::Insert),
                 Ok(Plugged::Several) => Some(Step::Several),
                 Err(e) => {

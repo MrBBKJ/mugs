@@ -38,19 +38,17 @@ jobs:
               --title "Mugs ${TAG#v}" --notes-file - <<'EOF'
           SSH, Telnet, RDP and VNC session manager for Linux, Windows and macOS, in English and Polish.
 
-          **Before you update:** the hosts file gets a new format (10), and older versions cannot open it after 0.7.1 has saved it. Update every computer that shares the file.
+          **Before you update:** if you update from a version older than 0.7.1, the hosts file gets a new format (10), and older versions cannot open it once a 0.7.1 or newer version has saved it. Update every computer that shares the file.
 
           **What's new**
 
-          - **VNC:** built-in client. The connection is not encrypted and the server is not checked
-          - **Proxmox VE:** virtual machines and containers in the host tree, with console, SSH, RDP, VNC, start and shutdown
-          - **Add-ons:** seven official ones for Linux servers (resource monitor, services and logs, Docker, disks, network, updates, security); each shows its commands and runs only after you approve it
-          - **SSH:** SOCKS tunnel (`-D`), one-time codes (2FA), new password when the server demands one
-          - **RDP:** a window of its own, several monitors, reconnect, `rdp://` in quick connect, servers without NLA
-          - **SFTP:** download whole folders
-          - **Import:** PuTTY and RDCMan
-          - **Sync:** conflicts resolved host by host
-          - **Program:** local error log, the window size is remembered
+          - **Look:** grey dark theme and cream light theme, a start screen with recent hosts, a command palette (Ctrl+K), a denser host tree with addresses, a host bar with counters and buttons, cards in the folder's colour, messages in the left column, no bottom bar
+          - **Backups:** Settings shows what a saved copy of the hosts file would bring back, and restores it with the master password
+          - **SFTP:** make a folder, rename and delete
+          - **Security:** fixes from a code audit (approvals, invisible characters, locking and password change, shared folders and smart cards in RDP, server keys in SSH, limits for data from servers); fewer copies of passwords stay in memory. Some add-ons and settings ask for your approval again
+          - **Panel:** the field above the hosts is a search; Enter on an address such as `user@host` connects
+          - **RDP:** a large paste no longer blocks the session
+          - **RDP and VNC:** a minimised window no longer fetches the picture
 
           KDE's remote desktop server needs the host option "Allow without NLA", and H.264 on the server (on Fedora, for example, the full ffmpeg from RPM Fusion).
 
@@ -74,95 +72,58 @@ jobs:
           EOF
           fi
 
-  package:
-    name: ${{ matrix.name }}
+  # The tests, lints and dependency audits of CI, on the tagged commit; beside the packaging.
+  checks:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
+  # One job per system, not a matrix: the legs of a matrix share their outputs, so the code of
+  # one build could write the checksum of another's package.
+  linux-x64:
     needs: draft
     # Also runs without a tag, when `draft` is skipped.
     if: ${{ !failure() && !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x64
-            os: ubuntu-24.04
-            bundles: deb
-          # A job of its own: the AppImage tools never run where the .deb is built.
-          - name: linux-x64-appimage
-            os: ubuntu-24.04
-            bundles: appimage
-          - name: windows-x64
-            os: windows-latest
-            bundles: nsis
-          - name: macos-aarch64
-            os: macos-latest
-            bundles: app
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    uses: ./.github/workflows/package-one.yml
+    with:
+      name: linux-x64
+      os: ubuntu-24.04
+      bundles: deb
 
-      - name: Linux system libraries for Tauri
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+  # A job of its own: the AppImage tools never run where the .deb is built.
+  linux-x64-appimage:
+    needs: draft
+    # Also runs without a tag, when `draft` is skipped.
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/package-one.yml
+    with:
+      name: linux-x64-appimage
+      os: ubuntu-24.04
+      bundles: appimage
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: lts/*
-          cache: npm
+  windows-x64:
+    needs: draft
+    # Also runs without a tag, when `draft` is skipped.
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/package-one.yml
+    with:
+      name: windows-x64
+      os: windows-latest
+      bundles: nsis
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - run: npm ci
-
-      # Without this Tauri downloads its AppImage tools unchecked, some from moving releases.
-      - name: Pinned AppImage tools
-        if: matrix.bundles == 'appimage'
-        run: |
-          runtime=$(packaging/linux/appimage-tools.sh x86_64)
-          echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
-
-      # Builds the RDP process as the sidecar (scripts/sidecar.mjs, which follows --target), the
-      # UI, then the bundles. After the second `--` the arguments go to cargo: the app is built
-      # from Cargo.lock as is.
-      - run: npm run package -- --bundles ${{ matrix.bundles }} ${TARGET:+--target "$TARGET"} -- --locked
-        shell: bash # PowerShell's npm wrapper could drop the second `--` on Windows
-
-      # The disk image comes from dmgbuild, not Tauri (see packaging/macos/dmg-settings.py).
-      - name: Disk image
-        if: runner.os == 'macOS'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/dmgbuild"
-          "$RUNNER_TEMP/dmgbuild/bin/pip" install --quiet --require-hashes --only-binary :all: -r packaging/macos/dmg-requirements.txt
-          PATH="$RUNNER_TEMP/dmgbuild/bin:$PATH" packaging/macos/build-dmg.sh $TARGET
-
-      - name: Collect the packages
-        shell: bash
-        run: |
-          mkdir dist
-          shopt -s nullglob
-          cp target/{,*/}release/bundle/{deb/*.deb,appimage/*.AppImage,nsis/*.exe,dmg/*.dmg} dist/
-          ls -l dist
-          [ -n "$(ls dist)" ]
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mugs-${{ matrix.name }}
-          path: dist/*
-          if-no-files-found: error
+  macos-aarch64:
+    needs: draft
+    # Also runs without a tag, when `draft` is skipped.
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/package-one.yml
+    with:
+      name: macos-aarch64
+      os: macos-latest
+      bundles: app
 
   # A signed note that these files were built here from this commit (build provenance). A job of
   # its own: the code that builds the packages never gets the right to sign.
   attest:
-    needs: package
+    needs: [linux-x64, linux-x64-appimage, windows-x64, macos-aarch64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -174,13 +135,22 @@ jobs:
           pattern: mugs-*
           path: dist
           merge-multiple: true
+      - name: The files are the ones built
+        working-directory: dist
+        env:
+          BUILT: |
+            ${{ needs.linux-x64.outputs.sums }}
+            ${{ needs.linux-x64-appimage.outputs.sums }}
+            ${{ needs.windows-x64.outputs.sums }}
+            ${{ needs.macos-aarch64.outputs.sums }}
+        run: diff <(grep . <<< "$BUILT" | sort) <(sha256sum -- * | sort)
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*
 
   # Checksums and the signed files themselves, nothing else, then the release goes public.
   publish:
-    needs: attest
+    needs: [linux-x64, linux-x64-appimage, windows-x64, macos-aarch64, attest, checks]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -194,6 +164,15 @@ jobs:
           pattern: mugs-*
           path: dist
           merge-multiple: true
+      - name: The files are the ones built
+        working-directory: dist
+        env:
+          BUILT: |
+            ${{ needs.linux-x64.outputs.sums }}
+            ${{ needs.linux-x64-appimage.outputs.sums }}
+            ${{ needs.windows-x64.outputs.sums }}
+            ${{ needs.macos-aarch64.outputs.sums }}
+        run: diff <(grep . <<< "$BUILT" | sort) <(sha256sum -- * | sort)
       - name: Checksums and publish
         working-directory: dist
         run: |

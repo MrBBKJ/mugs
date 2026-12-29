@@ -4,17 +4,21 @@ import { t } from './i18n.ts';
 /** Control characters other than line breaks and Tab (ESC could end bracketed paste). */
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/;
 
-/** Characters that show as nothing or turn the text around (`model::hidden_char`): written as
- *  their code, so the preview shows what is really there. */
-const HIDDEN = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
+/** Shows as nothing, reads as a space or turns the text around: format, default-ignorable and
+ *  variation selector characters, the blank Braille pattern and every separator but the space. */
+const UNSEEN = /(?! )[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Variation_Selector}\p{Z}\u2800]/u;
+
+const code = (c: string) => `<U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}>`;
 
 /**
  * Why a paste needs a yes: control characters always; a line break (the server runs the line at
  * once without bracketed paste) unless the program is set to paste at once (`ask`) or the tab was
  * told not to ask (`trusted`, which does not count while typing to several panes: `shared`).
  */
-export function pasteCheck(text: string, { ask = true, trusted = false, shared = false } = {}): 'control' | 'lines' | null {
+export function pasteCheck(text: string, { ask = true, trusted = false, shared = false, changed = false } = {}): 'control' | 'changed' | 'lines' | null {
   if (CONTROL.test(text)) return 'control';
+  // The encoding changes it: asked whatever the settings.
+  if (changed) return 'changed';
   return ask && (!trusted || shared) && /[\r\n]/.test(text) ? 'lines' : null;
 }
 
@@ -26,15 +30,23 @@ function caret(c: string): string {
   return '<' + code.toString(16) + '>';
 }
 
-/** One character as the preview writes it. */
-export const visible = (c: string) => (c === '\t' ? '    ' : CONTROL.test(c) || HIDDEN.test(c) ? caret(c) : c);
+/** One character as the questions write it. A lone CR is sent, so it is shown. */
+export const visible = (c: string) =>
+  c === '\t' ? '    ' : c === '\r' ? '^M' : CONTROL.test(c) ? caret(c) : UNSEEN.test(c) ? code(c) : c;
 
 /** Excerpts around control characters the start of the text does not show. */
 const EXCERPTS = 50;
 
-/** Padding that would push the rest of a line out of sight; folded as in `commandRows`. */
-const GAP = /[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{4,}/g;
-const fold = (l: string) => l.replace(GAP, (s) => `␣×${s.length}`);
+/** Padding that would push the rest of a line out of sight. */
+const GAP = new RegExp(`(?:[ \\t]|${UNSEEN.source}){4,}`, 'gu');
+/** A run as one sign with its length; unusual characters in it are named (at most eight). */
+export const fold = (l: string) => l.replace(GAP, (s) => {
+  const chars = [...s];
+  const odd = [...new Set(chars.filter((c) => UNSEEN.test(c)))];
+  return `${odd.length ? odd.slice(0, 8).map(code).join('') + (odd.length > 8 ? '…' : '') : '␣'}×${chars.length}`;
+});
+/** Untrusted text as a question shows it. */
+export const written = (s: string) => [...fold(s)].map(visible).join('');
 
 /** Lines of the end of the text shown when not all fit. */
 const TAIL = 5;

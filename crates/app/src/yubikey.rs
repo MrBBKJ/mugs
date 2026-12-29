@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use zeroize::Zeroizing;
 
+use crate::sessions::Sessions;
 use crate::store::{Store, parse, vault_error};
 
 type Res<T> = Result<T, String>;
@@ -269,7 +270,7 @@ pub(crate) fn add(store: &Store, password: &Zeroizing<String>) -> Res<u32> {
     room(reg)?;
     let mut challenge = [0u8; 64];
     getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
-    let answer = yubikey::challenge_response(&mut dev, &challenge, &mut || {}).map_err(yk_error)?;
+    let answer = touched_answer(&mut dev, &challenge)?;
     let kek = kek(&answer, &challenge);
     // A password change, another file or a removed key during the touch: nothing stale is
     // wrapped or written back.
@@ -332,7 +333,7 @@ pub(crate) fn forget_all(store: &Store, old_salt: [u8; 16]) {
 }
 
 /// Opens the file with the connected key; the same checks as an unlock with the password.
-pub(crate) fn unlock(store: &Store) -> Res<()> {
+pub(crate) fn unlock(store: &Store, sessions: &Sessions, accept_old: bool) -> Res<()> {
     let reg = load(&registry_path(store))?;
     if reg.entries.is_empty() {
         return Err(trs!(
@@ -359,10 +360,28 @@ pub(crate) fn unlock(store: &Store) -> Res<()> {
     let doc = parse(&plain)?;
     // No password typed: nothing to compare with replaced passwords (the salt check above
     // and the retired-salt list in `unlocked` still apply).
-    let open = store.unlocked(key, doc, &bytes, false, || false)?;
-    *store.lock() = Some(open);
+    let retired = store.retired_salts();
+    let open = store.unlocked(key, doc, &bytes, accept_old, || false)?;
+    store.install(open, sessions);
+    store.warn_old_copies(&retired);
     store.scan_copies(Some(crate::file::MAX_COPIES));
     Ok(())
+}
+
+/// The key's answer to `challenge`, only if it waited for a touch: a slot set up without one
+/// answers to any program, with nobody there.
+fn touched_answer(dev: &mut Dev, challenge: &[u8; 64]) -> Res<Zeroizing<[u8; 20]>> {
+    let mut touched = false;
+    let answer =
+        yubikey::challenge_response(dev, challenge, &mut || touched = true).map_err(yk_error)?;
+    if !touched {
+        return Err(trs!(
+            "Ten YubiKey odpowiada bez dotknięcia. Ustaw slot 2 z dotykiem (ykman otp chalresp --touch --generate 2) i dodaj klucz ponownie. To polecenie zastępuje sekret w slocie 2: to, co go używało, przestanie działać.",
+            "This YubiKey answers without a touch. Set slot 2 up to need one (ykman otp chalresp --touch --generate 2) and add the key again. This command replaces the secret in slot 2: whatever used it stops working."
+        )
+        .into());
+    }
+    Ok(answer)
 }
 
 /// The file key `entry` holds, unwrapped with the key's answer to its challenge (touch).
@@ -377,7 +396,7 @@ fn answer_key(dev: &mut Dev, entry: &Entry, then: &str) -> Res<vault::Key> {
     ))?;
     let mut ch = [0u8; 64];
     ch.copy_from_slice(&challenge);
-    let answer = yubikey::challenge_response(dev, &ch, &mut || {}).map_err(yk_error)?;
+    let answer = touched_answer(dev, &ch)?;
     vault::Key::unwrap(&wrapped, &kek(&answer, &ch)).map_err(|_| {
         tr!(
             "Klucz dał inną odpowiedź niż przy dodaniu (inny sekret w slocie 2?).{then}",
@@ -451,8 +470,12 @@ pub fn yubikey_remove(store: State<'_, Store>, serial: u32) -> Res<()> {
 }
 
 #[tauri::command(async)]
-pub fn vault_unlock_yubikey(store: State<'_, Store>) -> Res<()> {
-    unlock(&store)
+pub fn vault_unlock_yubikey(
+    store: State<'_, Store>,
+    sessions: State<'_, Sessions>,
+    accept_old: Option<bool>,
+) -> Res<()> {
+    unlock(&store, &sessions, accept_old.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -509,6 +532,7 @@ pub(crate) mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
+        let sessions = Sessions::new(dir.path().join("known_hosts"));
         crate::store::create_for_test(&store, "master password 123");
         store
             .change(|d| d.add(None, model::Node::folder("produkcja")).map(|_| ()))
@@ -531,21 +555,39 @@ pub(crate) mod tests {
 
         // Lock, then unlock with the key: the same document.
         store.lock().take();
-        unlock(&store).unwrap();
+        unlock(&store, &sessions, false).unwrap();
         assert!(store.with_open(|o| Ok(o.doc.nodes.len() == 1)).unwrap());
 
         // Another key that was not added; the same serial with another secret.
         store.lock().take();
         set_test_key(Some(key_b));
-        assert!(unlock(&store).unwrap_err().contains("nie jest dodany"));
+        assert!(
+            unlock(&store, &sessions, false)
+                .unwrap_err()
+                .contains("nie jest dodany")
+        );
         set_test_key(Some(key_a_reprogrammed));
-        assert!(unlock(&store).unwrap_err().contains("inną odpowiedź"));
+        assert!(
+            unlock(&store, &sessions, false)
+                .unwrap_err()
+                .contains("inną odpowiedź")
+        );
         assert!(store.lock().is_none());
 
         // No key connected (the real device list is not used in tests): refused before reading.
         set_test_key(None);
         set_test_key(Some(key_a));
-        unlock(&store).unwrap();
+        unlock(&store, &sessions, false).unwrap();
+
+        // A suspect salt is refused, unless the user opens it anyway.
+        store.lock().take();
+        let salt = hex(&file_salt(&store).unwrap());
+        std::fs::write(store.data.join("suspect-salts"), salt).unwrap();
+        assert_eq!(
+            unlock(&store, &sessions, false).unwrap_err(),
+            crate::file::old_password()
+        );
+        unlock(&store, &sessions, true).unwrap();
 
         // A password change drops the entries; the old wrapped key opens nothing.
         let old = std::fs::read_to_string(registry_path(&store)).unwrap();
@@ -556,7 +598,9 @@ pub(crate) mod tests {
         std::fs::write(registry_path(&store), &old).unwrap();
         store.lock().take();
         assert!(
-            unlock(&store).unwrap_err().contains("zmieniono"),
+            unlock(&store, &sessions, false)
+                .unwrap_err()
+                .contains("zmieniono"),
             "another salt: password needed"
         );
 
@@ -649,6 +693,32 @@ pub(crate) mod tests {
         assert!(vault::open(&bytes, b"master password 123").is_err());
         assert!(vault::open(&bytes, b"Nowe haslo 456!").is_ok());
         assert!(!registry_path(&store).exists(), "the keys are added again");
+        set_test_key(None);
+    }
+
+    #[test]
+    fn a_key_that_answers_without_a_touch_is_refused() {
+        fn no_touch() -> Dev {
+            let mut key = SimKey::new(1111, secret_a);
+            key.touch_polls = 0;
+            Box::new(key)
+        }
+        let _one = ONE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        crate::store::create_for_test(&store, "master password 123");
+        set_test_key(Some(no_touch));
+        assert!(add(&store, &pw()).unwrap_err().contains("bez dotknięcia"));
+        // Added with a touch, reprogrammed (same secret) without one.
+        set_test_key(Some(key_a));
+        add(&store, &pw()).unwrap();
+        set_test_key(Some(no_touch));
+        assert!(prove(&store).unwrap_err().contains("bez dotknięcia"));
+        store.lock().take();
+        let e = unlock(&store, &Sessions::new(dir.path().join("kh")), false).unwrap_err();
+        assert!(e.contains("bez dotknięcia"), "{e}");
         set_test_key(None);
     }
 

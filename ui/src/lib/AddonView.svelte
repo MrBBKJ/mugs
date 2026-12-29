@@ -2,6 +2,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { api, type Addon, type AddonAction, type AddonData } from './api';
   import { reading, type AddonRun } from './addons';
+  import { windowVisible } from './windowVisible.svelte';
   import { feed, inTurn, poll } from './addonFeed.svelte';
   import { slideIn } from './motion';
   import AddonAsk from './AddonAsk.svelte';
@@ -46,11 +47,10 @@
   interface Ask { addon: string; view: string; action: AddonAction; name: string | null; row: string | null }
   let ask = $state.raw<Ask | null>(null);
   let output = $state.raw<{ title: string; text: string } | null>(null);
-  let visible = $state(document.visibilityState === 'visible');
   /** Raised to read at once. */
   let again = $state(0);
   const every = $derived(addon.interval);
-  const paused = $derived(!active || locked || !visible || running);
+  const paused = $derived(!active || locked || !windowVisible() || running);
   $effect(() => {
     void [again, every];
     const [a, v, key] = [id, viewId, of];
@@ -61,7 +61,7 @@
       error = failed;
     }));
   });
-  // For the status bar: after a failure it gets nothing, never old numbers.
+  // For the host bar: after a failure it gets nothing, never old numbers.
   $effect(() => {
     feed.panel[session] = { id, view: viewId, got: error ? null : shown };
   });
@@ -101,8 +101,6 @@
     }
   }
 </script>
-
-<svelte:document onvisibilitychange={() => (visible = document.visibilityState === 'visible')} />
 
 <aside class="addons" aria-label={t('addons.button')} transition:slideIn>
   <div class="bar">
@@ -152,8 +150,9 @@
             <tbody>
               {#each shown.rows as row (row.id)}
                 <tr>
+                  <!-- The name and the last column (the state) share the first line, the rest stands under them. -->
                   {#each row.cells as cell, i (i)}
-                    <td class={i ? 'm' : 'n'} title={view.columns[i]?.[language.lang]}>
+                    <td class={[i ? 'm' : 'n', { end: i && i === row.cells.length - 1 }]} title={view.columns[i]?.[language.lang]}>
                       {#if !i && row.state}
                         <span class={['state', row.state]} title={t(`addons.state.${row.state}`)}><Icon name={STATES[row.state]} size={14} /><span class="unseen">{t(`addons.state.${row.state}`)}</span></span>
                       {/if}
@@ -198,21 +197,35 @@
     flex: none; width: 340px; max-width: 60%; display: flex; flex-direction: column; min-height: 0;
     background: var(--surface); color: var(--fg); border-left: 1px solid var(--line); font-size: var(--text-help);
   }
-  .bar { display: flex; align-items: center; gap: 2px; padding: var(--space-2); border-bottom: 1px solid var(--line); }
+  /* A narrow pane (`.slot`, Main.svelte): the panel lies over the terminal, which keeps its width.
+     No z-index: the questions that come later in the pane stay on top. */
+  @container (max-width: 700px) {
+    .addons { position: absolute; inset: 0 0 0 auto; width: max(220px, 48%); max-width: 100%; border-left-color: var(--border); box-shadow: var(--shadow-pop); }
+    /* Below the terminal's search box, which would cover the close button. */
+    :global(.find) ~ .addons { top: 52px; border-top: 1px solid var(--line); }
+  }
+  /* A narrow panel: the tabs stay whole, without a sideways scrollbar. */
+  .addons :global(.tabs) { flex-wrap: wrap; }
+  .addons :global(.tabs button) { padding-inline: var(--space-2); }
+  .bar { display: flex; align-items: center; gap: 2px; padding: var(--space-2); }
   .bar .icon { width: var(--control-h); height: var(--control-h); flex: none; }
   .title, select { flex: 1; min-width: 0; }
-  .title { padding: 0 var(--space-2); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { padding: 0 var(--space-2); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   select { height: var(--control-h); }
-  .body { flex: 1; min-height: 0; overflow: auto; padding: var(--space-2) var(--space-3); }
+  /* position: the visually hidden labels stay in this scroll box instead of stretching the page. */
+  .body { position: relative; flex: 1; min-height: 0; overflow: auto; padding: var(--space-2) var(--space-3); }
   .meter { display: grid; gap: var(--space-1); padding: var(--space-2) 0; }
   .line { display: flex; justify-content: space-between; gap: var(--space-2); }
   .m { color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
   progress { width: 100%; height: 6px; accent-color: var(--accent); }
   table, tbody { display: block; }
-  tr { display: grid; padding: var(--space-2) 0; }
-  tr + tr { border-top: 1px solid var(--line); }
+  tr { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(55%); column-gap: var(--space-2); align-items: baseline; padding: 6px 0; }
+  /* Rows with buttons of their own are told apart by a line. */
+  tr + tr:has(.acts) { border-top: 1px solid var(--line); }
   td { display: block; padding: 0; overflow-wrap: anywhere; }
-  .n { font-weight: 500; }
+  td { grid-column: 1 / -1; }
+  .n { grid-area: 1 / 1; }
+  .end { grid-area: 1 / 2; text-align: right; }
   .acts { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
   .top { margin: 0; padding-bottom: var(--space-2); }
   .blocked { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0; overflow-wrap: anywhere; color: var(--warn); }

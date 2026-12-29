@@ -1,7 +1,7 @@
 // Run with `npm run test:ui`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { balance, geometry, grid, insetOf, leaves, MAX_PANES, removeLeaf, setRatio, splitLeaf, step, swap, type Layout } from './layout.ts';
+import { balance, geometry, grid, insetOf, leaves, MAX_PANES, removeLeaf, setRatio, splitLeaf, step, swap, type Layout, reachesMany } from './layout.ts';
 
 const rectOf = (l: Layout, key: number) => geometry(l).panes.find((p) => p.key === key)!.rect;
 
@@ -85,4 +85,10 @@ test('step: next and previous pane, round; none with one pane or an unknown acti
   assert.equal(step([3, 5, 7], 3, -1), 7);
   assert.equal(step([3], 3, 1), null);
   assert.equal(step([3, 5], null, 1), null);
+});
+
+test('shared typing reaches others only from a chosen pane among two or more', () => {
+  assert.equal(reachesMany([1, 2], 1), true);
+  assert.equal(reachesMany([1], 1), false); // the only one chosen
+  assert.equal(reachesMany([2, 3], 1), false); // left out, or a remote desktop
 });

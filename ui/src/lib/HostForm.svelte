@@ -22,18 +22,18 @@
   import { loadFont } from './fonts';
   import { splitAddress } from './address';
   import { MAC, WINDOWS } from './combo';
-  import { changedViews, groupOf, keepSection, sectionsFor, type DefaultsView } from './hostSections';
+  import { changedViews, foldLabel, foldsFor, groupOf, hasOwn, type DefaultsView, type FoldId } from './hostSections';
   import ConfirmDialog from './ConfirmDialog.svelte';
-  import Tabs from './Tabs.svelte';
   import Icon from './Icon.svelte';
   import RdpFolders from './RdpFolders.svelte';
   import ForwardsEditor from './ForwardsEditor.svelte';
   import { keepaliveRule, maxBytes, validate } from './validate';
   import { rows, t } from './i18n';
+  import { parseForwards } from './forwards';
   import { CERT_SOON, left } from './cert';
   import { nowSec } from './clock';
 
-  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal') }: {
+  let { mode, hosts, folders = [], at = null, ondone, stay = false, heading = true, dirty = $bindable(false), dirtyViews = $bindable([]), group = 'terminal', view = $bindable('terminal'), onproxmox }: {
     mode: EditorMode;
     /** Candidates for the bastion field. */
     hosts: { id: string; name: string }[];
@@ -53,6 +53,8 @@
     group?: Group;
     /** Defaults only: the tab shown (Terminal, Wygląd and SSH are the same form). */
     view?: DefaultsView;
+    /** An existing host: opens its Proxmox window in place of the form. */
+    onproxmox?: (id: string) => void;
   } = $props();
 
   const defaults = $derived(mode.kind === 'defaults');
@@ -330,18 +332,6 @@
       : t('host.term.defaultFor', { term: protocol === 'telnet' ? 'XTERM' : 'xterm-256color', proto: PROTOCOLS[protocol].label }),
   );
 
-  /** A host's sections: one shown at a time, picked from the list on the left. */
-  const sidenav = $derived(!defaults && !folder);
-  let sec = $state('ogolne');
-  /** The section list is a scrolling row above the form (a narrow window). */
-  let stacked = $state(false);
-  const sections = $derived(sectionsFor(protocol));
-  $effect(() => {
-    sec = keepSection(sec, protocol);
-  });
-  /** Attributes of a section's panel: a tab panel in the side list. */
-  const panel = (id: string) =>
-    sidenav ? { role: 'tabpanel', id: `host-panel-${id}`, 'aria-labelledby': `host-tab-${id}`, hidden: sec !== id } : {};
   /** Defaults: the panel of the tab `v`. */
   const viewPanel = (v: DefaultsView) =>
     ({ class: 'stack', role: 'tabpanel', id: `defaults-panel-${v}`, 'aria-labelledby': `defaults-tab-${v}`, 'data-view': v, hidden: view !== v });
@@ -350,16 +340,15 @@
   /** A folded card opened by hand: its fields slide into view (they open below the fold). */
   function shown(e: Event) {
     const d = e.currentTarget as HTMLDetailsElement;
-    if (!d.open) return;
+    // Opened to show a field (`reveal`), which has the cursor: leave the scroll to it.
+    if (!d.open || d.querySelector(':scope > :not(summary) :focus')) return;
     d.scrollIntoView({ block: 'nearest', behavior: still() ? 'auto' : 'smooth' });
   }
-  /** Shows the section (or defaults tab) holding `el`. */
+  /** Shows the defaults tab and opens the folded sections holding `el`. */
   function reveal(el: Element) {
-    const p = el.closest('[id^="host-panel-"]');
-    if (p) sec = p.id.slice('host-panel-'.length);
     const v = el.closest<HTMLElement>('[data-view]')?.dataset.view;
     if (v) view = v as DefaultsView;
-    if (el.closest('details.more')) vtOpen = true;
+    for (let d = el.closest('details'); d; d = d.parentElement!.closest('details')) d.open = true;
   }
   /** The protocol's own default port is "no port": switching protocols must not carry it over. */
   let seen: Protocol = 'ssh';
@@ -374,7 +363,7 @@
   const readMyKey = () => api.sshDefaultKey().then((k) => (myKey = k)).catch((e) => (myKeyError = String(e)));
   // Read when the tab is looked at: a connect may have asked meanwhile.
   $effect(() => {
-    if (mode.kind === 'defaults' && group === 'terminal' && view === 'ssh') readMyKey();
+    if (mode.kind === 'defaults' && group === 'terminal' && view === 'ssh' || mode.kind !== 'defaults' && protocol === 'ssh') readMyKey();
   });
   async function setMyKey(choice: string | null) {
     myKeyError = '';
@@ -493,9 +482,10 @@
     error = done = '';
     // A hidden section or tab hides its fields: show the one with an invalid field, then let it report.
     if (!form.checkValidity()) {
-      const invalid = form.querySelector<HTMLElement>(':invalid');
+      const invalid = form.querySelector<HTMLElement>(':is(input, select, textarea):invalid');
       if (invalid) reveal(invalid);
       await tick();
+      invalid?.scrollIntoView({ block: 'center' });
       form.reportValidity();
       return;
     }
@@ -503,6 +493,9 @@
     if (forwardsEditor && !forwardsEditor.flush()) {
       const field = document.getElementById('f-forwards');
       if (field) reveal(field);
+      // The editor's own focus was lost: its section was still closed.
+      await tick();
+      (form.querySelector<HTMLElement>('[aria-invalid="true"]') ?? field)?.focus();
       return;
     }
     const connect = (e.submitter as HTMLButtonElement | null)?.value === 'connect';
@@ -646,6 +639,56 @@
     if (!el) return;
     reveal(el);
     tick().then(() => el.focus());
+  }
+
+  /** What a folded section holds, said beside its title: own values and inherited ones. */
+  function caption(id: FoldId): { text: string; warn?: boolean } {
+    const i = inherited!;
+    const on = (own: Tri, from: { value: boolean }) => fromTri(own) ?? from.value;
+    const list = (parts: (string | false | null | undefined)[], empty = t('host.none')) => ({ text: parts.filter(Boolean).join(', ') || empty });
+    const ownOr = (fold: 'terminal' | 'pulpit' | 'polaczenie') => t(hasOwn(fold, protocol, input(), builtinClient) ? 'host.own' : 'common.section.domyslne');
+    switch (id) {
+      case 'klucz': {
+        // As at connect: the host's key, the inherited one, else this computer's.
+        const key = sshKey.trim() || i.sshKey?.value || myKey?.chosen;
+        const own = sshCert.trim() || i.sshCert?.value;
+        const found = cert && !cert.own && cert.key === sshKey;
+        const said = list([
+          key && key.split(/[\\/]/).pop(),
+          certLine?.warn ? certLine.text : (own || found) && t('host.sshCert'),
+          on(kerberos, i.kerberos) && 'Kerberos',
+        ]);
+        return { ...said, warn: certLine?.warn };
+      }
+      case 'przez': {
+        const rules = protocol === 'ssh' ? parseForwards(sshForwards || i.sshForwards?.value || '').length : 0;
+        const via = jump === NO_JUMP ? (i.jump ? t('host.jump.direct') : '') : jump ? hosts.find((h) => h.id === jump)?.name : i.jump?.value.name;
+        return list([via, rules > 0 && `${t('host.forwards')}: ${rules}`]);
+      }
+      case 'zasoby': {
+        // VNC is off unless the host itself turns the clipboard on.
+        if (protocol === 'vnc') return list([rdpClipboard === 'true' && t('host.clipboard')]);
+        return list([
+          builtinClient && on(rdpWithoutNla, i.rdpWithoutNla) && t('host.withoutNla'),
+          on(rdpClipboard, i.rdpClipboard) && t('host.clipboard'),
+          (rdpSound || i.rdpSound.value) !== 'off' && t('host.sound'),
+          (windowsClient || builtinClient) && on(rdpDrives, i.rdpDrives) && t(windowsClient ? 'host.drives' : 'host.share'),
+          (windowsClient || builtinClient && !WINDOWS) && on(rdpPrinters, i.rdpPrinters) && t('host.printers'),
+          on(rdpSmartCards, i.rdpSmartCards) && t('host.smartCards'),
+          on(rdpSecurityKeys, i.rdpSecurityKeys) && t('host.securityKeys'),
+        ]);
+      }
+      case 'polaczenie':
+        return list([
+          ownOr(id),
+          protocol === 'ssh' && !!(loginCommands.trim() || i.loginCommands) && t('host.card.afterLogin'),
+          protocol === 'rdp' && builtinClient && on(kerberos, i.kerberos) && 'Kerberos',
+        ]);
+      case 'folder':
+        return list([folders.find((f) => f.id === parent)?.label ?? t('host.topLevel'), !!notes.trim() && t('host.notes')]);
+      default:
+        return { text: ownOr(id) };
+    }
   }
 
   async function remove(yes: boolean) {
@@ -1073,8 +1116,46 @@
   {/if}
 {/snippet}
 
-<!-- The click comes from nowhere: sections and tabs are buttons. -->
-<form bind:this={form} class={{ side: sidenav, folder, defaults }} data-tabs-host novalidate onsubmit={save} style:--own={JSON.stringify(t('host.own'))}>
+<!-- One of the protocol's folded sections. Its fields stay in the page while closed: validation needs them. -->
+{#snippet foldBody(id: FoldId)}
+  {#if id === 'klucz'}
+    <div class="grid">{@render sshKeyField()}{@render sshCertField()}</div>
+    {@render kerberosCard(false)}
+  {:else if id === 'przez'}
+    <div class="grid">{@render jumpField()}</div>
+    {#if protocol === 'ssh'}{@render forwardsCard()}{/if}
+  {:else if id === 'terminal'}
+    {@render terminalCards()}
+    <section class="card"><h3>{t('common.section.wyglad')}</h3><div class="grid">{@render lookFields()}</div></section>
+    <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
+    <section class="card"><h3>{t('host.card.vtTerminal')}</h3><div class="grid">{@render vtFields()}</div></section>
+  {:else if id === 'pulpit'}
+    <div class="grid">
+      {#if protocol === 'rdp'}{@render rdpClient()}{@render desktopFields()}{@render keymapField(true)}{/if}
+      {@render tabField()}
+    </div>
+  {:else if id === 'zasoby'}
+    <div class="grid">{#if protocol === 'vnc'}{@render clipboardField(false)}{:else}{@render resourceFields()}{/if}</div>
+  {:else if id === 'polaczenie'}
+    <div class="grid">{@render connection()}</div>
+    {#if protocol === 'ssh'}
+      <section class="card"><h3>SSH</h3><div class="grid">{@render sshOptions()}</div></section>
+      <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
+    {:else if protocol === 'rdp' && builtinClient}
+      {@render kerberosCard(true)}
+    {/if}
+  {:else}
+    <div class="grid">
+      {@render parentField()}
+      <label for="f-notes">{t('host.notes')}</label>
+      <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} {@attach fromAction(validate, () => maxBytes(MAX_NOTES))} spellcheck="false"
+        placeholder={t('host.notes.placeholder')}></textarea>
+    </div>
+  {/if}
+{/snippet}
+
+<!-- The click comes from nowhere: tabs are buttons. -->
+<form bind:this={form} class={{ host: !defaults && !folder, folder, defaults }} data-tabs-host novalidate onsubmit={save} style:--own={JSON.stringify(t('host.own'))}>
   {#if heading}
     <header><h2 id="editor-title">{title}</h2>{#if headSub}<span class="hint">{headSub}</span>{/if}</header>
   {/if}
@@ -1130,104 +1211,70 @@
     {/if}
   {:else if loaded}
     <!-- Protocol: the fields of the others stay hidden, their values are kept. -->
-    <div class="proto" role="radiogroup" aria-labelledby="proto-label">
-      <span id="proto-label">{t('host.protocol')}</span>
+    <div class="proto" role="radiogroup" aria-label={t('host.protocol')}>
       <!-- One highlight slides to the chosen protocol (`slideMark`). -->
       <div class="seg" {@attach fromAction(slideMark, () => ({ pick: 'label.on', deps: protocol }))}>
-        {#each Object.entries(PROTOCOLS) as [v, pr] (v)}
+        {#each ['ssh', 'rdp', 'vnc', 'telnet'] as const as v (v)}
           <label class={{ on: protocol === v }}>
-            <input type="radio" name="protocol" id={v === 'ssh' ? 'f-protocol' : undefined} bind:group={protocol} value={v} onchange={protocolChosen} />{pr.label}
+            <input type="radio" name="protocol" id={v === 'ssh' ? 'f-protocol' : undefined} bind:group={protocol} value={v} onchange={protocolChosen} />{PROTOCOLS[v].label}
           </label>
         {/each}
       </div>
     </div>
 
-    <div class={['panels', { stacked }]}>
-      <nav class="secs"><Tabs tabs={sections} bind:active={sec} prefix="host" label={t('host.sections')} vertical below={640} bind:stacked /></nav>
-
-      <div {...panel('ogolne')}>
-        <div class="card"><div class="grid">
+    <div class="scroll">
+      <div class="top">
+        <div class="field">
           <label for="f-name">{t('host.name')}</label>
           <input id="f-name" bind:this={nameInput} bind:value={name} maxlength="200" placeholder={t('host.name.placeholder')} />
-          <label for="f-address">{t('host.address')}</label>
-          <div class="row">
-            <input id="f-address" class="grow" bind:value={address} required maxlength="255" spellcheck="false"
-              placeholder={preset && !preset.addresses.length ? t(`host.proxmox.${preset.reason ?? 'none'}`) : t('host.address.placeholder')} onchange={splitTyped} />
-            {#if preset && preset.addresses.length > 1}
-              <select class="found" aria-label={t('host.proxmox.addresses')} bind:value={address}>
-                {#each preset.addresses as a (a)}<option value={a}>{a}</option>{/each}
-              </select>
-            {/if}
-            <input id="f-port" class="port" type="number" min="1" max="65535" bind:value={port} aria-label="Port"
-              placeholder={`${PROTOCOLS[protocol].port}`} />
+        </div>
+        <div class="line addr">
+          <div class="field">
+            <label for="f-address">{t('host.address')}</label>
+            <div class="row">
+              <input id="f-address" class="grow" bind:value={address} required maxlength="255" spellcheck="false"
+                placeholder={preset && !preset.addresses.length ? t(`host.proxmox.${preset.reason ?? 'none'}`) : t('host.address.placeholder')} onchange={splitTyped} />
+              {#if preset && preset.addresses.length > 1}
+                <select class="found" aria-label={t('host.proxmox.addresses')} bind:value={address}>
+                  {#each preset.addresses as a (a)}<option value={a}>{a}</option>{/each}
+                </select>
+              {/if}
+            </div>
           </div>
-          {#if split}<p class="done wide" role="status">{split}</p>{/if}
-          <label for="f-user">{t('host.user')}</label>
-          <input id="f-user" bind:value={username} maxlength="256" spellcheck="false" autocomplete="off" placeholder={t('host.none')} />
-          <label for="f-password">{t('host.password')}</label>
-          <div class="row">
-            <input id="f-password" class="grow" type="password" bind:value={newPassword} maxlength="1024" autocomplete="new-password"
-              disabled={clearPassword}
-              placeholder={t(clearPassword ? 'host.password.removed' : ownPassword ? 'host.password.saved' : 'host.password.none')} />
-            {#if ownPassword}
-              <button type="button" onclick={() => { clearPassword = !clearPassword; newPassword = ''; }}>
-                {t(clearPassword ? 'host.undo' : 'host.clear')}</button>
-            {/if}
+          <div class="field">
+            <label for="f-port">Port</label>
+            <input id="f-port" type="number" min="1" max="65535" bind:value={port} placeholder={`${PROTOCOLS[protocol].port}`} />
           </div>
-          {#if protocol === 'ssh'}{@render sshKeyField()}{@render sshCertField()}{/if}
-          {#if protocol === 'rdp'}{@render rdpClient()}{:else}{@render jumpField()}{/if}
-          {@render parentField()}
-          <label for="f-notes">{t('host.notes')}</label>
-          <textarea id="f-notes" bind:value={notes} rows="4" maxlength={MAX_NOTES} {@attach fromAction(validate, () => maxBytes(MAX_NOTES))} spellcheck="false"
-            placeholder={t('host.notes.placeholder')}></textarea>
-        </div></div>
+        </div>
+        {#if split}<p class="done" role="status">{split}</p>{/if}
+        <div class="line">
+          <div class="field">
+            <label for="f-user">{t('host.user')}</label>
+            <input id="f-user" bind:value={username} maxlength="256" spellcheck="false" autocomplete="off" placeholder={t('host.none')} />
+          </div>
+          <div class="field">
+            <label for="f-password">{t('host.password')}</label>
+            <div class="row">
+              <input id="f-password" class="grow" type="password" bind:value={newPassword} maxlength="1024" autocomplete="new-password"
+                disabled={clearPassword}
+                placeholder={t(clearPassword ? 'host.password.removed' : ownPassword ? 'host.password.saved' : 'host.password.none')} />
+              {#if ownPassword}
+                <button type="button" onclick={() => { clearPassword = !clearPassword; newPassword = ''; }}>
+                  {t(clearPassword ? 'host.undo' : 'host.clear')}</button>
+              {/if}
+            </div>
+          </div>
+        </div>
       </div>
 
-      {#if protocol === 'ssh' || protocol === 'telnet'}
-        <div {...panel('terminal')}>
-          <div class="stack">
-            {@render terminalCards()}
-            {#if protocol === 'ssh'}
-              <section class="card"><h3>{t('host.card.afterLogin')}</h3><div class="grid">{@render loginField()}</div></section>
-            {/if}
-          </div>
-        </div>
-        <!-- Every section in the same boxes (a lone box needs no title: the section list names it). -->
-        <div {...panel('wyglad')}>
-          <div class="stack">
-            <section class="card"><h3>Terminal</h3><div class="grid">{@render lookFields()}</div></section>
-            <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
-          </div>
-        </div>
-      {:else if protocol === 'vnc'}
-        <!-- VNC is off unless the host itself turns it on, whatever the defaults say. -->
-        <div {...panel('zasoby')}><div class="card"><div class="grid">
-          {@render clipboardField(false)}
-        </div></div></div>
-      {:else}
-        <div {...panel('pulpit')}><div class="card"><div class="grid">{@render desktopFields()}</div></div></div>
-        <div {...panel('zasoby')}><div class="card"><div class="grid">{@render resourceFields()}</div></div></div>
-      {/if}
-
-      <div {...panel('zaawansowane')}>
-        <div class="stack">
-          <section class="card"><h3>{t('host.card.connection')}</h3><div class="grid">{@render connection()}</div></section>
-          {#if protocol === 'ssh'}
-            <section class="card"><h3>SSH</h3><div class="grid">{@render sshOptions()}</div></section>
-            {@render kerberosCard(false)}
-            {@render forwardsCard()}
-          {/if}
-          {#if protocol === 'rdp' && builtinClient}{@render kerberosCard(true)}{/if}
-          {#if protocol === 'rdp'}
-            <section class="card"><h3>{t('host.card.keys')}</h3><div class="grid">{@render keymapField(true)}</div></section>
-          {:else if protocol !== 'vnc'}
-            <section class="card"><h3>{t('host.card.vtTerminal')}</h3><div class="grid">{@render vtFields()}</div></section>
-          {/if}
-          {#if protocol === 'rdp' || protocol === 'vnc'}
-            <!-- Desktops have no Appearance section: their tab colour stays here. -->
-            <section class="card"><h3>{t('host.card.tab')}</h3><div class="grid">{@render tabField()}</div></section>
-          {/if}
-        </div>
+      <div>
+        {#each foldsFor(protocol) as id (id)}
+          {const said = $derived(caption(id))}
+          <details class="fold" ontoggle={shown}>
+            <summary><span>{foldLabel(id, protocol)}</span><small class={{ bad: said.warn }} title={said.text}>{said.text}</small></summary>
+            <div class="body">{@render foldBody(id)}</div>
+          </details>
+        {/each}
       </div>
     </div>
     <!-- Below the sections, so switching the protocol never moves what is above (the list, the fields). -->
@@ -1247,6 +1294,10 @@
   <div class="actions">
     {#if mode.kind === 'edit'}
       <button type="button" class="danger" onclick={() => (askDelete = true)}>{t(folder ? 'host.deleteFolder…' : 'host.deleteHost…')}</button>
+      <!-- Off with unsaved input: opening the window would drop it. -->
+      {#if loaded && !folder && onproxmox}
+        <button type="button" disabled={busy || changed} onclick={() => onproxmox(mode.id)}>{t('main.proxmox.menu')}</button>
+      {/if}
     {/if}
     <span class="spacer"></span>
     {#if mode.kind !== 'new'}
@@ -1283,76 +1334,84 @@
   }
   form.defaults { max-height: none; padding: var(--space-4) 0; overflow: visible; }
   header { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; }
-  header .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  h2 { margin: 0; font-size: var(--text-lg); font-weight: 600; }
+  header .hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  h2 { margin: 0; flex: none; min-width: 0; max-width: 70%; font-size: var(--text-lg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* Controls are 32 px, on the 4 px grid. */
   form :is(input:not([type='radio'], [type='color']), select, button) { height: var(--control-h); }
   form textarea { min-height: var(--control-h); }
-  .stack, .panels > div { display: grid; gap: var(--space-4); align-content: start; }
+  .stack, .body { display: grid; gap: var(--space-4); align-content: start; }
+  .stack[hidden] { display: none; }
   /* The section's own width decides the layout, not the dialog's. */
-  .panels > div { container-type: inline-size; }
+  .body { container-type: inline-size; }
 
-  /* A host: the section list on the left (as in Settings), one section on the right. */
-  /* Fixed height (the dialog sets it): only the section scrolls, the buttons stay at the bottom. */
-  form.side { display: flex; flex-direction: column; height: 100%; max-height: none; overflow: hidden; }
-  .panels {
-    flex: 1; min-height: 0; overflow: auto; display: grid; grid-template-columns: 180px minmax(0, 1fr); align-items: start;
-    align-content: start; gap: var(--space-4) var(--space-6); padding-right: var(--space-1);
+  /* A host: the header, protocol and buttons stay, what is between them scrolls. */
+  form.host { display: flex; flex-direction: column; gap: 14px; padding: var(--space-5); max-height: calc(100vh - clamp(16px, 8vh, 80px) - 16px); overflow: hidden; }
+  /* The padding keeps focus rings from being cut off. `relative`: hidden absolute texts (the forwards
+     list) stay inside, else the dialog itself scrolls and the header slides out. */
+  .scroll { position: relative; min-height: 0; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); align-content: start; margin: -2px; padding: 2px; }
+
+  /* What is typed almost always: the name above its field. */
+  .top, .field { display: grid; gap: var(--space-1); align-content: start; min-width: 0; }
+  .top { --control-h: 36px; gap: var(--space-3); }
+  .top label { font-weight: 400; font-size: var(--text-help); color: var(--fg-muted); }
+  .top input { padding: 0 var(--space-3); background: var(--surface); }
+  .field input { min-width: 0; }
+  .line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
+  .line.addr { grid-template-columns: minmax(0, 1fr) 100px; }
+
+  /* Everything else folded: title on the left, what it holds on the right. */
+  .fold { border-top: 1px solid var(--line); }
+  .fold > summary span { flex: none; font-weight: 400; }
+  .fold > summary small {
+    margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--fg-muted);
   }
-  .panels > .secs { grid-row: 1 / span 6; position: sticky; top: 0; }
-  .panels [hidden], .stack[hidden] { display: none; }
-  .panels.stacked { grid-template-columns: minmax(0, 1fr); }
-  .panels.stacked > .secs { grid-row: auto; background: var(--surface); z-index: 1; }
-  .panels.stacked > .secs :global(.tabs) { flex-wrap: nowrap; overflow-x: auto; }
+  .fold > summary small.bad { color: var(--warn); }
+  .fold > .body { padding: var(--space-2) 0 var(--space-4); }
 
   /* Each group of settings in its own box, its title above the fields. */
   .stack-tight { display: grid; gap: var(--space-1); }
   .stack-tight .hint { margin: 0; }
   .color-pick { display: flex; align-items: center; gap: var(--space-2); }
   .color-pick select { flex: 1; min-width: 0; }
-  .swatch { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--border); }
+  .color-pick .swatch { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--border); }
   .card {
     margin: 0; padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--group);
+    display: grid; gap: var(--space-3);
   }
-  .card { display: grid; gap: var(--space-3); }
   .card h3 { margin: 0; font-size: var(--text-md); font-weight: 500; }
-  /* A folded card: the whole title row opens it, with a chevron that turns. */
-  details.more > summary {
-    display: flex; align-items: baseline; gap: var(--space-2); cursor: pointer; list-style: none;
-    margin: calc(-1 * var(--space-1)); padding: var(--space-1); border-radius: var(--radius);
-  }
-  details.more > summary::-webkit-details-marker { display: none; }
-  details.more > summary::before {
-    content: ''; align-self: center; width: 6px; height: 6px; margin: 0 2px;
+  /* A folded card or section: the whole title row opens it, with a chevron that turns. */
+  details > summary { display: flex; align-items: baseline; gap: var(--space-2); cursor: pointer; list-style: none; border-radius: var(--radius); }
+  details.more > summary { margin: calc(-1 * var(--space-1)); padding: var(--space-1); }
+  .fold > summary { padding: 10px var(--space-1); }
+  details > summary::-webkit-details-marker { display: none; }
+  details > summary::before {
+    content: ''; flex: none; align-self: center; width: 6px; height: 6px; margin: 0 2px;
     border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted);
     transform: rotate(-45deg); transition: transform var(--dur-pop) var(--ease-move);
   }
-  details.more[open] > summary::before { transform: rotate(45deg); }
+  details[open] > summary::before { transform: rotate(45deg); }
   details.more > summary:hover h3 { color: var(--fg); }
+  .fold > summary:hover { background: var(--muted); }
   details.more > summary .hint { font-size: var(--text-sm); }
   details.more:not([open]) { gap: 0; }
   .card > .hint { margin: calc(-1 * var(--space-2)) 0 0; font-size: var(--text-sm); }
-  form.defaults { gap: var(--space-4); }
 
-  /* Protocol switch. */
-  .proto { display: flex; align-items: center; gap: var(--space-3); }
-  .proto > span { font-weight: 500; }
-  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; position: relative; }
-  /* The chosen protocol's highlight, one piece that slides between them. */
+  /* Protocol switch: equal parts of one track. */
+  .seg { display: flex; gap: 4px; padding: 4px; border-radius: var(--radius); background: var(--bg); position: relative; }
+  /* The chosen protocol's plate, one piece that slides between them. */
   .seg:global([data-mark])::before {
-    content: ''; position: absolute; inset: 0 auto 0 0; width: var(--mw); transform: translateX(var(--mx));
-    background: var(--selection); box-shadow: inset 0 -2px 0 var(--accent); pointer-events: none;
+    content: ''; position: absolute; inset: 4px auto 4px 0; width: var(--mw); transform: translateX(var(--mx));
+    border-radius: var(--radius-sm); background: var(--plate); pointer-events: none;
   }
   .seg:global([data-mark='glide'])::before { transition: transform var(--dur-pop) var(--ease-move), width var(--dur-pop) var(--ease-move); }
   .seg label {
-    display: grid; place-items: center; height: calc(var(--control-h) - 2px); padding: 0 var(--space-4); cursor: pointer; font-weight: 400; position: relative;
+    flex: 1; display: grid; place-items: center; height: 30px; border-radius: var(--radius-sm); cursor: pointer; font-weight: 400; position: relative;
     color: var(--fg-muted);
   }
-  .seg label + label { border-left: 1px solid var(--border); }
   .seg label:not(.on):hover { background: var(--muted); color: var(--fg); }
-  .seg label.on { color: var(--fg); font-weight: 500; }
-  /* Until the highlight is measured, the chosen one is marked by itself. */
-  .seg:not([data-mark]) label.on { background: var(--selection); box-shadow: inset 0 -2px 0 var(--accent); }
+  .seg label.on { color: var(--plate-ink); }
+  /* Until the plate is measured, the chosen one is marked by itself. */
+  .seg:not([data-mark]) label.on { background: var(--plate); }
   .seg input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
   .seg label:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
 
@@ -1375,7 +1434,7 @@
   /* Name of a setting on the left, the field on the right. */
   .grid { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: var(--space-3) var(--space-6); align-items: start; }
   span.label { font-weight: 500; }
-  .grid > label, .label { grid-column: 1; align-self: start; padding-top: 6px; line-height: 1.3; }
+  .grid > label, .label { grid-column: 1; align-self: start; padding-top: 6px; line-height: 1.3; min-width: 0; overflow-wrap: anywhere; }
   @container (max-width: 560px) {
     .grid { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
     .grid > label { padding-top: var(--space-2); }
@@ -1388,8 +1447,7 @@
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0; }
   .row select, .row input.grow { flex: 1; min-width: 0; }
   .row select.found { flex: 0 1 40%; }
-  .row input:not(.grow, .port) { width: 5.5em; }
-  .row input.port { width: 6em; flex: none; }
+  .row input:not(.grow) { width: 5.5em; }
   .palette { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
   .swatch { display: grid; justify-items: center; font-size: var(--text-sm); color: var(--fg-muted); }
   .palette input[type='color'] { width: 28px; height: 24px; padding: 0; border: 1px solid var(--border); }
@@ -1418,10 +1476,17 @@
     background: var(--surface); border-top: 1px solid var(--line);
   }
   form.defaults .actions { --bleed: var(--space-5); }
-  form.side .actions { margin-bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  /* Not sticky: the form itself never scrolls here, and sticking would lift the buttons off the edge. */
+  form.host .actions { --bleed: var(--space-5); --control-h: 36px; position: static; margin-bottom: calc(-1 * var(--space-5)); padding-block: 0 var(--space-5); border: 0; }
+  form.host .actions button { padding: 0 14px; }
+  /* One row also with "Usuń host…" and "Proxmox…": the unsaved note breaks into two lines instead. */
+  form.host .actions { flex-wrap: nowrap; }
+  form.host .actions button { flex: none; }
+  .actions .spacer:has(+ .state) { display: none; }
+  .state { flex: 1 1 0; min-width: min-content; justify-content: flex-end; }
   /* Here the form itself scrolls, and sticking counts from inside its padding: without the matching
      `bottom` the buttons sat 20 px too high, over the fields, with an empty strip below them. */
-  form:not(.side, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
+  form:not(.host, .defaults) .actions { margin-bottom: calc(-1 * var(--space-5)); bottom: calc(-1 * var(--space-5)); padding-bottom: var(--space-4); }
   .tag { margin-left: var(--space-2); padding: 1px 6px; border: 1px solid var(--warn); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--warn-fg); background: var(--warn-bg); vertical-align: 1px; }
   .cert { display: flex; align-items: center; gap: var(--space-1); }
   .cert.bad { color: var(--warn); }
@@ -1439,7 +1504,7 @@
   .mode:hover { border-color: var(--fg-muted); }
   .mode:has(input:checked) { border-color: var(--accent); background: var(--selection); }
   .mode:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; }
-  .mode input { flex: none; margin: 0; width: auto; height: auto; }
+  .mode input { flex: none; margin: 0; width: auto; height: auto; accent-color: var(--accent); }
   .mode b { font-weight: 500; }
   .row .small[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
   /* Same look as the bar over a session (WarningBar): tokens, a pill with the name. */

@@ -293,9 +293,7 @@ pub(crate) fn build(
         addons,
         no_defaults: !pick.defaults,
     };
-    Ok(Zeroizing::new(
-        serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
-    ))
+    model::to_secret_json(&bundle).map_err(|e| e.to_string())
 }
 
 /// Leaves in `doc` only what `pick` asks for, and what that needs to connect as it does here.
@@ -419,6 +417,8 @@ fn scrub(nodes: &mut [Node], chosen: &HashSet<Uuid>) -> bool {
         n.settings.proxmox_url = None;
         n.settings.login_commands = None;
         n.settings.answerback = None;
+        // Its keys may send text; not needed to connect through it.
+        n.settings.keymap = None;
     }
     any
 }
@@ -1512,6 +1512,34 @@ mod tests {
             },
         );
         assert!(none.document.nodes.is_empty());
+    }
+
+    #[test]
+    fn a_bastion_that_was_not_picked_brings_no_key_map_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = store(dir.path());
+        let [_, middle, target, _] = chain(&here);
+        here.with_open(|o| {
+            let map = o.doc.keymaps.iter().find(|m| m.name != "used").unwrap().id;
+            each(&mut o.doc.nodes, &mut |n| {
+                if n.id == middle {
+                    n.settings.keymap = Some(KeyMap::Custom(map));
+                }
+            });
+            Ok(())
+        })
+        .unwrap();
+        let (_, bundle) = picked(
+            &here,
+            Pick {
+                nodes: Some(vec![target]),
+                keymaps: false,
+                ..Pick::all()
+            },
+        );
+        assert_eq!(find(&bundle.document.nodes, "middle").settings.keymap, None);
+        let names: Vec<_> = bundle.document.keymaps.iter().map(|m| &m.name).collect();
+        assert_eq!(names, ["used"]);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { fromAction } from 'svelte/attachments';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, MAX_SNIPPET_TEXT, type Snippet } from './api';
+  import { commandRows } from './commandRows';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { maxBytes, validate } from './validate';
   import { t } from './i18n';
@@ -16,11 +17,19 @@
   } = $props();
 
   let list = $state<Snippet[]>([]);
+  /** The list was read (the examples are not offered before that, nor after a failed read). */
+  let loaded = $state(false);
+  let busy = $state(false);
+  let newButton = $state<HTMLButtonElement>();
   let error = $state('');
   let done = $state('');
   /** The command being edited (`id: null` = a new one), or none. */
-  let edit = $state<(Omit<Snippet, 'id' | 'approved' | 'digest'> & { id: string | null }) | null>(null);
+  let edit = $state<Parameters<typeof api.snippetSave>[0] | null>(null);
   let askDelete = $state<Snippet | null>(null);
+  /** The saved command in the form, as it was opened. */
+  let source = $state<Snippet | null>(null);
+  /** Saving would approve text not yet approved here: it is shown whole first. */
+  let askApprove = $state(false);
   /** The command as opened. */
   let opened = $state('');
   $effect(() => {
@@ -31,13 +40,14 @@
   const load = async () => {
     try {
       list = await api.snippets();
+      loaded = true;
     } catch (e) {
       error = String(e);
     }
   };
   onMount(load);
 
-  const where = (s: Snippet) => {
+  const where = (s: Pick<Snippet, 'target'>) => {
     if (!s.target) return t('settings.snippets.all');
     const x = targets.find((x) => x.id === s.target);
     return x ? `${x.folder ? 'Folder' : 'Host'} ${x.name}` : t('settings.snippets.gone');
@@ -45,25 +55,58 @@
 
   async function start(s: Snippet | null) {
     error = done = '';
-    edit = s ? { id: s.id, name: s.name, text: s.text, enter: s.enter, target: s.target } : { id: null, name: '', text: '', enter: true, target: null };
+    source = s;
+    edit = s ? { id: s.id, name: s.name, text: s.text, enter: s.enter, target: s.target ?? null, version: s.version } : { id: null, name: '', text: '', enter: true, target: null };
     opened = JSON.stringify(edit);
     await Promise.resolve();
     nameInput?.focus();
   }
 
+  /** Offered while the list is empty. */
+  const EXAMPLES = [
+    { name: 'settings.snippets.example.disk', text: 'df -h' },
+    { name: 'settings.snippets.example.errors', text: 'journalctl -p err -n 50' },
+    { name: 'settings.snippets.example.ports', text: 'ss -tlnp' },
+  ] as const;
+
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (!edit) return;
-    error = '';
+    // As `snippet_save`: a change of the name alone approves nothing.
+    if (source && !source.approved && (edit.text !== source.text || edit.enter !== source.enter || edit.target !== (source.target ?? null))) askApprove = true;
+    else await finish();
+  }
+
+  async function finish() {
+    if (edit && (await store(edit))) edit = null;
+  }
+
+  async function answerApprove(yes: boolean) {
+    askApprove = false;
+    if (yes) await finish();
+  }
+
+  async function store(s: NonNullable<typeof edit>) {
+    error = done = '';
+    busy = true;
     try {
-      await api.snippetSave(edit);
-      done = t('settings.snippets.saved', { name: edit.name.trim() });
-      edit = null;
+      await api.snippetSave(s);
+      done = t('settings.snippets.saved', { name: s.name.trim() });
       onchanged();
       await load();
+      return true;
     } catch (err) {
       error = String(err);
+      return false;
+    } finally {
+      busy = false;
     }
+  }
+
+  async function addExample(name: string, text: string) {
+    if (!(await store({ id: null, name, text, enter: true, target: null }))) return;
+    await tick();
+    newButton?.focus(); // the pressed button is gone with the examples
   }
 
   async function remove(yes: boolean) {
@@ -96,14 +139,18 @@
         <option value={null}>{t('settings.snippets.all')}</option>
         {#each targets as x (x.id)}<option value={x.id}>{x.folder ? 'Folder' : 'Host'}: {x.name}</option>{/each}
       </select>
+      {#if source && !source.approved}<span></span><span class="unapproved">{t('settings.snippets.unapproved')}</span>{/if}
       <span></span>
       <div class="row">
-        <button type="submit" class="primary">{t('settings.snippets.save')}</button>
+        <button type="submit" class="primary" disabled={busy}>{t('settings.snippets.save')}</button>
         <button type="button" onclick={() => (edit = null)}>{t('settings.cancel')}</button>
       </div>
     </form>
   {:else}
-    <div><button type="button" class="primary" onclick={() => start(null)}>{t('settings.snippets.new')}</button></div>
+    <div class={['top', { empty: loaded && !list.length }]}>
+      {#if loaded && !list.length}<h3>{t('settings.tab.polecenia')}</h3>{/if}
+      <button type="button" class="primary" bind:this={newButton} onclick={() => start(null)}>{t('settings.snippets.new')}</button>
+    </div>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if done}<p class="done" role="status">{done}</p>{/if}
@@ -115,17 +162,30 @@
           <div class="what">
             <strong>{s.name}</strong>
             <code>{s.text}{s.enter ? ' ⏎' : ''}</code>
-            <span class="hint">{where(s)}</span>
+            <span class="hint">{where(s)}{#if !s.approved} · <span class="unapproved">{t('settings.snippets.unapproved')}</span>{/if}</span>
           </div>
           <button type="button" class="quiet" aria-label={t('settings.snippets.editOf', { name: s.name })} onclick={() => start(s)}>{t('settings.shortcuts.change')}</button>
           <button type="button" class="quiet danger" aria-label={t('settings.snippets.deleteOf', { name: s.name })} onclick={() => (askDelete = s)}>{t('settings.deleteAsk')}</button>
         </li>
       {/each}
     </ul>
-  {:else if !edit}
-    <p class="hint">{t('settings.snippets.none')}</p>
+  {:else if loaded && !edit}
+    <ul class="examples">
+      {#each EXAMPLES as x (x.text)}
+        <li>
+          <div class="what"><strong>{t(x.name)}</strong><code>{x.text}</code></div>
+          <button type="button" disabled={busy} aria-label={t('settings.snippets.addOf', { name: t(x.name) })} onclick={() => addExample(t(x.name), x.text)}>{t('settings.snippets.add')}</button>
+        </li>
+      {/each}
+    </ul>
   {/if}
 </div>
+
+{#if askApprove && edit}
+  <ConfirmDialog title={t('settings.snippets.approveAsk', { name: edit.name })}
+    text={[`${t('settings.snippets.for')}: ${where(edit)}`, t(edit.enter ? 'main.snippets.enterYes' : 'main.snippets.enterNo')].join('\n')}
+    rows={commandRows(edit.text, true)} ok={t('settings.snippets.approveSave')} onanswer={answerApprove} />
+{/if}
 
 {#if askDelete}
   <ConfirmDialog title={t('settings.snippets.ask')} text={t('settings.snippets.askText', { name: askDelete.name })}
@@ -144,7 +204,13 @@
   .check input { height: auto; }
   .row { display: flex; gap: var(--space-2); }
   .edit :is(input, select, button) { height: var(--control-h); }
-  .list button, .cards > div > button { height: var(--control-h); }
+  .list button, .top button, .examples button { height: var(--control-h); }
+  .top.empty { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); }
+  .top h3 { margin: 0; font-size: var(--text-lg); }
+  .examples { list-style: none; margin: 0; padding: 0; }
+  .examples li { display: flex; align-items: center; gap: var(--space-3); padding: 10px 0; border-top: 1px solid var(--line); }
+  .examples li + li { margin-top: 10px; }
+  .examples code { overflow-wrap: anywhere; white-space: normal; }
   .list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
   .list li {
     display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3);
@@ -152,5 +218,6 @@
   }
   .what { flex: 1; min-width: 0; display: grid; gap: 4px; }
   .what code { color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); }
+  .unapproved { color: var(--warn); }
   .done { margin: 0; color: var(--accent); }
 </style>

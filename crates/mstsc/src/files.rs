@@ -4,7 +4,9 @@
 
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, LocalFree};
@@ -14,14 +16,17 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid, GetSecurityDescriptorControl,
-    GetTokenInformation, InitializeAcl, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+    GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY,
+    TOKEN_USER, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRemoteProtocolInfo, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumePathNameW, READ_CONTROL, ReOpenFile, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    FILE_GENERIC_WRITE, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileRemoteProtocolInfo, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumePathNameW, READ_CONTROL,
+    ReOpenFile, WRITE_DAC,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -166,6 +171,16 @@ fn has(handle: HANDLE, acl: &[u32]) -> bool {
     }
 }
 
+/// Bytes this user may still write on the disk of `dir`; `None` when Windows cannot say.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: a NUL-terminated path and two numbers to fill.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, null_mut()) };
+    (ok != 0 && total > 0).then_some(free)
+}
+
 /// Lets only this user (and SYSTEM) at an open file or folder, inherited rights removed.
 /// Best effort: a volume without ACLs (FAT) keeps the file as it is, and so do a share and a
 /// removable drive, where an account of this computer could lock the user and others out.
@@ -177,7 +192,7 @@ pub fn only_this_user(file: &File) {
         return;
     };
     // shortcut: set after the file is made, not with it (std takes no security descriptor);
-    // a program opening it in that moment keeps its access. `CreateFileW` here if it matters.
+    // a program opening it in that moment keeps its access. `recreate_private` where it matters.
     let own = if folder {
         let Ok(same) = file.try_clone() else {
             return;
@@ -222,9 +237,69 @@ pub fn only_this_user(file: &File) {
     }
 }
 
+/// Makes the empty file at `path` (open as `file`) again with the narrow DACL given at its
+/// creation: handles others opened before stay on the old file, which gets nothing written.
+/// A share, a removable drive: `file` as it is (see [`only_this_user`]).
+pub fn recreate_private(path: &Path, file: File) -> io::Result<File> {
+    let handle = file.as_raw_handle();
+    if remote(handle) || removable(handle) {
+        return Ok(file);
+    }
+    let Some(acl) = wanted(false) else {
+        return Ok(file);
+    };
+    // Canonical for the `\\?\` form long paths need, the parent only: no link in the last
+    // component is followed.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name: Vec<u16> = parent
+        .canonicalize()?
+        .join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    drop(file);
+    std::fs::remove_file(path)?;
+    // SAFETY: `sd` and `acl` outlive the call that reads them, `name` is NUL-terminated, and
+    // the handle is owned at once.
+    unsafe {
+        let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let p = (&raw mut sd).cast();
+        // 1: SECURITY_DESCRIPTOR_REVISION.
+        if InitializeSecurityDescriptor(p, 1) == 0
+            || SetSecurityDescriptorDacl(p, 1, acl.as_ptr().cast(), 0) == 0
+            || SetSecurityDescriptorControl(p, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: p,
+            bInheritHandle: 0,
+        };
+        let h = CreateFileW(
+            name.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(h))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read as _, Write as _};
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::core::{s, w};
@@ -263,6 +338,23 @@ mod tests {
         assert!(!removable(open.as_raw_handle()), "the system drive");
         drop(open);
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        // Not under Wine: a deleted file keeps its name there while a reader has it open.
+        if !wine {
+            let early = std::fs::File::open(&file).unwrap();
+            let old = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            let mut new = recreate_private(&file, old).unwrap();
+            new.write_all(b"secret").unwrap();
+            drop(new);
+            let mut seen = String::new();
+            (&early).read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, "x", "a handle from before");
+            let acl = wanted(false).expect("an ACL");
+            let query = std::fs::OpenOptions::new()
+                .access_mode(READ_CONTROL)
+                .open(&file)
+                .unwrap();
+            assert!(has(query.as_raw_handle(), &acl));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -23,11 +23,14 @@ export interface Tab {
   /** Saving the terminal output to a file (set by the terminal view once connected). */
   log?: { on: boolean; toggle: () => void };
   /** Writes to this session as if typed (set by the terminal view once connected). */
-  write?: (data: string, paste?: boolean) => void;
+  write?: (data: string, how?: 'paste' | 'exact') => void;
+  asSent?: (text: string) => Promise<string | null>;
   /** Terminals: connects again in the same view. */
   again?: () => void;
   /** Something happened while the user looked elsewhere (cleared when the tab is looked at). */
   activity?: 'output' | 'bell' | 'quiet';
+  /** "Session ended" was told and the tab not looked at since. */
+  endedTold?: boolean;
   /** Tell the user once the output stops for a while (a long command finished). */
   watchQuiet?: boolean;
   /** SSH: the file panel (set by the terminal view once connected). */
@@ -55,9 +58,10 @@ export interface Tab {
   embedded?: boolean;
   /** RDP, built-in client, while open: its desktop's own window (set by the view). */
   popout?: { away: boolean; toggle: () => void };
-  /** RDP on a computer with several monitors: whether the host is remembered to take all of them
-   *  (set by the view). */
+  /** RDP on a computer with several monitors: the switch to all of them and back (set by the view). */
   monitors?: { on: boolean; toggle: () => void };
+  /** RDP: this tab's desktop takes every monitor (kept when connecting again, never saved). */
+  allMonitors?: boolean;
   /** What of this computer the server sees: its drives (Windows' own client) or chosen folders. */
   shares?: 'drives' | 'folders';
 }
@@ -213,8 +217,9 @@ export class TabsState {
   }
 
   /** A new session in a tab of its own (a split on screen stays as it is, under its tab). */
-  connect(host: string): number {
+  connect(host: string, allMonitors?: boolean): number {
     const key = this.add(host);
+    if (allMonitors) this.find(key)!.allMonitors = true;
     this.view = null;
     this.active = key;
     return key;
@@ -232,7 +237,7 @@ export class TabsState {
     if (t.again) return t.again();
     t.gen++;
     // What the old view set: the new one sets its own.
-    t.write = t.log = t.files = t.addons = undefined;
+    t.write = t.asSent = t.log = t.files = t.addons = undefined;
     t.via = [];
     t.embedded = undefined;
     t.popout = undefined;
@@ -364,7 +369,7 @@ export class TabsState {
       if (isAddonHost(this.find(first)!.host)) return;
       const key = this.next++;
       const host = this.find(first)!;
-      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, activity: undefined, watchQuiet: false, certUntil: undefined, files: undefined, addons: undefined, again: undefined, playing: false, listen: undefined, embedded: undefined, popout: undefined, monitors: undefined, shares: undefined, termType: undefined, size: undefined });
+      this.list.push({ ...host, key, status: 'connecting', warning: '', via: [], gen: 0, log: undefined, write: undefined, asSent: undefined, activity: undefined, watchQuiet: false, endedTold: false, certUntil: undefined, files: undefined, addons: undefined, again: undefined, playing: false, listen: undefined, embedded: undefined, popout: undefined, monitors: undefined, allMonitors: undefined, shares: undefined, termType: undefined, size: undefined, pasteTrusted: undefined });
       other = key;
     }
     this.layout = balance(splitLeaf(base, first, other, dir === 'row' ? 'right' : 'bottom'));

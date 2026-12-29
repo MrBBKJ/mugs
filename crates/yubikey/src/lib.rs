@@ -108,8 +108,8 @@ impl std::fmt::Display for Error {
                 "the key was not touched in time"
             )),
             Error::Rejected => f.write_str(trs!(
-                "klucz odmówił: slot 2 nie jest ustawiony na challenge-response HMAC-SHA1 (ykman otp chalresp --touch --generate 2)",
-                "the key refused: slot 2 is not set up for HMAC-SHA1 challenge-response (ykman otp chalresp --touch --generate 2)"
+                "klucz odmówił: slot 2 nie jest ustawiony na challenge-response HMAC-SHA1 (ykman otp chalresp --touch --generate 2; zastępuje sekret w slocie 2)",
+                "the key refused: slot 2 is not set up for HMAC-SHA1 challenge-response (ykman otp chalresp --touch --generate 2; replaces the secret in slot 2)"
             )),
             Error::Protocol(e) => f.write_str(&tr!(
                 "błąd komunikacji z kluczem: {e}",

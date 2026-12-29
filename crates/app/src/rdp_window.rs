@@ -1,7 +1,8 @@
 //! A built-in RDP session in a window of its own. The session stays the tab's: only the picture
 //! and the input move. Windows are made here only, with the protections of the main one.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 use tauri::ipc::{Channel, Invoke, InvokeBody, InvokeResponseBody};
@@ -28,6 +29,7 @@ const ALLOWED: &[&str] = &[
     "rdp_save_files",
     "rdp_clip_files",
     "rdp_security_key",
+    "minimized_events",
 ];
 
 /// The only window of a session or the primary monitor's: `rdp-<id>`; another monitor's:
@@ -207,6 +209,69 @@ pub fn harden<'a, R: Runtime, M: Manager<R>>(
         .browser_accelerator_keys(false)
 }
 
+/// Each window's channel for `minimized` and what it last got, by label.
+#[derive(Default)]
+pub struct Minimized(Mutex<HashMap<String, (Channel<bool>, bool)>>);
+
+impl Minimized {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Channel<bool>, bool)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends `now` to the window `label` alone, and only on a change.
+    fn tell(&self, label: &str, now: bool) {
+        if let Some((to, said)) = self.lock().get_mut(label)
+            && *said != now
+        {
+            *said = now;
+            let _ = to.send(now);
+        }
+    }
+}
+
+/// The window's page hears on `events` whether it is minimized: now, if it is, and on every
+/// change. Which window is the caller's label, never the page's word.
+#[tauri::command]
+pub fn minimized_events<R: Runtime>(
+    webview: tauri::Webview<R>,
+    told: State<'_, Minimized>,
+    events: Channel<bool>,
+) {
+    told.lock()
+        .insert(webview.label().to_owned(), (events, false));
+    minimized_now(&webview.window());
+}
+
+/// For every window of the app.
+pub fn tell_minimized<R: Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
+    use tauri::WindowEvent as E;
+    match event {
+        // Linux and Windows resize on both; macOS only moves the focus.
+        E::Resized(_) | E::Focused(_) => minimized_now(window),
+        E::Destroyed => {
+            if let Some(told) = window.try_state::<Minimized>() {
+                told.lock().remove(window.label());
+            }
+        }
+        _ => {}
+    }
+    // macOS: the focus goes before the window is in the Dock, so look again after the animation.
+    #[cfg(target_os = "macos")]
+    if let E::Focused(_) = event {
+        let window = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            minimized_now(&window);
+        });
+    }
+}
+
+fn minimized_now<R: Runtime>(window: &tauri::Window<R>) {
+    if let (Ok(now), Some(told)) = (window.is_minimized(), window.try_state::<Minimized>()) {
+        told.tell(window.label(), now);
+    }
+}
+
 /// Where a monitor's window goes: the system's number of the monitor and its place.
 type Place = (i32, tauri::PhysicalPosition<i32>);
 
@@ -276,6 +341,8 @@ fn build<R: Runtime>(
     .title(title)
     .inner_size(1280.0, 800.0)
     .visible(false)
+    // It takes no files: without this the page would be told the paths dragged over it.
+    .disable_drag_drop_handler()
     .build()
     .map_err(|e| {
         tr!(
@@ -364,17 +431,14 @@ fn screens<R: Runtime>(app: &tauri::AppHandle<R>) -> (Vec<Screen>, usize) {
     (all, primary)
 }
 
-/// Whether the host's desktop takes every monitor (remembered on this computer); `None` with
-/// one monitor, where there is nothing to choose.
+/// Whether this computer has several monitors, so a desktop can take all of them.
 #[tauri::command]
 pub async fn rdp_monitors<R: Runtime>(
     app: tauri::AppHandle<R>,
     store: State<'_, Store>,
-    host: uuid::Uuid,
-) -> Result<Option<bool>, String> {
+) -> Result<bool, String> {
     store.require_unlocked()?;
-    let many = app.available_monitors().is_ok_and(|m| m.len() > 1);
-    Ok(many.then(|| crate::file::Config::load(&store.data).rdp_all_monitors(host)))
+    Ok(app.available_monitors().is_ok_and(|m| m.len() > 1))
 }
 
 /// The desktop of session `id` over every monitor: a full screen window on each, all of one
@@ -463,6 +527,26 @@ pub fn rdp_window_close<R: Runtime>(app: tauri::AppHandle<R>, id: u64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimized_goes_to_its_window_on_a_change_only() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let channel = Channel::new(move |body| {
+            seen.lock()
+                .unwrap()
+                .push(body.deserialize::<bool>().unwrap());
+            Ok(())
+        });
+        let told = Minimized::default();
+        told.lock().insert("main".into(), (channel, false));
+        told.tell("main", false);
+        told.tell("main", true);
+        told.tell("rdp-1", false);
+        told.tell("main", true);
+        told.tell("main", false);
+        assert_eq!(*got.lock().unwrap(), [true, false]);
+    }
 
     fn screen(x: i32, y: i32, width: u32, height: u32, scale: f64) -> Screen {
         Screen {

@@ -73,4 +73,19 @@ export class TreeState {
   toggle(id: string) {
     if (!this.expanded.delete(id)) this.expanded.add(id);
   }
+
+  /** The host whose card is shown beside the tree, and its row. */
+  hint = $state.raw<{ id: string; row: HTMLElement } | null>(null);
+  private hintTimer?: ReturnType<typeof setTimeout>;
+
+  /** The card, once the pointer or the keyboard stays on the row. */
+  hintSoon(id: string, row: HTMLElement) {
+    this.unhint();
+    this.hintTimer = setTimeout(() => (this.hint = { id, row }), 500);
+  }
+
+  unhint() {
+    clearTimeout(this.hintTimer);
+    this.hint = null;
+  }
 }

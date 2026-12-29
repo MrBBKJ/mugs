@@ -3,7 +3,7 @@
 export interface Session {
   status: string;
   /** A new function for every connection of a tab (Terminal.svelte), so it names the session. */
-  write?: (data: string) => void;
+  write?: (data: string, how?: 'exact') => void;
 }
 
 /** Fixes what is sent and where. The returned call sends nothing when the session of tab `from`
@@ -18,7 +18,7 @@ export function snippetSend(
     return !!write && now?.status === 'open' && now.write === write;
   };
   return () => {
-    if (there(to[0])) for (const x of to) if (there(x)) x.write!(data);
+    if (there(to[0])) for (const x of to) if (there(x)) x.write!(data, 'exact');
   };
 }
 

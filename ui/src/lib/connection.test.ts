@@ -79,6 +79,22 @@ test('a failed automatic try waits for the next; a failed one by hand does not',
   assert.equal(c.tries.length, 3);
 });
 
+test('a server that lets in and drops at once gets longer waits; a lasting connection starts over', async () => {
+  const c = make(true);
+  await open(c);
+  for (const wait of [5, 10, 20]) {
+    c.conn.closed(DROPPED);
+    assert.equal(c.conn.countdown, wait);
+    pass(wait);
+    c.tries.at(-1)!.ok();
+    await settle();
+    assert.equal(c.conn.stage, 'open');
+  }
+  pass(60);
+  c.conn.closed(DROPPED);
+  assert.equal(c.conn.countdown, 5);
+});
+
 test('no try while locked; one as soon as unlocked', async () => {
   const c = make(true);
   await open(c);

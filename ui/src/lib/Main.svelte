@@ -3,8 +3,12 @@
   import { parseQuick, quickHosts } from './quick';
   import Icon from './Icon.svelte';
   import TreeItem from './TreeItem.svelte';
+  import HostCard from './HostCard.svelte';
   import { ms, still } from './motion';
   import { filterTree, hostsOf } from './treeFilter';
+  import Palette from './Palette.svelte';
+  import type { PaletteRow } from './palette';
+  import Message from './Message.svelte';
   import Editor, { type EditorMode } from './Editor.svelte';
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
@@ -39,7 +43,7 @@
   import ExportDialog from './ExportDialog.svelte';
   import StartScreen from './StartScreen.svelte';
   import TabEntry from './TabEntry.svelte';
-  import PaneHead from './PaneHead.svelte';
+  import PaneHead, { type PaneAction } from './PaneHead.svelte';
   import { forgetAnswers, settingsRevision, appLock } from './revision.svelte';
   import { TAB_COLORS } from './vt';
   import { fileState } from './fileState.svelte';
@@ -47,7 +51,7 @@
   import { TreeState, type Machines } from './treeState.svelte';
   import { ancestors } from './treeNav';
   import { TabsState, type Tab, type Zone } from './tabsState.svelte';
-  import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect } from './layout';
+  import { clampRatio, insetOf, leaves, MAX_PANES, setRatio, type Layout, type Rect, reachesMany } from './layout';
   import { lastTabs, recentHosts, rememberTabs } from './recent';
   import { MAC, TREE_KEYS, shortcuts, type ActionId } from './shortcuts.svelte';
   import { t, type Key } from './i18n';
@@ -76,6 +80,9 @@
       proxmoxFor = null;
       askRdpClient = false;
       workspaceAsk = false;
+      palette = false;
+      // "Lock" was what the notice asked for: unlocked again, the file is read anew.
+      if (untrack(() => fileState.fix) === 'lock') fileState.notice = '';
       wasLocked = true;
       forgetAnswers();
     } else if (wasLocked) {
@@ -140,26 +147,25 @@
   $effect(() => {
     if (fileState.reloaded) untrack(reload);
   });
-  const version = api.version().catch(() => '?');
+  let version = $state('');
+  api.version().then((v) => (version = v), () => (version = '?'));
+  const openUpdate = () => api.updateOpen().catch((e) => (fileState.notice = String(e)));
+  const updateAbout = $derived(update.version ? `${t('main.update', { version: update.version })}: ${t('main.update.title')}` : '');
 
   const tabs = new TabsState((host) => quickHosts.get(host) ?? index.get(host));
 
-  /** The quick connect field and what it could not take. */
-  let quickText = $state('');
-  let quickBad = $state(false);
-  async function quickConnect() {
-    const to = parseQuick(quickText);
-    if (!to) {
-      quickBad = !!quickText.trim();
-      return;
-    }
+  /** `bad`: nothing to connect to in `text`; `failed`: refused, shown in `error`. */
+  async function quickConnect(text: string): Promise<'done' | 'bad' | 'failed'> {
+    const to = parseQuick(text);
+    if (!to) return 'bad';
     try {
       const id = await api.quickHost(to.protocol, to.user, to.address, to.port);
       quickHosts.set(id, { name: (to.user ? `${to.user}@` : '') + to.address, address: to.address, protocol: to.protocol });
-      quickText = '';
       tabs.connect(id);
+      return 'done';
     } catch (e) {
       error = String(e);
+      return 'failed';
     }
   }
   let views: HTMLDivElement;
@@ -203,20 +209,35 @@
     ask();
     return () => { current = false; clearTimeout(timer); };
   });
-  /** The search takes the field's place only while it is used. */
-  let searchOpen = $state(false);
-  const searching = $derived(searchOpen || !!tree.filter);
-  async function openSearch() {
-    searchOpen = true;
+  /** Ctrl K. */
+  let palette = $state(false);
+  const focusSession = (key: number) => views.querySelector<HTMLElement>(`[data-key="${key}"] :is(.xterm-helper-textarea, canvas)`)?.focus();
+  /** The tab a command from the palette would go to: a terminal that takes text now. */
+  const typing = $derived.by(() => {
+    const tab = tabs.find(tabs.active ?? -1);
+    return tab && tab.rdp === false && tab.status === 'open' && tab.write ? tab : null;
+  });
+  async function picked(row: PaletteRow) {
+    const tab = typing;
+    // The session behind the palette takes the keyboard only once the window is gone.
     await tick();
-    search?.focus();
-    search?.select();
+    if (locked) return;
+    if (row.kind === 'host') tabs.connect(row.host);
+    else if (row.kind === 'tab') {
+      tabs.select(row.key);
+      await tick();
+      // A session that asks something keeps the keyboard where its question put it.
+      if (tabs.find(row.key)?.status === 'open') focusSession(row.key);
+    } else if (tab) {
+      focusSession(tab.key);
+      sendSnippet(tab, row.snippet);
+    }
   }
   function closeSearch() {
-    searchOpen = false;
     if (tree.filter) endSearch();
   }
   const waiting = $derived(tabs.list.filter((t) => t.status === 'waiting').length);
+  const sessionsAbout = $derived(t('main.mugs', { n: tabs.list.length }) + (waiting ? t('main.waitingSuffix', { n: waiting }) : ''));
   /** The tab whose remote desktop fills the screen. Nothing of the layout changes meanwhile, so
    *  leaving brings back the panel, the splits and the bars as they were. */
   let full = $state<number | null>(null);
@@ -232,7 +253,7 @@
   // A question that needs the program around it: nobody is left with a bare screen.
   $effect(() => {
     if (full === null) return;
-    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || serialAsk || workspaceAsk || notesFor || proxmoxFor
+    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || palette || serialAsk || workspaceAsk || notesFor || proxmoxFor
       || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
   });
   const isFull = $derived(full !== null);
@@ -272,8 +293,6 @@
     d.showModal();
     d.querySelector('textarea')?.focus();
   }
-  /** Said in the status bar while such a session is on the screen (every pane of a split). */
-  const shares = $derived(new Set(tabs.list.flatMap((t) => (t.status === 'open' && t.shares && tabs.shown.includes(t.key) ? [t.shares] : []))));
   /** Tabs open last time (before locking or closing the program), offered on the start screen. */
   let restorable = $state(lastTabs());
   const reopen = $derived(restorable.filter((h) => index.get(h)?.folder === false));
@@ -342,12 +361,11 @@
     const m = tree.machines[id];
     return m && 'vms' in m ? m.vms : [];
   }
-  let search = $state<HTMLInputElement>();
   function searchKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       if (tree.filter) tree.filter = '';
-      else searchOpen = false;
+      else (e.currentTarget as HTMLInputElement).blur();
     } else if (e.key === 'Enter') {
       e.preventDefault();
       // A search for a machine's name opens its console, not its Proxmox host.
@@ -359,6 +377,9 @@
       } else if (server?.only) {
         const v = machinesOf(server.id).find((m) => server.only!.includes(m.vm));
         if (v) openMachine(server.id, v);
+      } else if (/[@.:]/.test(tree.filter)) {
+        // No host found and it reads like an address: quick connect.
+        quickConnect(tree.filter).then((result) => { if (result === 'done') tree.filter = ''; });
       }
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -506,13 +527,17 @@
     ];
   }
 
-  function openMenu(e: MouseEvent | KeyboardEvent, node: TreeNode | null) {
+  async function openMenu(e: MouseEvent | KeyboardEvent, node: TreeNode | null) {
     e.preventDefault();
     const at = e instanceof MouseEvent && e.clientX ? { x: e.clientX, y: e.clientY } : (() => {
       const r = (e.target as HTMLElement).getBoundingClientRect();
       return { x: r.left + 16, y: r.bottom };
     })();
     const back = e.target instanceof HTMLElement ? e.target.closest<HTMLElement>('button, [tabindex], nav') : null;
+    // Asked at every opening: a monitor may have been plugged in since.
+    const many = node?.protocol === 'rdp' && await api.rdpMonitors().catch(() => false);
+    // Locked, or another row's menu was asked for meanwhile.
+    if (locked || (node && tree.selected !== node.id)) return;
     let items: MenuItem[];
     if (!node) {
       items = [
@@ -537,12 +562,13 @@
           ]
         : [
             { ...fixed(t('main.connect'), 'Enter'), icon: 'plug', action: () => tabs.connect(node.id) },
+            ...(many ? [{ label: t('main.connectAllMonitors'), icon: 'monitor' as const, action: () => tabs.connect(node.id, true) }] : []),
             { label: t('main.connectBeside'), icon: 'columns', action: () => tabs.connectBeside(node.id), disabled: !tabs.list.length || tabs.shown.length >= MAX_PANES },
             'separator',
             { ...fixed(t('main.edit'), TREE_KEYS.edit), icon: 'pencil', action: () => (editor = { kind: 'edit', id: node.id }) },
             { label: t('main.duplicate'), icon: 'copy', action: () => duplicate(node.id) },
             { label: t('main.notes'), icon: 'note', action: () => (notesFor = node.id) },
-            { label: t('main.proxmox.menu'), icon: 'monitor', action: () => (proxmoxFor = node.id) },
+            ...(node.proxmox || node.proxmoxLinked ? [{ label: t('main.proxmox.menu'), icon: 'monitor' as const, action: () => (proxmoxFor = node.id) }] : []),
             { label: t('main.copyAddress'), icon: 'copy', action: () => copyText(node.address ?? ''), disabled: !node.address },
             { label: t('settings.file.export'), icon: 'upload', action: () => (exporting = node.id) },
             'separator',
@@ -757,6 +783,12 @@
     if (inMenu && back?.isConnected) back.focus();
   }
 
+  // The card goes with anything that covers or moves its row.
+  $effect(() => {
+    void [menu, locked, sidebarOpen, isFull, nodes, tree.filter, editor];
+    untrack(() => tree.unhint());
+  });
+
   const index = $derived.by(() => {
     const m = new Map<string, { parent: string | null; folder: boolean; name: string; address: string | null; protocol: TreeNode['protocol']; tabColor: TreeNode['tabColor']; proxmox: boolean }>();
     const walk = (list: TreeNode[], parent: string | null) =>
@@ -884,7 +916,7 @@
   }
   /** A command not yet approved on this computer, waiting for the answer. */
   let snippetAsk = $state<{ s: Snippet; to: string; send: () => void } | null>(null);
-  const sendingTo = (tab: Tab) => tabs.broadcast && group().includes(tab.key)
+  const sendingTo = (tab: Tab) => tabs.broadcast && reachesMany(group(), tab.key)
     ? t('main.snippets.toShared', { n: sharedPanes() }) : t('main.snippets.to', { name: tab.title });
   /** Sends a saved command to the tab (and, when writing to all panes, to the others too). */
   function sendSnippet(tab: Tab, s: Snippet) {
@@ -904,14 +936,13 @@
     try {
       await approveAndSend(a.s, a.send, api.snippetApprove);
     } catch (e) {
-      say(String(e));
+      error = String(e);
     }
     try {
       snippets = await api.snippets();
     } catch { /* the old list asks again */ }
   }
-  function snippetMenu(e: MouseEvent) {
-    const b = e.currentTarget as HTMLElement;
+  function snippetMenu(b: HTMLElement) {
     const r = b.getBoundingClientRect();
     const tab = tabs.find(tabs.active ?? -1);
     if (!tab) return;
@@ -926,6 +957,36 @@
         { label: t('main.snippets.manage'), action: () => (settings = 'polecenia') },
       ],
     };
+  }
+
+  /** The session's own buttons, on its host bar. */
+  function sessionActions(tab: Tab): PaneAction[] {
+    const pick = () => (tabs.active = tab.key);
+    const { files, addons: panel } = tab;
+    const list: PaneAction[] = [];
+    if (files) list.push({ label: t('main.files'), tip: t('main.files.tip'), icon: 'folder', pressed: files.open,
+      run: () => { pick(); if (!files.open) tab.notes = false; files.toggle(); } });
+    if (addons.length && panel) list.push({ label: t('addons.button'), tip: t('addons.button'), icon: 'puzzle', pressed: panel.open,
+      run: () => { pick(); if (!panel.open) tab.notes = false; panel.toggle(); } });
+    if (index.has(tab.host)) list.push({ label: t('main.notes'), tip: withKeys(t('main.notes'), 'notes'), icon: 'note', pressed: !!tab.notes,
+      run: () => { pick(); if (tab.notes) closeNotes(tab); else openNotes(tab); } });
+    if (tab.rdp === false) list.push({ label: t('main.snippets'), tip: t('main.snippets.tip'), icon: 'terminal', expanded: menu?.label === t('main.snippets'),
+      run: (b) => { pick(); snippetMenu(b); } });
+    return list;
+  }
+  /** A narrow pane: the same buttons in one menu. */
+  function paneMenu(tab: Tab, b: HTMLElement) {
+    const r = b.getBoundingClientRect();
+    menu = {
+      x: r.left, y: r.bottom + 4, label: t('main.pane.more'), back: b,
+      // The next menu (commands) opens after this one is gone.
+      items: sessionActions(tab).map((a) => ({ label: a.label, icon: a.icon, checked: a.pressed, action: () => void tick().then(() => a.run(b)) })),
+    };
+  }
+  function openMeters(tab: Tab, addon: string) {
+    tabs.active = tab.key;
+    feed.choose(addon);
+    if (!tab.addons!.open) { tab.notes = false; tab.addons!.toggle(); }
   }
 
   const quietTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -950,7 +1011,11 @@
   function status(tab: Tab, s: TabStatus) {
     const ended = tab.status === 'open' && s !== 'open';
     if (s === 'waiting' && tab.status !== 'waiting') tell('waiting', tab.title, t('main.notify.waiting'));
-    else if (ended) tell('ended', tab.title, t('main.notify.ended'));
+    // A server that keeps dropping notifies once, until the tab is looked at (as the bell).
+    else if (ended && !tab.endedTold) {
+      tab.endedTold = !windowFocused;
+      tell('ended', tab.title, t('main.notify.ended'));
+    }
     tab.status = s;
   }
   function output(tab: Tab) {
@@ -975,6 +1040,7 @@
     for (const k of tabs.shown) {
       const t = tabs.find(k);
       if (t?.activity === 'output' || (t?.activity && k === tabs.active && windowFocused)) t.activity = undefined;
+      if (t?.endedTold && k === tabs.active && windowFocused) t.endedTold = false;
     }
   });
 
@@ -985,15 +1051,16 @@
   const sharedPanes = () => group().length;
   /** A Telnet pane among them: what is typed (also a password for sudo) goes there unencrypted. */
   const sharedTelnet = () => group().some((k) => tabs.find(k)?.protocol === 'Telnet');
-  /** Sharing is on, but the pane with the keyboard is left out: its typing goes nowhere else. */
+  /** Sharing is on, but typing stays in the pane with the keyboard (left out, a desktop, or the only one chosen). */
   const alone = $derived.by(() => {
     const tab = tabs.broadcast ? tabs.find(tabs.active ?? -1) : undefined;
-    return tab && tab.rdp === false && tab.listen !== true ? tab.title : null;
+    return tab && !reachesMany(group(), tab.key) ? tab.title : null;
   });
   /** What is typed in pane `from` goes to the other chosen panes, as typed there. */
-  function share(from: number, data: string, paste = false) {
-    for (const k of group()) if (k !== from) tabs.find(k)?.write?.(data, paste);
+  function share(from: number, data: string, how?: 'paste' | 'exact') {
+    for (const k of group()) if (k !== from) tabs.find(k)?.write?.(data, how);
   }
+  const peersAsSent = (from: number, text: string) => group().filter((k) => k !== from).map((k) => tabs.find(k)?.asSent?.(text) ?? Promise.resolve(null));
   /** Starts typing to several panes, all terminal panes on screen chosen. */
   function startSharing() {
     for (const k of terminalPanes()) { const t = tabs.find(k); if (t) t.listen = true; }
@@ -1050,6 +1117,11 @@
     try {
       [nodes, snippets] = await Promise.all([api.tree(), api.snippets()]);
       if (tree.selected && !index.has(tree.selected)) tree.selected = null;
+      // A desktop has no look of its own to tell of a folder's new colour (terminals do).
+      for (const t of tabs.list) {
+        const n = t.rdp ? index.get(t.host) : undefined;
+        if (n) t.color = n.tabColor ? TAB_COLORS[n.tabColor].css : null;
+      }
     } catch (e) {
       error = String(e);
     }
@@ -1221,12 +1293,13 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || proxmoxFor || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || proxmoxFor || palette || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
       search: () => {
-        if (!sidebarOpen) toggleSidebar();
-        openSearch();
+        menu = null;
+        tree.unhint();
+        palette = true;
       },
       find: () => {}, // a terminal tab's own (Terminal.svelte)
       newHost: () => create(false),
@@ -1250,7 +1323,7 @@
     act[id]();
   }
 
-  /** "Zapisano host …": shown a few seconds in the status bar after the editor closes. */
+  /** "Zapisano host …": shown a few seconds under the tree (collapsed: beside the tabs) after the editor closes. */
   let saved = $state('');
   let savedTimer: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => {
@@ -1277,20 +1350,51 @@
 
 <svelte:window {onkeydown} onfocusin={focusIn} onfocusout={() => (sessionFocus = null)} onfocus={() => (windowFocused = true)} onblur={() => (windowFocused = false)} />
 
+<!-- In one place at a time: under the tree, or (the column collapsed) right of the tabs. -->
+{#snippet messages()}
+  {#if conflictPending && !showConflict}
+    <Message kind="warn" class="conflict" role="alert" text={t('main.conflict')}>
+      {#snippet action()}<button type="button" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button>{/snippet}
+    </Message>
+  {/if}
+  {#if error}<Message kind="err" role="alert" text={error} onclose={() => (error = '')} />{/if}
+  <div class="live" role="status">{#if saved}<Message kind="ok" text={saved} />{/if}</div>
+  {#if fileState.notice}
+    {const fix = $derived(fileState.fix === 'lock' || (fileState.fix === 'update' && update.version) ? fileState.fix : null)}
+    <Message kind={fileState.fix ? 'warn' : 'info'} class="notice" role="status" text={fileState.notice} onclose={() => (fileState.notice = '')}
+      action={fix ? repair : undefined} />
+  {/if}
+{/snippet}
+
+{#snippet repair()}
+  {#if fileState.fix === 'lock'}
+    <button type="button" onclick={lock}>{t('main.lock')}</button>
+  {:else if update.version}
+    <button type="button" title={t('main.update.title')} onclick={openUpdate}>{t('main.update.get', { version: update.version })}</button>
+  {/if}
+{/snippet}
+
+{#snippet sessionCount()}
+  {#if tabs.list.length}
+    <span class="count" title="{sessionsAbout}&#10;{t('main.openSessions', { n: tabs.list.length })}">
+      <Icon name="logo" size={14} /><span aria-hidden="true">{tabs.list.length}</span>
+      {#if waiting}<span class="waiting" aria-hidden="true"><Icon name="clock" size={13} />{waiting}</span>{/if}
+      <span class="sr-only">{sessionsAbout}</span>
+    </span>
+  {/if}
+{/snippet}
+
 <div class={['shell', { collapsed: !sidebarOpen, sliding, full: isFull }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
   <aside class="sidebar" id="sidebar" inert={!sidebarOpen || isFull} aria-hidden={!sidebarOpen || isFull}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
       aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title={t('main.sidebar.widthTip')}
       onpointerdown={dragSidebar} onkeydown={sidebarKey} ondblclick={() => setSidebarWidth(SIDEBAR_DEFAULT)}></div>
-    <div class="brand" role="toolbar" aria-label={t('main.sidebar.hosts')}>
-      <span class="logo" aria-hidden="true"><Icon name="logo" size={21} stroke={1.75} /></span>
-      <span class="app-name" title={t('main.sidebar.about')}>Mugs</span>
-      <!-- While searching, the same button leads back to quick connect. -->
-      <button type="button" class="icon" title={searching ? t('main.quickShort') : withKeys(t('main.search.label'), 'search')}
-        aria-label={searching ? t('main.quickShort') : t('main.search.label')}
-        onmousedown={(e) => e.preventDefault()} onclick={() => (searching ? closeSearch() : openSearch())}>
-        <Icon name={searching ? 'plug' : 'search'} /></button>
+    <div class={['brand', update.version && 'with-upd', update.version && sidebarWidth < 290 && 'tight', update.version && sidebarWidth < 252 && 'tighter']} role="toolbar" aria-label={t('main.sidebar.hosts')}>
+      <span class="logo" aria-hidden="true" title="Mugs {version}"><Icon name="logo" size={21} stroke={1.75} /></span>
+      <span class="app-name" title="{t('main.sidebar.about')} ({version})">Mugs</span>
+      {#if update.version}<button type="button" class="upd" title={updateAbout} aria-label={updateAbout} onclick={openUpdate}>{update.version}</button>{/if}
+      <span class="spacer"></span>
       <button type="button" class="icon" title={t('main.thisComputer')} aria-label={t('main.thisComputer')} aria-haspopup="menu"
         aria-expanded={menu?.label === t('main.thisComputer')} onclick={computerMenu}><Icon name="terminal" /></button>
       <button type="button" class="icon" title={withKeys(t('main.newHost'), 'newHost')} aria-label={t('main.newHost')}
@@ -1299,27 +1403,28 @@
         aria-expanded={menu?.label === t('main.menu.tree')} onclick={moreMenu}><Icon name="more" /></button>
     </div>
     <div class="find-row">
-      {#if searching}
-        <div class="search">
-          <Icon name="search" size={14} />
-          <input type="search" bind:this={search} bind:value={tree.filter} placeholder={t('main.search')}
-            aria-label="{t('main.search.label')}{shortcuts.label('search') ? ` (${shortcuts.label('search')})` : ''}" maxlength="200" autocomplete="off"
-            spellcheck="false" onkeydown={searchKey} onblur={() => { if (!tree.filter) searchOpen = false; }} />
+      <div class="search">
+        <Icon name="search" size={14} />
+        <input type="search" bind:value={tree.filter} placeholder={t('main.search')}
+          aria-label={t('main.search.label')} maxlength="400" autocomplete="off" autocapitalize="off"
+          spellcheck="false" onkeydown={searchKey} />
+        {#if tree.filter}
           <button class="icon" type="button" title={t('main.search.all')} aria-label={t('main.search.clear')}
             onmousedown={(e) => e.preventDefault()} onclick={closeSearch}><Icon name="x" size={14} /></button>
-        </div>
-      {:else}
-        <form class={['search quick', { bad: quickBad }]} onsubmit={(e) => { e.preventDefault(); quickConnect(); }}>
-          <Icon name="plug" size={14} />
-          <input bind:value={quickText} placeholder="user@host" aria-label={t('main.quick')} aria-invalid={quickBad} title={t('main.quick')}
-            maxlength="400" autocomplete="off" autocapitalize="off" spellcheck="false" oninput={() => (quickBad = false)} />
-          <button class="icon go" type="submit" disabled={!quickText.trim()} title={t('main.connect')} aria-label={t('main.connect')}><Icon name="arrowRight" size={14} /></button>
-        </form>
-      {/if}
+        {/if}
+      </div>
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <nav class={['tree', { drop: !!tree.drop && tree.drop.row === null }]} aria-label={t('main.tree.label')}
+      onscroll={(e) => {
+        tree.unhint();
+        // Scrolled by the keyboard's own move: the focused row keeps its card.
+        const row = document.activeElement;
+        if (!(row instanceof HTMLElement) || !row.dataset.node || index.get(row.dataset.node)?.folder || !row.matches(':focus-visible')) return;
+        const [r, box] = [row, e.currentTarget].map((el) => el.getBoundingClientRect());
+        if (r.bottom > box.top && r.top < box.bottom) tree.hintSoon(row.dataset.node, row);
+      }}
       onclick={(e) => { if (e.target === e.currentTarget) tree.selected = null; }}
       oncontextmenu={(e) => { if (!e.defaultPrevented) { tree.selected = null; openMenu(e, null); } }}
       onkeydown={(e) => {
@@ -1364,24 +1469,18 @@
         <p class="empty">{t('main.noHosts')}</p>
       {/if}
     </nav>
-    {#if conflictPending && !showConflict}
-      <div class="conflict" role="alert">
-        {t('main.conflict')}
-        <button type="button" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button>
-      </div>
-    {/if}
-    {#if error}<p class="error tree-error" role="alert">{error}</p>{/if}
+    <div class="msgs">{#if sidebarOpen}{@render messages()}{/if}</div>
     <div class="side-foot">
       <button class="icon" title={withKeys(t('main.settings'), 'settings')} aria-label={t('main.settings')} onclick={() => (settings = 'program')}><Icon name="settings" /></button>
-      <span class="spacer"></span>
-      <button type="button" title={withKeys(t('main.lockFile'), 'lock', t('main.lockOutside'))} onclick={lock}><Icon name="lock" size={14} /> {t('main.lock')}</button>
+      <span class="spacer">{#if sidebarOpen}{@render sessionCount()}{/if}</span>
+      <button type="button" title={withKeys(t('main.lockFile'), 'lock', t('main.lockOutside'))} aria-label={t('main.lock')} onclick={lock}><Icon name="lock" size={14} />{#if sidebarWidth >= 260 || !tabs.list.length}{' '}{t('main.lock')}{/if}</button>
     </div>
   </aside>
 
   <main class="sessions">
-    <div class="tabbar">
+    <div class={['tabbar', { many: tabs.broadcast }]}>
     <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
-      title={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')}
+      title={sidebarOpen ? t('main.hideTree') : `${t('main.showTree')} (Mugs ${version})`}
       aria-label={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
     {#if scrolled.over}
       <button type="button" class="icon tab-arrow back" disabled={!scrolled.left} aria-label={t('main.tabbar.left')}
@@ -1412,32 +1511,8 @@
       <button type="button" class="icon tab-arrow" disabled={!scrolled.right} aria-label={t('main.tabbar.right')}
         title={t('main.tabbar.right')} onclick={() => scrollTabs(1)}><Icon name="chevron" size={16} /></button>
     {/if}
-      {#if tabs.find(tabs.active ?? -1)?.files}
-        {const f = $derived(tabs.find(tabs.active ?? -1)!.files!)}
-        <button type="button" class={['layout-button', { pressed: f.open }]} aria-pressed={f.open} aria-label={t('main.files.tip')}
-          title={t('main.files.tip')} onclick={() => { if (!f.open) tabs.find(tabs.active ?? -1)!.notes = false; f.toggle(); }}><Icon name="folder" size={16} /><span class="btn-label">{t('main.files')}</span></button>
-      {/if}
-      {#if addons.length && tabs.find(tabs.active ?? -1)?.addons}
-        {const a = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
-        <button type="button" class={['layout-button', { pressed: a.open }]} aria-pressed={a.open} aria-label={t('addons.button')}
-          title={t('addons.button')} onclick={() => { if (!a.open) tabs.find(tabs.active ?? -1)!.notes = false; a.toggle(); }}><Icon name="puzzle" size={16} /><span class="btn-label">{t('addons.button')}</span></button>
-      {/if}
-      {#if index.has(tabs.find(tabs.active ?? -1)?.host ?? '')}
-        {const tab = $derived(tabs.find(tabs.active ?? -1)!)}
-        <button type="button" class={['layout-button', { pressed: tab.notes }]} aria-pressed={!!tab.notes} aria-label={t('main.notes')}
-          title={withKeys(t('main.notes'), 'notes')} onclick={() => (tab.notes ? closeNotes(tab) : openNotes(tab))}><Icon name="note" size={16} /><span class="btn-label">{t('main.notes')}</span></button>
-      {/if}
-      {#if tabs.find(tabs.active ?? -1)?.rdp === false}
-        <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.snippets')}
-          aria-label={t('main.snippets')} title={t('main.snippets.tip')} onclick={snippetMenu}><Icon name="terminal" size={16} />
-          <span class="btn-label">{t('main.snippets')}</span> <Icon name="chevronDown" size={14} /></button>
-      {/if}
-      {#if tabs.broadcast}
-        <button type="button" class="broadcast-on" aria-pressed="true" onclick={() => (tabs.broadcast = false)}
-          title={t('main.broadcast.tip')}
-          aria-label={alone !== null ? t('main.broadcast.aloneLabel', { name: alone }) : t('main.broadcast.label', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.labelTelnet') : '' })}>
-          <Icon name="keyboard" size={15} /><span class="btn-label">{alone !== null ? t('main.broadcast.alone', { name: alone }) : t('main.broadcast.on', { n: sharedPanes(), telnet: sharedTelnet() ? t('main.broadcast.onTelnet') : '' })}</span><span class="btn-short">{alone !== null ? 1 : sharedPanes()}</span><Icon name="x" size={13} /></button>
-      {:else if terminalPanes().length >= 2}
+      <div class="bar-msgs">{#if !sidebarOpen}{@render messages()}{/if}</div>
+      {#if !tabs.broadcast && terminalPanes().length >= 2}
         <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label={t('main.broadcast.start')}
           title={t('main.broadcast.startTip')}>
           <Icon name="keyboard" size={16} /><span class="btn-label">{t('main.broadcast.short')}</span></button>
@@ -1448,47 +1523,72 @@
           onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} /> <span class="btn-label">{t('main.layout', { name: layoutName })}</span>
           <Icon name="chevronDown" size={14} /></button>
       {/if}
+      {#if tabs.broadcast}
+        <div class="many-text" role="status" title={alone !== null ? t('main.broadcast.alone', { name: alone }) : t('main.broadcast.tip')}>
+          <Icon name="keyboard" size={16} />
+          <span class="many-main">{alone !== null ? t('main.broadcast.alone', { name: alone }) : t('main.broadcast.on', { n: sharedPanes() })}</span>
+          {#if alone === null && sharedTelnet()}
+            <span class="many-telnet" title={t('main.broadcast.telnet')}><Icon name="lockOpen" size={14} /><span>{t('main.broadcast.telnet')}</span></span>
+          {/if}
+        </div>
+        <button type="button" class="many-off" onclick={() => (tabs.broadcast = false)}
+          title={t('main.broadcast.off')} aria-label={t('main.broadcast.off')}>{t('main.broadcast.offShort')}<Icon name="x" size={13} /></button>
+      {/if}
+      {#if !sidebarOpen}
+        {@render sessionCount()}
+        {#if update.version}<button type="button" class="icon upd-icon" title={updateAbout} aria-label={updateAbout} onclick={openUpdate}><Icon name="download" size={16} /></button>{/if}
+      {/if}
     </div>
     <div class="views" bind:this={views}>
       {#each tabs.list as tab (tab.key)}
         {const pane = $derived(tabs.shown.indexOf(tab.key))}
         {const rect = $derived(tabs.layout ? tabs.geo.panes[pane]?.rect : undefined)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class={['slot', { off: pane < 0 || (isFull && full !== tab.key), focus: !isFull && !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && tab.listen === true && tab.key !== tabs.active }]} data-key={tab.key} style:--tab-color={tab.color}
+        <div class={['slot', { off: pane < 0 || (isFull && full !== tab.key), focus: !isFull && !!tabs.layout && tab.key === focusedTab, shared: tabs.broadcast && pane >= 0 && !tab.rdp && (alone === null ? tab.listen === true : tab.key === tabs.active) }]} data-key={tab.key} style:--tab-color={tab.color}
           style:inset={rect && full !== tab.key ? insetOf(rect) : '0'} onfocusin={() => { if (pane >= 0) tabs.active = tab.key; }}
           onpointerdown={(e) => { if (pane >= 0 && !inNotes(e)) tabs.active = tab.key; }}>
-          {#if tabs.layout && pane >= 0 && full !== tab.key}
-            <PaneHead {tab} focused={tab.key === tabs.active} sharing={tabs.broadcast} onclose={() => tabs.close(tab.key)}
-              ondragstart={(e) => startTabDrag(e, tab.key)} ondragend={endTabDrag} oncontextmenu={(e) => tabMenu(e, tab)} />
+          <!-- Also for a tab not shown: its view keeps the size it will have. -->
+          {#if full !== tab.key}
+            <PaneHead {tab} split={!!tabs.layout && pane >= 0} focused={tab.key === tabs.active} sharing={tabs.broadcast} actions={sessionActions(tab)}
+              onmore={(b) => paneMenu(tab, b)} onclose={() => tabs.close(tab.key)}
+              ondragstart={(e) => startTabDrag(e, tab.key)} ondragend={endTabDrag} oncontextmenu={(e) => tabMenu(e, tab)}>
+              {#snippet meters(wide: boolean)}
+                {#if tab.status === 'open' && tab.addons}
+                  {#each addons.filter((a) => a.views.some((v) => v.meters.length) && feed.onBar.includes(a.id)) as a (`${tab.addons.session}/${a.id}`)}
+                    <AddonBar session={tab.addons.session} addon={a} seen={wide && pane >= 0 && !isFull} {locked} onopen={() => openMeters(tab, a.id)} />
+                  {/each}
+                {/if}
+              {/snippet}
+            </PaneHead>
           {/if}
-          <div class="pane-body">
+          <div class={['pane-body', { over: !tab.embedded && tab.status === 'open' && !tab.warning }]}>
           <div class="pane-view">
           {#key tab.gen}
           {#if tab.protocol === 'VNC'}
             <VncView host={tab.host} {locked} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} onfull={(on) => setFull(tab.key, on)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.warning = consoleTarget(tab.host) ? '' : t('main.vncPlain'); }} />
           {:else if tab.rdp}
-            <RdpView host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onpopout={(p) => (tab.popout = p)} onmonitors={(m) => (tab.monitors = m)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
+            <RdpView place={rect?.join()} host={tab.host} {locked} muted={tab.muted} onsound={(on) => (tab.playing = on)} active={pane >= 0 && (!isFull || full === tab.key)} keyboard={tab.key === tabs.active} full={full === tab.key} shares={tab.shares} onfull={(on) => setFull(tab.key, on)} onpopout={(p) => (tab.popout = p)} onmonitors={(m) => (tab.monitors = m)} multimon={!!tab.allMonitors} onmultimon={(all) => (tab.allMonitors = all)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)} onopened={(o) => { tab.connectedAt = o.connectedAt; tab.via = o.via; tab.embedded = o.embed !== null; tab.shares = !o.drives ? undefined : !o.external && o.embed === null ? 'folders' : 'drives'; }} />
           {:else}
             <Terminal host={tab.host} active={pane >= 0 && !isFull} keyboard={tab.key === tabs.active} {locked} trusted={tab.pasteTrusted} ontrust={() => (tab.pasteTrusted = true)} onstatus={(s) => status(tab, s)} ongiveup={() => tabs.close(tab.key)}
               onopened={(o) => { tab.connectedAt = o.connectedAt; tab.certUntil = o.certValidUntil; tab.via = o.via; tab.warning = o.protocol === 'telnet' ? t('main.telnetPlain') : o.legacySsh ? t('main.legacy') : o.oldOpenssh ? t('main.warn.openssh', { version: o.oldOpenssh }) : ''; tab.termType = o.terminalType ?? (o.protocol === 'telnet' ? 'XTERM' : 'xterm-256color'); }}
               onsize={(c, r) => (tab.size = `${c} × ${r}`)}
               onlook={(l) => (tab.color = l.tabColor ? TAB_COLORS[l.tabColor].css : null)} onlog={(l) => (tab.log = l)}
-              onwriter={(w) => (tab.write = w)} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, p) => share(tab.key, d, p) : undefined}
-              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} {addons} onaddons={(p) => (tab.addons = p)} onrun={(h) => tabs.connect(h)} name={tab.title} />
+              onwriter={(w, a) => { tab.write = w; tab.asSent = a; }} onreconnect={(f) => (tab.again = f)} onbroadcast={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (d, how) => share(tab.key, d, how) : undefined} peersAsSent={tabs.broadcast && tab.listen === true && tab.key === tabs.active ? (text) => peersAsSent(tab.key, text) : undefined}
+              onoutput={() => output(tab)} onbell={() => bell(tab)} onfiles={(f) => (tab.files = f)} onfilemenu={(m) => { if (!locked) menu = m; }} {addons} onaddons={(p) => (tab.addons = p)} onrun={(h) => tabs.connect(h)} name={tab.title} />
           {/if}
           {/key}
           </div>
-          <!-- Beside the view, not over it: an embedded Windows client is a window of its own. -->
+          <!-- Beside the view; over it in a narrow pane, except an embedded Windows client (NotesPanel). -->
           {#if tab.notes && !locked && full !== tab.key && index.has(tab.host)}
             <NotesPanel host={tab.host} connectedAt={tab.connectedAt ?? null} title={t('main.notes')} onclose={() => closeNotes(tab)} />
           {/if}
           </div>
         </div>
       {:else}
-        <StartScreen {recent} {reopen} host={(id) => index.get(id)!} {sidebarOpen} onsidebar={toggleSidebar}
+        <StartScreen {recent} first={hostList.slice(0, 5).map((h) => h.id)} {reopen} host={(id) => index.get(id)!} {sidebarOpen} onsidebar={toggleSidebar}
           empty={!hostList.length} onnew={() => create(false)} onimport={() => (importing = true)}
-          onconnect={(id) => tabs.connect(id)} onrestore={restoreTabs}
+          onconnect={(id) => tabs.connect(id)} onquick={quickConnect} onrestore={restoreTabs}
           workspaces={spaces.filter((w) => w.tabs.some(hasHost))} onworkspace={openWorkspace}
           ondismiss={() => { restorable = []; rememberTabs([]); }} />
       {/each}
@@ -1528,52 +1628,9 @@
       {/if}
     </div>
   </main>
-
-  <!-- Three groups: what is open, the meters (centred over the sessions, right of the tree), messages. -->
-  <footer class="status">
-    <div class="left">
-      {#if tabs.list.length}
-        <span class="mugs" title={t('main.openSessions', { n: tabs.list.length })}>
-          <Icon name="logo" size={14} />{t('main.mugs', { n: tabs.list.length })}{waiting ? t('main.waitingSuffix', { n: waiting }) : ''}
-        </span>
-      {/if}
-      {#each shares as kind (kind)}
-        {const full = $derived(t(kind === 'drives' ? 'session.rdp.drives' : 'session.rdp.folders'))}
-        <span class="shares" role="status" title={full}>
-          <Icon name="alert" size={14} /><span aria-hidden="true">{t(kind === 'drives' ? 'session.rdp.drivesShort' : 'session.rdp.foldersShort')}</span>
-          <span class="unseen">{full}</span>
-        </span>
-      {/each}
-    </div>
-    <div class="meters">
-      {#if tabs.find(tabs.active ?? -1)?.status === 'open' && tabs.find(tabs.active ?? -1)?.addons}
-        {const p = $derived(tabs.find(tabs.active ?? -1)!.addons!)}
-        {#each addons.filter((a) => a.views.some((v) => v.meters.length) && feed.onBar.includes(a.id)) as a (`${p.session}/${a.id}`)}
-          <AddonBar session={p.session} addon={a} {locked} onopen={() => { feed.choose(a.id); if (!p.open) { tabs.find(tabs.active ?? -1)!.notes = false; p.toggle(); } }} />
-        {/each}
-      {/if}
-    </div>
-    <div class="right">
-      {#if !sidebarOpen && conflictPending && !showConflict}
-        <span class="notice">{t('main.conflict')}
-          <button type="button" class="link" onclick={() => (showConflict = true)}>{t('main.chooseVersion')}</button></span>
-      {/if}
-      {#if !sidebarOpen && error}<span class="notice msg error-text" role="alert" title={error}>{error}</span>{/if}
-      <span class="notice msg" role="status" title={saved}>{saved}</span>
-      {#if fileState.notice}
-        <span class="notice msg" title={fileState.notice}>{fileState.notice}</span>
-        <button class="dismiss" aria-label={t('main.dismiss')} onclick={() => (fileState.notice = '')}>×</button>
-      {/if}
-      {#if update.version}
-        <button type="button" class="link" title={t('main.update.title')}
-          onclick={() => api.updateOpen().catch((e) => (fileState.notice = String(e)))}>{t('main.update', { version: update.version })}</button>
-      {/if}
-      {#await version then v}<span>Mugs {v}</span>{/await}
-    </div>
-  </footer>
 </div>
 
-{#if asking[0]}
+{#if asking[0] && !locked}
   {const q = $derived(asking[0])}
   {const names = $derived(q.replaceAsk?.names ?? [])}
   {const total = $derived(q.replaceAsk?.total ?? 0)}
@@ -1619,6 +1676,22 @@
   <RdpClientDialog onanswer={answerRdpClient} />
 {/if}
 
+{#if tree.hint}
+  {const n = $derived(index.get(tree.hint!.id))}
+  {#if n}
+    {#key tree.hint}
+      <HostCard id={tree.hint.id} row={tree.hint.row} name={n.name} address={n.address ?? ''} protocol={n.protocol ?? 'ssh'}
+        reach={!tree.reach ? null : tree.hint.id in tree.reach ? (tree.reach[tree.hint.id] ? 'up' : 'down') : 'unknown'}
+        live={tree.live[tree.hint.id]} onclose={() => tree.unhint()} />
+    {/key}
+  {/if}
+{/if}
+
+{#if palette}
+  <Palette tabs={tabs.list} {nodes} snippets={typing ? snippetsFor(typing.host) : []} to={typing ? sendingTo(typing) : ''}
+    onpick={picked} onclose={() => (palette = false)} />
+{/if}
+
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} label={menu.label} onclose={closeMenu} />
 {/if}
@@ -1648,18 +1721,19 @@
 {#if settings}
   <SettingsDialog start={settings} hosts={hostList} {targets}
     onclose={async (changed) => { settings = null; if (changed) settingsRevision.n++; await reload(); }}
-    onswitched={() => { settings = null; onswitched(); }} />
+    onswitched={() => { settings = null; onswitched(); }}
+    onstale={() => { settingsRevision.n++; reload(); }} />
 {/if}
 
 {#if editor}
-  <Editor mode={editor} onclose={closeEditor}
+  <Editor mode={editor} onclose={closeEditor} onproxmox={(id) => { editor = null; proxmoxFor = id; }}
     hosts={hostList} folders={folderChoices(editor.kind === 'edit' ? editor.id : null)}
     at={editor.kind === 'edit' ? (index.get(editor.id)?.parent ?? null) : editor.kind === 'new' ? editor.parent : null} />
 {/if}
 
 <style>
   .shell {
-    display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: 1fr auto; height: 100%;
+    display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%;
   }
   /* Collapsed, the panel's column is 0 wide; the panel keeps its width and is pushed out to the
      left (its right edge follows the column's), so it slides away instead of squeezing its tree.
@@ -1675,14 +1749,12 @@
   }
   .side-toggle:hover { color: var(--fg); background: var(--muted); }
   .side-toggle[aria-expanded='false'] { color: var(--accent); }
-  .link { min-height: 24px; height: auto; padding: 0 var(--space-1); border: 0; background: none; color: var(--accent); text-decoration: underline; cursor: pointer; }
-  .error-text { color: var(--danger); }
   /* A remote desktop on the whole screen: one cell, nothing of the program around it. */
-  .shell.full { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-  .shell.full > .sidebar, .full .tabbar, .full .status, .full .divider { display: none; }
+  .shell.full { grid-template-columns: minmax(0, 1fr); }
+  .shell.full > .sidebar, .full .tabbar, .full .divider { display: none; }
   .shell.full .sessions { grid-template-rows: minmax(0, 1fr); }
   .sidebar {
-    display: grid; grid-template-rows: auto auto 1fr auto auto auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
+    display: grid; grid-template-rows: auto auto minmax(0, 1fr) fit-content(40%) auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
     background: var(--surface); border-right: 1px solid var(--line); position: relative;
   }
   /* Same look as the session dividers: a wide grip, a line on hover and focus. */
@@ -1695,12 +1767,29 @@
   .brand button.icon { width: var(--control-h); height: var(--control-h); flex: none; }
   .logo {
     flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius);
-    background: var(--accent); color: var(--on-accent);
+    background: var(--logo-bg, var(--accent)); color: var(--logo-ink, var(--on-accent));
   }
-  .app-name { flex: 1; min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* The new version's tag needs room: a narrow column drops the name, then tightens. */
+  .upd {
+    flex: none; min-height: 24px; height: 24px; margin-left: var(--space-1); padding: 0 6px; border: 0; border-radius: var(--radius-sm);
+    background: var(--accent); color: var(--on-accent); font-size: var(--text-sm); font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .upd:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 82%, var(--fg)); }
+  .brand.with-upd { gap: 2px; padding-inline: 12px; }
+  .brand.tight .app-name { display: none; }
+  .brand.tighter { gap: 1px; padding-inline: 6px; }
+  .brand.tighter button.icon { width: 26px; }
+  .brand.tighter .upd { margin: 0; padding: 0 4px; }
+  .upd-icon { flex: none; align-self: center; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; color: var(--accent); }
+  .app-name { min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .find-row { margin: 4px 16px 8px; }
   .find-row .search { margin: 0; }
   .side-foot { display: flex; align-items: center; gap: 4px; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .side-foot .spacer { display: flex; justify-content: flex-end; min-width: 0; padding: 0 var(--space-2); }
+  .count { flex: none; align-self: center; display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--fg-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .count > :global(svg) { color: var(--accent); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .waiting { display: flex; align-items: center; gap: 2px; margin-left: 4px; padding: 0 4px; border-radius: var(--radius-sm); color: var(--warn-fg); background: var(--warn-bg); font-weight: 600; }
   .side-foot button:not(.icon) { display: flex; align-items: center; gap: 8px; background: none; }
   .search {
     display: flex; align-items: center; gap: 8px; margin: 12px 16px 8px;
@@ -1708,24 +1797,34 @@
     background: var(--bg); color: var(--fg-muted);
   }
   /* The field itself has no outline, so the box shows the keyboard focus (same ring as other fields). */
-  .search:focus-within { border-color: var(--accent); }
+  .search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .search:has(input:focus-visible) { outline: 2px solid var(--ring, var(--accent)); outline-offset: 1px; }
   .search input { flex: 1; min-width: 0; height: 32px; padding: 0; border: 0; outline: 0; background: none; color: var(--fg); font: inherit; }
   .search input::-webkit-search-cancel-button { display: none; }
-  .quick { padding-right: 4px; }
-  .quick.bad { border-color: var(--danger); }
-  .quick .go:not(:disabled) { color: var(--accent); }
-  .quick .go:disabled { opacity: .4; }
   .search .icon { width: 24px; height: 24px; }
-  .tree { overflow: auto; padding: 4px 8px; border: 1px solid transparent; }
+  .tree { overflow: auto; padding: 4px 0; border: 1px solid transparent; }
   .tree.drop { border-color: var(--accent); }
   .tree ul { margin: 0; padding: 0; }
   .empty { padding: var(--space-3); margin: 0; color: var(--fg-muted); }
-  .tree-error { margin: 0; padding: var(--space-2) var(--space-3); border-top: 1px solid var(--line); }
+  /* Messages: under the tree, whole (scrolling when long); in the tab bar one line each, cut short. */
+  .msgs { min-height: 0; overflow: auto; font-size: var(--text-sm); line-height: 1.4; }
+  .msgs:has(:global(.msg)) { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2); border-top: 1px solid var(--line); }
+  .msgs > :global(*) { flex: none; }
+  .live:empty { display: none; }
+  .bar-msgs { flex: 0 1 auto; min-width: 0; max-width: 50%; align-self: center; display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+  .bar-msgs:not(:has(:global(.msg))) { display: none; }
+  .bar-msgs .live { display: flex; min-width: 0; }
+  .bar-msgs .live:empty { display: none; }
   .sessions { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
   .tabbar {
     display: flex; align-items: flex-end; gap: 8px; min-width: 0; height: 48px; padding-right: 12px;
-    background: var(--surface); border-bottom: 1px solid var(--line);
+    /* A shadow, not a border: the active tab covers it and joins the host bar below. */
+    background: var(--surface); box-shadow: inset 0 -1px var(--line); color: var(--fg);
+  }
+  /* Typing into several panes: the whole bar turns amber, in every theme (its own dark ink). */
+  .tabbar.many {
+    color-scheme: light; --surface: #f2b84b; --fg: #241800; --fg-muted: #3d2c00; --muted: rgb(36 24 0 / 0.12);
+    --line: rgb(36 24 0 / 0.35); --border: #5a3800; --accent: #241800; --ring: #241800; --warn: #5a3800; --danger: #8a1a12;
   }
   .tabs { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding-right: var(--space-2); }
   .tabs::-webkit-scrollbar { display: none; }
@@ -1738,7 +1837,7 @@
   .views { position: relative; min-height: 0; background: var(--bg); }
   /* The header's contents follow the pane's width (container queries below). */
   .slot { position: absolute; display: flex; flex-direction: column; container-type: inline-size; }
-  .pane-body { flex: 1; min-height: 0; display: flex; }
+  .pane-body { position: relative; flex: 1; min-height: 0; display: flex; }
   .pane-view { position: relative; flex: 1; min-width: 0; }
   .notes-dialog {
     width: min(520px, calc(100vw - 32px)); height: min(640px, calc(100vh - 64px)); padding: 0; overflow: hidden; color: var(--fg);
@@ -1756,20 +1855,33 @@
   /* The pane with the keyboard: framed in its host's colour (the accent when it has none). */
   /* Only while the keyboard is inside this pane (the tab shows it too). */
   .slot.focus { outline: 1px solid var(--accent); outline-offset: -1px; z-index: 1; }
-  .btn-short { display: none; }
-  .layout-button.pressed { border-color: var(--accent); }
   /* A narrow window: the tabs keep the room, the buttons show icons (their names stay for screen readers). */
   @media (max-width: 1400px) {
     .btn-label { display: none; }
-    .btn-short { display: inline; }
   }
-  /* Panes that get what is typed in the focused one. */
-  .slot.shared { outline: 2px dashed var(--warn); outline-offset: -2px; }
-  .broadcast-on {
-    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px;
-    background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn); font-weight: 600; white-space: nowrap;
+  /* The panes typing goes to: a frame over the content, so no pane changes size. */
+  .slot.shared::after { content: ''; position: absolute; inset: 0; border: 3px solid var(--warn); pointer-events: none; z-index: 2; }
+  .many-text { flex: 0 1 auto; align-self: center; display: flex; align-items: center; gap: 8px; min-width: 72px; font-weight: 600; white-space: nowrap; }
+  .many-text > :global(svg) { flex: none; }
+  /* Little room: two lines rather than losing the number. */
+  .many-main { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; white-space: normal; line-height: 1.2; }
+  .many-telnet { flex: none; display: flex; align-items: center; gap: 4px; }
+  /* Narrow: the open lock alone (its words stay for screen readers). */
+  @media (max-width: 1400px) {
+    .many-telnet > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
-  .broadcast-on:hover:not(:disabled) { background: var(--warn-bg); filter: brightness(1.1); }
+  /* The tabs keep some room beside the words. */
+  .tabbar.many .tabs { flex: 1 1 110px; min-width: 0; }
+  @media (max-width: 1000px) {
+    .tabbar.many { gap: 4px; padding-right: 4px; }
+    .tabbar.many .side-toggle { margin: 0; }
+    .tabbar.many .tab-arrow { width: 20px; }
+    .tabbar.many .layout-button { gap: 2px; padding: 0 6px; }
+    .many-text { gap: 4px; }
+    .many-text > :global(svg) { display: none; }
+    .tabbar.many .many-off { gap: 2px; padding: 0 8px; }
+  }
+  .many-off { flex: none; align-self: center; display: flex; align-items: center; gap: 6px; height: 32px; background: rgb(36 24 0 / 0.14); white-space: nowrap; }
   /* A 1 px line between the panes; the grab area around it is wider. */
   .divider { position: absolute; z-index: 2; background: none; }
   .divider::before { content: ''; position: absolute; background: var(--border); }
@@ -1781,42 +1893,4 @@
   .divider.column { height: 7px; cursor: row-resize; }
   .divider.column::before { inset: 3px 0; }
   .divider.column:hover::before, .divider.column:focus-visible::before { inset: 2px 0; }
-  .conflict {
-    margin: var(--space-2); padding: 8px 12px; border-radius: var(--radius); font-size: var(--text-sm);
-    background: var(--warn-bg); color: var(--warn-fg); display: grid; gap: var(--space-1); justify-items: start;
-  }
-  .notice { margin-left: var(--space-1); }
-  .dismiss { min-width: 24px; min-height: 24px; height: 24px; padding: 0 4px; border: 0; background: none; color: inherit; cursor: pointer; }
-  .status {
-    grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; height: 28px; padding: 0 16px; overflow: hidden;
-    font-size: var(--text-sm); color: var(--fg-muted); background: var(--surface); border-top: 1px solid var(--line);
-  }
-  .status { font-variant-numeric: tabular-nums; }
-  /* With meters the sides share the free room equally, the left one starting from the tree's
-     width: that puts the meters in the middle of what is right of the tree. A long message is cut
-     short (its full text in the title); short of room the group leaves the middle, and last of
-     all its meters leave, a whole one at a time. */
-  .status { --side: var(--sidebar-w, 300px); }
-  .collapsed .status { --side: 0px; }
-  .status > div { display: flex; align-items: center; gap: 16px; }
-  .status > div > * { white-space: nowrap; flex: none; }
-  .status > .left { flex: none; }
-  .status > .right { flex: 1 1 0; min-width: 0; overflow: hidden; justify-content: flex-end; }
-  .status > .meters { flex: none; }
-  .status > .meters:empty { display: none; }
-  .status:has(> .meters > :global(button)) > .left { flex: 1 100 var(--side); min-width: max-content; }
-  .status:has(> .meters > :global(button)) > .meters { flex: 0 1 auto; min-width: 0; }
-  .status:has(> .meters > :global(button)) > .right { min-width: max-content; }
-  /* A message gives way before the meters do, down to a readable start. */
-  .status:has(> .meters > :global(button)):has(.msg:not(:empty)) > .right { min-width: 220px; }
-  .status .msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .status .msg:empty { display: none; }
-  .mugs { display: flex; align-items: center; gap: 6px; }
-  .mugs :global(svg) { color: var(--accent); }
-  .shares {
-    display: flex; align-items: center; gap: 6px; padding: 1px var(--space-2); border-radius: var(--radius-sm);
-    color: var(--warn-fg); background: var(--warn-bg); border: 1px solid var(--warn);
-  }
-  /* Read aloud, not shown. */
-  .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 </style>

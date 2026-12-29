@@ -422,8 +422,8 @@ pub(crate) fn incoming_usable_name(raw: &str) -> String {
 
 /// Names a tool takes as its own settings at any depth: a `.git` folder (or file, `gitdir:`)
 /// makes a repository whose `core.fsmonitor` runs a command when git looks at the folder,
-/// Mercurial's `.hg` has hooks.
-const TOOL_FOLDERS: [&str; 2] = [".git", ".hg"];
+/// Mercurial's `.hg` has hooks, and so have Sapling's `.sl` and Jujutsu's `.jj`.
+pub(crate) const TOOL_FOLDERS: [&str; 4] = [".git", ".hg", ".sl", ".jj"];
 
 /// A server's file or folder with names made safe.
 /// What lands in the folder the user picked loses its leading dot; inside a copied folder only
@@ -511,7 +511,8 @@ pub(crate) fn check_save_folder(store: &crate::store::Store, dir: &Path) -> Resu
 
 /// A new file in `dir` for a file from a server (RDP, SFTP), as [`create_unique_own`]. On
 /// Windows it is marked as downloaded from the internet (Mark-of-the-Web: SmartScreen and
-/// Office's Protected View then treat it so).
+/// Office's Protected View then treat it so), on macOS with the quarantine attribute
+/// (Gatekeeper checks it before opening).
 pub(crate) fn create_unique(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let made = create_unique_own(dir, name)?;
     #[cfg(windows)]
@@ -520,6 +521,21 @@ pub(crate) fn create_unique(dir: &Path, name: &str) -> std::io::Result<(PathBuf,
         zone.push(":Zone.Identifier");
         // Best effort: a volume without alternate streams (FAT, some shares) still gets the file.
         let _ = std::fs::write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_secs());
+        // Best effort, as above. shortcut: one `xattr` process per file (setting it here needs
+        // `unsafe` or a new dependency); use `rustix::fs::fsetxattr` if big folders get slow.
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine"])
+            .arg(format!("0081;{secs:x};Mugs;"))
+            .arg(&made.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     Ok(made)
 }
@@ -1201,6 +1217,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"stary").unwrap();
         let (p1, _) = create_unique(dir.path(), "a.txt").unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&p1)
+                .status()
+                .unwrap()
+                .success()
+        );
         let (p2, _) = create_unique(dir.path(), "a.txt").unwrap();
         assert_eq!(p1.file_name().unwrap(), "a (1).txt");
         assert_eq!(p2.file_name().unwrap(), "a (2).txt");
@@ -1499,6 +1524,8 @@ mod tests {
             entry("projekt/.GIT/config", 3, false),
             entry("projekt/sub/.git", 3, false),
             entry("projekt/.hg/hgrc", 3, false),
+            entry("projekt/.sl/config", 3, false),
+            entry("projekt/.jj/repo/config.toml", 3, false),
         ]);
         assert_eq!(
             shown,
@@ -1512,6 +1539,8 @@ mod tests {
                 entry("projekt/_GIT/config", 3, false),
                 entry("projekt/sub/_git", 3, false),
                 entry("projekt/_hg/hgrc", 3, false),
+                entry("projekt/_sl/config", 3, false),
+                entry("projekt/_jj/repo/config.toml", 3, false),
             ]
         );
         // Too long a list is kept too long, not cut to one that could be saved.

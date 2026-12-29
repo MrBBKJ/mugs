@@ -415,7 +415,25 @@ pub async fn proxmox_console<R: tauri::Runtime>(
                 &answers,
                 TIMEOUT,
             )?;
-            Ok((api, store.terminal_defaults().map_err(failed)?))
+            let mut defaults = store.terminal_defaults().map_err(failed)?;
+            // No question on this path: a map not approved here goes without what types or
+            // pastes by itself.
+            sessions::gate_local(
+                sessions.approved(),
+                String::new(),
+                &mut defaults,
+                Some("skip"),
+            )
+            .map_err(|_| {
+                failed(
+                    trs!(
+                        "Nie udało się sprawdzić zatwierdzeń mapy klawiszy.",
+                        "Could not check the key map's approvals."
+                    )
+                    .to_string(),
+                )
+            })?;
+            Ok((api, defaults))
         })
         .await?;
         let size = |v: u32| v.clamp(1, u16::MAX.into()) as u16;

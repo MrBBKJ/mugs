@@ -209,13 +209,14 @@ impl SafeRdpdr {
         }
     }
 
-    /// For requests that never reach the channel (too large); `None` without folders and
-    /// printers.
+    /// For requests that never reach the channel (too large, with cards too); `None` without
+    /// devices.
     pub fn refuser(&mut self) -> Option<Arc<Refuser>> {
         let devices = self.devices()?;
         let drives = devices.drives.as_ref().map(Drives::refuser);
         let printers = devices.printers.clone();
-        (drives.is_some() || printers.is_some()).then(|| Arc::new(Refuser { drives, printers }))
+        let any = devices.cards.is_some() || drives.is_some() || printers.is_some();
+        any.then(|| Arc::new(Refuser { drives, printers }))
     }
 
     /// Offers the server no device of this computer.

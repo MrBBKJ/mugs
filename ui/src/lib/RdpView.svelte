@@ -25,8 +25,9 @@
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
   import type { Tab } from './tabsState.svelte';
+  import { windowVisible } from './windowVisible.svelte';
 
-  let { popped, onpopout, onmonitors, host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false, full = false, shares, onfull }: {
+  let { popped, onpopout, onmonitors, multimon = false, onmultimon, host, active, keyboard = active, muted = false, onsound, onstatus, onopened, ongiveup, locked = false, full = false, shares, onfull, place }: {
     /** The desktop's own window, of this session: it attaches instead of connecting, and never
      *  ends the session. */
     popped?: number;
@@ -34,6 +35,9 @@
     onpopout?: (p: Tab['popout']) => void;
     /** The tab: whether its desktop can take, or takes, every monitor. */
     onmonitors?: (m: Tab['monitors']) => void;
+    /** The tab's wish: its desktop takes every monitor. */
+    multimon?: boolean;
+    onmultimon?: (all: boolean) => void;
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -52,6 +56,8 @@
     /** The desktop fills the screen (Main does it). */
     full?: boolean;
     shares?: 'drives' | 'folders';
+    /** Where the pane lies: it can move without changing its size (two panes swapped). */
+    place?: string;
     onfull: (on: boolean) => void;
   } = $props();
 
@@ -67,8 +73,12 @@
   let spread = $state(false);
   /** A monitor window's place in the whole desktop. */
   let monitor: RdpWindowInfo['monitor'];
-  /** Remembered for the host: every monitor; `null`: there is only one. */
-  let allMonitors = $state<boolean | null>(null);
+  /** This computer has several monitors. */
+  let many = $state(false);
+  /** When every monitor's windows last closed without this tab asking. */
+  let leftAt = 0;
+  /** This tab asked for them to close. */
+  let leaving = false;
   /** Still to be done for this connection, once there is a picture here. */
   let spreadSoon = $state(false);
   // The session may have just ended: a refused ack is fine.
@@ -138,7 +148,7 @@
   /** An older session's late words are not this one's. */
   let turn = 0;
   /** The desktop had a window of its own when the connection dropped: it gets one again.
-   *  (Every monitor is remembered for the host, and so comes back by itself.) */
+   *  (Every monitor is the tab's wish, and so comes back by itself.) */
   let popAgain = false;
 
   const conn: Connection = new Connection((s) => onstatus(s), async () => {
@@ -148,11 +158,14 @@
     if (popped !== undefined) return attach();
     const o = await api.openSession(
       host,
-      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, ask: conn.asker(), cols: wanted().w, rows: wanted().h, scale: scale() },
+      { trust: conn.trust, passwords: conn.passwords, passphrases: conn.passphrases, users: conn.users, approve: conn.approve, attempt: conn.attemptId, ask: conn.asker(), cols: wanted().w, rows: wanted().h, scale: scale(), multimon },
       draw,
       (reason) => {
         if (mine !== turn) return;
         const own = away && !spread;
+        // Its windows closed because the session dropped (the goodbye may take 5 s), not the user.
+        if (Date.now() - leftAt < 6000) wish(true);
+        leftAt = 0;
         release();
         audio.close();
         id = null;
@@ -214,16 +227,16 @@
 
   /** Nothing of a window or of the monitors is left from the connection before. */
   function unpop() {
-    popId = allMonitors = null;
-    away = spread = spreadSoon = false;
+    popId = null;
+    many = away = spread = spreadSoon = false;
   }
 
   function askMonitors(spreads = false) {
     const of = id;
-    api.rdpMonitors(host).then((all) => {
+    api.rdpMonitors().then((n) => {
       if (id !== of) return;
-      allMonitors = all;
-      spreadSoon = spreads && all === true;
+      many = n;
+      spreadSoon = spreads && n && multimon;
     }, () => {});
   }
 
@@ -238,12 +251,6 @@
     });
   }
 
-  function remember(all: boolean) {
-    allMonitors = all;
-    if (!all) spreadSoon = false;
-    return api.setRdpMonitors(host, all).catch((e) => (fileState.notice = String(e)));
-  }
-
   // Only what is looked at takes the screens. A moment first: the server's display control,
   // which resizes without connecting again, comes up a little after the picture.
   $effect(() => {
@@ -255,19 +262,37 @@
     return () => clearTimeout(timer);
   });
 
+  /** A view replaced by Reconnect still hears its old session: the tab is the new view's. */
+  function wish(all: boolean) {
+    if (!conn.destroyed) onmultimon?.(all);
+  }
+
+  /** The desktop back in the tab, at its request. */
+  function bringBack(of: number) {
+    leaving = true;
+    return api.rdpWindowClose(of);
+  }
+
+  function setMonitors(all: boolean) {
+    wish(all);
+    if (!all) spreadSoon = false;
+  }
+
   $effect(() => {
     if (popped !== undefined) return;
-    const all = allMonitors;
+    const all = multimon;
     const of = popId;
     const out = away;
     const on = spread;
     let m: Tab['monitors'];
-    // What is remembered for the host, so that it can also be turned off back in the tab. Windows'
-    // own client only remembers: it takes the monitors as it connects.
-    if (all !== null && (external || (of !== null && conn.stage === 'open' && (on || !out)))) {
-      m = { on: all, toggle: () => (all
-        ? remember(false).then(() => (on && of !== null ? api.rdpWindowClose(of) : undefined)).catch((e) => (fileState.notice = String(e)))
-        : remember(true).then(takeMonitors)) };
+    // Also offered back in the tab, so that it can be turned off there. Windows' own client only
+    // notes the wish: it takes the monitors as it connects.
+    if (many && (external || (of !== null && conn.stage === 'open' && (on || !out)))) {
+      m = { on: all, toggle: () => {
+        setMonitors(!all);
+        if (!all) takeMonitors();
+        else if (on && of !== null) bringBack(of).catch((e) => (fileState.notice = String(e)));
+      } };
     }
     untrack(() => onmonitors?.(m));
   });
@@ -289,6 +314,8 @@
     remap = new Map(o.rdp.map((r) => [r.from, r.to]));
     acks.start(id);
     await tick();
+    // Minimized while attaching.
+    sight();
     follow();
     canvas.focus();
   }
@@ -314,6 +341,12 @@
       announced++;
       audio.close();
     } else {
+      // Back by the user's choice: this tab connects to one monitor again.
+      if (spread) {
+        if (!leaving) leftAt = Date.now();
+        wish(false);
+      }
+      leaving = false;
       spread = false;
       // As the window left them, before the size is worked out.
       if (now) {
@@ -336,7 +369,7 @@
     const out = away;
     const p = of === null || conn.stage !== 'open' ? undefined : {
       away: out,
-      toggle: () => (out ? api.rdpWindowClose(of) : api.rdpWindowOpen(of)).catch((e) => (fileState.notice = String(e))),
+      toggle: () => (out ? bringBack(of) : api.rdpWindowOpen(of)).catch((e) => (fileState.notice = String(e))),
     };
     untrack(() => onpopout?.(p));
   });
@@ -344,7 +377,9 @@
   /** What the RDP process was last told: a desktop nobody sees is not sent nor drawn. */
   let seen: boolean | undefined = true;
   function sight() {
-    const want = !locked && active;
+    // shortcut: monitor windows share the session, so one minimized must not stop the others;
+    // pausing when all are needs the backend to add them up.
+    const want = !locked && !covered && active && (monitor !== undefined || windowVisible());
     if (away || id === null || external || embed !== null || want === seen) return;
     seen = want;
     // The session may have just ended.
@@ -354,6 +389,8 @@
   $effect(() => {
     void active;
     void locked;
+    void covered;
+    void windowVisible();
     untrack(sight);
   });
 
@@ -450,6 +487,8 @@
     }
     if (bytes[0] === 13) {
       covered = bytes[4] === 1;
+      // The backend itself pauses and resumes the picture with this: tell it again.
+      seen = undefined;
       return;
     }
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -764,6 +803,11 @@
   });
 
   $effect(() => {
+    void place;
+    untrack(() => placeEmbed());
+  });
+
+  $effect(() => {
     // The question about a security key keeps the keyboard; the desktop gets it back after.
     if (active && keyboard && !away && !keyAsked && !covered && canvas && id !== null && !external && embed === null) {
       tick().then(() => {
@@ -782,7 +826,7 @@
   <RdpHandle enabled={conn.stage === 'open' && active && !locked && !away && !keyAsked && !external && embed === null}
     {scaling} {speed} slower={weak ? slower : null} bind:weakSeen oncombo={combo} onscaling={setScaling}
     onspeed={(s) => (askSpeed = s)} onescape={() => canvas.focus()} full={full || (popped !== undefined && spread)} shares={popped === undefined ? shares : windowShares} {onfull}
-    spread={popped !== undefined && spread} onmonitors={popped === undefined && allMonitors !== null && popId !== null ? () => remember(true).then(takeMonitors) : undefined}
+    spread={popped !== undefined && spread} onmonitors={popped === undefined && many && popId !== null ? () => { setMonitors(true); takeMonitors(); } : undefined}
     onback={popped === undefined ? undefined : () => api.rdpWindowClose(popped)}>
     <div class="screen" bind:this={box}>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -814,7 +858,7 @@
       {:else if away && popId !== null}
         <div class="external" role="status">
           <p><strong>{t('session.rdp.external')}</strong></p>
-          <button type="button" onclick={() => popId !== null && api.rdpWindowClose(popId).catch((e) => (fileState.notice = String(e)))}>{t('session.rdp.back')}</button>
+          <button type="button" onclick={() => popId !== null && bringBack(popId).catch((e) => (fileState.notice = String(e)))}>{t('session.rdp.back')}</button>
         </div>
       {/if}
     </div>

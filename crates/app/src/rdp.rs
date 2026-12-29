@@ -103,7 +103,7 @@ impl KnownCerts {
     /// be read is an error, never "unknown host" (that would turn into a first-use prompt);
     /// so are two different fingerprints for one server.
     pub fn lookup(&self, host: &str, port: u16) -> std::io::Result<Option<(usize, String)>> {
-        let wanted = Some((canonical(host), port));
+        let wanted = Some((tcp::canonical(host), port));
         let text = match std::fs::read_to_string(&self.0) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -188,20 +188,10 @@ impl KnownCerts {
     }
 }
 
-/// `host:port` as compared: see [`canonical`].
+/// `host:port` as compared: see [`tcp::canonical`].
 pub(crate) fn server_key(server: &str) -> Option<(String, u16)> {
     let (host, port) = server.rsplit_once(':')?;
-    Some((canonical(host), port.parse().ok()?))
-}
-
-/// One spelling per server, so that another spelling in the (synced) hosts file cannot pass
-/// for a server not seen before.
-fn canonical(host: &str) -> String {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.to_string(),
-        Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
-    }
+    Some((tcp::canonical(host), port.parse().ok()?))
 }
 
 /// `SHA256:` and 43 base64 characters (32 bytes, unpadded), as the RDP process writes it.
@@ -379,8 +369,6 @@ pub fn start_mstsc(launch: &mstsc::Launch<'_>) -> Result<Mstsc, String> {
     let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
     let (locked_tx, mut locked) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        // The windows minimized already: one the user restores is left restored.
-        let mut minimized = std::collections::HashSet::new();
         // A window may only appear later (still connecting), so it is looked for again.
         let mut look = tokio::time::interval(Duration::from_millis(500));
         look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -393,11 +381,12 @@ pub fn start_mstsc(launch: &mstsc::Launch<'_>) -> Result<Mstsc, String> {
                     cleanup.now();
                     cleaned = true;
                 }
-                Ok(()) = locked.changed() => minimized.clear(),
+                // Wakes the loop, so that a lock starts the looking below.
+                Ok(()) = locked.changed() => {}
                 _ = look.tick(), if *locked.borrow() => {
                     // Only our own child's windows: its id is not reused while we hold it.
                     if let Some(pid) = child.id() {
-                        mstsc::minimize_windows(pid, &mut minimized);
+                        mstsc::minimize_windows(pid);
                     }
                 }
                 _ = child.wait() => break,
@@ -827,6 +816,24 @@ mod tests {
         }
         k.learn("fe80::A", 3389, ONE).unwrap();
         assert_eq!(k.lookup("FE80:0::a", 3389).unwrap(), Some((2, ONE.into())));
+        k.learn("10.0.0.5", 3389, ONE).unwrap();
+        for other in [
+            "::ffff:10.0.0.5",
+            "[::FFFF:a00:5]",
+            "10.0.0.5.",
+            "0x0a000005",
+            "167772165",
+            "10.5",
+            "012.0.0.05",
+        ] {
+            assert!(k.lookup(other, 3389).unwrap().is_some(), "{other}");
+        }
+        for other in ["10.0.0.6", "10.0.0.+5", "10.0.0.256", "10.0.0.0.5"] {
+            assert_eq!(k.lookup(other, 3389).unwrap(), None, "{other}");
+        }
+        k.learn("fe80::1%eth0", 3389, ONE).unwrap();
+        assert!(k.lookup("fe80:0::1%ETH0", 3389).unwrap().is_some());
+        assert_eq!(k.lookup("fe80::1%eth1", 3389).unwrap(), None);
     }
 
     #[test]

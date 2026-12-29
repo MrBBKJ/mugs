@@ -10,9 +10,10 @@
 //! contexts, calls and buffers are limited. Commands may hold a PIN: never printed, and the copy
 //! this module keeps is wiped once sent to the card or refused (the PDU decoder's buffers are
 //! not). At the end every card left open is reset, so that a PIN entered for it is
-//! forgotten (one the server closed itself is left as the server asked).
+//! forgotten. One the server closed itself is left as the server asked, until the hosts file is
+//! locked or the session ends: then its reader is reset too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::mpsc::{channel, sync_channel};
@@ -51,6 +52,8 @@ const MAX_READERS: usize = 32;
 const MAX_ATR_MASKS: usize = 256;
 /// Length in a request: "as much as needed".
 const ANY_LENGTH: u32 = u32::MAX;
+/// Bytes of a reader's name or a cache entry's (PC/SC itself stops near 128).
+const MAX_NAME: usize = 256;
 
 type Req = DeviceControlRequest<Io>;
 type Output = Box<dyn esc::rpce::Encode>;
@@ -91,6 +94,10 @@ pub struct Cards {
     ended: Receiver<()>,
     /// The hosts file is locked: every call is refused.
     locked: Arc<AtomicBool>,
+    /// Set for the contexts there are now when they are let go: queued calls are not run.
+    over: Arc<AtomicBool>,
+    /// Readers of cards used and then left as they were (see [`watch_left`]).
+    left: Option<Sender<String>>,
 }
 
 struct Open {
@@ -125,12 +132,15 @@ impl Cards {
             alive: Some(alive),
             ended,
             locked,
+            over: Arc::default(),
+            left: None,
         }
     }
 
     /// The hosts file was locked: every context ends and its cards are reset (no PIN stays
     /// verified behind the lock screen). Waits still open are answered as cancelled.
     pub fn lock(&mut self) {
+        std::mem::take(&mut self.over).store(true, Ordering::Release);
         self.ending
             .extend(self.contexts.drain().map(|(_, c)| c.thread));
     }
@@ -147,6 +157,18 @@ impl Cards {
         let (calls, inbox) = sync_channel(MAX_CALLS);
         let (service, replies) = (Arc::clone(&self.service), self.replies.clone());
         let alive = self.alive.clone();
+        let (locked, over) = (Arc::clone(&self.locked), Arc::clone(&self.over));
+        let left = self.left.get_or_insert_with(|| {
+            let (tx, readers) = channel();
+            let (service, locked) = (Arc::clone(&self.service), Arc::clone(&self.locked));
+            let alive = self.alive.clone();
+            let _ = spawn(move || {
+                let _alive = alive;
+                watch_left(&*service, &locked, &readers);
+            });
+            tx
+        });
+        let left = left.clone();
         let refused = (req.clone(), self.replies.clone());
         let thread = spawn(move || {
             let _alive = alive;
@@ -162,6 +184,9 @@ impl Cards {
                         next: 0,
                         waits: Vec::new(),
                         replies,
+                        locked,
+                        over,
+                        left,
                     }
                     .run(&inbox);
                 }
@@ -227,6 +252,7 @@ impl Cards {
 
     /// Ends every thread; what they still have to say is for a channel that is gone.
     fn forget(&mut self) {
+        std::mem::take(&mut self.over).store(true, Ordering::Release);
         self.ending
             .extend(self.contexts.drain().map(|(_, c)| c.thread));
         self.started = None;
@@ -238,6 +264,7 @@ impl Drop for Cards {
     /// Gives the threads a moment to reset the cards left open: the process ends right after.
     fn drop(&mut self) {
         self.forget();
+        self.left = None;
         self.alive = None;
         let _ = self.ended.recv_timeout(Duration::from_secs(1));
     }
@@ -250,6 +277,94 @@ fn spawn(work: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle
         .stack_size(512 * 1024)
         .spawn(work)
         .ok()
+}
+
+/// `SCARD_UNPOWER_CARD`.
+const UNPOWER_CARD: u32 = 2;
+/// Tries after the session is over, [`LAST_PAUSE`] apart: `drop` waits a second for them.
+const LAST_TRIES: u32 = 8;
+const LAST_PAUSE: Duration = Duration::from_millis(100);
+
+/// Resets the cards the server used and closed without a reset, once the hosts file is locked or
+/// the session is over: no PIN stays verified on them.
+fn watch_left(service: &dyn Service, locked: &AtomicBool, readers: &Receiver<String>) {
+    let mut left = HashSet::new();
+    let mut tries = 0;
+    loop {
+        let over = match readers.recv_timeout(LOOK_EVERY) {
+            Ok(reader) => {
+                left.insert(reader);
+                false
+            }
+            Err(e) => e == RecvTimeoutError::Disconnected,
+        };
+        if (over || locked.load(Ordering::Acquire))
+            && !left.is_empty()
+            && let Ok(context) = service.establish()
+        {
+            // Kept until the reset is done, or the reader is gone.
+            left.retain(|reader: &String| {
+                // Shared (2), by T=0 or T=1 (3).
+                let reset = service
+                    .connect(context, reader, 2, 3)
+                    .and_then(|(card, _)| service.disconnect(card, scard::RESET_CARD));
+                // SCARD_E_NO_SMARTCARD, SCARD_W_REMOVED_CARD: a card pulled out keeps no PIN.
+                !matches!(reset, Ok(()) | Err(0x8010_000C | 0x8010_0069))
+                    && service
+                        .readers(context)
+                        .map_or(true, |there| there.contains(reader))
+            });
+            service.release(context);
+        }
+        if over {
+            tries += 1;
+            if left.is_empty() || tries >= LAST_TRIES {
+                return;
+            }
+            std::thread::sleep(LAST_PAUSE);
+        }
+    }
+}
+
+/// Cuts what is not used from a call; whether the rest is small enough to be queued or kept.
+fn trim(call: &mut Call) -> bool {
+    let name = |n: &str| n.len() <= MAX_NAME;
+    let states =
+        |s: &[esc::ReaderState]| s.len() <= MAX_READERS && s.iter().all(|s| name(&s.reader));
+    match call {
+        Call::GetStatusChangeCall(c) => states(&c.states),
+        Call::LocateCardsByAtrCall(c) => states(&c.states) && c.atr_masks.len() <= MAX_ATR_MASKS,
+        Call::ConnectCall(c) => name(&c.reader),
+        // Not looked at.
+        Call::ListReadersCall(c) => {
+            c.groups = Vec::new();
+            true
+        }
+        Call::GetDeviceTypeIdCall(c) => {
+            c.reader_name = String::new();
+            true
+        }
+        Call::TransmitCall(c) => {
+            c.send_pci.extra_bytes = Vec::new();
+            if let Some(pci) = &mut c.recv_pci {
+                pci.extra_bytes = Vec::new();
+            }
+            c.send_buffer.len() <= scard::MAX_APDU
+        }
+        // Neither is looked at: there is no cache.
+        Call::ReadCacheCall(c) => {
+            c.lookup_name = String::new();
+            c.common.card_uuid = Vec::new();
+            true
+        }
+        Call::WriteCacheCall(c) => {
+            c.lookup_name = String::new();
+            c.common.card_uuid = Vec::new();
+            c.common.data = Vec::new();
+            true
+        }
+        _ => true,
+    }
 }
 
 fn watch_start(
@@ -323,6 +438,13 @@ impl RdpdrBackend for Cards {
             self.replies.send(call.error_response(req, Code::NoService));
             return Ok(Vec::new());
         }
+        let mut call = call;
+        if !trim(&mut call) {
+            wipe(&mut call);
+            self.replies
+                .send(call.error_response(req, Code::InvalidParameter));
+            return Ok(Vec::new());
+        }
         let context = match &call {
             Call::AccessStartedEventCall(_) => {
                 self.when_started(req);
@@ -386,10 +508,14 @@ struct Worker {
     next: u32,
     waits: Vec<Wait>,
     replies: Replies,
+    locked: Arc<AtomicBool>,
+    over: Arc<AtomicBool>,
+    left: Sender<String>,
 }
 
 struct Card {
     card: scard::Card,
+    reader: String,
     /// Commands sent to it (the server asks, to see whether its own cache is still right).
     sent: u32,
 }
@@ -406,13 +532,22 @@ impl Worker {
     fn run(mut self, calls: &Receiver<(Req, Call)>) {
         let mut look = Instant::now();
         loop {
-            let next = if self.waits.is_empty() {
-                calls.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                calls.recv_timeout(look.saturating_duration_since(Instant::now()))
+            // Also while the session loop cannot say so (a reactivation that does not end).
+            if self.stopped() {
+                return self.cancel(calls);
+            }
+            let wait = match self.waits.is_empty() {
+                true => LOOK_EVERY,
+                false => look.saturating_duration_since(Instant::now()),
             };
-            match next {
-                Ok((req, call)) => {
+            match calls.recv_timeout(wait) {
+                Ok((req, mut call)) => {
+                    // Locked or let go while it waited here (or behind a call that took long).
+                    if self.stopped() {
+                        wipe(&mut call);
+                        self.replies.send(call.error_response(req, Code::Cancelled));
+                        continue;
+                    }
                     let last = req.io_control_code == Io::ReleaseContext;
                     self.call(req, call);
                     if last {
@@ -420,20 +555,30 @@ impl Worker {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    for w in std::mem::take(&mut self.waits) {
-                        let cancelled = w.call.error_response(w.req, Code::Cancelled);
-                        self.replies.send(cancelled);
-                    }
-                    return;
-                }
+                Err(RecvTimeoutError::Disconnected) => return self.cancel(calls),
             }
-            if Instant::now() >= look {
+            if !self.waits.is_empty() && Instant::now() >= look && !self.stopped() {
                 for w in std::mem::take(&mut self.waits) {
                     self.wait(w);
                 }
                 look = Instant::now() + LOOK_EVERY;
             }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.locked.load(Ordering::Acquire) || self.over.load(Ordering::Acquire)
+    }
+
+    /// Answers what waits and what is queued as cancelled; the cards are reset on drop.
+    fn cancel(&mut self, calls: &Receiver<(Req, Call)>) {
+        for w in std::mem::take(&mut self.waits) {
+            let cancelled = w.call.error_response(w.req, Code::Cancelled);
+            self.replies.send(cancelled);
+        }
+        for (req, mut call) in calls.try_iter() {
+            wipe(&mut call);
+            self.replies.send(call.error_response(req, Code::Cancelled));
         }
     }
 
@@ -623,7 +768,15 @@ impl Worker {
                     .map_err(code)?;
                 self.next = self.next.wrapping_add(1).max(1);
                 let handle = ScardHandle::new(self.id, self.next);
-                self.cards.insert(handle, Card { card, sent: 0 });
+                let reader = c.reader.clone();
+                self.cards.insert(
+                    handle,
+                    Card {
+                        card,
+                        reader,
+                        sent: 0,
+                    },
+                );
                 Ok(Box::new(esc::ConnectReturn::new(
                     Code::Success,
                     handle,
@@ -650,8 +803,13 @@ impl Worker {
                     // counted and reset at the end; closed, or gone with its reader, forgotten.
                     Io::Disconnect => {
                         let r = service.disconnect(card, c.disposition);
-                        if !matches!(r, Err(0x8010_0011 | 0x8010_0004)) {
-                            self.cards.remove(&c.handle);
+                        if !matches!(r, Err(0x8010_0011 | 0x8010_0004))
+                            && let Some(gone) = self.cards.remove(&c.handle)
+                            // Left (or ejected, which most readers cannot do): still powered.
+                            && !matches!(c.disposition, scard::RESET_CARD | UNPOWER_CARD)
+                            && gone.sent > 0
+                        {
+                            let _ = self.left.send(gone.reader);
                         }
                         r
                     }
@@ -918,6 +1076,8 @@ mod tests {
         done: Mutex<Vec<String>>,
         /// Holds `begin` (another program has the card).
         busy: Mutex<()>,
+        /// Another program holds the card: no new connection.
+        taken: Mutex<bool>,
     }
 
     impl Fake {
@@ -968,6 +1128,14 @@ mod tests {
             _: u32,
         ) -> scard::Result<(scard::Card, u32)> {
             assert_eq!(reader, YUBIKEY);
+            if *self.empty.lock().unwrap() {
+                self.note("connect to no card");
+                return Err(0x8010_000C);
+            }
+            if *self.taken.lock().unwrap() {
+                self.note("connect refused");
+                return Err(0x8010_000B);
+            }
             self.note("connect");
             Ok((scard::Card::fake(7), 2))
         }
@@ -1174,6 +1342,162 @@ mod tests {
             "reset: {done:?}"
         );
         assert!(!done.iter().any(|d| d.starts_with("transmit")), "{done:?}");
+    }
+
+    fn begin(handle: ScardHandle, disposition: u32) -> Call {
+        Call::HCardAndDispositionCall(esc::HCardAndDispositionCall {
+            handle,
+            disposition,
+        })
+    }
+
+    fn eventually(fake: &Fake, what: &str) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !fake.done.lock().unwrap().iter().any(|d| d == what) {
+            assert!(Instant::now() < until, "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_call_queued_before_the_lock_is_not_run() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        let busy = fake.busy.lock().unwrap();
+        cards
+            .handle_scard_call(req(Io::BeginTransaction), begin(handle, 0))
+            .unwrap();
+        cards
+            .handle_scard_call(req(Io::Transmit), transmit(handle, 258))
+            .unwrap();
+        // Locked and unlocked while the call before it still waits for the card.
+        cards.lock();
+        drop(busy);
+        eventually(&fake, "disconnect 1");
+        let done = fake.done.lock().unwrap().clone();
+        assert!(!done.iter().any(|d| d.starts_with("transmit")), "{done:?}");
+    }
+
+    #[test]
+    fn a_locked_file_resets_the_cards_without_the_session_loop() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        connect(&mut cards, context);
+        cards.locked.store(true, Ordering::Release);
+        eventually(&fake, "disconnect 1");
+    }
+
+    #[test]
+    fn a_card_left_after_use_is_reset_on_lock_and_at_the_end() {
+        // Left, and ejected.
+        for (lock, how) in [(true, 0), (false, 0), (true, 3)] {
+            let (fake, mut cards) = cards();
+            let context = open(&mut cards);
+            let handle = connect(&mut cards, context);
+            ask(&mut cards, Io::Transmit, transmit(handle, 258));
+            ask(&mut cards, Io::Disconnect, begin(handle, how));
+            ask(&mut cards, Io::ReleaseContext, context_call(context));
+            assert!(!fake.done.lock().unwrap().contains(&"disconnect 1".into()));
+            if lock {
+                cards.locked.store(true, Ordering::Release);
+                eventually(&fake, "disconnect 1");
+            } else {
+                drop(cards);
+                assert!(fake.done.lock().unwrap().contains(&"disconnect 1".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_that_failed_is_tried_again() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        ask(&mut cards, Io::Transmit, transmit(handle, 258));
+        ask(&mut cards, Io::Disconnect, begin(handle, 0));
+        *fake.taken.lock().unwrap() = true;
+        cards.locked.store(true, Ordering::Release);
+        eventually(&fake, "connect refused");
+        *fake.taken.lock().unwrap() = false;
+        eventually(&fake, "disconnect 1");
+    }
+
+    #[test]
+    fn a_card_pulled_out_is_not_tried_again() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        ask(&mut cards, Io::Transmit, transmit(handle, 258));
+        ask(&mut cards, Io::Disconnect, begin(handle, 0));
+        *fake.empty.lock().unwrap() = true;
+        cards.locked.store(true, Ordering::Release);
+        eventually(&fake, "connect to no card");
+        std::thread::sleep(LOOK_EVERY * 3);
+        let done = fake.done.lock().unwrap();
+        let tries = done.iter().filter(|d| *d == "connect to no card");
+        assert_eq!(tries.count(), 1);
+    }
+
+    #[test]
+    fn a_reader_that_is_gone_is_not_tried_again() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        ask(&mut cards, Io::Transmit, transmit(handle, 258));
+        ask(&mut cards, Io::Disconnect, begin(handle, 0));
+        *fake.taken.lock().unwrap() = true;
+        cards.locked.store(true, Ordering::Release);
+        eventually(&fake, "connect refused");
+        *fake.gone.lock().unwrap() = true;
+        let tries = || {
+            let done = fake.done.lock().unwrap();
+            done.iter().filter(|d| *d == "connect refused").count()
+        };
+        std::thread::sleep(LOOK_EVERY * 3);
+        let before = tries();
+        std::thread::sleep(LOOK_EVERY * 3);
+        assert_eq!(tries(), before);
+    }
+
+    #[test]
+    fn a_reset_that_failed_is_tried_again_at_the_end() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        ask(&mut cards, Io::Transmit, transmit(handle, 258));
+        ask(&mut cards, Io::Disconnect, begin(handle, 0));
+        ask(&mut cards, Io::ReleaseContext, context_call(context));
+        *fake.taken.lock().unwrap() = true;
+        let other = Arc::clone(&fake);
+        let free = std::thread::spawn(move || {
+            eventually(&other, "connect refused");
+            *other.taken.lock().unwrap() = false;
+        });
+        drop(cards);
+        free.join().unwrap();
+        assert!(fake.done.lock().unwrap().contains(&"disconnect 1".into()));
+    }
+
+    #[test]
+    fn too_long_names_and_commands_are_not_queued() {
+        let (fake, mut cards) = cards();
+        let context = open(&mut cards);
+        let handle = connect(&mut cards, context);
+        let long = "x".repeat(MAX_NAME + 1);
+        let (code, _) = ask(
+            &mut cards,
+            Io::GetStatusChangeW,
+            wait(context, &long, 0, u32::MAX),
+        );
+        assert_eq!(code, u32::from(Code::InvalidParameter));
+        let mut huge = transmit(handle, 258);
+        if let Call::TransmitCall(c) = &mut huge {
+            c.send_buffer = vec![0; scard::MAX_APDU + 1];
+        }
+        let (code, _) = ask(&mut cards, Io::Transmit, huge);
+        assert_eq!(code, u32::from(Code::InvalidParameter));
+        assert_eq!(*fake.done.lock().unwrap(), ["connect"]);
     }
 
     #[test]

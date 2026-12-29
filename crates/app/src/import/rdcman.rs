@@ -64,6 +64,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Parsed, String> {
     if broken {
         return Err(not_rdg());
     }
+    if super::crowded_xml(&text) {
+        return Err(not_rdg());
+    }
     let options = roxmltree::ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_XML_NODES,

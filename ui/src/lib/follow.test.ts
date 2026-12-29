@@ -30,7 +30,7 @@ test('one read at a time, and only the latest folder waits', async () => {
 test('a move by hand wins, and a locked screen reads nothing until later', async () => {
   const { f, reads, shown, state } = panel();
   f.reported('/a');
-  f.byHand(false);
+  f.byHand();
   await reads[0].done();
   state.locked = true;
   f.reported('/b');
@@ -59,13 +59,16 @@ test('an upload is asked about only in a folder that came from the terminal outp
   f.reported('/a');
   await reads[0].done();
   assert.ok(f.mustAsk('/a'));
-  f.byHand(true);
+  f.byHand();
+  f.shownByHand(true);
   assert.ok(f.mustAsk('/a'), 'refresh keeps it');
   f.trust('/a');
   assert.ok(!f.mustAsk('/a'));
   f.reported('/b');
   await reads[1].done();
-  f.byHand(false);
+  f.byHand();
+  assert.ok(f.mustAsk('/b'), 'pending or failed: the reported folder is still on screen');
+  f.shownByHand(false);
   assert.ok(!f.mustAsk('/b'), 'clicked');
   f.asked('/c');
   await reads[2].done();

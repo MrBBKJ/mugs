@@ -25,7 +25,8 @@
   });
 
   /** config.json, like the rest of this computer's settings. */
-  async function updateCheck(on: boolean) {
+  async function updateCheck(el: HTMLInputElement) {
+    const on = el.checked;
     error = '';
     try {
       await api.setUpdateCheck(on);
@@ -35,6 +36,8 @@
       await update.check();
       if (wanted === on) checked = on;
     } catch (e) {
+      // The saved choice, not the refused one (the look for a new version can fail after saving).
+      el.checked = !!wanted;
       error = String(e);
     }
   }
@@ -71,7 +74,8 @@
 
   <section class="set" aria-label={t('settings.about.info')}>
     <div class="set-row">
-      <span class="name">{t('settings.about.version')}<span class="sub" role="status">{news}</span></span>
+      <span class="name">{t('settings.about.version')}</span>
+      <span class="sub news" role="status">{news}</span>
       <span class="value">{#await version}…{:then v}{v}{/await}</span>
       {#if checked && update.version}
         <button type="button" title={t('main.update.title')} onclick={() => api.updateOpen().catch((e) => (error = String(e)))}>{t('settings.about.open')}</button>
@@ -79,11 +83,8 @@
     </div>
     <div class="set-row">
       <label class="name" for="about-update">{t('settings.update')}</label>
-      <select id="about-update" disabled={wanted === null} value={wanted ? 'on' : 'off'}
-        onchange={(e) => updateCheck(e.currentTarget.value === 'on')}>
-        <option value="on">{t('settings.update.on')}</option>
-        <option value="off">{t('settings.update.off')}</option>
-      </select>
+      <input id="about-update" type="checkbox" role="switch" disabled={wanted === null} checked={!!wanted}
+        onchange={(e) => updateCheck(e.currentTarget)} />
     </div>
     <div class="set-row">
       <span class="name">{t('settings.about.diagnostics')}</span>
@@ -99,9 +100,11 @@
   /* The sidebar's logo tile, larger. */
   .logo {
     flex: none; width: 48px; height: 48px; display: grid; place-items: center; border-radius: var(--radius-lg);
-    background: var(--accent); color: var(--on-accent);
+    background: var(--logo-bg, var(--accent)); color: var(--logo-ink, var(--on-accent));
   }
   h3 { margin: 0; font-size: var(--text-lg); font-weight: 600; }
   p { margin: 0; color: var(--fg-muted); }
-  .value { font-family: var(--font-ui); font-size: inherit; }
+  .set-row > .name { flex: 1 0 auto; }
+  .news { min-width: 0; overflow-wrap: anywhere; }
+  .value { flex: none; font-family: var(--font-ui); font-size: inherit; }
 </style>

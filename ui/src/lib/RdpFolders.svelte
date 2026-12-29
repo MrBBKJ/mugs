@@ -69,6 +69,7 @@
   .what { flex: 1 1 14ch; display: grid; min-width: 0; overflow-wrap: anywhere; }
   code { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--fg-muted); }
   select { width: auto; }
+  select, button { height: var(--control-h); }
   .add { justify-self: start; display: inline-flex; align-items: center; gap: var(--space-2); }
   .error { margin: 0; color: var(--danger); font-size: var(--text-help); overflow-wrap: anywhere; }
 </style>

@@ -127,6 +127,16 @@ export interface EffectiveView {
 }
 /** A copy of the hosts file kept on this device. */
 export interface CopyView { which: string; savedBy: string; savedAt: number; hosts: number }
+/** An earlier version of the hosts file. `savedBy`, `hosts` null: it cannot be read.
+ *  The names: what restoring it would bring back, remove and change; `rest` and on as in
+ *  `ConflictView` (`from`, `ours`: now; `to`, `theirs`: the copy). */
+export interface BackupView {
+  which: 'bak1' | 'bak2' | 'bak3'; savedAt: number; savedBy: string | null; hosts: number | null;
+  returns: string[]; disappears: string[]; changes: string[];
+  rest: string[]; restChanges: ImportChange[]; folders: HostConflict[]; more: boolean;
+  /** The two versions compared, handed back to restore; null: the copy cannot be opened. */
+  seen: string | null;
+}
 /** A remembered server key; `fingerprint` null: the line cannot be read. */
 export interface KnownKey {
   /** `ca`: a trusted certificate authority (`host`: its pattern). */
@@ -160,6 +170,8 @@ export interface Status {
   path: string; exists: boolean; backups: boolean; unlocked: boolean; inAppFolder: boolean;
   /** Copying the previous version's data failed at this start. */
   migrationError: string | null;
+  /** Grows when an unlock ended the sessions (another vault than the locked one). */
+  sessionsEpoch?: number;
 }
 export interface TreeNode {
   id: string;
@@ -174,6 +186,8 @@ export interface TreeNode {
   hasNotes: boolean;
   /** Has a Proxmox API address: its machines can be listed. */
   proxmox: boolean;
+  /** Linked to a machine on a Proxmox server. */
+  proxmoxLinked: boolean;
   children: TreeNode[];
 }
 /** What empty fields fall back to, for each group (the editor follows the protocol picked).
@@ -314,6 +328,8 @@ export interface Snippet {
   approved: boolean;
   /** Of this version; `snippetApprove` takes it back. */
   digest: string;
+  /** Of the file it was read from; `snippetSave` takes it back. */
+  version: number;
 }
 /** What goes into an export file. `nodes`: ids of the picked hosts and folders, `null` all, `[]` none. */
 export interface ExportPick {
@@ -404,7 +420,7 @@ export const MAX_SNIPPET_TEXT = 4096;
 /** Windows' own client and what of this computer an RDP server gets, approved like port forwarding. */
 /** A graphics card and the GStreamer plugin it needs for video in RDP (Linux only). */
 export interface GraphicsCard { name: string; plugin: string; present: boolean; package: string; command: string | null }
-export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers' | 'vnc-account' | 'rdp-without-nla';
+export type RdpResource = 'rdp-client' | 'smart-cards' | 'drives' | 'printers' | 'vnc-account' | 'vnc-clipboard' | 'rdp-without-nla';
 /** A folder of this computer the built-in RDP client shows the server as a drive. */
 export interface RdpFolder { name: string; path: string; write: boolean }
 
@@ -412,7 +428,9 @@ export interface RdpFolder { name: string; path: string; write: boolean }
 export type OpenError =
   /** Also the built-in RDP client's certificate (`keyType` "Certyfikat"). `keyType`: "ED25519", "RSA", "ECDSA"…;
    * `address`: `address:port` of this hop (IPv6 in brackets). */
-  | { kind: 'unknownHostKey'; host: string; hostId: string; fingerprint: string; keyType: string; address: string }
+  | { kind: 'unknownHostKey'; host: string; hostId: string; fingerprint: string; keyType: string; address: string;
+    /** SSH: another entry with this address and port has a different key pinned. */
+    otherKey: boolean }
   | { kind: 'hostKeyChanged'; host: string; fingerprint: string; line: number; userFile?: boolean }
   | { kind: 'authFailed'; host: string; hostId: string; triedPassword: boolean; note?: string | null }
   | { kind: 'keyPassphrase'; host: string; hostId: string; wrong: boolean }
@@ -452,6 +470,8 @@ export interface OpenOptions {
   rows: number;
   /** RDP: desktop scale factor in percent (HiDPI). */
   scale?: number;
+  /** RDP, Windows' own client: the desktop takes every monitor (this tab only). */
+  multimon?: boolean;
   /** Number of this connect, for `cancelOpen`. */
   attempt?: number;
   /** SSH: the server asks something at login; answered with `answerLogin`. */
@@ -546,6 +566,8 @@ export type FileEvent =
   | { kind: 'foreign' }
   /** Another (newer) program version wrote the file: changes paused, nothing overwritten. */
   | { kind: 'otherVersion' }
+  /** Copies on this computer are still sealed with a password replaced elsewhere. */
+  | { kind: 'oldCopies'; count: number }
   /** The window is closing with sessions open: ask, then `appQuit`. */
   | { kind: 'quitAsked'; sessions: number }
   /** Files dropped on the window at `x`, `y` (CSS pixels). */
@@ -644,6 +666,10 @@ export const api = {
   diagnostics: () => call<string>('diagnostics_report'),
   isFullscreen: () => (inTauri ? getCurrentWindow().isFullscreen() : call<boolean>('window_is_fullscreen')),
   setFullscreen: (on: boolean) => (inTauri ? getCurrentWindow().setFullscreen(on) : call<void>('window_set_fullscreen', { on })),
+  /** The backend says this window (no other) was minimized or restored. */
+  onMinimized: (on: (minimized: boolean) => void) => {
+    if (inTauri) invoke('minimized_events', { events: new Channel<boolean>(on) }).catch((e) => console.error(e));
+  },
   status: () => call<Status>('vault_status'),
   create: (password: string) => call<void>('vault_create', { password }),
   /** `acceptOld`: open even a file sealed with a password this device knows was replaced. */
@@ -651,7 +677,10 @@ export const api = {
   /** After a failed unlock: copies on this device that open with this password (main file damaged). */
   vaultCopies: (password: string) => call<CopyView[]>('vault_copies', { password }),
   /** Makes that copy the main file again (the damaged one is kept aside) and unlocks. */
-  restoreCopy: (password: string, which: string) => call<void>('vault_restore', { password, which }),
+  restoreCopy: (password: string, which: string, acceptOld = false) => call<void>('vault_restore', { password, which, acceptOld }),
+  /** Earlier versions of the open file, newest first (Ustawienia). */
+  vaultBackups: () => call<BackupView[]>('vault_backups'),
+  restoreBackup: (password: string, which: BackupView['which'], seen: string) => call<void>('vault_restore_backup', { password, which, seen }),
   /** Keys added for this vault file (also while locked). */
   yubikeyList: () => call<YubiKeyView[]>('yubikey_list'),
   /** Server keys this program remembers (needs the file unlocked). */
@@ -663,7 +692,7 @@ export const api = {
    *  touches the key). Returns its serial. */
   yubikeyAdd: (password: string) => call<number>('yubikey_add', { password }),
   yubikeyRemove: (serial: number) => call<void>('yubikey_remove', { serial }),
-  unlockYubikey: () => call<void>('vault_unlock_yubikey'),
+  unlockYubikey: (acceptOld = false) => call<void>('vault_unlock_yubikey', { acceptOld }),
   lock: () => call<void>('vault_lock'),
   tree: () => call<TreeNode[]>('tree'),
   proxmoxSettings: (host: string) => call<ProxmoxSettings>('proxmox_settings', { host }),
@@ -762,6 +791,14 @@ export const api = {
     // Refused (the session ended, the file is locked): the keys are dropped.
     return call<void>('session_write', { id, data }).catch(() => {});
   },
+  /** What the server would read instead of `text` (the session's encoding), or null when as shown. */
+  asSent: (id: number, text: string) => call<string | null>('session_as_sent', { id, text }),
+  /** Text the user was shown (saved command, key map): written only if the session's
+   *  encoding sends it exactly so, else rejects with the reason. */
+  sendShown: (id: number, text: string) => {
+    if (text.includes('\r')) window.dispatchEvent(new CustomEvent('mugs-entered', { detail: id }));
+    return call<void>('session_send_shown', { id, text });
+  },
   /** The OS clipboard text (WKWebView does not let the page read it); rejects when there is none. */
   clipboardText: () => call<string>('clipboard_text'),
   /** Puts text on the OS clipboard (the page's own write is refused in WKWebView without a fresh gesture). */
@@ -804,6 +841,11 @@ export const api = {
   /** Where a download goes, asked (if not set) when it is queued; `null`: cancelled. */
   /** The folder of the terminal's shell, read on the server (Linux); `null`: it cannot say. */
   sftpCwd: (id: number) => call<string | null>('sftp_cwd', { id }),
+  /** `dir`, `from`, `name`: the server's bytes (base64); `name` of mkdir and `to`: as typed. */
+  sftpMkdir: (id: number, dir: string, name: string) => call<null>('sftp_mkdir', { id, dir, name }),
+  sftpRename: (id: number, dir: string, from: string, to: string) => call<null>('sftp_rename', { id, dir, from, to }),
+  /** A folder only when empty. */
+  sftpRemove: (id: number, dir: string, name: string) => call<null>('sftp_remove', { id, dir, name }),
   sftpPickDownload: (id: number) => call<number | null>('sftp_pick_download', { id }),
   sftpDownload: (id: number, batch: number, dir: string, names: string[], onProgress: (p: SftpProgress) => void) => {
     const progress = inTauri ? new Channel<SftpProgress>(onProgress) : { onmessage: onProgress };
@@ -830,13 +872,13 @@ export const api = {
   addonAction: (session: number, id: string, view: string, action: string, row: string | null, params: string[]) =>
     call<string | null>('addon_action', { session, id, view, action, row, params }),
   snippets: () => call<Snippet[]>('snippets_get'),
-  snippetSave: (snippet: Omit<Snippet, 'id' | 'approved' | 'digest'> & { id: string | null }) => call<string>('snippet_save', { snippet }),
+  snippetSave: (snippet: Omit<Snippet, 'id' | 'approved' | 'digest' | 'version'> & { id: string | null; version?: number }) => call<string>('snippet_save', { snippet }),
   snippetApprove: (id: string, digest: string) => call<void>('snippet_approve', { id, digest }),
   snippetDelete: (id: string) => call<void>('snippet_delete', { id }),
   rdpCombo: (id: number, combo: RdpCombo) => call<void>('rdp_combo', { id, combo }),
   /** The session connects again; the host's saved mode stays. */
   rdpQuality: (id: number, speed: RdpSpeed) => call<void>('rdp_quality', { id, speed }),
-  // Kept in this computer's settings, saved at once; they apply from the next connection.
+  // Kept in this computer's settings, saved at once; removing or narrowing one ends the sessions that have it.
   rdpFolders: (host: string) => call<RdpFolder[]>('rdp_folders', { host }),
   /** The system's folder dialog (opened by the backend); cancelled: the list as it was. */
   rdpFolderAdd: (host: string, write: boolean) => call<RdpFolder[]>('rdp_folder_add', { host, write }),
@@ -859,9 +901,8 @@ export const api = {
   /** The built-in client's desktop in a window of its own (brought to the front if it has one). */
   rdpWindowOpen: (id: number) => call<void>('rdp_window_open', { id }),
   rdpWindowClose: (id: number) => call<void>('rdp_window_close', { id }),
-  /** Whether the host's desktop takes every monitor of this computer; `null`: there is one. */
-  rdpMonitors: (host: string) => call<boolean | null>('rdp_monitors', { host }),
-  setRdpMonitors: (host: string, all: boolean) => call<void>('settings_rdp_monitors', { host, all }),
+  /** Whether this computer has several monitors. */
+  rdpMonitors: () => call<boolean>('rdp_monitors'),
   /** The desktop over every monitor, a full screen window on each (`rdpWindowClose` ends it). */
   rdpMonitorsOpen: (id: number) => call<void>('rdp_monitors_open', { id }),
   /** Called by that window: the session's picture comes to `onData` from now on. */

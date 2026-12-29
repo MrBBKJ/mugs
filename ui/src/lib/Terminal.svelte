@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { coalesce } from './coalesce';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { SearchAddon } from '@xterm/addon-search';
@@ -22,12 +23,12 @@
   import { MAC, comboOf, shortcuts } from './shortcuts.svelte';
   import TerminalSearch from './TerminalSearch.svelte';
   import WarningBar from './WarningBar.svelte';
-  import FilesPanel from './FilesPanel.svelte';
+  import FilesPanel, { type PanelMenu } from './FilesPanel.svelte';
   import AddonView from './AddonView.svelte';
   import { addonHost, isAddonHost, type AddonRun } from './addons';
   import { t } from './i18n';
 
-  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, onbroadcast, onoutput, onbell, onfiles, addons = [], onaddons, onrun, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
+  let { host, active, keyboard = active, onstatus, ongiveup, onopened, onlook, onlog, onwriter, onreconnect, peersAsSent, onbroadcast, onoutput, onbell, onfiles, onfilemenu, addons = [], onaddons, onrun, onsize, name = 'sesja', locked = false, trusted = false, ontrust }: {
     host: string;
     /** Shown (alone or in a split pane). */
     active: boolean;
@@ -42,17 +43,21 @@
     /** Session logging, for the tab menu. */
     onlog?: (log: { on: boolean; toggle: () => void }) => void;
     /** Gives the parent a way to type into this session (writing to several panes at once). */
-    onwriter?: (write: (data: string, paste?: boolean) => void) => void;
+    onwriter?: (write: (data: string, how?: 'paste' | 'exact') => void, asSent: (text: string) => Promise<string | null>) => void;
     /** "Połącz ponownie" in the tab menu: the same terminal, its history kept. */
     onreconnect?: (again: () => void) => void;
     /** Set while this pane's typing should also go to the other panes. A paste goes as text, so
      *  each pane wraps it its own way (bracketed paste). */
-    onbroadcast?: (data: string, paste?: boolean) => void;
+    onbroadcast?: (data: string, how?: 'paste' | 'exact') => void;
+    /** With `onbroadcast`: what each of those other panes' servers would read of a paste. */
+    peersAsSent?: (text: string) => Promise<string | null>[];
     /** Output arrived / the server rang the bell (activity marks on the tab). */
     onoutput?: () => void;
     onbell?: () => void;
     /** SSH: the file panel (SFTP), for the tab bar and the tab menu. */
     onfiles?: (files: { open: boolean; toggle: () => void }) => void;
+    /** The right-click menu of the file panel. */
+    onfilemenu: (menu: PanelMenu) => void;
     /** Allowed addons (SSH), and their panel for the tab bar. */
     addons?: Addon[];
     onaddons?: (panel: { session: number; open: boolean; toggle: () => void }) => void;
@@ -253,7 +258,7 @@
       term.parser.registerCsiHandler({ prefix: '?', final }, (params) => {
         if (columnSwitch && params.includes(3)) {
           wide = final === 'h';
-          setTimeout(layout);
+          relayout();
         }
         // At a new login xterm.js's switch would reset the terminal, history and all.
         // shortcut: other modes in the same sequence are lost with it.
@@ -330,7 +335,7 @@
     }, { capture: true });
     term.onResize(({ cols, rows }) => {
       onsize?.(cols, rows);
-      if (id !== null) api.resize(id, cols, rows);
+      resize();
     });
     const observer = new ResizeObserver(() => layout());
     observer.observe(box);
@@ -352,8 +357,14 @@
     };
   });
 
+  // A server can switch 80/132 columns without end: one layout and one resize wait at a time.
+  const relayout = coalesce(() => layout());
+  const resize = coalesce(() => { if (id !== null) api.resize(id, term.cols, term.rows); }, 50);
+
   onDestroy(() => {
     turn++;
+    relayout.cancel();
+    resize.cancel();
     clearTimeout(loginTimer);
     audio?.close().catch(() => {});
     acks.stop();
@@ -560,27 +571,63 @@
     }
   }
 
+  /** Text the user was shown: refused when this session's encoding would change it. */
+  let refused = '';
+  function sendShown(data: string) {
+    if (id !== null) api.sendShown(id, data).then(
+      () => { if (toolbarError === refused) toolbarError = ''; },
+      (e) => (toolbarError = refused = String(e)),
+    );
+  }
+  /** What this pane's server would read instead of `text` (its encoding), or null. */
+  async function asSent(text: string) {
+    return id === null ? null : api.asSent(id, text.replace(/\r?\n/g, '\r'));
+  }
   /** A paste in progress (shared as text by `pasteNow`, not as the bytes xterm.js makes of it). */
   let pasting = false;
-  function pasteNow(text: string) {
-    // Ctrl+Shift+V is a key press too: the paste must not go out twice.
+  /** Into this pane only (xterm.js wraps it for bracketed paste). */
+  function pasteHere(text: string) {
     pasting = true;
     term.paste(text);
     pasting = false;
-    onbroadcast?.(text, true);
+  }
+  function pasteNow(text: string) {
+    // Ctrl+Shift+V is a key press too: the paste must not go out twice.
+    pasteHere(text);
+    onbroadcast?.(text, 'paste');
   }
 
-  /** A paste waiting for a yes (several lines, or control characters). */
+  /** A paste waiting for a yes (several lines, control characters, or changed by the encoding). */
   let pasteAsk = $state<{ text: string; question: string; preview: string; remember: boolean; shared: boolean } | null>(null);
+  /** The encodings are being asked about a paste: another one must not overtake it. */
+  let checking = false;
   /** Every paste goes through here: Ctrl+Shift+V, the key map's "Wklej", the browser's paste. */
-  function paste(text: string) {
-    if (!text || id === null) return;
+  async function paste(text: string) {
+    if (!text || id === null || checking) return;
+    const at = id;
     const shared = !!onbroadcast;
-    const why = pasteCheck(text, { ask: pasteSetting.ask, trusted, shared });
+    let read: string[];
+    checking = true;
+    try {
+      const all = await Promise.all([asSent(text), ...(peersAsSent?.(text) ?? [])]);
+      read = [...new Set(all.filter((s) => s != null))];
+    } catch (e) {
+      toolbarError = String(e);
+      return;
+    } finally {
+      checking = false;
+    }
+    if (id !== at) return;
+    // Typing to several panes was turned on meanwhile: those were not asked.
+    if (onbroadcast && !shared) return paste(text);
+    const changed = read.length > 0;
+    const why = pasteCheck([text, ...read].join(''), { ask: pasteSetting.ask, trusted, shared, changed });
     if (!why) return pasteNow(text);
-    const question = why === 'control' ? t('session.paste.text') : t('session.paste.lines', { n: text.match(/\r\n|\r|\n/g)!.length });
+    const question = why === 'control' ? t('session.paste.text') : why === 'changed' ? t('session.paste.asSent')
+      : t('session.paste.lines', { n: text.match(/\r\n|\r|\n/g)!.length });
+    const preview = (changed ? read : [text]).map((s) => pastePreview(s, 200, 2000)).join('\n\n');
     // While typing to several panes the answer is always wanted: no box to stop asking.
-    pasteAsk = { text, question, preview: pastePreview(text, 200, 2000), remember: why === 'lines' && !shared, shared };
+    pasteAsk = { text, question, preview, remember: why === 'lines' && !shared, shared };
   }
   function pasteAnswer(yes: boolean, remember: boolean) {
     const { text, shared } = pasteAsk ?? {};
@@ -607,10 +654,13 @@
         const modes = { appCursor: term.modes.applicationCursorKeysMode, appKeypad: term.modes.applicationKeypadMode };
         const text = actionText(a, modes, udk.keys);
         if (text && id !== null) {
-          api.write(id, text);
+          // A key map's own text is what the user approved; key sequences are the terminal's.
+          const how = a.kind === 'send' ? 'exact' : undefined;
+          if (how) sendShown(text);
+          else api.write(id, text);
           // Keys this server programmed (DECUDK) stay with it: their text is the server's
           // choice, not the user's, so it is never typed into the other panes (audit run-2).
-          if (!(a.kind === 'terminal' && a.key.startsWith('udk-'))) onbroadcast?.(text);
+          if (!(a.kind === 'terminal' && a.key.startsWith('udk-'))) onbroadcast?.(text, how);
         }
       }
     }
@@ -697,7 +747,14 @@
   $effect(() => { if (opened?.protocol === 'ssh') onfiles?.({ open: side === 'files', toggle: () => (side = side === 'files' ? null : 'files') }); });
   $effect(() => { if (opened?.protocol === 'ssh') onaddons?.({ session: opened.id, open: side === 'addons', toggle: () => (side = side === 'addons' ? null : 'addons') }); });
   // A paste shared from another pane was already confirmed there.
-  $effect(() => { if (opened) onwriter?.((d, paste) => id !== null && (paste ? term.paste(d) : api.write(id, d))); });
+  $effect(() => {
+    if (opened) onwriter?.((d, how) => {
+      if (id === null) return;
+      if (how === 'paste') pasteHere(d);
+      else if (how === 'exact') sendShown(d);
+      else api.write(id, d);
+    }, asSent);
+  });
 
 </script>
 
@@ -724,7 +781,7 @@
     <div class={['term', { flash: flashing }]} bind:this={box}></div>
     {#if finding}<TerminalSearch {search} onclose={() => { finding = false; term.focus(); }} />{/if}
     <!-- Not of a lost session; a new one reads its folder afresh. -->
-    {#if side === 'files' && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
+    {#if side === 'files' && opened && conn.stage === 'open'}{#key opened.id}<FilesPanel id={opened.id} cwd={reported} {locked} onmenu={onfilemenu} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
     {#if side === 'addons' && addons.length && opened && conn.stage === 'open'}{#key opened.id}<AddonView session={opened.id} {addons} {active} {locked} onterminal={runTerminal} onclose={() => { side = null; term.focus(); }} />{/key}{/if}
   </div>
   {#if review}

@@ -10,7 +10,7 @@
 //! Files dragged into the page (Windows, macOS) come with no path: the page offers their names
 //! and sizes ([`sftp_offer`]) and sends a file's bytes when the upload asks ([`sftp_chunk`]).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -83,7 +83,10 @@ pub struct Slot {
     /// Where the bytes of the page's file being sent now go.
     feed: Mutex<Option<Feed>>,
     /// Server files the user was asked about replacing, by batch: only they are cut.
-    asked: Mutex<Vec<(u64, HashSet<Vec<u8>>)>>,
+    asked: Mutex<Vec<(u64, Approved)>>,
+    /// Listed files over `MAX_UNSIZED` (full path, size): what the user saw, so only these
+    /// raise the cap of a download.
+    huge: Mutex<HashMap<Vec<u8>, u64>>,
     /// Raised to stop the transfer in progress.
     cancel: AtomicU64,
     busy: AtomicBool,
@@ -97,6 +100,10 @@ pub struct Slot {
     /// One add-on command at a time on this session ([`crate::addons`]).
     pub(crate) addon: tokio::sync::Mutex<()>,
 }
+
+/// The server paths the user was asked about, each with the file it led to then (itself if
+/// it was not a link).
+type Approved = HashMap<Vec<u8>, Vec<u8>>;
 
 /// A local file or folder waiting to be sent.
 struct Item {
@@ -510,6 +517,10 @@ async fn list(raw: &RawSftpSession, charset: Charset, path: &[u8]) -> Result<Lis
     let mut asked = 0;
     let until = tokio::time::Instant::now() + Duration::from_secs(REQUEST_SECS);
     for (name, mut dir, link, mut attrs) in entries {
+        // A link's own length is not the file's.
+        if link {
+            attrs.size = None;
+        }
         if link && asked < 300 {
             asked += 1;
             let target = tokio::time::timeout_at(until, raw.stat(abs.join(&name))).await;
@@ -621,10 +632,39 @@ pub async fn sftp_list(
     let (slot, raw) = session(&sessions, id).await?;
     let charset = slot.charset.expect("checked in session");
     match list(&raw, charset, &path).await {
-        Ok(l) => Ok(l),
+        Ok(l) => {
+            remember_huge(&slot, &l);
+            Ok(l)
+        }
         Err(e) => {
             forget_if_broken(&slot, &e).await;
             Err(error(e))
+        }
+    }
+}
+
+/// See [`Slot::huge`].
+fn remember_huge(slot: &Slot, l: &Listing) {
+    let mut huge = slot.huge.lock().unwrap_or_else(PoisonError::into_inner);
+    for e in &l.entries {
+        let (Ok(dir), Ok(name)) = (unb64(&l.path), unb64(&e.raw)) else {
+            continue;
+        };
+        let path = SftpString::from(dir).join(name).into_bytes();
+        // A link not asked about: the user saw no size, so the one at the download counts.
+        let size = if e.link && !e.dir {
+            e.size.or(Some(u64::MAX))
+        } else {
+            e.size
+        };
+        match size.filter(|&s| s > MAX_UNSIZED) {
+            Some(size) if huge.len() < MAX_ENTRIES => {
+                huge.insert(path, size);
+            }
+            // Listed again as smaller: the old allowance goes.
+            _ => {
+                huge.remove(&path);
+            }
         }
     }
 }
@@ -818,16 +858,20 @@ async fn download_one(
 ) -> Res<PathBuf> {
     let partial = Mutex::default();
     let local = crate::rdp_files::incoming_usable_name(name);
-    download_into(raw, remote, dir, &local, on, progress, &partial).await
+    let cap = u64::MAX;
+    download_into(raw, remote, dir, &local, cap, on, progress, &partial).await
 }
 
 /// Saves the server file `remote` into `dir` as `local` (a name already made safe; a new file
 /// only). The file is removed when it does not finish. `partial`: holds it while it is written.
+/// `cap`: a file larger than that by the server's `stat` is not downloaded (never saved cut).
+#[allow(clippy::too_many_arguments)]
 async fn download_into(
     raw: &RawSftpSession,
     remote: SftpString,
     dir: &Path,
     local: &str,
+    cap: u64,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     partial: &Mutex<Option<PathBuf>>,
@@ -837,10 +881,18 @@ async fn download_into(
         .await
         .ok()
         .and_then(|a| a.attrs.size);
+    // A file listed above 64 GB that has grown since (a log, a disk image) is saved as far as the
+    // list showed: refusing it would refuse it on every try.
+    if cap <= MAX_UNSIZED && size.is_some_and(|n| n > cap) {
+        return Err(tr!(
+            "Plik „{local}” jest większy, niż pokazywała lista. Odśwież listę i pobierz ponownie.",
+            "The file “{local}” is larger than the list showed. Refresh the list and download it again."
+        ));
+    }
     // The file as it was at `stat` (as the RDP sibling: never past the size given); a growing
     // file is cut there. shortcut: no size (or 0, e.g. /proc files) reads to the end, bounded
     // only by MAX_UNSIZED; refuse or cap harder if a server is seen abusing that.
-    let limit = size.filter(|&n| n > 0).unwrap_or(u64::MAX);
+    let limit = size.filter(|&n| n > 0).map_or(u64::MAX, |n| n.min(cap));
     let handle = raw
         .open(remote, OpenFlags::READ, FileAttributes::empty())
         .await
@@ -934,7 +986,7 @@ pub struct Downloaded {
 }
 
 /// The safe name of what lies `depth` folders down in a downloaded folder, by the rules of
-/// folders copied over RDP: inside one only `.git` and `.hg` (a tool takes them as its settings)
+/// folders copied over RDP: inside one only `TOOL_FOLDERS` (a tool takes them as its settings)
 /// lose their dot, and `HEAD` gets `_` (beside `objects` and `refs` it makes a repository).
 fn tree_name(depth: usize, name: &str) -> String {
     use crate::rdp_files::incoming_usable_name as safe;
@@ -942,7 +994,8 @@ fn tree_name(depth: usize, name: &str) -> String {
     if let Some(rest) = last.strip_prefix('.').filter(|_| depth > 0) {
         // Made safe without the dot, so that putting it back cannot give `.` or `..`.
         let rest = safe(rest);
-        if !["git", "hg"].iter().any(|t| rest.eq_ignore_ascii_case(t)) {
+        let tools = crate::rdp_files::TOOL_FOLDERS;
+        if !tools.iter().any(|t| rest.eq_ignore_ascii_case(&t[1..])) {
             return format!(".{rest}");
         }
     }
@@ -1018,11 +1071,7 @@ async fn remote_tree(
             .await
             .is_ok_and(|a| a.attrs.file_type().is_dir());
         nodes.push(Node {
-            local: if is_dir {
-                tree_name(0, &name)
-            } else {
-                crate::rdp_files::incoming_usable_name(&name)
-            },
+            local: tree_name(0, &name),
             remote,
             parent: None,
             rel: name,
@@ -1103,6 +1152,8 @@ async fn download_tree(
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut FileProgress<'_>,
     partial: &Mutex<Option<PathBuf>>,
+    // The most a picked file may write; more only as far as the list showed (`Slot::huge`).
+    (most, huge): (u64, &HashMap<Vec<u8>, u64>),
 ) -> Res<usize> {
     let count = nodes.iter().filter(|n| !n.dir).count();
     // Bytes that really came from folders: the sizes in a listing are only the server's word.
@@ -1121,6 +1172,13 @@ async fn download_tree(
                     )
                 });
             }
+            // A picked file: its own limit, whatever size the server gives now.
+            let cap = match node.parent {
+                Some(_) => u64::MAX,
+                None => huge
+                    .get(node.remote.as_bytes())
+                    .map_or(most, |&size| size.max(most)),
+            };
             let mut seen = 0u64;
             let mut report = |done: u64, size| {
                 if node.parent.is_some() {
@@ -1142,6 +1200,7 @@ async fn download_tree(
                 node.remote.clone(),
                 into,
                 &node.local,
+                cap,
                 &on,
                 &mut report,
                 partial,
@@ -1232,7 +1291,14 @@ pub async fn sftp_download(
     let result = async {
         let mut look = |folder: &str| report(Path::new(folder), 0, 0, 0, None);
         let (nodes, mut skipped) = remote_tree(&raw, charset, &dir, &names, &on, &mut look).await?;
-        let saved = download_tree(&raw, &nodes, local, &on, &mut report, &slot.partial).await?;
+        let huge = slot
+            .huge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let limit = (MAX_UNSIZED, &huge);
+        let saved =
+            download_tree(&raw, &nodes, local, &on, &mut report, &slot.partial, limit).await?;
         if skipped.len() > SHOWN_EXISTS {
             skipped[SHOWN_EXISTS] = "…".into();
         }
@@ -1489,7 +1555,7 @@ async fn upload_one(
     local: &Path,
     picked: Option<(u64, u64)>,
     remote: SftpString,
-    replace: bool,
+    approved: Option<&[u8]>,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<()> {
@@ -1510,7 +1576,7 @@ async fn upload_one(
         .into());
     }
     let size = meta.len();
-    upload_from(raw, &mut file, size, false, remote, replace, on, progress).await
+    upload_from(raw, &mut file, size, false, remote, approved, on, progress).await
 }
 
 /// The next bytes of the file, stopping meanwhile when told to. `idle`: the longest wait.
@@ -1546,7 +1612,8 @@ async fn upload_from(
     size: u64,
     page: bool,
     remote: SftpString,
-    replace: bool,
+    // `Some`: replacing was agreed to, of this file and no other (see `Approved`).
+    approved: Option<&[u8]>,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Res<()> {
@@ -1568,10 +1635,19 @@ async fn upload_from(
     if page && n == 0 && size > 0 {
         return Err(cut_short());
     }
-    let old = if replace {
-        replaced(raw, &remote).await?
-    } else {
-        None
+    let old = match approved {
+        Some(agreed) => {
+            let old = replaced(raw, &remote).await?;
+            if old.as_ref().is_some_and(|(to, _)| to.as_bytes() != agreed) {
+                return Err(trs!(
+                    "Plik na serwerze prowadzi teraz gdzie indziej niż przy pytaniu.",
+                    "The file on the server now leads elsewhere than when you were asked."
+                )
+                .into());
+            }
+            old
+        }
+        None => None,
     };
     // Over an existing file: written beside it first, readable by the owner only meanwhile.
     let mut attrs = FileAttributes::empty();
@@ -1792,7 +1868,18 @@ pub struct Uploaded {
     total: usize,
     /// Full server paths of all of them.
     #[serde(skip)]
-    asked: HashSet<Vec<u8>>,
+    asked: Approved,
+}
+
+/// One part of a server path in the host's character set; `None` if it would not arrive as is.
+fn name_part(charset: Charset, name: &str) -> Option<Vec<u8>> {
+    let bytes = codec::encode(charset, name);
+    // A Windows server takes `\\` as a separator: no way out of the folder.
+    (!name.is_empty()
+        && !name.split('\\').any(|p| p == "..")
+        && codec::decode_whole(charset, &bytes) == name
+        && !bytes.contains(&b'/'))
+    .then_some(bytes)
 }
 
 /// The server paths (relative) of `items`. Each name exactly as it is here, and no two alike:
@@ -1805,17 +1892,12 @@ fn remote_names(charset: Charset, items: &[Item]) -> Res<Vec<Vec<u8>>> {
             let mut path = Vec::new();
             let mut good = true;
             for part in item.rel.iter() {
-                let name = part.to_str().unwrap_or_default();
-                let bytes = codec::encode(charset, name);
-                // A Windows server takes `\\` as a separator: no way out of the folder.
-                good &= !name.is_empty()
-                    && !name.split('\\').any(|p| p == "..")
-                    && codec::decode_whole(charset, &bytes) == name
-                    && !bytes.contains(&b'/');
+                let bytes = name_part(charset, part.to_str().unwrap_or_default());
+                good &= bytes.is_some();
                 if !path.is_empty() {
                     path.push(b'/');
                 }
-                path.extend_from_slice(&bytes);
+                path.extend(bytes.unwrap_or_default());
             }
             if !good || path.is_empty() || !seen.insert(path.clone()) {
                 let name = item.rel.to_string_lossy();
@@ -1838,7 +1920,7 @@ async fn taken_names(
     names: &[Vec<u8>],
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut FileProgress<'_>,
-) -> Res<Vec<usize>> {
+) -> Res<Vec<(usize, Option<Vec<u8>>)>> {
     // Folders not there yet: nothing under them can be, so it is not asked about.
     let mut missing: HashSet<&[u8]> = HashSet::new();
     let mut taken = Vec::new();
@@ -1876,11 +1958,58 @@ async fn taken_names(
                 "On the server “{name}” is something else (a file or a folder)."
             ));
         }
-        if !item.dir {
-            taken.push(i);
+        // Where a link leads: asked about, and only that is written to. A file link that
+        // cannot be followed is refused at the upload.
+        let link = if found.file_type().is_symlink() {
+            let to = leads_to(raw, dir.join(name)).await;
+            if item.dir { Some(to?) } else { to.ok() }
+        } else {
+            None
+        };
+        // A folder that is there is only asked about when it is a link.
+        if !item.dir || link.is_some() {
+            taken.push((i, link));
         }
     }
     Ok(taken)
+}
+
+/// The server path a link leads to.
+async fn leads_to(raw: &RawSftpSession, path: SftpString) -> Res<Vec<u8>> {
+    let real = raw.realpath(path).await.map_err(error)?;
+    let file = real.files.into_iter().next();
+    let file = file.ok_or_else(|| error(SftpError::UnexpectedPacket))?;
+    Ok(file.filename.as_bytes().to_vec())
+}
+
+/// Before writing: no folder `name` is in (nor itself) is a link leading elsewhere than the
+/// user was asked about.
+async fn check_folder_links(
+    raw: &RawSftpSession,
+    dir: &SftpString,
+    name: &[u8],
+    approved: Option<&Approved>,
+) -> Res<()> {
+    let ends = name.iter().enumerate().filter(|(_, b)| **b == b'/');
+    for end in ends.map(|(at, _)| at).chain([name.len()]) {
+        let path = dir.join(&name[..end]);
+        let Some(agreed) = approved.and_then(|a| a.get(path.as_bytes())) else {
+            continue;
+        };
+        // Also asked about, and no folder link: a file to replace (see `upload_from`).
+        let is_dir = raw
+            .stat(path.clone())
+            .await
+            .is_ok_and(|a| a.attrs.file_type().is_dir());
+        if is_dir && leads_to(raw, path).await? != *agreed {
+            return Err(trs!(
+                "Folder na serwerze prowadzi teraz gdzie indziej niż przy pytaniu.",
+                "The folder on the server now leads elsewhere than when you were asked."
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Asks the page for a file (entry, size, which of how many files) and gives its reader.
@@ -1896,28 +2025,41 @@ async fn send_items(
     dir: &SftpString,
     items: &[Item],
     // The server files the user agreed to replace (`None`: not asked yet).
-    approved: Option<&HashSet<Vec<u8>>>,
+    approved: Option<&Approved>,
     page: &PageFile<'_>,
     on: &(dyn Fn() -> Res<()> + Sync),
     progress: &mut FileProgress<'_>,
 ) -> Res<Uploaded> {
     let names = remote_names(charset, items)?;
-    let taken = taken_names(raw, dir, items, &names, on, progress).await?;
+    let mut taken = taken_names(raw, dir, items, &names, on, progress).await?;
     let full = |i: usize| dir.join(&names[i]).into_bytes();
-    // Also asked again when a file appeared since the question.
+    let leads = |i: usize, link: &Option<Vec<u8>>| link.clone().unwrap_or_else(|| full(i));
+    // Also asked again when a file appeared, or a link turned elsewhere, since the question.
     if taken
         .iter()
-        .any(|&i| !approved.is_some_and(|a| a.contains(&full(i))))
+        .any(|(i, link)| approved.and_then(|a| a.get(&full(*i))) != Some(&leads(*i, link)))
     {
+        // Links first: one must not hide behind the names that are not shown.
+        taken.sort_by_key(|(_, link)| link.is_none());
+        let links = taken.iter().filter(|(_, link)| link.is_some()).count();
         return Ok(Uploaded {
             sent: 0,
             total: taken.len(),
-            asked: taken.iter().map(|&i| full(i)).collect(),
-            // As the server names them.
+            asked: taken
+                .iter()
+                .map(|(i, link)| (full(*i), leads(*i, link)))
+                .collect(),
+            // As the server names them; a link with where it leads.
             exists: taken
                 .iter()
-                .take(SHOWN_EXISTS)
-                .map(|&i| shown(charset, &names[i]))
+                .take(SHOWN_EXISTS.max(links))
+                .map(|(i, link)| {
+                    let name = shown(charset, &names[*i]);
+                    match link {
+                        Some(to) => format!("{name} → {}", shown(charset, to)),
+                        None => name,
+                    }
+                })
                 .collect(),
         });
     }
@@ -1926,19 +2068,31 @@ async fn send_items(
     for (at, (item, name)) in items.iter().zip(&names).enumerate() {
         on()?;
         let remote = dir.join(name);
-        let result = if item.dir {
+        let checked = check_folder_links(raw, dir, name, approved).await;
+        let result = if let Err(e) = checked {
+            Err(e)
+        } else if item.dir {
             match raw.mkdir(remote.clone(), FileAttributes::empty()).await {
                 Ok(_) => Ok(()),
                 // Already there is fine.
-                Err(e) => match raw.stat(remote).await {
+                Err(e) => match raw.lstat(remote.clone()).await {
                     Ok(a) if a.attrs.file_type().is_dir() => Ok(()),
+                    // A link only if asked about (checked above that it leads there still).
+                    Ok(a)
+                        if a.attrs.file_type().is_symlink()
+                            && approved.is_some_and(|a| a.contains_key(remote.as_bytes())) =>
+                    {
+                        Ok(())
+                    }
                     _ => Err(error(e)),
                 },
             }
         } else {
             let mut report = |done, size| progress(&item.rel, sent, count, done, size);
             // Cut only what was asked about; anything else must be new.
-            let replace = approved.is_some_and(|a| a.contains(remote.as_bytes()));
+            let replace = approved
+                .and_then(|a| a.get(remote.as_bytes()))
+                .map(Vec::as_slice);
             match &item.src {
                 Source::Disk(local, id) => {
                     upload_one(raw, local, *id, remote, replace, on, &mut report).await
@@ -1980,7 +2134,7 @@ async fn send_items(
         sent,
         exists: Vec::new(),
         total: 0,
-        asked: HashSet::new(),
+        asked: Approved::new(),
     })
 }
 
@@ -2094,6 +2248,134 @@ pub async fn sftp_upload(
         slot.take_pick(batch);
     }
     result
+}
+
+fn bad_name() -> String {
+    trs!("Tej nazwy nie można użyć.", "This name cannot be used.").into()
+}
+
+/// A name typed in the page, for a new entry.
+fn new_name(charset: Charset, name: &str) -> Res<Vec<u8>> {
+    name_part(charset, name)
+        .filter(|b| b != b"." && b != b".." && !b.contains(&0) && b.len() <= MAX_NAME)
+        .ok_or_else(bad_name)
+}
+
+/// The name (base64 bytes) of an entry from a listing: of this folder and no other.
+fn old_name(name: &str) -> Res<Vec<u8>> {
+    let b = unb64(name)?;
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(bad_name());
+    }
+    Ok(b)
+}
+
+/// Never over what is there: not every server refuses that itself (and `posix-rename` replaces).
+async fn rename_entry(
+    raw: &RawSftpSession,
+    dir: &SftpString,
+    from: &[u8],
+    to: &[u8],
+) -> Result<Res<()>, SftpError> {
+    let to = dir.join(to);
+    match raw.lstat(to.clone()).await {
+        Ok(_) => {
+            return Ok(Err(trs!(
+                "Plik albo folder o tej nazwie już istnieje.",
+                "A file or folder with this name already exists."
+            )
+            .into()));
+        }
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
+        Err(e) => return Err(e),
+    }
+    raw.rename(dir.join(from), to).await?;
+    Ok(Ok(()))
+}
+
+/// A file or a link (never what it leads to), or an empty folder. What it is, the server says
+/// now: the listing may be old.
+async fn remove_entry(
+    raw: &RawSftpSession,
+    dir: &SftpString,
+    name: &[u8],
+) -> Result<Res<()>, SftpError> {
+    let path = dir.join(name);
+    if !raw.lstat(path.clone()).await?.attrs.file_type().is_dir() {
+        raw.remove(path).await?;
+        return Ok(Ok(()));
+    }
+    match raw.rmdir(path).await {
+        // SFTP has no status of its own for "not empty".
+        Err(SftpError::Status(s)) if s.status_code == StatusCode::Failure => Ok(Err(trs!(
+            "Serwer nie usunął folderu. Usunąć można tylko pusty folder.",
+            "The server did not delete the folder. Only an empty folder can be deleted."
+        )
+        .into())),
+        r => r.map(|_| Ok(())),
+    }
+}
+
+/// The result of a change of the server's files: a refusal of ours, or the server's failure.
+async fn changed(slot: &Slot, result: Result<Res<()>, SftpError>) -> Res<()> {
+    match result {
+        Ok(r) => r,
+        Err(e) => {
+            forget_if_broken(slot, &e).await;
+            Err(error(e))
+        }
+    }
+}
+
+/// Makes folder `name` in server folder `dir` (base64 bytes).
+#[tauri::command]
+pub async fn sftp_mkdir(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+    dir: String,
+    name: String,
+) -> Res<()> {
+    store.require_unlocked()?;
+    let dir = SftpString::from(unb64(&dir)?);
+    let (slot, raw) = session(&sessions, id).await?;
+    let name = new_name(slot.charset.expect("checked in session"), &name)?;
+    let made = raw.mkdir(dir.join(&name), FileAttributes::empty()).await;
+    changed(&slot, made.map(|_| Ok(()))).await
+}
+
+/// Renames entry `from` (base64 bytes) of server folder `dir` to `to`, within that folder.
+#[tauri::command]
+pub async fn sftp_rename(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+    dir: String,
+    from: String,
+    to: String,
+) -> Res<()> {
+    store.require_unlocked()?;
+    let dir = SftpString::from(unb64(&dir)?);
+    let from = old_name(&from)?;
+    let (slot, raw) = session(&sessions, id).await?;
+    let to = new_name(slot.charset.expect("checked in session"), &to)?;
+    changed(&slot, rename_entry(&raw, &dir, &from, &to).await).await
+}
+
+/// Deletes entry `name` (base64 bytes) of server folder `dir`; a folder only when empty.
+#[tauri::command]
+pub async fn sftp_remove(
+    sessions: State<'_, Sessions>,
+    store: State<'_, Store>,
+    id: u64,
+    dir: String,
+    name: String,
+) -> Res<()> {
+    store.require_unlocked()?;
+    let dir = SftpString::from(unb64(&dir)?);
+    let name = old_name(&name)?;
+    let (slot, raw) = session(&sessions, id).await?;
+    changed(&slot, remove_entry(&raw, &dir, &name).await).await
 }
 
 /// Stops the transfer in progress (the unfinished file is removed).
@@ -2373,8 +2655,26 @@ mod tests {
             _: FileAttributes,
         ) -> Result<Status, StatusCode> {
             let mut fs = self.0.lock().unwrap();
-            if fs.files.contains_key(path.as_bytes()) || !fs.dirs.insert(path.as_bytes().to_vec()) {
+            if fs.files.contains_key(path.as_bytes())
+                || fs.links.contains_key(path.as_bytes())
+                || !fs.dirs.insert(path.as_bytes().to_vec())
+            {
                 return Err(StatusCode::Failure);
+            }
+            Ok(ok(id))
+        }
+        async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+            let mut fs = self.0.lock().unwrap();
+            let prefix = [path.as_bytes(), b"/"].concat();
+            let full = (fs.files.keys())
+                .chain(&fs.dirs)
+                .chain(fs.links.keys())
+                .any(|p| p.starts_with(&prefix));
+            if full {
+                return Err(StatusCode::Failure);
+            }
+            if !fs.dirs.remove(path.as_bytes()) {
+                return Err(StatusCode::NoSuchFile);
             }
             Ok(ok(id))
         }
@@ -2456,7 +2756,9 @@ mod tests {
             Ok(ok(id))
         }
         async fn remove(&mut self, id: u32, name: SftpString) -> Result<Status, StatusCode> {
-            self.0.lock().unwrap().files.remove(name.as_bytes());
+            let mut fs = self.0.lock().unwrap();
+            fs.files.remove(name.as_bytes());
+            fs.links.remove(name.as_bytes());
             Ok(ok(id))
         }
         /// `limits@openssh.com` as OpenSSH answers it (256 KB packets).
@@ -2755,7 +3057,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/report.txt".into(),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -2770,7 +3072,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/report.txt".into(),
-            true,
+            Some(b"/home/report.txt"),
             &on,
             &mut quiet,
         )
@@ -2785,7 +3087,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/new.txt".into(),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -2806,7 +3108,7 @@ mod tests {
                 &local,
                 id_of(&local),
                 "/home/half.txt".into(),
-                false,
+                None,
                 &stop,
                 &mut quiet
             )
@@ -2851,7 +3153,7 @@ mod tests {
                 &local,
                 id_of(&local),
                 "/home/f".into(),
-                true,
+                Some(b"/home/f"),
                 &on,
                 &mut |_, _| {},
             )
@@ -2881,7 +3183,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/f".into(),
-            true,
+            Some(b"/home/real"),
             &on,
             &mut |_, _| {},
         )
@@ -2890,6 +3192,174 @@ mod tests {
         let fs = fs.lock().unwrap();
         assert!(fs.files[b"/home/real".as_slice()] == new.as_bytes());
         assert!(fs.links.contains_key(target) && !fs.files.contains_key(target));
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_a_link_is_asked_about_and_only_that_is_written_into() {
+        let (fs, raw) = connect(&[]).await;
+        let link = |path: &str, to: &str| {
+            let mut fs = fs.lock().unwrap();
+            fs.dirs.insert(to.into());
+            fs.links.insert(path.into(), to.into());
+        };
+        let (_tmp, root) = dropped_folder();
+        let items = walk(vec![root], 10).unwrap();
+        link("/home/drop", "/home/real");
+        let on = || Ok(());
+        // No file is replaced, and it still asks.
+        let asked = send(&raw, &items, None, &on).await.unwrap();
+        assert_eq!(asked.sent, 0);
+        assert_eq!(asked.exists, ["drop → /home/real"]);
+        // Turned elsewhere between the look and each write.
+        for step in items.len() + 1..=items.len() * 2 {
+            link("/home/drop", "/home/real");
+            let calls = AtomicU64::new(0);
+            let turn = || {
+                if calls.fetch_add(1, Ordering::Relaxed) + 1 == step as u64 {
+                    link("/home/drop", "/home/other");
+                }
+                Ok(())
+            };
+            let e = send(&raw, &items, Some(&asked.asked), &turn).await;
+            assert!(e.unwrap_err().contains("gdzie indziej"), "{step}");
+            let mut fs = fs.lock().unwrap();
+            fs.files.clear();
+            fs.dirs.clear();
+        }
+        link("/home/drop", "/home/real");
+        let done = send(&raw, &items, Some(&asked.asked), &on).await.unwrap();
+        assert_eq!(done.sent, 2);
+        // Every link is shown, however many.
+        let many: Vec<_> = (0..SHOWN_EXISTS + 2)
+            .map(|i| {
+                link(&format!("/home/l{i}"), "/home/real");
+                Item {
+                    src: Source::Disk("x".into(), None),
+                    rel: format!("l{i}").into(),
+                    dir: true,
+                }
+            })
+            .collect();
+        let asked = send(&raw, &many, None, &on).await.unwrap();
+        assert_eq!(asked.exists.len(), SHOWN_EXISTS + 2);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_shown_with_where_it_leads_and_only_that_is_replaced() {
+        let (fs, raw) = connect(&[(b"real", b"theirs"), (b"other", b"other")]).await;
+        let (_tmp, root) = dropped_folder();
+        let items = walk(vec![root.join("a.txt")], 10).unwrap();
+        let link = |to: &[u8]| {
+            let mut fs = fs.lock().unwrap();
+            fs.files.remove(b"/home/a.txt".as_slice());
+            fs.links.insert(b"/home/a.txt".to_vec(), to.to_vec());
+        };
+        let on = || Ok(());
+        // Asked about a plain file, a link by the time of the yes: asked again.
+        fs.lock()
+            .unwrap()
+            .files
+            .insert(b"/home/a.txt".to_vec(), b"plain".to_vec());
+        let plain = send(&raw, &items, None, &on).await.unwrap();
+        assert_eq!(plain.exists, ["a.txt"]);
+        link(b"/home/real");
+        let asked = send(&raw, &items, Some(&plain.asked), &on).await.unwrap();
+        assert_eq!(asked.sent, 0);
+        assert_eq!(asked.exists, ["a.txt → /home/real"]);
+        // The link turned elsewhere since.
+        link(b"/home/other");
+        let again = send(&raw, &items, Some(&asked.asked), &on).await.unwrap();
+        assert_eq!(again.exists, ["a.txt → /home/other"]);
+        // And between the look and the write.
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.txt");
+        std::fs::write(&local, "mine").unwrap();
+        let done = upload_one(
+            &raw,
+            &local,
+            id_of(&local),
+            "/home/a.txt".into(),
+            Some(b"/home/real"),
+            &on,
+            &mut |_, _| {},
+        )
+        .await;
+        assert!(done.is_err());
+        {
+            let fs = fs.lock().unwrap();
+            assert_eq!(fs.files[b"/home/real".as_slice()], b"theirs");
+            assert_eq!(fs.files[b"/home/other".as_slice()], b"other");
+        }
+        assert_eq!(
+            send(&raw, &items, Some(&again.asked), &on)
+                .await
+                .unwrap()
+                .sent,
+            1
+        );
+        assert_eq!(fs.lock().unwrap().files[b"/home/other".as_slice()], b"a");
+    }
+
+    #[tokio::test]
+    async fn every_picked_file_has_its_own_download_limit() {
+        let size = CHUNK as usize * 40;
+        let (_fs, raw) = connect(&[(b"a", &vec![1; size]), (b"b", &vec![2; size])]).await;
+        let on = || Ok(());
+        let dir = SftpString::from("/home");
+        let names = [b"a".to_vec(), b"b".to_vec()];
+        let (nodes, _) = remote_tree(&raw, Charset::UTF8, &dir, &names, &on, &mut |_| {})
+            .await
+            .unwrap();
+        let mut quiet = |_: &Path, _, _, _, _| {};
+        let partial = Mutex::default();
+        let mut huge = HashMap::new();
+        // Each within it, both over it.
+        let into = tempfile::tempdir().unwrap();
+        let limit = (size as u64, &huge);
+        let done = download_tree(&raw, &nodes, into.path(), &on, &mut quiet, &partial, limit).await;
+        assert_eq!(done.unwrap(), 2);
+        // Over it: nothing is saved, never a cut file. Unless the list showed that much.
+        let into = tempfile::tempdir().unwrap();
+        let limit = (u64::from(CHUNK), &huge);
+        let done = download_tree(&raw, &nodes, into.path(), &on, &mut quiet, &partial, limit).await;
+        assert!(done.is_err());
+        assert_eq!(std::fs::read_dir(into.path()).unwrap().count(), 0);
+        huge.insert(b"/home/a".to_vec(), size as u64);
+        huge.insert(b"/home/b".to_vec(), size as u64);
+        let into = tempfile::tempdir().unwrap();
+        let limit = (u64::from(CHUNK), &huge);
+        let done = download_tree(&raw, &nodes, into.path(), &on, &mut quiet, &partial, limit).await;
+        assert_eq!(done.unwrap(), 2);
+    }
+
+    #[test]
+    fn a_file_listed_smaller_again_loses_its_allowance() {
+        let slot = Slot::default();
+        let listing = |size| Listing {
+            path: b64(b"/home"),
+            shown: String::new(),
+            parent: None,
+            entries: vec![Entry {
+                raw: b64(b"a"),
+                name: "a".into(),
+                dir: false,
+                link: false,
+                size: Some(size),
+                modified: None,
+            }],
+            more: false,
+        };
+        remember_huge(&slot, &listing(MAX_UNSIZED * 2));
+        assert_eq!(slot.huge.lock().unwrap().len(), 1);
+        remember_huge(&slot, &listing(1));
+        assert!(slot.huge.lock().unwrap().is_empty());
+        // A link with no size asked for: no cap but the one at the download.
+        let mut unknown = listing(1);
+        (unknown.entries[0].link, unknown.entries[0].size) = (true, None);
+        remember_huge(&slot, &unknown);
+        assert_eq!(slot.huge.lock().unwrap()[b"/home/a".as_slice()], u64::MAX);
+        remember_huge(&slot, &listing(1));
+        assert!(slot.huge.lock().unwrap().is_empty());
     }
 
     async fn tree(
@@ -2903,7 +3373,10 @@ mod tests {
         let (nodes, skipped) =
             remote_tree(raw, Charset::UTF8, &dir, &names, on, &mut |_| {}).await?;
         let mut quiet = |_: &Path, _, _, _, _| {};
-        let saved = download_tree(raw, &nodes, into, on, &mut quiet, &Mutex::default()).await?;
+        let partial = Mutex::default();
+        let huge = HashMap::new();
+        let limit = (MAX_UNSIZED, &huge);
+        let saved = download_tree(raw, &nodes, into, on, &mut quiet, &partial, limit).await?;
         Ok((saved, skipped))
     }
 
@@ -2973,6 +3446,12 @@ mod tests {
         assert!(got.join("empty").is_dir());
         assert!(!got.join("loop").exists() && !got.join("fifo").exists());
 
+        // A picked file named `HEAD` too (beside a repository's folders it would make one).
+        let (_fs, raw) = connect(&[(b"HEAD", b"ref")]).await;
+        let into = tempfile::tempdir().unwrap();
+        tree(&raw, &["HEAD"], into.path(), &on).await.unwrap();
+        assert!(into.path().join("_HEAD").is_file());
+
         // Stop while looking through: nothing is made. In the middle of a file: it goes.
         let big = vec![9u8; CHUNK as usize * 4];
         let (fs, raw) = connect(&[(b"e/big", &big)]).await;
@@ -3001,6 +3480,8 @@ mod tests {
             (".git", "_git"),
             (".GIT", "_GIT"),
             (".hg", "_hg"),
+            (".sl", "_sl"),
+            (".JJ", "_JJ"),
             ("HEAD", "_HEAD"),
             ("..\\x", "x"),
             ("aux", "_aux"),
@@ -3081,7 +3562,7 @@ mod tests {
             &local,
             id_of(&local),
             link.to_str().unwrap().into(),
-            true,
+            Some(target.to_str().unwrap().as_bytes()),
             &on,
             &mut |_, _| {},
         )
@@ -3107,7 +3588,7 @@ mod tests {
     async fn send(
         raw: &RawSftpSession,
         items: &[Item],
-        approved: Option<&HashSet<Vec<u8>>>,
+        approved: Option<&Approved>,
         on: &(dyn Fn() -> Res<()> + Sync),
     ) -> Res<Uploaded> {
         let dir = SftpString::from("/home");
@@ -3215,6 +3696,59 @@ mod tests {
         assert_eq!(named(r"a\b..c").unwrap(), [kept.to_vec()]);
     }
 
+    #[test]
+    fn a_typed_or_listed_name_stays_in_its_folder() {
+        let new = |n: &str| new_name(Charset::UTF8, n);
+        let long = "a".repeat(MAX_NAME + 1);
+        for bad in ["", ".", "..", "a/b", "/a", r"..\x", "a\0b", &long] {
+            assert!(new(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(new("..a b").unwrap(), b"..a b");
+        let latin2 = Charset::for_label("ISO-8859-2").unwrap();
+        assert_eq!(new_name(latin2, "ą").unwrap(), b"\xb1");
+        assert!(new_name(latin2, "€").is_err());
+        for bad in [&b""[..], b".", b"..", b"a/b", b"../a"] {
+            assert!(old_name(&b64(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(old_name(&b64(b"\xb1")).unwrap(), b"\xb1");
+    }
+
+    #[tokio::test]
+    async fn renaming_and_deleting_never_destroy_more_than_asked() {
+        let (fs, raw) = connect(&[(b"\xb1.txt", b"x"), (b"full/in", b"y"), (b"b", b"z")]).await;
+        let at = |n: &str| [b"/home/", n.as_bytes()].concat();
+        {
+            let mut fs = fs.lock().unwrap();
+            fs.dirs.extend([at("full"), at("empty")]);
+            fs.links.insert(at("to-full"), at("full"));
+        }
+        let dir = SftpString::from("/home");
+        // The server here would let a file go over a link or a folder.
+        for taken in ["b", "to-full", "empty"] {
+            let r = rename_entry(&raw, &dir, b"\xb1.txt", taken.as_bytes()).await;
+            assert!(r.unwrap().is_err(), "{taken}");
+        }
+        rename_entry(&raw, &dir, b"\xb1.txt", b"\xea")
+            .await
+            .unwrap()
+            .unwrap();
+        remove_entry(&raw, &dir, b"\xea").await.unwrap().unwrap();
+
+        let e = remove_entry(&raw, &dir, b"full")
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(e.contains("tylko pusty folder"), "{e}");
+        remove_entry(&raw, &dir, b"to-full").await.unwrap().unwrap();
+        remove_entry(&raw, &dir, b"empty").await.unwrap().unwrap();
+        let fs = fs.lock().unwrap();
+        assert!(fs.links.is_empty());
+        assert_eq!(fs.dirs, [at("full")].into());
+        let mut left: Vec<_> = fs.files.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, [at("b"), at("full/in")]);
+    }
+
     fn entry(path: &str, dir: bool, size: u64) -> Offered {
         Offered {
             path: path.into(),
@@ -3254,7 +3788,7 @@ mod tests {
     async fn send_from_page(
         raw: &RawSftpSession,
         items: &[Item],
-        approved: Option<&HashSet<Vec<u8>>>,
+        approved: Option<&Approved>,
         give: &(dyn Fn(usize) -> Vec<(u64, Vec<u8>)> + Sync),
         on: &(dyn Fn() -> Res<()> + Sync),
     ) -> (Res<Uploaded>, Vec<usize>, Vec<bool>) {
@@ -3346,7 +3880,7 @@ mod tests {
     async fn bad_or_missing_page_data_leaves_no_new_file_and_no_cut_one() {
         let (fs, raw) = connect(&[(b"a", b"theirs")]).await;
         let file = |name: &str| offered(vec![entry(name, false, 4)], 10).unwrap();
-        let approved: HashSet<Vec<u8>> = [b"/home/a".to_vec()].into();
+        let approved: Approved = [(b"/home/a".to_vec(), b"/home/a".to_vec())].into();
         let on = || Ok(());
         // Nothing comes (a stalled or reloaded page): the server's file is not even cut.
         let none = |_| Vec::new();
@@ -3528,7 +4062,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/up".into(),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -3542,7 +4076,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/up2".into(),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -3581,7 +4115,7 @@ mod tests {
             &p,
             id_of(&p),
             "/home/up".into(),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -3625,7 +4159,7 @@ mod tests {
             &local,
             id_of(&local),
             "/home/half".into(),
-            false,
+            None,
             &stop_at(5),
             &mut quiet,
         )
@@ -3813,7 +4347,7 @@ mod tests {
             &up,
             id_of(&up),
             remote(b"wyslany.bin"),
-            false,
+            None,
             &on,
             &mut quiet,
         )
@@ -3828,7 +4362,7 @@ mod tests {
                 &up,
                 id_of(&up),
                 remote(b"istniejacy.txt"),
-                false,
+                None,
                 &on,
                 &mut quiet
             )
@@ -3855,7 +4389,7 @@ mod tests {
             &up,
             id_of(&up),
             remote(b"istniejacy.txt"),
-            true,
+            Some(remote(b"istniejacy.txt").as_bytes()),
             &on,
             &mut quiet,
         )
@@ -3884,7 +4418,7 @@ mod tests {
                 &up,
                 id_of(&up),
                 remote(b"polowa.bin"),
-                false,
+                None,
                 &stop,
                 &mut quiet
             )

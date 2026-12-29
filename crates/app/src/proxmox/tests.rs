@@ -212,6 +212,26 @@ fn trusted(here: &Here, port: u16) -> Answers {
 }
 
 #[test]
+fn a_dripping_handshake_ends_at_the_timeout() {
+    use std::io::Write as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        // A handshake record of 16 KiB, one byte at a time.
+        let _ = s.write_all(&[22, 3, 3, 0x40, 0]);
+        while s.write_all(&[0]).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let timeout = std::time::Duration::from_millis(500);
+    let server = Server::new("127.0.0.1", port, None, timeout).unwrap();
+    let started = std::time::Instant::now();
+    assert!(server.send(false, "/version", None).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
 fn address_then_certificate_then_token() {
     let (port, fake) = start(KEY, answer);
     let here = here();

@@ -276,14 +276,21 @@ const SOLARIZED = ['#073642', '#dc322f', '#859900', '#b58900', '#268bd2', '#d336
 const DRACULA = ['#21222c', '#ff5555', '#50fa7b', '#f1fa8c', '#bd93f9', '#ff79c6', '#8be9fd', '#f8f8f2',
   '#6272a4', '#ff6e6e', '#69ff94', '#ffffa5', '#d6acff', '#ff92df', '#a4ffff', '#ffffff'];
 
+/** Light ANSI colours of own themes and Graphite (dark ones: TANGO); the navy and cream schemes have their own. */
+const LIGHT_ANSI = ['#000000', '#c91b00', '#00a600', '#a68b00', '#0225c7', '#c930c7', '#00a5b4', '#bfbfbf',
+  '#686868', '#e1251b', '#00b800', '#b39a00', '#4a5aff', '#e33fe3', '#00a8b4', '#4d4d4d'];
+export const PLAIN_ANSI = { dark: TANGO, light: LIGHT_ANSI };
+
+// Navy and cream: text colours 4.5:1 or more on their background (tested); navy's black is a background colour.
+const DARK_ANSI = ['#3e434c', '#f47c7c', '#6fce7a', '#f0c35a', '#7db0f5', '#d69be0', '#5fd0d6', '#d5dbe6',
+  '#9298a3', '#ff9d9d', '#96e6a0', '#ffdc8a', '#a8ccff', '#ecbdf4', '#94e8ec', '#ffffff'];
+const CREAM_ANSI = ['#16213a', '#b42318', '#17702f', '#8a5a00', '#1d55b0', '#8b2a8f', '#0b6a73', '#6a6c73',
+  '#4d586f', '#c0261c', '#1a7a34', '#925f00', '#2a62c0', '#a1359f', '#0c727c', '#5c6170'];
+
 /** Built-in colour schemes (`model::Colors` names); `app` is the program's theme, see `appScheme`. */
 export const SCHEMES: Record<Exclude<Colors['scheme'], 'custom' | 'app'>, { label: string } & Palette> = {
-  dark: { get label() { return t('common.scheme.dark'); }, background: '#0b1016', foreground: '#d7dee6', cursor: '#3cc8b4', selection: '#26394b', ansi: TANGO },
-  light: {
-    get label() { return t('common.scheme.light'); }, background: '#ffffff', foreground: '#1e293b', cursor: '#0f766e', selection: '#bfdbfe',
-    ansi: ['#000000', '#c91b00', '#00a600', '#a68b00', '#0225c7', '#c930c7', '#00a5b4', '#bfbfbf',
-      '#686868', '#e1251b', '#00b800', '#b39a00', '#4a5aff', '#e33fe3', '#00a8b4', '#4d4d4d'],
-  },
+  dark: { get label() { return t('common.scheme.dark'); }, background: '#1b1d21', foreground: '#dfe2e7', cursor: '#3cc8b4', selection: '#3e434c', ansi: DARK_ANSI },
+  light: { get label() { return t('common.scheme.light'); }, background: '#fbf7ee', foreground: '#1d2740', cursor: '#1f3157', selection: '#d8d8da', ansi: CREAM_ANSI },
   dracula: { get label() { return t('common.scheme.dracula'); }, background: '#282a36', foreground: '#f8f8f2', cursor: '#f8f8f2', selection: '#44475a', ansi: DRACULA },
   'solarized-dark': { get label() { return t('common.scheme.solarized-dark'); }, background: '#002b36', foreground: '#839496', cursor: '#93a1a1', selection: '#073642', ansi: SOLARIZED },
   'solarized-light': { get label() { return t('common.scheme.solarized-light'); }, background: '#fdf6e3', foreground: '#657b83', cursor: '#586e75', selection: '#eee8d5', ansi: SOLARIZED },

@@ -35,8 +35,10 @@ pub enum Note {
     RemoteImage(Vec<u8>),
     /// The local image converted for the server (DIB; `None`: unusable), for offer number `.0`.
     LocalImage(u64, Option<Vec<u8>>),
-    /// The server asked for our image: the session loop sends it (copied only then, once).
-    ServeImage,
+    /// The server asked for our text or image: the session loop copies it, only then, once.
+    Serve(ClipboardFormatId),
+    /// The server asked what we have to paste (the list is copied only when sent).
+    Advertise,
     /// The server copied files: their list, and the lock id to fetch them with.
     /// Each with its size, if the server gave one.
     RemoteFiles(Vec<(ClipFile, Option<u64>)>, Option<u32>),
@@ -68,8 +70,8 @@ pub struct LocalClip {
     /// As the server gets it (DIB).
     pub image: Option<Vec<u8>>,
     pub offer: u64,
-    /// An answer with the image is on its way: further requests are refused until it is sent
-    /// (each would be a copy of up to 64 MiB).
+    /// An answer with the text or the image is on its way: further requests are refused until
+    /// it is sent (each would be a copy of up to 64 MiB).
     pub serving: bool,
 }
 
@@ -81,6 +83,16 @@ impl LocalClip {
         self.image = None;
         self.offer += 1;
         self.offer
+    }
+
+    /// The answer to the server's [`Note::Serve`]; an error when that is no longer on offer.
+    pub fn serve(&mut self, format: ClipboardFormatId) -> OwnedFormatDataResponse {
+        self.serving = false;
+        match (&self.text, &self.image) {
+            (Some(text), _) if format == TEXT => OwnedFormatDataResponse::new_unicode_string(text),
+            (_, Some(bits)) if format == DIB => OwnedFormatDataResponse::new_data(bits.clone()),
+            _ => OwnedFormatDataResponse::new_error(),
+        }
     }
 
     /// Ends what is on offer, and an image being converted. True if the server was told of
@@ -209,7 +221,7 @@ impl CliprdrBackend for TextClipboard {
     }
 
     fn on_request_format_list(&mut self) {
-        self.send(Self::advertise(&self.local));
+        let _ = self.notes.send(Note::Advertise);
     }
 
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
@@ -249,20 +261,21 @@ impl CliprdrBackend for TextClipboard {
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let mut l = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let response = match (&l.text, &l.image) {
-            (Some(text), _) if request.format == TEXT => {
-                OwnedFormatDataResponse::new_unicode_string(text)
-            }
-            (_, Some(_)) if request.format == DIB && !l.serving => {
-                l.serving = true;
-                drop(l);
-                let _ = self.notes.send(Note::ServeImage);
-                return;
-            }
-            _ => OwnedFormatDataResponse::new_error(),
+        let offered = match request.format {
+            TEXT => l.text.is_some(),
+            DIB => l.image.is_some(),
+            _ => false,
         };
-        drop(l);
-        self.send(ClipboardMessage::SendFormatData(response));
+        if offered && !l.serving {
+            l.serving = true;
+            drop(l);
+            let _ = self.notes.send(Note::Serve(request.format));
+        } else {
+            drop(l);
+            self.send(ClipboardMessage::SendFormatData(
+                OwnedFormatDataResponse::new_error(),
+            ));
+        }
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
@@ -510,7 +523,7 @@ mod tests {
         // Asked for twice before the first answer went out: one copy, the second refused.
         b.on_format_data_request(FormatDataRequest { format: DIB });
         b.on_format_data_request(FormatDataRequest { format: DIB });
-        assert!(matches!(rx.try_recv(), Ok(Note::ServeImage)));
+        assert!(matches!(rx.try_recv(), Ok(Note::Serve(f)) if f == DIB));
         assert!(
             matches!(rx.try_recv(), Ok(Note::Cliprdr(ClipboardMessage::SendFormatData(r))) if r.is_error())
         );
@@ -537,11 +550,19 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(Note::Cliprdr(ClipboardMessage::SendFormatData(r))) if r.is_error())
         );
+        // No copy waits in the queue, and only one request at a time.
         b.on_format_data_request(FormatDataRequest { format: TEXT });
-        let Ok(Note::Cliprdr(ClipboardMessage::SendFormatData(r))) = rx.try_recv() else {
-            panic!()
-        };
+        b.on_format_data_request(FormatDataRequest { format: TEXT });
+        assert!(matches!(rx.try_recv(), Ok(Note::Serve(f)) if f == TEXT));
+        assert!(
+            matches!(rx.try_recv(), Ok(Note::Cliprdr(ClipboardMessage::SendFormatData(r))) if r.is_error())
+        );
+        let r = b.local.lock().unwrap().serve(TEXT);
         assert_eq!(remote_text(&r).as_deref(), Some("hello"));
+        // Withdrawn meanwhile (the hosts file was locked).
+        b.on_format_data_request(FormatDataRequest { format: TEXT });
+        b.local.lock().unwrap().withdraw();
+        assert!(b.local.lock().unwrap().serve(TEXT).is_error());
     }
 
     #[test]

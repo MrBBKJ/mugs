@@ -6,6 +6,7 @@
   import SoundButton from './SoundButton.svelte';
   import { geometry } from './layout';
   import { t } from './i18n';
+  import { onColor } from './theme.svelte';
   import type { BarItem, Tab, TabsState } from './tabsState.svelte';
 
   /** One entry of the tab bar: a session, or a split (its sessions as one entry). Dragging and
@@ -33,6 +34,7 @@
   {const on = $derived(tabs.view === null && tab.key === tabs.active)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class={['tab', { active: on, 'session-focus': tab.key === focusedTab, colored: !!tab.color, 'drop-before': dropBefore, dragged }]} style:--tab-color={tab.color}
+    style:--c={tab.color ?? 'var(--plate)'} style:--ink={tab.color ? onColor(tab.color) : 'var(--plate-ink)'}
     draggable="true" title={t('main.tab.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
     onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
@@ -58,6 +60,7 @@
   {const waitingIn = $derived(item.tabs.filter((x) => x.status === 'waiting').length)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class={['tab group', { active: on, 'session-focus': item.tabs.some((t) => t.key === focusedTab), dragged, 'drop-before': dropBefore }]}
+    style:--c="var(--plate)" style:--ink="var(--plate-ink)"
     draggable="true" title={t('main.group.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}>
     <button role="tab" aria-selected={on} class="tab-title"
@@ -69,7 +72,9 @@
           <span style:left="{l * 100}%" style:top="{top * 100}%" style:width="{(r - l) * 100}%" style:height="{(b - top) * 100}%"></span>
         {/each}
       </span>
-      <span class="group-names">{names}</span>
+      <span class="group-names">
+        {#each item.tabs as x (x.key)}<span class="member" style:--tab-color={x.color}>{x.title}</span>{/each}
+      </span>
       {#if waitingIn}<SessionState status="waiting" />
       {:else if item.tabs.some((t) => t.activity)}<span class="act-dot" aria-hidden="true"></span>{/if}
     </button>
@@ -84,28 +89,33 @@
   .tab { animation: tab-in var(--dur-pop) var(--ease-move); }
   @keyframes tab-in { from { opacity: 0; transform: scale(0.92); } }
   .tab {
-    position: relative; flex: 0 0 auto; display: flex; align-items: center; height: 36px; margin-bottom: 4px;
+    position: relative; flex: 0 0 auto; max-width: 100%; display: flex; align-items: center; height: 36px; margin-bottom: 4px;
     border-radius: var(--radius); color: var(--fg-muted);
     transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
   .tab:hover { background: var(--muted); color: var(--fg); }
-  .tab.active {
-    height: 39px; margin-bottom: -1px; color: var(--fg); background: var(--bg);
-    border: 1px solid var(--line); border-bottom-color: var(--bg); border-radius: var(--radius) var(--radius) 0 0;
-  }
   /* The host's colour along the top of its tab. */
   .tab.colored::before {
-    content: ''; position: absolute; left: 10px; right: 10px; top: -1px; height: 2px; border-radius: 2px; background: var(--tab-color);
+    content: ''; position: absolute; left: 0; right: 0; top: 0; height: 4px; border-radius: var(--radius) var(--radius) 0 0; background: var(--tab-color);
   }
+  /* The active tab is filled with that colour and runs into the host bar below. */
+  .tab.active::before { display: none; }
+  .tab.active { height: 40px; margin-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; background: var(--c); color: var(--ink); }
   /* The keyboard is inside this session (or one of the split's). */
-  .tab.session-focus::after {
-    content: ''; position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; border-radius: 2px; background: var(--tab-color, var(--accent));
+  .tab.active.session-focus::after {
+    content: ''; position: absolute; left: 10px; right: 10px; bottom: 3px; height: 2px; border-radius: 2px; background: var(--ink);
   }
+  /* State, marks and buttons in their own colours would be lost on a solid fill. */
+  .tab.active :global(:is(.state, .tab-warn, .act, .mini, .tab-close, button:not(:disabled))) { color: var(--ink); }
+  .tab.active .act-dot { background: var(--ink); }
+  .tab.active :global(button:hover:not(:disabled)) { background: color-mix(in srgb, var(--ink) 16%, transparent); }
+  .tab.active .tab-title:hover:not(:disabled) { background: none; }
+  .tab.active :global(button:focus-visible) { outline-color: var(--ink); outline-offset: -2px; }
   .tab[draggable='true'] { cursor: grab; }
   .tab.dragged { opacity: 0.5; }
   .tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
   .tab-title {
-    display: flex; align-items: center; gap: var(--space-2); max-width: 220px; height: 100%; padding: 0 4px 0 12px;
+    display: flex; align-items: center; gap: var(--space-2); min-width: 0; max-width: 220px; height: 100%; padding: 0 4px 0 12px;
     border: 0; border-radius: 0; background: none; color: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .tab-title:hover:not(:disabled) { background: none; }
@@ -116,8 +126,8 @@
   .tab.group .tab-title { max-width: 320px; }
   .mini { position: relative; flex: none; width: 20px; height: 14px; }
   .mini span { position: absolute; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 2px; margin: -0.75px; }
-  .tab.group.active .mini { color: var(--accent); }
-  .group-names { overflow: hidden; text-overflow: ellipsis; }
+  .member { margin-left: var(--space-2); padding-left: 6px; border-left: 4px solid var(--tab-color, currentColor); }
+  .member:first-child { margin-left: 0; }
   .tab-close {
     width: 24px; height: 24px; padding: 0; margin-right: 8px; display: grid; place-items: center;
     border: 0; border-radius: var(--radius-sm); background: none; color: var(--fg-muted);

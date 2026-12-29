@@ -145,10 +145,14 @@
     display: grid; place-items: center; height: 20px; border: 1px solid var(--border); border-radius: 4px;
     font: 500 11px/1 var(--font-mono); color: var(--fg-muted);
   }
-  .add { display: grid; grid-template-columns: auto minmax(5em, 10em) minmax(0, 1fr) auto; gap: var(--space-3); align-items: end; }
+  /* Two columns, the direction and the button on their own rows: in one row the fields squeeze into each other. */
+  .add { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-items: end; }
   .field { display: grid; gap: var(--space-1); min-width: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   .field input { min-width: 0; font-family: var(--font-mono); }
-  .add > button { grid-column: -2 / -1; display: inline-flex; align-items: center; gap: var(--space-2); }
+  .add > .field:first-child, .add.socks > .field, .add > button { grid-column: 1 / -1; justify-self: start; }
+  .add.socks > label.field { justify-self: stretch; }
+  .add > button { display: inline-flex; align-items: center; gap: var(--space-2); }
+  .fwd :is(input:not([type='radio']), button) { height: var(--control-h); }
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .seg label {
     position: relative; display: grid; place-items: center; height: calc(var(--control-h) - 2px); padding: 0 var(--space-3);
@@ -161,8 +165,4 @@
   .seg label:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
   .hint { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  @media (max-width: 640px) {
-    .add { grid-template-columns: 1fr 1fr; }
-    .add > .field:first-child, .add.socks > .field, .add > button { grid-column: 1 / -1; }
-  }
 </style>

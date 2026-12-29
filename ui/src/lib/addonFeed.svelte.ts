@@ -1,6 +1,7 @@
-/** What the addon panel and the status bar share: the user's choices (this computer) and one
+/** What the addon panel and the host bar share: the user's choices (this computer) and one
  *  queue of commands per session (the backend runs one at a time). */
 import { api, type AddonData } from './api';
+import { windowVisible } from './windowVisible.svelte';
 
 function saved(key: string): string {
   try {
@@ -20,9 +21,9 @@ function save(key: string, value: string) {
 class Feed {
   /** The addon the panel shows. */
   chosen = $state(saved('addon'));
-  /** Addons whose meters stand on the status bar. */
+  /** Addons whose meters stand on the host bar. */
   onBar = $state<string[]>(saved('addonBar').split(',').filter(Boolean));
-  /** What an open panel reads, by session: the status bar takes it from there (`null`: nothing
+  /** What an open panel reads, by session: the host bar takes it from there (`null`: nothing
    *  to show, or the last read failed). */
   panel = $state<Record<number, { id: string; view: string; got: AddonData | null } | undefined>>({});
 
@@ -63,4 +64,10 @@ export function poll(session: number, id: string, view: string, every: number, d
   };
   read();
   return () => { current = false; clearTimeout(timer); };
+}
+
+/** A host bar's meters: read only while someone can see them (`seen`: its pane is on the screen
+ *  and wide enough). Returns how to stop, or nothing when nothing is read. */
+export function readMeters(seen: boolean, locked: boolean, ...read: Parameters<typeof poll>): (() => void) | undefined {
+  return seen && !locked && windowVisible() ? poll(...read) : undefined;
 }

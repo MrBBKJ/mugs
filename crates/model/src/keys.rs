@@ -202,14 +202,30 @@ pub const VT_KEYS: &[&str] = &[
     "escape",
 ];
 
-/// Characters a shown name must not have: control characters, text-direction controls and
-/// other invisible format characters (zero-width spaces, joiners, BOM, tags) that could make
-/// it read as something else.
-pub fn hidden_char(c: char) -> bool {
+/// The one list of characters that show as nothing or change how the text around them reads:
+/// control characters, text-direction controls, the other default-ignorable code points
+/// (zero-width ones, joiners, BOM, variation selectors, tags) and blanks that are not a space.
+/// The page mirrors it.
+pub fn invisible_char(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// [`invisible_char`] for names, notes and file names, which may hold emoji and CJK variants:
+/// the two emoji presentation selectors and the ideographic ones stay.
+pub fn hidden_char(c: char) -> bool {
+    invisible_char(c) && !matches!(c, '\u{fe0e}' | '\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// For text the user approves by reading it (commands): also every other kind of space,
+/// which looks like a space but is not one to the shell.
+pub fn unseen(c: char) -> bool {
+    !matches!(c, ' ' | '\n' | '\t') && (c.is_whitespace() || invisible_char(c))
 }
 
 /// `KeyboardEvent.code`: letters and digits, 1–32 of them ("F1", "NumpadAdd", "KeyA").
@@ -369,11 +385,12 @@ impl KeyMapDef {
         matches!(b.action, Action::Send { .. } | Action::Paste)
     }
 
-    /// The map without what needs a yes; the template's own stays.
+    /// The map without what needs a yes (RDP remaps too); the template's own stays.
     pub fn without_guarded(&self) -> Self {
         let mut m = self.clone();
         m.bindings.retain(|b| !self.guarded(b));
         m.buttons.retain(|b| !Self::guarded_button(b));
+        m.rdp.clear();
         m
     }
 

@@ -2,7 +2,7 @@ import { untrack } from 'svelte';
 import { api, type LoginQuestion, type OpenError } from './api';
 import { dropPassword, forget, remember, spend, takeAll, type PendingSave } from './loginSave';
 import { answersRevision, appLock } from './revision.svelte';
-import { closedReason, retryWait, slept } from './retry';
+import { closedReason, retryWait, slept, STABLE_MS } from './retry';
 import { t } from './i18n';
 
 export type Stage = 'connecting' | 'open' | 'closed' | 'retry' | 'trust' | 'confirm' | 'changed' | 'password' | 'passphrase' | 'user' | 'key' | 'error';
@@ -40,8 +40,9 @@ export class Connection {
   attemptId = 0;
   /** The host asks to connect again by itself after a dropped connection. */
   autoReconnect = false;
-  /** Automatic reconnects since the last good connection. */
+  /** Automatic reconnects in this series (it ends once a connection has lasted). */
   retries = 0;
+  private openedAt = 0;
   /** Seconds until the next automatic try (stage `retry`). */
   countdown = $state(0);
   private retryTimer: ReturnType<typeof setInterval> | undefined;
@@ -108,7 +109,7 @@ export class Connection {
       spend(this, false);
       // It ended before the answer came: `closed` has spoken.
       if (this.stage !== 'connecting') return;
-      this.retries = 0;
+      this.openedAt = Date.now();
       this.set('open');
       // Saved here and nowhere else: the login is known to work. The backend keeps the secret, nothing comes back.
       for (const l of takeAll(this.pending, this.passwordUsed)) api.saveLogin(l.hostId, l.username, l.password).catch((e) => (this.saveError = t('session.saveLoginFailed', { why: String(typeof e === 'object' && e && 'message' in e ? e.message : e) })));
@@ -244,6 +245,9 @@ export class Connection {
   closed(reason: string) {
     const { dropped, text } = closedReason(reason);
     this.message = text;
+    // Only a connection that lasted starts a new series: a server that lets in and drops at once
+    // gets longer waits, and gives up as any other.
+    if (this.stage === 'open' && Date.now() - this.openedAt >= STABLE_MS) this.retries = 0;
     if (this.autoReconnect && dropped && this.scheduleRetry()) return;
     this.set('closed');
   }

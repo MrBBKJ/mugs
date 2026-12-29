@@ -37,6 +37,8 @@ pub struct Sessions {
     /// Bumped by every lock: a session that finishes connecting after a lock is not kept.
     epoch: AtomicU64,
     live: Map,
+    /// Built-in RDP sessions with shared folders: their host and the folders they got.
+    sharing: Mutex<HashMap<u64, (Uuid, Vec<rdp_proto::SharedFolder>)>>,
     /// The RDP session that has keyboard focus: gets the system keys `keygrab` captures.
     grab_target: Arc<Mutex<Option<u64>>>,
     /// The page that asked for them: monitor windows share one session.
@@ -263,6 +265,8 @@ fn view_of(sink: &Sink) -> MutexGuard<'_, View> {
 /// connection and signals `ended`.
 struct Live {
     commands: mpsc::Sender<Command>,
+    /// What typed text is encoded in.
+    encoding: codec::Charset,
     _stop: oneshot::Sender<()>,
     flow: Arc<Flow>,
     /// Built-in RDP: the only kind that can take captured system keys.
@@ -304,8 +308,38 @@ impl Live {
     }
 }
 
+/// Windows narrows a file's access only after it is there, and a handle opened before that
+/// keeps reading: the (still empty) log is made again, private from the start.
+fn private_from_birth(path: &Path, file: std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    return mstsc::files::recreate_private(path, file);
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(file)
+    }
+}
+
 /// Largest session log; logging stops there.
 const MAX_LOG_BYTES: u64 = 1 << 30;
+
+/// Free space below which no automatic log starts.
+const MIN_FREE_FOR_AUTO_LOG: u64 = 200 << 20;
+
+/// How much an automatic log writes between two looks at the free space.
+const LOG_SPACE_CHECK: u64 = 16 << 20;
+
+/// Bytes free for this user on the disk of `dir`; `None` when the system cannot say.
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let s = rustix::fs::statvfs(dir).ok()?;
+        // Some network file systems report nothing at all.
+        (s.f_blocks > 0).then(|| s.f_bavail.saturating_mul(s.f_frsize))
+    }
+    #[cfg(windows)]
+    return mstsc::files::free_space(dir);
+}
 
 /// Saves terminal output (as decoded UTF-8, escape sequences included, like `script`) to a
 /// file the user picked. Writes happen on a thread of their own, so a slow disk never
@@ -317,6 +351,8 @@ pub struct Logger {
     dropped: bool,
     /// Told why, when logging stops by itself (the UI shows it).
     stopped: Option<Channel<String>>,
+    /// Set by the writer thread when the disk of an automatic log is running out.
+    low: Arc<AtomicBool>,
 }
 
 impl Logger {
@@ -324,7 +360,8 @@ impl Logger {
         // Also an existing file picked in the dialog (often 0644, made 0600): the log may show
         // what the server printed (passwords, keys). Checked again on the descriptor: the path
         // `log_target` approved may have been swapped for a link since.
-        Ok(Logger::from_file(vault::replace_private(path)?))
+        let file = vault::replace_private(path)?;
+        Ok(Logger::from_file(private_from_birth(path, file)?))
     }
 
     /// The hosts file was locked: the log ends, with a note in the file and in the UI.
@@ -341,13 +378,37 @@ impl Logger {
     }
 
     /// Logs into a file already open for writing (made private by its creator).
-    pub fn from_file(mut file: std::fs::File) -> Logger {
+    pub fn from_file(file: std::fs::File) -> Logger {
+        Logger::writer(file, None)
+    }
+
+    /// `watch`: a folder and the free space below which the log stops.
+    fn writer(mut file: std::fs::File, watch: Option<(std::path::PathBuf, u64)>) -> Logger {
         use std::io::Write as _;
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+        let low = Arc::new(AtomicBool::new(false));
+        let full = low.clone();
+        // The space is looked at here: a hung share must not hold up the session.
         std::thread::spawn(move || {
+            let mut unchecked = 0;
             for chunk in rx {
                 if file.write_all(&chunk).is_err() {
                     break;
+                }
+                unchecked += chunk.len() as u64;
+                if unchecked >= LOG_SPACE_CHECK
+                    && let Some((dir, min)) = &watch
+                {
+                    unchecked = 0;
+                    if free_space(dir).is_some_and(|free| free < *min) {
+                        let note = trs!(
+                            "\r\n[Menedzer sesji: malo miejsca na dysku, zapis przerwany]\r\n",
+                            "\r\n[Session manager: low disk space, log stopped]\r\n"
+                        );
+                        let _ = file.write_all(note.as_bytes());
+                        full.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
             let _ = file.flush();
@@ -357,6 +418,7 @@ impl Logger {
             written: 0,
             dropped: false,
             stopped: None,
+            low,
         }
     }
 
@@ -367,8 +429,18 @@ impl Logger {
         false
     }
 
+    fn stop_low(&mut self) -> bool {
+        self.stop(trs!(
+            "Zapis sesji przerwany: mało miejsca na dysku (poniżej 200 MiB).",
+            "Session log stopped: low disk space (under 200 MiB)."
+        ))
+    }
+
     /// `false` once the log is full or its file failed: stop logging.
     pub fn write(&mut self, bytes: &[u8]) -> bool {
+        if self.low.load(Ordering::SeqCst) {
+            return self.stop_low();
+        }
         if self.written + bytes.len() as u64 > MAX_LOG_BYTES {
             let note = trs!(
                 "\r\n[Menedzer sesji: limit 1 GiB, zapis przerwany]\r\n",
@@ -396,6 +468,11 @@ impl Logger {
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 self.dropped = true;
                 true
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                if self.low.load(Ordering::SeqCst) =>
+            {
+                self.stop_low()
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => self.stop(trs!(
                 "Zapis sesji przerwany: nie udało się pisać do pliku.",
@@ -450,6 +527,12 @@ fn windows_extras(conn: &crate::store::Connection) -> mstsc::Extras {
         colors: conn.rdp_colors,
         performance_flags: conn.rdp_speed.flags(),
     }
+}
+
+/// Windows' own client cannot stop sharing in a live session, so a lock closes one that
+/// shares this computer's smart cards, drives or printers.
+fn ends_on_lock(extras: &mstsc::Extras) -> bool {
+    extras.smart_cards || extras.drives || extras.printers
 }
 
 /// The host's keepalive setting (seconds, 0: off) as an interval.
@@ -563,6 +646,7 @@ impl Sessions {
             next_id: AtomicU64::new(1),
             epoch: AtomicU64::new(0),
             live: Map::default(),
+            sharing: Mutex::default(),
             grab_target: Arc::default(),
             grab_page: Mutex::default(),
             grab: std::sync::OnceLock::new(),
@@ -617,6 +701,24 @@ impl Sessions {
 
     fn send(&self, id: u64, command: Command) -> Result<(), String> {
         push(&self.live, id, &*self.get(id)?, command)
+    }
+
+    /// [`Sessions::send`] for text the user did not type key by key (saved commands, key
+    /// maps): refused when the server would read something else than is shown.
+    fn send_shown(&self, id: u64, text: String) -> Result<(), String> {
+        let encoding = self.get(id)?.encoding;
+        if !codec::sent_as_shown(encoding, &text) {
+            let name = encoding.name();
+            return Err(tr!(
+                "Nie wysłano: w kodowaniu {name} serwer odczytałby inne znaki niż pokazane.",
+                "Not sent: in the {name} encoding the server would read other characters than shown."
+            ));
+        }
+        self.send(id, Command::Text(text))
+    }
+
+    fn as_sent(&self, id: u64, text: &str) -> Result<Option<String>, String> {
+        Ok(codec::read_as(self.get(id)?.encoding, text))
     }
 
     /// The file panel side of a session.
@@ -717,6 +819,7 @@ impl Sessions {
             id,
             Arc::new(Live {
                 commands,
+                encoding: codec::Charset::UTF8,
                 _stop: stop,
                 flow: Arc::new(Flow {
                     unacked: AtomicUsize::new(0),
@@ -915,6 +1018,27 @@ impl Sessions {
         }
     }
 
+    /// Closes the sessions of `host` that share more than `now` allows: a folder no longer
+    /// listed, or one they may write to that is read-only now. The RDP process takes no
+    /// change to its drives.
+    pub(crate) fn stop_sharing(&self, host: Uuid, now: &[crate::shared_folders::Folder]) {
+        let mut live = lock(&self.live);
+        self.sharing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, (of, shared)| {
+                let allowed = *of != host
+                    || shared.iter().all(|s| {
+                        now.iter()
+                            .any(|f| f.path == s.path && (f.write || !s.write))
+                    });
+                if !allowed {
+                    live.remove(id);
+                }
+                live.contains_key(id)
+            });
+    }
+
     /// The hosts file is open again after a lock.
     pub fn unlocked(&self) {
         if !self.was_locked.swap(false, Ordering::AcqRel) {
@@ -939,8 +1063,8 @@ impl Sessions {
 
     /// The hosts file was locked: sessions go on, but session logs stop and offers of local
     /// files to RDP servers end (nothing more leaves or is saved without the password).
-    /// Windows' own client cannot drop the smart cards of a live session, so one that shares
-    /// them is closed; the window of mstsc without them is minimized.
+    /// Windows' own client cannot drop what a live session shares, so one with smart cards,
+    /// drives or printers is closed; the window of mstsc without them is minimized.
     pub fn locked(&self) {
         self.was_locked.store(true, Ordering::Release);
         self.dropped.clear();
@@ -1249,17 +1373,22 @@ fn asker(
             .insert(turn, tx);
         let asked = Asked(Arc::clone(&questions), turn);
         let (host, address) = who.get(q.hop).cloned().unwrap_or_default();
+        // The server's words: nothing that hides or reorders them.
+        let plain = |mut s: String| {
+            s.retain(|c| c == '\n' || !model::invisible_char(c));
+            s
+        };
         let shown = channel.send(LoginQuestion {
             turn,
             host,
             address,
-            name: q.name,
-            instructions: q.instructions,
+            name: plain(q.name),
+            instructions: plain(q.instructions),
             prompts: q
                 .prompts
                 .into_iter()
                 .map(|p| LoginPrompt {
-                    text: p.text,
+                    text: plain(p.text),
                     echo: p.echo,
                 })
                 .collect(),
@@ -1315,6 +1444,8 @@ pub enum OpenError {
         key_type: String,
         /// `address:port` of this hop (IPv6 in brackets).
         address: String,
+        /// SSH: another entry with this address has a different key pinned.
+        other_key: bool,
     },
     HostKeyChanged {
         host: String,
@@ -1389,7 +1520,7 @@ pub struct ConfirmRun {
     kerberos: Vec<KerberosUse>,
     /// RDP: Windows' own client, and what of this computer the server gets
     /// ("rdp-client", "smart-cards", "drives", "printers"), and "rdp-without-nla". VNC:
-    /// "vnc-account".
+    /// "vnc-account" and "vnc-clipboard".
     resources: Vec<String>,
     /// RDP, built-in client: folders of this computer the server gets as drives.
     folders: Vec<crate::shared_folders::FolderView>,
@@ -1740,6 +1871,19 @@ fn gate(
                 .and_then(|m| ap::keymap_need(m, &conn.file)),
         );
     }
+    // Only VNC and the built-in RDP client remap keys. Decided before a "skip" may switch to
+    // the built-in client, so that one gets no remaps nobody was asked about.
+    if protocol == Protocol::Vnc
+        || (protocol == Protocol::Rdp && conn.rdp_backend == RdpBackend::Builtin)
+    {
+        needs.extend(
+            conn.keymap
+                .as_ref()
+                .and_then(|m| ap::rdp_keymap_need(m, &conn.file)),
+        );
+    } else {
+        conn.keys.rdp.clear();
+    }
     // An unreadable file must not stop hosts that have nothing to approve.
     if let Err(e) = approved.prune(conn, &needs)
         && !needs.is_empty()
@@ -1786,6 +1930,8 @@ fn gate(
                         conn.keys = m.without_guarded().resolve();
                     }
                 }
+                ap::KEYMAP_RDP => conn.keys.rdp.clear(),
+                ap::ANSWERBACK => conn.answerback = None,
                 // The built-in client would share what was asked about for Windows' own
                 // client, and folders that were not asked about at all.
                 ap::RDP_CLIENT => {
@@ -1800,6 +1946,7 @@ fn gate(
                 ap::DRIVES => conn.rdp_drives = false,
                 ap::PRINTERS => conn.rdp_printers = false,
                 ap::WITHOUT_NLA => conn.rdp_without_nla = false,
+                ap::VNC_CLIPBOARD => conn.rdp_clipboard = false,
                 ap::VNC_ACCOUNT => {
                     let hop = &mut conn.hops[n.hop];
                     (hop.user, hop.password) = (None, None);
@@ -1868,12 +2015,21 @@ fn gate(
         via: (0..conn.hops.len() - 1).map(server).collect(),
         rules: rules.iter().map(model::Forward::spec).collect(),
         commands: conn.login_commands.clone().filter(|_| asked(ap::COMMANDS)),
-        keys: conn
-            .keymap
-            .as_ref()
-            .filter(|_| asked(ap::KEYMAP))
-            .map(ap::shown_sends)
-            .unwrap_or_default(),
+        keys: {
+            let map = |kind| conn.keymap.as_ref().filter(|_| asked(kind));
+            let answerback = conn.answerback.as_deref();
+            map(ap::KEYMAP)
+                .map(ap::shown_sends)
+                .into_iter()
+                .chain(map(ap::KEYMAP_RDP).map(ap::shown_remaps))
+                .flatten()
+                .chain(
+                    answerback
+                        .filter(|_| asked(ap::ANSWERBACK))
+                        .map(ap::shown_answerback),
+                )
+                .collect()
+        },
         legacy: on(ap::LEGACY).map(|n| server(n.hop)).collect(),
         key_files: on(ap::SSH_KEY)
             .filter_map(|n| {
@@ -1918,6 +2074,7 @@ fn gate(
             ap::DRIVES,
             ap::PRINTERS,
             ap::VNC_ACCOUNT,
+            ap::VNC_CLIPBOARD,
             ap::WITHOUT_NLA,
         ]
         .into_iter()
@@ -1929,7 +2086,7 @@ fn gate(
 }
 
 /// [`gate`] for a terminal on this computer: only its key map can type anything by itself.
-fn gate_local(
+pub(crate) fn gate_local(
     approved: &crate::approvals::Approved,
     name: String,
     defaults: &mut crate::store::TerminalDefaults,
@@ -1983,6 +2140,8 @@ pub async fn session_open<R: tauri::Runtime>(
     cols: u32,
     rows: u32,
     scale: Option<u32>,
+    // Windows' own RDP client (mstsc) takes every monitor, for this tab only.
+    multimon: Option<bool>,
     output: Channel<InvokeResponseBody>,
     closed: Channel<String>,
     // The server's login questions, answered with `session_answer`.
@@ -2009,6 +2168,7 @@ pub async fn session_open<R: tauri::Runtime>(
         users,
         approve,
         (cols, rows, scale),
+        multimon.unwrap_or(false),
         output,
         closed,
         ask,
@@ -2202,6 +2362,14 @@ pub(crate) async fn open_terminal(
 ) -> Result<Opened, OpenError> {
     let name = trs!("Terminal dodatku", "Add-on terminal").into();
     gate_local(&sessions.approved, name, &mut defaults, approve)?;
+    // The terminal takes the parent's encoding: a map that would arrive as other characters
+    // than approved types nothing here.
+    let parent_encoding = sessions.get(parent).map_err(failed)?.encoding;
+    if let Some(map) = &defaults.keymap
+        && !crate::approvals::sends_as_shown(map, parent_encoding)
+    {
+        defaults.keys = map.without_guarded().resolve();
+    }
     let size = |v: u32| v.clamp(1, u16::MAX.into());
     let (reply, opened) = oneshot::channel();
     let request = TerminalRequest {
@@ -2398,6 +2566,7 @@ async fn open(
     approve: Option<String>,
     // Columns and rows (RDP: pixels), and for RDP the scale factor in percent (default 100).
     (cols, rows, scale): (u32, u32, Option<u32>),
+    multimon: bool,
     output: Channel<InvokeResponseBody>,
     closed: Channel<String>,
     ask: Channel<LoginQuestion>,
@@ -2482,7 +2651,11 @@ async fn open(
     let asked_by = users_on_the_way
         .zip(names.iter().zip(&addresses))
         .map(|(hop, (name, address))| {
-            let user = hop.user.as_deref().map(|u| format!("{u}@"));
+            // Not `approvals::shown`: that doubles the backslash of `DOMAIN\user`.
+            let user = hop.user.as_deref().map(|u| {
+                let u: String = u.chars().filter(|&c| !model::invisible_char(c)).collect();
+                format!("{u}@")
+            });
             (name.clone(), user.unwrap_or_default() + address)
         })
         .collect();
@@ -2569,7 +2742,6 @@ async fn open(
     let (conn_w, out) = match protocol {
         Protocol::Rdp if external => {
             let password = passwords.remove(&host).or(target.password.take());
-            let multimon = crate::file::Config::load(&store.data).rdp_all_monitors(host);
             let shares = (conn.rdp_clipboard, multimon);
             let (conn_w, out, window) =
                 open_mstsc(&target, password, (cols, rows), shares, extras)?;
@@ -2705,7 +2877,7 @@ async fn open(
         security_keys: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&security_keys)),
         conn: conn_w,
         out,
-        ends_on_lock: (external || embedded) && extras.smart_cards,
+        ends_on_lock: (external || embedded) && ends_on_lock(&extras),
         window: own_window,
         rdp: protocol == Protocol::Rdp && !external && !embedded,
         swaps: keygrab::swaps(conn.keys.rdp.iter().map(|r| (&*r.from, &*r.to))),
@@ -2727,6 +2899,15 @@ async fn open(
         });
     }
     let id = start(sessions, epoch, session, file_requests, view, closed).await?;
+    if !shared.is_empty() {
+        sessions
+            .sharing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, (host, shared.clone()));
+        // Changed while we were connecting: the change saves first and then looks here.
+        sessions.stop_sharing(host, &crate::file::Config::load(&store.data).folders(host));
+    }
     Ok(Opened {
         id,
         protocol: match protocol {
@@ -2923,7 +3104,9 @@ pub(crate) fn hop_error(
         ssh::Error::UnknownHostKey {
             fingerprint,
             key_type,
+            other_key,
         } => OpenError::UnknownHostKey {
+            other_key,
             host: name,
             host_id: id,
             fingerprint,
@@ -3268,6 +3451,7 @@ async fn open_rdp(
             ))
         }
         Outcome::UnknownCert(fingerprint) => Err(OpenError::UnknownHostKey {
+            other_key: false,
             host: target_name,
             host_id: host,
             fingerprint,
@@ -3355,8 +3539,8 @@ struct Session {
     /// RDP output: frames, not text to decode.
     binary: bool,
     clipboard: bool,
-    /// A lock closes it: Windows' own client sharing this computer's smart cards, or a
-    /// Proxmox console.
+    /// A lock closes it: Windows' own client sharing this computer's smart cards, drives or
+    /// printers, or a Proxmox console.
     ends_on_lock: bool,
     /// mstsc's own window: `true` while locked, to have it minimized.
     window: Option<watch::Sender<bool>>,
@@ -3404,6 +3588,7 @@ async fn start(
             id,
             Arc::new(Live {
                 commands: tx,
+                encoding: new.encoding,
                 _stop: stop_tx,
                 flow: flow.clone(),
                 rdp: new.rdp,
@@ -3739,6 +3924,24 @@ mod approval_tests {
     }
 
     #[test]
+    fn the_vnc_clipboard_of_a_file_is_shared_only_after_a_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mut doc) = (approved(&dir), Document::new());
+        let id = add(&mut doc, "h", "10.0.0.1", Protocol::Vnc);
+        doc.node_mut(id).unwrap().settings.rdp_clipboard = Some(true);
+        let asked = connect(&a, &doc, id, false, None).err().unwrap();
+        assert_eq!(asked.resources, ["vnc-clipboard"]);
+        // Off: `rdp_clipboard_sync` then never reads the local clipboard.
+        let skipped = connect(&a, &doc, id, false, Some("skip")).unwrap();
+        assert!(!skipped.rdp_clipboard);
+        let allowed = connect(&a, &doc, id, false, Some(&asked.digest)).unwrap();
+        assert!(allowed.rdp_clipboard);
+        assert!(connect(&a, &doc, id, false, None).unwrap().rdp_clipboard);
+        doc.node_mut(id).unwrap().settings.port = Some(5901);
+        assert!(connect(&a, &doc, id, false, None).is_err());
+    }
+
+    #[test]
     fn the_vnc_clipboard_is_off_unless_set() {
         let mut doc = Document::new();
         let bastion = add(&mut doc, "b", "10.0.0.9", Protocol::Ssh);
@@ -4061,6 +4264,69 @@ mod approval_tests {
         (m.bindings, m.buttons) = (Vec::new(), Vec::new());
         m.template = model::Template::Aixterm;
         connect(&a, &doc, ids[0], false, None).expect("nothing of its own");
+    }
+
+    #[test]
+    fn rdp_remaps_and_the_answerback_go_only_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = approved(&dir);
+        let mut doc = Document::new();
+        let map = typing_map(&mut doc, "x\r");
+        doc.keymaps[0].rdp.push(model::RdpRemap {
+            from: "Escape".into(),
+            to: "Enter".into(),
+        });
+        let rdp = add(&mut doc, "pulpit", "r", Protocol::Rdp);
+        let ssh = add(&mut doc, "aix", "s", Protocol::Ssh);
+        for id in [rdp, ssh] {
+            doc.node_mut(id).unwrap().settings.keymap = Some(KeyMap::Custom(map));
+        }
+        doc.node_mut(ssh).unwrap().settings.answerback = Some("AIX".into());
+
+        let c = connect(&a, &doc, rdp, false, None).err().unwrap();
+        assert_eq!(
+            serde_json::to_value(&c.keys).unwrap(),
+            serde_json::json!([{ "on": "Escape", "text": "→ Enter" }])
+        );
+        let skipped = connect(&a, &doc, rdp, false, Some("skip")).unwrap();
+        assert!(skipped.keys.rdp.is_empty());
+        connect(&a, &doc, rdp, false, Some(&c.digest)).unwrap();
+
+        let c = connect(&a, &doc, ssh, false, None).err().unwrap();
+        let shown = serde_json::to_value(&c.keys).unwrap();
+        assert_eq!(shown[2], serde_json::json!({ "on": "ENQ", "text": "AIX" }));
+        assert_eq!(
+            shown.as_array().unwrap().len(),
+            3,
+            "no remaps for a terminal"
+        );
+        let skipped = connect(&a, &doc, ssh, false, Some("skip")).unwrap();
+        assert_eq!(skipped.answerback, None);
+        connect(&a, &doc, ssh, false, Some(&c.digest)).unwrap();
+
+        // Both protocols' approvals of the map stay, through a sweep too.
+        a.sweep(&doc, "f", false).unwrap();
+        connect(&a, &doc, rdp, false, None).expect("remaps still approved");
+        connect(&a, &doc, ssh, false, None).expect("sends still approved");
+
+        doc.keymaps[0].rdp[0].to = "Tab".into();
+        assert!(connect(&a, &doc, rdp, false, None).is_err());
+        doc.node_mut(ssh).unwrap().settings.answerback = Some("id".into());
+        assert!(connect(&a, &doc, ssh, false, None).is_err());
+
+        // Windows' own client remaps nothing: no question about the map, and the built-in
+        // one a "skip" switches to gets no remaps. VNC asks like the built-in client.
+        doc.node_mut(rdp).unwrap().settings.rdp_backend = Some(model::RdpBackend::System);
+        let c = connect(&a, &doc, rdp, true, None).err().unwrap();
+        assert!(c.keys.is_empty());
+        let skipped = connect(&a, &doc, rdp, true, Some("skip")).unwrap();
+        assert!(skipped.rdp_backend == model::RdpBackend::Builtin && skipped.keys.rdp.is_empty());
+        let approved = connect(&a, &doc, rdp, true, Some(&c.digest)).unwrap();
+        assert!(approved.keys.rdp.is_empty());
+        let vnc = add(&mut doc, "ekran", "v", Protocol::Vnc);
+        doc.node_mut(vnc).unwrap().settings.keymap = Some(KeyMap::Custom(map));
+        let c = connect(&a, &doc, vnc, false, None).err().unwrap();
+        assert_eq!(c.keys.len(), 1);
     }
 
     #[test]
@@ -4503,6 +4769,23 @@ mod log_tests {
     }
 
     #[test]
+    fn saved_text_is_sent_only_as_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let id = sessions.fake_session(false);
+        let mut live = super::lock(&sessions.live);
+        let entry = Arc::into_inner(live.remove(&id).unwrap()).unwrap();
+        let encoding = crate::codec::Charset::for_label("shift_jis").unwrap();
+        live.insert(id, Arc::new(super::Live { encoding, ..entry }));
+        drop(live);
+        // U+30DD ends in the byte of a pipe in Shift_JIS.
+        let e = sessions
+            .send_shown(id, "echo \u{30dd}sh".into())
+            .unwrap_err();
+        assert!(e.contains("Shift_JIS"), "{e}");
+    }
+
+    #[test]
     fn the_rdp_process_hears_of_a_lock_and_of_the_unlock_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = super::Sessions::new(dir.path().join("known_hosts"));
@@ -4533,6 +4816,11 @@ mod log_tests {
         sessions.unlocked();
         assert_eq!(rx.try_recv().unwrap(), rdp_proto::Request::Locked(false));
         assert!(rx.try_recv().is_err(), "once");
+    }
+
+    #[test]
+    fn free_space_is_known_for_a_folder() {
+        assert!(super::free_space(&std::env::temp_dir()).is_some_and(|f| f > 0));
     }
 
     #[test]
@@ -4608,6 +4896,26 @@ mod log_tests {
             *heard.lock().unwrap(),
             vec!["\"Zapis sesji przerwany: plik osiągnął limit 1 GiB.\"".to_string()]
         );
+        // A watched log stops when the disk runs low, looked at every `LOG_SPACE_CHECK`.
+        let file = std::fs::File::create(dir.path().join("low.log")).unwrap();
+        let mut low = Logger::writer(file, Some((dir.path().into(), u64::MAX)));
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        low.stopped = Some(Channel::new({
+            let told = told.clone();
+            move |_| {
+                told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }));
+        let piece = vec![b'x'; 1 << 20];
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while low.write(&piece) {
+            assert!(std::time::Instant::now() < until, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(low.written >= super::LOG_SPACE_CHECK);
+        assert!(!low.write(&piece));
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
         // The writer thread finishes once the sender is gone.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let expected: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
@@ -4743,6 +5051,15 @@ pub async fn session_log_auto(
         .ok_or(trs!("Zła nazwa zapisu.", "Bad session log name."))?;
     let (data, vault) = (store.data.clone(), store.path());
     let logger = tauri::async_runtime::spawn_blocking(move || {
+        // A server that keeps dropping and taking the connection back gets a new log each
+        // time: none is started on a disk that is running out.
+        if free_space(&folder).is_some_and(|free| free < MIN_FREE_FOR_AUTO_LOG) {
+            return Err(trs!(
+                "Mało miejsca na dysku (poniżej 200 MiB): nie rozpoczęto automatycznego zapisu sesji.",
+                "Low disk space (under 200 MiB): the automatic session log was not started."
+            )
+            .to_string());
+        }
         // Checked before anything is created; then the new file itself is kept (no reopening
         // by path, which another user of a shared folder could swap meanwhile).
         log_target(&folder.join(&name), &data, &vault).ok_or_else(|| {
@@ -4758,7 +5075,14 @@ pub async fn session_log_auto(
                 "Cannot create the session log file: {e}"
             )
         })?;
-        Ok::<_, String>((Logger::from_file(file), path))
+        let file = private_from_birth(&path, file).map_err(|e| {
+            tr!(
+                "Nie można utworzyć pliku zapisu: {e}",
+                "Cannot create the log file: {e}"
+            )
+        })?;
+        let watch = Some((folder, MIN_FREE_FOR_AUTO_LOG));
+        Ok::<_, String>((Logger::writer(file, watch), path))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4955,6 +5279,30 @@ pub fn session_write(
     // Also xterm.js's own replies: the page cannot be trusted to tell them from typing.
     store.require_unlocked()?;
     sessions.send(id, Command::Text(data))
+}
+
+/// [`session_write`] for saved commands and key-map text. Sync for the same reason.
+#[tauri::command]
+pub fn session_send_shown(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    text: String,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    sessions.send_shown(id, text)
+}
+
+/// For pastes, to ask before sending: `text` as the server will read it, if not as shown.
+#[tauri::command]
+pub fn session_as_sent(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    id: u64,
+    text: String,
+) -> Result<Option<String>, String> {
+    store.require_unlocked()?;
+    sessions.as_sent(id, &text)
 }
 
 /// The OS clipboard text for pasting into a session (WKWebView refuses `navigator.clipboard.readText`).
@@ -5519,6 +5867,7 @@ mod tests {
                 error: ssh::Error::UnknownHostKey {
                     fingerprint: "SHA256:abc".into(),
                     key_type: "RSA".into(),
+                    other_key: true,
                 },
             },
             &names,
@@ -5528,7 +5877,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(e).unwrap(),
             serde_json::json!({ "kind": "unknownHostKey", "host": "web", "hostId": ids[1],
-                "fingerprint": "SHA256:abc", "keyType": "RSA", "address": "[fe80::1]:2222" })
+                "fingerprint": "SHA256:abc", "keyType": "RSA", "address": "[fe80::1]:2222",
+                "otherKey": true })
         );
         assert_eq!(addresses[0], "b.example:22");
     }
@@ -6007,6 +6357,67 @@ mod window_tests {
         assert_eq!(sessions.count(), 1);
         assert_eq!(connections.load(Ordering::Acquire), 1);
         sessions.close_all();
+    }
+
+    #[test]
+    fn unsharing_a_folder_closes_the_sessions_that_have_it() {
+        use crate::shared_folders::Folder;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = super::Sessions::new(dir.path().join("known_hosts"));
+        let (host, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let folder = |write| Folder {
+            path: "/a".into(),
+            write,
+        };
+        let open = |host, write| {
+            let id = sessions.fake_session(false);
+            let shared = crate::shared_folders::named(&[folder(write)]);
+            sessions.sharing.lock().unwrap().insert(id, (host, shared));
+            id
+        };
+        let (writes, reads) = (open(host, true), open(host, false));
+        open(other, true);
+        let more = Folder {
+            path: "/b".into(),
+            write: true,
+        };
+        sessions.stop_sharing(host, &[folder(true), more]);
+        assert_eq!(sessions.count(), 3);
+        sessions.stop_sharing(host, &[folder(false)]);
+        assert!(sessions.get(writes).is_err() && sessions.get(reads).is_ok());
+        sessions.stop_sharing(host, &[]);
+        assert!(sessions.get(reads).is_err());
+        assert_eq!(sessions.count(), 1);
+    }
+
+    #[test]
+    fn windows_client_sharing_drives_or_printers_ends_on_lock() {
+        let none = mstsc::Extras {
+            sound: 0,
+            drives: false,
+            printers: false,
+            smart_cards: false,
+            security_keys: true,
+            colors: 32,
+            performance_flags: 0,
+        };
+        assert!(!super::ends_on_lock(&none));
+        for shares in [
+            mstsc::Extras {
+                drives: true,
+                ..none
+            },
+            mstsc::Extras {
+                printers: true,
+                ..none
+            },
+            mstsc::Extras {
+                smart_cards: true,
+                ..none
+            },
+        ] {
+            assert!(super::ends_on_lock(&shares));
+        }
     }
 
     #[test]
