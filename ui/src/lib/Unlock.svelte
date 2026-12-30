@@ -210,7 +210,8 @@
           <PasswordField id="pw" label={t('vault.masterPassword')} autocomplete="current-password" invalid={!!error} bind:value={password} bind:input={first} titled />
         {/if}
 
-        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        <!-- Unlocking keeps the line free, so a wrong password moves nothing. -->
+        {#if error || !creating}<p class="error line" role="alert">{error}</p>{/if}
         {#if copies.length}
           <div class="copies" role="status">
             <p>{t('vault.copies')}</p>
@@ -277,6 +278,7 @@
   .notice { margin: 0; overflow-wrap: anywhere; padding: var(--space-2) var(--space-3); border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-fg); }
   .amber { border: 1px solid var(--warn); }
   .error { overflow-wrap: anywhere; }
+  .line { min-height: 1.4em; margin-block: calc(-1 * var(--space-1)); line-height: 1.4; }
   .link { min-height: 32px; padding: 0 var(--space-2); height: auto; border: 0; background: none; color: var(--fg-muted); font-weight: 400; font-size: var(--text-help); }
   .link:hover:not(:disabled) { background: none; color: var(--fg); text-decoration: underline; }
   .forgot { align-self: center; }

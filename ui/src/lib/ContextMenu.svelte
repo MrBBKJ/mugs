@@ -168,6 +168,8 @@
     visibility: visible; opacity: 1; transform: none;
     transition: opacity var(--dur-pop) var(--ease), transform var(--dur-pop) var(--ease-move);
   }
+  /* Wrapping entries: a width of their own, or the menu is measured squeezed where it was opened. */
+  .menu:has(> .rich) { width: min(336px, calc(100vw - 8px)); }
   .menu:focus { outline: none; }
   button {
     height: 32px; padding: 0 var(--space-3); border: 0; border-radius: var(--radius); background: none;

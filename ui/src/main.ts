@@ -33,3 +33,13 @@ export default label.startsWith('rdp-')
   // `rdp-<session>`, another monitor's: `rdp-<session>-<monitor>`.
   ? import('./lib/RdpWindow.svelte').then((m) => mount(m.default, { target, props: { id: Number(label.split('-')[1]) } }))
   : mount(App, { target });
+
+// Caps Lock in a password field: our own mark (app.css). The web view's own is barely visible or missing.
+function capsMark(e: Event) {
+  const field = e.target;
+  if (field instanceof HTMLInputElement && field.type === 'password' && 'getModifierState' in e) {
+    field.toggleAttribute('data-caps', (e as KeyboardEvent).getModifierState('CapsLock'));
+  }
+}
+for (const type of ['keydown', 'keyup', 'pointerdown']) addEventListener(type, capsMark, true);
+addEventListener('focusout', (e) => (e.target as Element).removeAttribute?.('data-caps'), true);

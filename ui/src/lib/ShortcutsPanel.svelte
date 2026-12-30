@@ -55,7 +55,7 @@
       <tbody>
         {#each ACTIONS as a (a.id)}
           <tr class={{ recording: recording === a.id }}>
-            <th scope="row"><div class="nm"><span class="cut" title={name(a.id)}>{name(a.id)}</span>{#if EVERYWHERE.has(a.id)}<span class="also" title={t('settings.shortcuts.inSession')}><Icon name="terminal" size={14} /><span class="sr-only">{t('settings.shortcuts.inSession')}</span></span>{/if}</div></th>
+            <th scope="row"><div class="nm"><span class="cut">{name(a.id)}</span>{#if EVERYWHERE.has(a.id)}<span class="also" title={t('settings.shortcuts.inSession')}><Icon name="terminal" size={14} /><span class="sr-only">{t('settings.shortcuts.inSession')}</span></span>{/if}</div></th>
             <td>
               {#if recording === a.id}<span class="wait">{t('settings.shortcuts.press')}</span>
               {:else if shortcuts.keys[a.id].length}{#each shortcuts.keys[a.id] as c, i (c)}{#if i}<span class="or">{t('settings.shortcuts.or')}</span>{/if}<kbd>{shown(c)}</kbd>{/each}
@@ -82,7 +82,7 @@
       <table>
         <tbody>
           {#each g.items as [keys, what] (keys)}
-            <tr><th scope="row"><div class="nm"><span class="cut" title={what}>{what}</span></div></th><td><kbd>{keys}</kbd></td></tr>
+            <tr><th scope="row"><div class="nm"><span class="cut">{what}</span></div></th><td><kbd>{keys}</kbd></td></tr>
           {/each}
         </tbody>
       </table>
@@ -91,7 +91,7 @@
 </div>
 
 <style>
-  /* The one column may be narrower than a long name (which is then cut). */
+  /* The one column may be narrower than a long name (which then wraps). */
   .cards { grid-template-columns: minmax(0, 1fr); }
   table, tbody { display: block; }
   /* Each row its own line, not shared columns: the name takes what this row's keys and buttons leave. */
@@ -104,7 +104,7 @@
   .none, .wait { margin: 0; }
   .wait { color: var(--fg); font-weight: 600; }
   .nm { display: flex; align-items: center; gap: var(--space-2); }
-  .cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cut { min-width: 0; white-space: normal; overflow-wrap: break-word; padding-block: var(--space-1); }
   /* "Default" stands first, so change and remove stay in their columns; in the code it is last,
      so the settings search still focuses "change". */
   .acts { display: flex; }

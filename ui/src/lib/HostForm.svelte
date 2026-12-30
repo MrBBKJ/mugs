@@ -375,6 +375,8 @@
     await readMyKey();
   }
 
+  let addressMissing = $state(false);
+
   /** The document version the fields were loaded from (`Details.version`). */
   let version: number | undefined;
 
@@ -486,7 +488,10 @@
       if (invalid) reveal(invalid);
       await tick();
       invalid?.scrollIntoView({ block: 'center' });
-      form.reportValidity();
+      // An empty address is said by the form itself, in the program's language.
+      addressMissing = invalid?.id === 'f-address' && !address;
+      if (addressMissing) invalid?.focus();
+      else form.reportValidity();
       return;
     }
     // A rule typed but not added yet is added now, or saving stops at it.
@@ -1233,13 +1238,15 @@
             <label for="f-address">{t('host.address')}</label>
             <div class="row">
               <input id="f-address" class="grow" bind:value={address} required maxlength="255" spellcheck="false"
-                placeholder={preset && !preset.addresses.length ? t(`host.proxmox.${preset.reason ?? 'none'}`) : t('host.address.placeholder')} onchange={splitTyped} />
+                placeholder={preset && !preset.addresses.length ? t(`host.proxmox.${preset.reason ?? 'none'}`) : t('host.address.placeholder')} onchange={splitTyped}
+                aria-invalid={addressMissing && !address} />
               {#if preset && preset.addresses.length > 1}
                 <select class="found" aria-label={t('host.proxmox.addresses')} bind:value={address}>
                   {#each preset.addresses as a (a)}<option value={a}>{a}</option>{/each}
                 </select>
               {/if}
             </div>
+            {#if addressMissing && !address}<p class="error" role="alert">{t('host.address.required')}</p>{/if}
           </div>
           <div class="field">
             <label for="f-port">Port</label>

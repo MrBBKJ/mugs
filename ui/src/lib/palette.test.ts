@@ -21,6 +21,12 @@ test('tabs, hosts (also by folder) and commands match every word, accents aside'
   assert.equal(r.snippets[0].detail, 'systemctl restart web');
 });
 
+test('two tabs of one host are numbered', () => {
+  const tab = (key: number) => ({ key, title: 'web', address: 'a' });
+  const r = paletteRows('', [tab(1), tab(2), { key: 3, title: 'db', address: 'b' }], [], []);
+  assert.deepEqual(names(r.tabs), ['web (1)', 'web (2)', 'db']);
+});
+
 test('an empty query lists everything, hosts cut at the limit', () => {
   const r = paletteRows('', [], Array.from({ length: MAX_HOSTS + 1 }, (_, i) => host(`h${i}`, `h${i}`, '')), []);
   assert.equal(r.hosts.length, MAX_HOSTS);

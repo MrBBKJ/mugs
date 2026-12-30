@@ -17,9 +17,12 @@ export function paletteRows(
 ): { tabs: PaletteRow[]; hosts: PaletteRow[]; snippets: PaletteRow[] } {
   const ws = words(query);
   const has = (text: string) => ws.every((w) => fold(text).includes(w));
+  // Two sessions of one host look the same: they are numbered, in the order of the tabs.
+  const same = (x: (typeof tabs)[number]) => tabs.filter((y) => y.title === x.title && y.address === x.address);
+  const named = (x: (typeof tabs)[number]) => (same(x).length > 1 ? `${x.title} (${same(x).indexOf(x) + 1})` : x.title);
   return {
     tabs: tabs.filter((x) => has(`${x.title} ${x.address}`))
-      .map((x) => ({ kind: 'tab', id: `pal-t${x.key}`, key: x.key, name: x.title, detail: x.address })),
+      .map((x) => ({ kind: 'tab', id: `pal-t${x.key}`, key: x.key, name: named(x), detail: x.address })),
     hosts: hostsOf(filterTree(nodes, query)).slice(0, MAX_HOSTS)
       .map((n) => ({ kind: 'host', id: `pal-h${n.id}`, host: n.id, protocol: n.protocol ?? 'ssh', name: n.name, detail: n.address ?? '' })),
     snippets: snippets.filter((s) => has(`${s.name} ${s.text}`))

@@ -40,15 +40,14 @@ jobs:
 
           **Before you update:** if you update from a version older than 0.7.1, the hosts file gets a new format (10), and older versions cannot open it once a 0.7.1 or newer version has saved it. Update every computer that shares the file.
 
-          **What's new**
+          **Fixes**
 
-          - **Look:** grey dark theme and cream light theme, a start screen with recent hosts, a command palette (Ctrl+K), a denser host tree with addresses, a host bar with counters and buttons, cards in the folder's colour, messages in the left column, no bottom bar
-          - **Backups:** Settings shows what a saved copy of the hosts file would bring back, and restores it with the master password
-          - **SFTP:** make a folder, rename and delete
-          - **Security:** fixes from a code audit (approvals, invisible characters, locking and password change, shared folders and smart cards in RDP, server keys in SSH, limits for data from servers); fewer copies of passwords stay in memory. Some add-ons and settings ask for your approval again
-          - **Panel:** the field above the hosts is a search; Enter on an address such as `user@host` connects
-          - **RDP:** a large paste no longer blocks the session
-          - **RDP and VNC:** a minimised window no longer fetches the picture
+          - **Password fields:** Caps Lock shows one amber arrow in the field
+          - **Narrow panes:** questions over a session fit in a small window
+          - **Tabs:** tab groups and their names are easier to read
+          - **Command palette and shortcuts:** corrected results and one-line rows
+          - **Unlock screen, host form and menus:** small layout and wording fixes
+          - **Linux:** the D-Bus library is updated (RUSTSEC-2026-0740)
 
           KDE's remote desktop server needs the host option "Allow without NLA", and H.264 on the server (on Fedora, for example, the full ffmpeg from RPM Fusion).
 

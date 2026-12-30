@@ -5,6 +5,7 @@ export const pl = {
   // Common words of the host editor and the import.
   'host.name': 'Nazwa',
   'host.address': 'Adres',
+  'host.address.required': 'Wpisz adres.',
   'host.protocol': 'Protokół',
   'host.user': 'Użytkownik',
   'host.password': 'Hasło',
@@ -134,7 +135,7 @@ export const pl = {
   'host.forwards.srcRemote': 'Port na serwerze',
   'host.forwards.destLocal': 'Cel (widziany z serwera)',
   'host.forwards.destRemote': 'Cel (widziany stąd)',
-  'host.forwards.add': 'Dodaj',
+  'host.forwards.add': 'Dodaj przekierowanie',
   'host.forwards.remove': 'Usuń {v}',
   'host.forwards.none': 'Brak przekierowań',
   'host.forwards.badSource': 'Port: liczba od 1 do 65535, opcjonalnie z adresem IP, localhost albo * przed nią (127.0.0.1:8080).',
@@ -333,6 +334,7 @@ export const pl = {
 export const en: Dict<typeof pl> = {
   'host.name': 'Name',
   'host.address': 'Address',
+  'host.address.required': 'Enter the address.',
   'host.protocol': 'Protocol',
   'host.user': 'User',
   'host.password': 'Password',
@@ -457,7 +459,7 @@ export const en: Dict<typeof pl> = {
   'host.forwards.srcRemote': 'Port on the server',
   'host.forwards.destLocal': 'Destination (as the server sees it)',
   'host.forwards.destRemote': 'Destination (as seen from here)',
-  'host.forwards.add': 'Add',
+  'host.forwards.add': 'Add forwarding',
   'host.forwards.remove': 'Remove {v}',
   'host.forwards.none': 'No forwarded ports',
   'host.forwards.badSource': 'Port: a number from 1 to 65535, optionally with an IP address, localhost or * in front (127.0.0.1:8080).',

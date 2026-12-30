@@ -337,3 +337,17 @@ details[open] > :not(summary) { animation: unfold var(--dur-enter) var(--ease-mo
 /* The logo's parts (icons.ts): two lines of steam, the mug and its handle, the prompt. */
 .logo path:nth-child(-n+2) { stroke: var(--logo-steam, currentColor); }
 .logo path:nth-child(3), .logo path:nth-child(4) { stroke: var(--logo-mug, currentColor); }
+
+/* Caps Lock is on (main.ts). The colour is its own: it has to show on light and dark themes. */
+/* The web view's own mark: WebKitGTK ignores `display: none` here (tried in 2.54), these work. */
+input::-webkit-caps-lock-indicator {
+  visibility: hidden !important; opacity: 0 !important; width: 0 !important; min-width: 0 !important;
+  margin: 0 !important; transform: scale(0) !important;
+}
+input[type=password][data-caps] {
+  padding-right: 28px !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e8a317' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 11h4v5h8v-5h4zM8 21h8'/%3E%3C/svg%3E") !important;
+  background-repeat: no-repeat !important;
+  background-position: right 6px center !important;
+  background-size: 18px 18px !important;
+}

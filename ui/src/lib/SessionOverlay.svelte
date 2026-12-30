@@ -602,4 +602,22 @@
   .keys input { flex: none; }
   .row { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
   .row button, .overlay .connecting button { height: var(--control-h); padding: 0 14px; }
+  /* A narrow pane (a grid): the text keeps the width; narrower than a word, the pane scrolls sideways. */
+  @container (max-width: 260px) {
+    .overlay { padding: var(--space-1); scrollbar-width: thin; }
+    .card { min-width: 96px; padding: var(--space-2) var(--space-1); gap: var(--space-2); }
+    .tile, .badge { display: none; }
+    h3, .server-head .name { font-size: var(--text-md); }
+    .server-head .name, .sub bdi:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .fp { flex-wrap: wrap; padding: var(--space-2); }
+    .key { flex-basis: 100%; }
+    .fp .icon { margin: 0 0 0 auto; }
+    .row button, .overlay .connecting button { flex: 1 1 100%; height: auto; min-height: var(--control-h); padding: var(--space-1); }
+    .chk { gap: var(--space-1); }
+    /* The address on a line of its own, small enough not to break mid-number. */
+    .sub, .server-head .addr { font-size: var(--text-sm); }
+    .sub bdi { display: inline-block; max-width: 100%; }
+    .what { padding: var(--space-1); }
+    .what ul code:last-of-type { flex-basis: 100%; min-width: 0; }
+  }
 </style>

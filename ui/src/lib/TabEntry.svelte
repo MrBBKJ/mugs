@@ -73,7 +73,8 @@
         {/each}
       </span>
       <span class="group-names">
-        {#each item.tabs as x (x.key)}<span class="member" style:--tab-color={x.color}>{x.title}</span>{/each}
+        {#each item.tabs.length > 4 ? item.tabs.slice(0, 3) : item.tabs as x (x.key)}<span class="member" style:--tab-color={x.color}>{x.title}</span>{/each}
+        {#if item.tabs.length > 4}<span>+{item.tabs.length - 3}</span>{/if}
       </span>
       {#if waitingIn}<SessionState status="waiting" />
       {:else if item.tabs.some((t) => t.activity)}<span class="act-dot" aria-hidden="true"></span>{/if}
@@ -126,8 +127,9 @@
   .tab.group .tab-title { max-width: 320px; }
   .mini { position: relative; flex: none; width: 20px; height: 14px; }
   .mini span { position: absolute; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 2px; margin: -0.75px; }
-  .member { margin-left: var(--space-2); padding-left: 6px; border-left: 4px solid var(--tab-color, currentColor); }
-  .member:first-child { margin-left: 0; }
+  /* Each name is cut on its own, so they never run into one another. */
+  .group-names { display: flex; gap: var(--space-2); }
+  .member { flex: 0 1 auto; min-width: calc(5ch + 10px); overflow: hidden; text-overflow: ellipsis; padding-left: 6px; border-left: 4px solid var(--tab-color, currentColor); }
   .tab-close {
     width: 24px; height: 24px; padding: 0; margin-right: 8px; display: grid; place-items: center;
     border: 0; border-radius: var(--radius-sm); background: none; color: var(--fg-muted);
