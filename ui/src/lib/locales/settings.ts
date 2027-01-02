@@ -2,6 +2,8 @@
 import type { Dict, Msg } from '../i18n.ts';
 
 export const pl = {
+  'settings.systemTitlebar': 'Pasek systemowy',
+  'settings.afterRestart': 'po restarcie',
   'settings.search': 'Szukaj ustawienia',
   'settings.notify': 'Powiadomienia',
   'settings.notify.ended': 'Koniec połączenia',
@@ -363,6 +365,8 @@ export const pl = {
 } as const satisfies Record<string, Msg>;
 
 export const en: Dict<typeof pl> = {
+  'settings.systemTitlebar': 'System title bar',
+  'settings.afterRestart': 'after restart',
   'settings.search': 'Search settings',
   'settings.notify': 'Notifications',
   'settings.notify.ended': 'Connection ended',

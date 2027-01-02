@@ -6,7 +6,6 @@
   import SoundButton from './SoundButton.svelte';
   import { geometry } from './layout';
   import { t } from './i18n';
-  import { onColor } from './theme.svelte';
   import type { BarItem, Tab, TabsState } from './tabsState.svelte';
 
   /** One entry of the tab bar: a session, or a split (its sessions as one entry). Dragging and
@@ -34,7 +33,7 @@
   {const on = $derived(tabs.view === null && tab.key === tabs.active)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class={['tab', { active: on, 'session-focus': tab.key === focusedTab, colored: !!tab.color, 'drop-before': dropBefore, dragged }]} style:--tab-color={tab.color}
-    style:--c={tab.color ?? 'var(--plate)'} style:--ink={tab.color ? onColor(tab.color) : 'var(--plate-ink)'}
+    style:--c={tab.color ?? 'var(--plate)'}
     draggable="true" title={t('main.tab.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}
     onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
@@ -60,7 +59,7 @@
   {const waitingIn = $derived(item.tabs.filter((x) => x.status === 'waiting').length)}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class={['tab group', { active: on, 'session-focus': item.tabs.some((t) => t.key === focusedTab), dragged, 'drop-before': dropBefore }]}
-    style:--c="var(--plate)" style:--ink="var(--plate-ink)"
+    style:--c="var(--plate)"
     draggable="true" title={t('main.group.dragTip')}
     {ondragstart} {ondragend} {oncontextmenu} ondragover={onover} {ondrop}>
     <button role="tab" aria-selected={on} class="tab-title"
@@ -90,7 +89,7 @@
   .tab { animation: tab-in var(--dur-pop) var(--ease-move); }
   @keyframes tab-in { from { opacity: 0; transform: scale(0.92); } }
   .tab {
-    position: relative; flex: 0 0 auto; max-width: 100%; display: flex; align-items: center; height: 36px; margin-bottom: 4px;
+    position: relative; flex: 0 0 auto; max-width: 100%; display: flex; align-items: center; height: calc(var(--tab-h) - 5px); margin-bottom: 3px;
     border-radius: var(--radius); color: var(--fg-muted);
     transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
@@ -99,19 +98,23 @@
   .tab.colored::before {
     content: ''; position: absolute; left: 0; right: 0; top: 0; height: 4px; border-radius: var(--radius) var(--radius) 0 0; background: var(--tab-color);
   }
-  /* The active tab is filled with that colour and runs into the host bar below. */
-  .tab.active::before { display: none; }
-  .tab.active { height: 40px; margin-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; background: var(--c); color: var(--ink); }
+  /* The active tab takes the tint of the host bar below (PaneHead) and runs into it. */
+  .tab.active {
+    --tint: light-dark(color-mix(in srgb, var(--c) 14%, var(--surface)), color-mix(in srgb, var(--c) 24%, var(--surface)));
+    height: var(--tab-h); margin-bottom: 0; border-radius: 9px 9px 0 0; background: var(--tint); color: var(--fg);
+  }
+  .tab.active.colored:not(.drop-before) { box-shadow: inset 0 4px var(--tab-color); }
+  /* The two rounded feet of the active tab. */
+  .tab.active::before {
+    content: ''; position: absolute; top: auto; bottom: 0; left: -9px; right: -9px; height: 9px; border-radius: 0; pointer-events: none;
+    background:
+      radial-gradient(circle at 0 0, transparent 8.5px, var(--tint) 9px) left / 9px 9px no-repeat,
+      radial-gradient(circle at 100% 0, transparent 8.5px, var(--tint) 9px) right / 9px 9px no-repeat;
+  }
   /* The keyboard is inside this session (or one of the split's). */
   .tab.active.session-focus::after {
-    content: ''; position: absolute; left: 10px; right: 10px; bottom: 3px; height: 2px; border-radius: 2px; background: var(--ink);
+    content: ''; position: absolute; left: 10px; right: 10px; bottom: 3px; height: 2px; border-radius: 2px; background: var(--fg);
   }
-  /* State, marks and buttons in their own colours would be lost on a solid fill. */
-  .tab.active :global(:is(.state, .tab-warn, .act, .mini, .tab-close, button:not(:disabled))) { color: var(--ink); }
-  .tab.active .act-dot { background: var(--ink); }
-  .tab.active :global(button:hover:not(:disabled)) { background: color-mix(in srgb, var(--ink) 16%, transparent); }
-  .tab.active .tab-title:hover:not(:disabled) { background: none; }
-  .tab.active :global(button:focus-visible) { outline-color: var(--ink); outline-offset: -2px; }
   .tab[draggable='true'] { cursor: grab; }
   .tab.dragged { opacity: 0.5; }
   .tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }

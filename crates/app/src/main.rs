@@ -19,6 +19,7 @@ mod file;
 mod fonts;
 mod import;
 mod known_keys;
+mod launch;
 mod migrate;
 mod os_clipboard;
 mod proxmox;
@@ -33,6 +34,7 @@ mod shared_folders;
 mod ssh_keys;
 mod status;
 mod store;
+mod tray;
 mod updates;
 mod vnc;
 mod window_state;
@@ -56,6 +58,35 @@ fn app_version() -> &'static str {
 #[tauri::command]
 fn set_language(lang: String) {
     lang::set(&lang);
+}
+
+/// How the main window looks now; asked by the title bar the page draws, also when locked.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowChrome {
+    /// Without the system's title bar (macOS: its buttons over the page's).
+    custom: bool,
+    os: &'static str,
+    /// The saved setting, which on Linux applies from the next start.
+    system_titlebar: bool,
+}
+
+#[tauri::command]
+fn window_chrome<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    store: tauri::State<'_, store::Store>,
+) -> WindowChrome {
+    WindowChrome {
+        custom: cfg!(target_os = "macos") || !window.is_decorated().unwrap_or(true),
+        os: std::env::consts::OS,
+        system_titlebar: file::Config::load(&store.data).system_titlebar,
+    }
+}
+
+/// Whether the main window gets the system's frame. macOS always does: its bar lies over the
+/// page (`titleBarStyle` in tauri.conf.json).
+fn system_frame(config: &file::Config) -> bool {
+    cfg!(target_os = "macos") || (cfg!(target_os = "linux") && config.system_titlebar)
 }
 
 /// A server ringing without end must not flood the system with attention requests.
@@ -173,7 +204,10 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         app_version,
         diagnostics::diagnostics_report,
         set_language,
+        launch::launch_next,
+        launch::launch_watch,
         window_attention,
+        window_chrome,
         window_notify,
         window_notify_test,
         store::vault_status,
@@ -212,6 +246,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         store::quick_host,
         sessions::serial_ports,
         sessions::session_write,
+        sessions::tunnels_list,
+        sessions::tunnel_set,
         sessions::session_send_shown,
         sessions::session_as_sent,
         sessions::clipboard_text,
@@ -283,11 +319,13 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         file::settings_auto_lock,
         file::settings_folder,
         file::settings_confirm_quit,
+        file::set_system_titlebar,
         file::settings_update_check,
         status::host_status,
         status::settings_host_check,
         updates::update_check,
         updates::update_open,
+        updates::link_open,
         addons::addons_list,
         addons::addon_preview,
         addons::addon_install,
@@ -317,6 +355,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         file::old_data_remove,
         file::vault_change_password,
         file::vault_change_password_yubikey,
+        file::vault_delete_stale_backups,
     ]
 }
 
@@ -328,6 +367,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
     builder
         .plugin(guard)
         .manage(rdp_window::Minimized::default())
+        .manage(launch::Launch::default())
         .on_window_event(rdp_window::tell_minimized)
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started
@@ -390,14 +430,46 @@ fn host_gstreamer() {
     let _ = again.exec();
 }
 
+/// The builder with one instance only, so it is the first plugin: a second start hands its
+/// argument over and ends before anything else runs. macOS has its own in `setup`.
+fn builder() -> tauri::Builder<tauri::Wry> {
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "macos"))]
+    if !tauri::is_dev() {
+        return builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            launch::show(app);
+            app.state::<launch::Launch>().push_args(args.iter().skip(1));
+        }));
+    }
+    builder
+}
+
 fn main() {
+    #[cfg(unix)]
+    launch::detach_from_terminal();
     #[cfg(target_os = "linux")]
     host_gstreamer();
     diagnostics::log_panics();
-    with_commands(tauri::Builder::default())
+    with_commands(builder())
         // Used from Rust only (folder and file pickers); the webview gets no dialog permission.
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            app.state::<launch::Launch>()
+                .push_args(std::env::args_os().skip(1));
+            // Before anything a running instance is using is cleared below.
+            #[cfg(target_os = "macos")]
+            let socket = app.path().app_data_dir()?.join("instance.sock");
+            #[cfg(target_os = "macos")]
+            if !tauri::is_dev() {
+                let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+                let arg = match args.as_slice() {
+                    [one] => one.as_str(),
+                    _ => "",
+                };
+                if launch::instance::forward(&socket, arg) {
+                    std::process::exit(0);
+                }
+            }
             if let Some(root) = sessions::staging_root(app.handle()) {
                 rdp_files::clear_staging(&root);
             }
@@ -424,6 +496,7 @@ fn main() {
             // takes every drag from the page too (tabs, the tree), so only on Linux.
             window.drag_drop_enabled = cfg!(target_os = "linux");
             let data = app.path().app_data_dir()?;
+            window.decorations = system_frame(&file::Config::load(&data));
             let monitors: Vec<(f64, f64)> = app
                 .available_monitors()
                 .unwrap_or_default()
@@ -492,12 +565,22 @@ fn main() {
             // The webview may have created it already with default permissions.
             let _ = file::private_dir(&dir);
             diagnostics::init(&dir);
+            #[cfg(target_os = "macos")]
+            if !tauri::is_dev() {
+                let handle = app.handle().clone();
+                // Without the socket the program still starts.
+                let _ = launch::instance::listen(&socket, move |arg| {
+                    launch::show(&handle);
+                    handle.state::<launch::Launch>().push(arg);
+                });
+            }
             app.manage(store::Store::new(dir.clone()));
             let sessions = sessions::Sessions::new(dir.join("known_hosts"));
             sessions.start_keygrab();
             app.manage(sessions);
             // Credentials a previous run left for mstsc (it ended without cleaning up).
             mstsc::forget_all();
+            tray::start(app.handle());
             file::start(app.handle().clone());
             status::start(app.handle().clone());
             Ok(())
@@ -506,6 +589,14 @@ fn main() {
         .expect("failed to start the Tauri application")
         // The process exits right after this event: session tasks never get to clean up.
         .run(|app, event| {
+            // A link opened on macOS comes as an event, not as an argument.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                launch::show(app);
+                for url in urls {
+                    app.state::<launch::Launch>().push(url.as_str());
+                }
+            }
             if let tauri::RunEvent::Exit = event {
                 // Quit without a close of the window (Cmd+Q).
                 if let Ok(dir) = app.path().app_data_dir() {
@@ -675,6 +766,31 @@ mod ipc_tests {
         denied("rdp_keygrab", json!({ "id": other }));
         denied("rdp_input", json!({ "id": other, "input": [] }));
         denied("session_write", json!({ "id": id, "data": "x" }));
+        denied("tunnels_list", json!({}));
+        denied(
+            "tunnel_set",
+            json!({ "session": id, "rule": 0, "on": true }),
+        );
+        denied("window_chrome", json!({}));
+        denied("launch_next", json!({}));
+        denied("launch_watch", json!({ "onRequest": "__CHANNEL__:4" }));
+        denied("set_system_titlebar", json!({ "on": true }));
+        // The title bar's commands are the main window's alone, also aimed at another one.
+        for command in [
+            "minimize",
+            "toggle_maximize",
+            "internal_toggle_maximize",
+            "close",
+            "is_maximized",
+            "start_dragging",
+        ] {
+            let cmd = format!("plugin:window|{command}");
+            for label in ["main", &format!("rdp-{id}")] {
+                let err = call(&own, &cmd, json!({ "label": label })).unwrap_err();
+                assert!(err.to_string().contains("not allowed"), "{cmd}: {err}");
+            }
+            call(&w, &cmd, json!({ "label": "main" })).unwrap();
+        }
         assert!(call(&w, "tree", json!({})).is_ok(), "the main window may");
 
         super::page_started(&format!("rdp-{id}"), &sessions);
@@ -690,6 +806,53 @@ mod ipc_tests {
         );
         super::page_started("main", &sessions);
         assert_eq!(sessions.count(), 0);
+    }
+
+    #[test]
+    fn a_launch_request_waits_for_the_unlocked_file() {
+        use tauri::Manager as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, w) = app(dir.path());
+        app.state::<super::launch::Launch>()
+            .push_args(["ssh://root@h:22"]);
+        let watch = json!({ "onRequest": "__CHANNEL__:1" });
+        call(&w, "launch_watch", watch).unwrap();
+        assert_eq!(call(&w, "launch_next", json!({})).unwrap(), Value::Null);
+        let password = json!({ "password": "Master password 123!" });
+        call(&w, "vault_create", password).unwrap();
+        assert_eq!(
+            call(&w, "launch_next", json!({})).unwrap(),
+            json!({"kind": "link", "protocol": "ssh", "user": "root", "host": "h", "port": 22})
+        );
+        assert_eq!(call(&w, "launch_next", json!({})).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn the_title_bar_setting_is_saved_and_told() {
+        let dir = tempfile::tempdir().unwrap();
+        // A config.json of an earlier version keeps its settings and gets the program's bar.
+        std::fs::write(dir.path().join("config.json"), r#"{"confirmQuit":false}"#).unwrap();
+        let old = super::file::Config::load(dir.path());
+        assert!(!old.system_titlebar && !old.confirm_quit);
+        assert_eq!(super::system_frame(&old), cfg!(target_os = "macos"));
+        let (_app, w) = app(dir.path());
+        call(
+            &w,
+            "vault_create",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
+        call(&w, "set_system_titlebar", json!({ "on": true })).unwrap();
+        let saved = super::file::Config::load(dir.path());
+        assert_eq!(
+            super::system_frame(&saved),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+        call(&w, "vault_lock", json!({})).unwrap();
+        let chrome = call(&w, "window_chrome", json!({})).unwrap();
+        assert_eq!(chrome["systemTitlebar"], true);
+        assert_eq!(chrome["os"], std::env::consts::OS);
+        assert!(chrome["custom"].is_boolean());
     }
 
     #[test]
@@ -1946,6 +2109,7 @@ mod ipc_tests {
             ("settings_auto_lock", json!({ "minutes": 0 })),
             ("settings_confirm_quit", json!({ "on": false })),
             ("settings_update_check", json!({ "on": false })),
+            ("set_system_titlebar", json!({ "on": true })),
             ("settings_folder", json!({ "kind": "log", "clear": true })),
             ("yubikey_remove", json!({ "serial": 1 })),
             (
@@ -2043,7 +2207,7 @@ mod ipc_tests {
         )
         .unwrap();
         assert!(
-            warning
+            warning["warning"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("poprzedniej wersji"),
@@ -2961,6 +3125,21 @@ mod ipc_tests {
         assert_eq!(no_user["hostId"], json!(host));
         assert!(call(&w, "session_write", json!({ "id": 999, "data": "x" })).is_err());
         call(&w, "session_close", json!({ "id": 999 })).unwrap();
+        assert_eq!(call(&w, "tunnels_list", json!({})).unwrap(), json!([]));
+        let gone = json!({ "session": 999, "rule": 0, "on": true });
+        assert!(call(&w, "tunnel_set", gone.clone()).is_err());
+        call(&w, "vault_lock", json!({})).unwrap();
+        assert!(
+            call(&w, "tunnels_list", json!({})).is_err(),
+            "not when locked"
+        );
+        assert!(call(&w, "tunnel_set", gone).is_err(), "not when locked");
+        call(
+            &w,
+            "vault_unlock",
+            json!({ "password": "Master password 123!" }),
+        )
+        .unwrap();
 
         // M3 settings: encoding normalised, bad encoding / bastion refused, key map stored.
         let telnet = |encoding: &str, jump: Value| {
@@ -3116,13 +3295,25 @@ mod ipc_tests {
             call(&w, "vault_create", json!({ "password": "Ab#45678" })).is_err(),
             "a file is there already"
         );
-        call(
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "https://a\nb"] {
+            assert!(
+                call(&w, "link_open", json!({ "url": url })).is_err(),
+                "{url}"
+            );
+        }
+        let changed = call(
             &w,
             "vault_change_password",
             json!({ "current": "Master password 123!", "new": "Another password 456!" }),
         )
         .unwrap();
+        assert_eq!(changed["stale"], json!([]));
+        assert!(changed["warning"].as_str().unwrap().contains("spoza Mugs"));
+        call(&w, "vault_delete_stale_backups", json!({})).unwrap();
         call(&w, "vault_lock", json!({})).unwrap();
+        assert!(call(&w, "vault_delete_stale_backups", json!({})).is_err());
+        let e = call(&w, "link_open", json!({ "url": "file:///x" })).unwrap_err();
+        assert!(e.as_str().unwrap().contains("zablokowany"), "{e}");
         let locked = call(
             &w,
             "vault_change_password_yubikey",

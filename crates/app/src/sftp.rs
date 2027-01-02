@@ -20,6 +20,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use futures_util::stream::{self, FuturesOrdered, StreamExt as _};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Data, FileAttributes, OpenFlags, SftpString, StatusCode};
@@ -42,6 +43,10 @@ const MAX_NAME: usize = 4096;
 /// Replies read for one folder: a server that keeps answering with nothing new must not hold
 /// the listing forever.
 const MAX_ROUNDS: usize = 1000;
+/// `readdir` requests on the way at once, while the pages come quickly.
+const LIST_AHEAD: usize = 3;
+/// Links asked about at once.
+const STAT_AHEAD: usize = 16;
 /// Files and folders waiting for upload in one session, all batches together: each holds its
 /// paths in memory.
 const MAX_QUEUED: usize = 100_000;
@@ -503,31 +508,37 @@ async fn list(raw: &RawSftpSession, charset: Charset, path: &[u8]) -> Result<Lis
         .map(|f| f.filename)
         .unwrap_or_else(|| SftpString::from(path));
     let (files, more) = read_dir(raw, abs.clone()).await?;
-    let entries: Vec<_> = files
-        .into_iter()
-        .map(|f| {
-            let kind = f.attrs.file_type();
-            (f.filename, kind.is_dir(), kind.is_symlink(), f.attrs)
-        })
-        .collect();
     // A link to a folder opens like a folder (a few hundred links at most are asked about,
     // within one request's time in all: past it the rest show as files). A link to a file
     // shows that file's size.
-    let mut out = Vec::with_capacity(entries.len());
-    let mut asked = 0;
     let until = tokio::time::Instant::now() + Duration::from_secs(REQUEST_SECS);
-    for (name, mut dir, link, mut attrs) in entries {
+    let links: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.attrs.file_type().is_symlink())
+        .take(300)
+        .map(|(i, f)| {
+            let path = abs.join(&f.filename);
+            async move { (i, tokio::time::timeout_at(until, raw.stat(path)).await) }
+        })
+        .collect();
+    // As they come: one slow link does not hold back the others.
+    let mut targets: HashMap<_, _> = stream::iter(links)
+        .buffer_unordered(STAT_AHEAD)
+        .collect()
+        .await;
+    let mut out = Vec::with_capacity(files.len());
+    for (i, f) in files.into_iter().enumerate() {
+        let kind = f.attrs.file_type();
+        let (name, mut dir, link, mut attrs) =
+            (f.filename, kind.is_dir(), kind.is_symlink(), f.attrs);
         // A link's own length is not the file's.
         if link {
             attrs.size = None;
         }
-        if link && asked < 300 {
-            asked += 1;
-            let target = tokio::time::timeout_at(until, raw.stat(abs.join(&name))).await;
-            if let Ok(Ok(a)) = target {
-                dir = a.attrs.file_type().is_dir();
-                attrs.size = a.attrs.size;
-            }
+        if let Some(Ok(Ok(a))) = targets.remove(&i) {
+            dir = a.attrs.file_type().is_dir();
+            attrs.size = a.attrs.size;
         }
         out.push(Entry {
             name: shown(charset, name.as_bytes()),
@@ -571,13 +582,28 @@ async fn read_dir(
 ) -> Result<(Vec<russh_sftp::protocol::File>, bool), SftpError> {
     let handle = raw.opendir(path).await?.handle;
     let (mut entries, mut more, mut listed) = (Vec::new(), false, 0usize);
-    for round in 0.. {
-        if round >= MAX_ROUNDS {
-            more = true;
-            break;
+    // Pages asked ahead, taken in the order asked.
+    let mut asked = FuturesOrdered::new();
+    let (mut rounds, mut eof) = (0, false);
+    // Each request has its own time limit from when it was sent, so on a slow server they go
+    // one at a time: three would have to be answered within one limit.
+    let (mut ahead, mut last) = (1, Instant::now());
+    loop {
+        while !eof && rounds < MAX_ROUNDS && asked.len() < ahead {
+            asked.push_back(raw.readdir(handle.clone()));
+            rounds += 1;
         }
-        match raw.readdir(handle.clone()).await {
+        // After the end, what is still on the way is taken too: a server may answer out of
+        // order.
+        let Some(page) = asked.next().await else {
+            more = !eof;
+            break;
+        };
+        match page {
             Ok(name) => {
+                let quick = last.elapsed() < Duration::from_secs(REQUEST_SECS) / 6;
+                ahead = if quick { LIST_AHEAD } else { 1 };
+                last = Instant::now();
                 for f in name.files {
                     let bytes = f.filename.as_bytes();
                     // A name longer than any file system allows is no file (and could fill memory).
@@ -595,7 +621,9 @@ async fn read_dir(
                     break;
                 }
             }
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => break,
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => eof = true,
+            // Asked past the end. A lost reply is still an error: it may have been a page.
+            Err(SftpError::Status(_)) if eof => {}
             Err(e) => {
                 let _ = raw.close(handle).await;
                 return Err(e);
@@ -2413,13 +2441,15 @@ mod tests {
     use russh_sftp::protocol::{
         Attrs, Data, File, FileMode, Handle, Name, SftpHandle, Status, Version,
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
 
     /// A server folder `/home` in memory, with a subfolder `sub`.
     #[derive(Default)]
     struct Fs {
         files: HashMap<Vec<u8>, Vec<u8>>,
         listed: bool,
+        /// Answers to `readdir`, one each (the names of a page, or a status); then Eof.
+        pages: Option<VecDeque<Result<Vec<String>, StatusCode>>>,
         /// A hostile server: listings never end (only "." over and over).
         endless: bool,
         /// Reads give at most this much (servers with a smaller limit than ours).
@@ -2566,6 +2596,11 @@ mod tests {
                     id,
                     files: vec![File::dummy(".")],
                 });
+            }
+            if let Some(pages) = &mut fs.pages {
+                let page = pages.pop_front().unwrap_or(Err(StatusCode::Eof))?;
+                let files = page.into_iter().map(File::dummy).collect();
+                return Ok(Name { id, files });
             }
             if fs.listed {
                 return Err(StatusCode::Eof);
@@ -2897,6 +2932,71 @@ mod tests {
         let raw = RawSftpSession::new(client);
         raw.init().await.unwrap();
         (fs, raw)
+    }
+
+    #[tokio::test]
+    async fn pages_and_links_come_whole_in_order_and_errors_still_fail() {
+        let (fs, raw) = connect(&[(b"f", b"abc")]).await;
+        let names = |l: &Listing| l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let page = |at: usize| Ok((at..at + 10).map(|i| format!("n{i:03}")).collect());
+        let all: Vec<_> = (0..100).map(|i| format!("n{i:03}")).collect();
+        let script = |pages| fs.lock().unwrap().pages = Some(pages);
+
+        script((0..10).map(|p| page(p * 10)).collect());
+        let l = list(&raw, Charset::UTF8, b"").await.unwrap();
+        assert_eq!((names(&l), l.more), (all.clone(), false));
+
+        // The end answered before the last page: the page still counts.
+        script(VecDeque::from([page(0), Err(StatusCode::Eof), page(10)]));
+        let l = list(&raw, Charset::UTF8, b"").await.unwrap();
+        assert_eq!((names(&l), l.more), (all[..20].to_vec(), false));
+
+        // Whatever is answered past the end is no error.
+        script(VecDeque::from([
+            page(0),
+            Err(StatusCode::Eof),
+            Err(StatusCode::Failure),
+        ]));
+        let l = list(&raw, Charset::UTF8, b"").await.unwrap();
+        assert_eq!(names(&l), all[..10]);
+
+        script(VecDeque::from([
+            page(0),
+            Err(StatusCode::Failure),
+            page(10),
+        ]));
+        assert!(list(&raw, Charset::UTF8, b"").await.is_err());
+
+        // More links than asked about at once, and than asked about at all.
+        {
+            let mut fs = fs.lock().unwrap();
+            fs.pages = None;
+            fs.dirs.insert(b"/home/d".to_vec());
+            for i in 0..320 {
+                let to: &[u8] = [b"/home/d" as &[u8], b"/home/f", b"/home/gone"][i % 3];
+                let from = format!("/home/l{i:03}").into_bytes();
+                fs.links.insert(from, to.to_vec());
+            }
+        }
+        let l = list(&raw, Charset::UTF8, b"").await.unwrap();
+        let links: Vec<_> = l.entries.iter().filter(|e| e.link).collect();
+        assert_eq!(links.len(), 320);
+        let (mut folders, mut sized) = (0, 0);
+        for e in links {
+            let i: usize = e.name[1..].parse().unwrap();
+            folders += usize::from(e.dir);
+            sized += usize::from(e.size.is_some());
+            // The server lists links in no set order, so any 300 of them were asked about.
+            assert!(!e.dir || i % 3 == 0, "{e:?}");
+            assert!(
+                e.size.is_none() || (i % 3 == 1 && e.size == Some(3)),
+                "{e:?}"
+            );
+        }
+        // 20 not asked about.
+        assert!((87..=107).contains(&folders), "{folders}");
+        assert!((87..=107).contains(&sized), "{sized}");
+        assert!(folders + sized >= 193, "{folders} {sized}");
     }
 
     #[tokio::test]

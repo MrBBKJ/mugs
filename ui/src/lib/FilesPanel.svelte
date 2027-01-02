@@ -16,6 +16,7 @@
   import NameDialog from './NameDialog.svelte';
   import { MAC, TREE_KEYS } from './shortcuts.svelte';
   import { follower } from './follow';
+  import { shownRows } from './rows';
   import { bytes, jobLabel } from './fmt';
   import { locale, t } from './i18n';
   import { transfers } from './transfers.svelte';
@@ -29,7 +30,7 @@
     locked?: boolean;
   } = $props();
 
-  let listing = $state<SftpListing | null>(null);
+  let listing = $state.raw<SftpListing | null>(null);
   let error = $state('');
   /** Reading a folder (transfers run beside it). */
   let busy = $state(false);
@@ -261,6 +262,24 @@
   }
 
   let list: HTMLElement;
+  // Only the rows in sight are in the page: a folder may have 10 000.
+  let top = $state.raw(0);
+  let view = $state.raw(0);
+  let rowH = $state.raw(0);
+  let focused = $state.raw<number | null>(null);
+  const shown = $derived(shownRows(listing?.entries.length ?? 0, top, view, rowH, focused));
+  function measure() {
+    top = list.scrollTop;
+    view = list.clientHeight;
+    // A hidden tab measures 0.
+    rowH = list.querySelector('.item')?.getBoundingClientRect().height || rowH;
+  }
+  onMount(() => {
+    const sizes = new ResizeObserver(measure);
+    sizes.observe(list);
+    return () => sizes.disconnect();
+  });
+  $effect(() => { if (listing) untrack(measure); });
   const entryOf = (row: HTMLElement | null) => (row ? listing?.entries[Number(row.dataset.i)] : undefined);
   const rowOf = (e: Event) => (e.target as Element).closest<HTMLElement>('[data-i]');
   /** One at a time: not when the row is one of several picked. */
@@ -365,9 +384,13 @@
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events (menu and keys of the rows; an empty folder has a menu too; a click only focuses, as WebKit does not) -->
   <div class="list" role="list" bind:this={list} tabindex={listing?.entries.length ? -1 : 0} aria-label={t('session.sftp')}
-    onfocusin={() => (menuFor = null)} onclick={(e) => (e.target as Element).closest('button')?.focus()} oncontextmenu={openMenu} onkeydown={listKey}>
-    {#each listing?.entries ?? [] as e, i (i)}
-      <div role="listitem" class={['item', { row: e.dir, lit: menuFor === e.raw }]} data-i={i}>
+    onscroll={measure}
+    onfocusin={(e) => { menuFor = null; const row = rowOf(e); focused = row && Number(row.dataset.i); }} onclick={(e) => (e.target as Element).closest('button')?.focus()} oncontextmenu={openMenu} onkeydown={listKey}>
+    {#each shown as i, k (i)}
+      {const e = $derived(listing!.entries[i])}
+      <!-- The margin stands for the rows left out above. -->
+      <div role="listitem" class={['item', { row: e.dir, lit: menuFor === e.raw }]} data-i={i} style:margin-top="{(i - (shown[k - 1] ?? -1) - 1) * rowH}px"
+        aria-setsize={listing!.entries.length} aria-posinset={i + 1}>
         {#if e.dir}
           <button type="button" class={['f', { on: picked.has(e.raw) }]} disabled={busy} onclick={() => load(listing!.path, e.raw)}
             title={t('session.sftp.open', { name: e.name })}><span class="n">{e.name}</span></button>

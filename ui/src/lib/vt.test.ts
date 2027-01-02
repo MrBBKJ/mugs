@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyUdk, bytesPreview, deviceAttributes, fits, fontFor, formatSend, keyLabel, matches, MAX_FONT, MIN_FONT,
-  clearsScreen, endLine, intoHistory, localStamp, SESSION_END, osc7Path, parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme,
+  clearsScreen, endLine, intoHistory, localStamp, SESSION_END, osc7Path, parseSend, SCHEMES, UDK_MAX_BYTES, vtKeyBytes, xtermTheme, opensLink,
 } from './vt.ts';
 
 // A typical monospace cell at 14 px.
@@ -171,4 +171,16 @@ test('a clear at the next login is recognised; the old screen goes into the hist
   for (const s of ['\x1b[2J', 'a\x1bc', '\x1b[H\x1b[J', '\x1b[1;1H\x1b[0J']) assert.ok(clearsScreen(s), JSON.stringify(s));
   for (const s of ['\x1b[J', '\x1b[K$ ', 'text']) assert.ok(!clearsScreen(s), JSON.stringify(s));
   assert.equal(intoHistory(24, 2), '\x1b[24;1H\r\n\r\n\x1b[H');
+});
+
+test('a link opens only on Ctrl+click (Cmd on a Mac), and only http and https', () => {
+  const click = (keys: Partial<{ button: number; ctrlKey: boolean; metaKey: boolean }>) => ({ button: 0, ctrlKey: false, metaKey: false, ...keys });
+  const url = 'https://example.com/a?b=1&c=%20';
+  assert.equal(opensLink(click({}), url, false), false);
+  assert.equal(opensLink(click({ ctrlKey: true }), url, false), true);
+  assert.equal(opensLink(click({ ctrlKey: true }), url, true), false);
+  assert.equal(opensLink(click({ metaKey: true }), url, true), true);
+  assert.equal(opensLink(click({ metaKey: true }), url, false), false);
+  assert.equal(opensLink(click({ ctrlKey: true, button: 2 }), url, false), false);
+  for (const bad of ['file:///etc/passwd', 'javascript:alert(1)', 'ssh://host']) assert.equal(opensLink(click({ ctrlKey: true }), bad, false), false, bad);
 });

@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -32,6 +33,9 @@ use crate::{MAX_SIDE, Nv12, Picture, clip, with_start_codes};
 
 /// 100 ns units: 30 pictures a second. The decoder only needs times that grow.
 const FRAME_TIME: i64 = 333_333;
+/// How long a picture is waited for. The decoder works on threads of its own and can ask for more
+/// data while it is still at it, on a busy processor with few cores most of all.
+const PICTURE_WAIT: Duration = Duration::from_millis(500);
 
 /// `what` failed with this error.
 fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -382,9 +386,15 @@ impl Decoder {
             self.decoder.ProcessInput(0, &input, 0).map_err(&wrong)?;
         }
         // Everything that is ready is taken, so the decoder always accepts the next picture.
-        let mut last = None;
-        while let Some(sample) = self.output()? {
-            last = Some(sample);
+        let (mut last, started) = (None, Instant::now());
+        loop {
+            while let Some(sample) = self.output()? {
+                last = Some(sample);
+            }
+            if last.is_some() || started.elapsed() >= PICTURE_WAIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
         let sample = last.ok_or("H.264 decoding: no picture")?;
         // SAFETY: a live sample.

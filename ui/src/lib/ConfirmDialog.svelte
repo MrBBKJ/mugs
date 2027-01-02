@@ -1,16 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { t } from './i18n';
-  import type { Row } from './commandRows';
+  import { commandRows, type Row } from './commandRows';
 
   /** Asks before something that cannot be undone. "Anuluj" has the focus, Esc cancels. */
-  let { title, text = '', code = '', rows, remember = '', ok, onanswer }: {
+  let { title, text = '', code = '', fields, safe = false, rows, remember = '', ok, cancel: no = '', onanswer }: {
     title: string;
     text?: string;
     /** The button that does it, e.g. "Usuń". */
     ok: string;
+    /** The other button, when not "Anuluj". */
+    cancel?: string;
     /** Shown as it is, in the terminal's font (a preview). */
     code?: string;
+    /** Label and value from outside: each value on its own, odd characters named. */
+    fields?: [string, string][];
+    /** `ok` loses nothing: not in the colour of danger. */
+    safe?: boolean;
     /** A command to be sent, as `commandRows` lists it. */
     rows?: Row[];
     /** The label of a box to tick ("do not ask again"); its state comes with the answer. */
@@ -36,12 +42,20 @@
   });
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="confirm-title" aria-describedby={text || code || rows ? 'confirm-text' : undefined}
+<dialog bind:this={dialog} aria-labelledby="confirm-title" aria-describedby={text || code || rows || fields ? 'confirm-text' : undefined}
   oncancel={(e) => { e.preventDefault(); onanswer(false, false); }}>
   <h2 id="confirm-title">{title}</h2>
   <div id="confirm-text">
     {#if text}<p>{text}</p>{/if}
     {#if code}<pre>{code}</pre>{/if}
+    {#if fields}
+      <dl>
+        {#each fields as [label, value] (label)}
+          <dt>{label}</dt>
+          <dd dir="ltr">{#each commandRows(value.replaceAll('\n', '^J'), true)[0].parts as p, k (k)}<span class={p.kind}>{p.text}</span>{/each}</dd>
+        {/each}
+      </dl>
+    {/if}
     {#if rows}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrolled with the keyboard) -->
       <div class="what" tabindex="0" role="region" aria-label={t('settings.snippets.text')} {@attach whole}>
@@ -60,8 +74,8 @@
   </div>
   {#if remember}<label class="remember"><input type="checkbox" bind:checked={remembered} />{remember}</label>{/if}
   <div class="row">
-    <button type="button" bind:this={cancel} onclick={() => onanswer(false, false)}>{t('vault.cancel')}</button>
-    <button type="button" class="danger" disabled={!!rows && !read} aria-describedby={rows && !read ? 'confirm-scroll' : undefined} onclick={() => onanswer(true, remembered)}>{ok}</button>
+    <button type="button" bind:this={cancel} onclick={() => onanswer(false, false)}>{no || t('vault.cancel')}</button>
+    <button type="button" class={safe ? 'primary' : 'danger'} disabled={!!rows && !read} aria-describedby={rows && !read ? 'confirm-scroll' : undefined} onclick={() => onanswer(true, remembered)}>{ok}</button>
   </div>
 </dialog>
 
@@ -77,6 +91,9 @@
     font: var(--text-sm) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
     background: var(--term-bg); color: var(--term-fg); border: 1px solid var(--line); border-radius: var(--radius);
   }
+  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: var(--space-1) var(--space-3); margin: 0 0 var(--space-3); max-height: 40vh; overflow: auto; }
+  dt { color: var(--fg-muted); }
+  dd { margin: 0; font: var(--text-sm) var(--font-mono); font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; }
   /* As the question about login commands (SessionOverlay). */
   .what { margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3); max-height: 40vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
   .what:has(+ .scroll) { margin-bottom: var(--space-1); }

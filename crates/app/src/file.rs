@@ -84,6 +84,9 @@ pub struct Config {
     /// Ask before the program closes while sessions are open.
     #[serde(default = "yes")]
     pub confirm_quit: bool,
+    /// Linux: the system's title bar instead of the program's own, from the next start.
+    #[serde(default)]
+    pub system_titlebar: bool,
     /// Ask GitHub once a day whether there is a newer version (on unless turned off).
     #[serde(default = "yes")]
     pub update_check: bool,
@@ -162,6 +165,7 @@ impl Default for Config {
             log_folder: None,
             download_folder: None,
             confirm_quit: true,
+            system_titlebar: false,
             update_check: true,
             rdp_files_clipboard: false,
             rdp_max_file_gb: default_max_file(),
@@ -254,7 +258,15 @@ impl FileState {
 }
 
 /// Size and modification time of a file.
-type Stat = (u64, SystemTime);
+pub(crate) type Stat = (u64, SystemTime);
+
+/// What a password change left for the user.
+#[derive(Debug, Serialize)]
+pub struct PasswordChanged {
+    pub(crate) warning: Option<String>,
+    /// Names of the `.bak` files not re-encrypted: they may still open with an old password.
+    pub(crate) stale: Vec<String>,
+}
 
 /// A sealed version on its way to the disk.
 pub(crate) struct Write {
@@ -1089,16 +1101,16 @@ impl Store {
 
     /// Re-encrypts everything with `new` (password change), after the caller checked the
     /// current password: the file (which records the old password as retired), the backups,
-    /// the last seen version and the versions kept aside. Copies of this file the old key
-    /// cannot re-encrypt are deleted; files of another vault in `conflicts/` stay. Returns a
-    /// warning when something could not be handled.
+    /// the last seen version and the versions kept aside. Backups that cannot be re-encrypted
+    /// stay and are listed (the user decides); files of another vault in `conflicts/` stay.
+    /// Returns a warning when something else could not be handled.
     /// `expected`: the salt of the key the caller checked the user against (current password
     /// or YubiKey); another key in memory by now (locked and reopened) refuses the change.
     pub(crate) fn change_key(
         &self,
         new: vault::Key,
         expected: Option<[u8; 16]>,
-    ) -> Res<Option<String>> {
+    ) -> Res<PasswordChanged> {
         // Copies still lying in the sync folder would keep the old password: move them out.
         let stuck = self.scan_copies_counting(None).1;
         let _writing = self.writer();
@@ -1148,12 +1160,20 @@ impl Store {
             if !vault::read_head(&shadow, vault::HEADER_BYTES).is_ok_and(|h| open.key.owns(&h)) {
                 let _ = std::fs::remove_file(&shadow);
             }
+            let mut stale = Vec::new();
+            let mut remembered = Vec::new();
             for copy in vault::backup_paths(&backups) {
-                failed += usize::from(
-                    old.rekey_file(&copy, &open.key, vault::Leftover::Remove)
-                        .is_err(),
-                );
+                match old.rekey_file(&copy, &open.key, vault::Leftover::KeepAll) {
+                    Ok(vault::Rekeyed::Kept) | Err(_) => {
+                        let name = copy.file_name().unwrap_or_default();
+                        stale.push(name.to_string_lossy().into_owned());
+                        remembered.extend(stat(&copy));
+                    }
+                    Ok(_) => {}
+                }
             }
+            // Under the store lock: locking right after still clears it.
+            *self.stale() = remembered;
             // Last seen versions of this vault under earlier paths (before a move) too;
             // those of other vaults stay as they are.
             if let Ok(entries) = std::fs::read_dir(&self.data) {
@@ -1188,9 +1208,9 @@ impl Store {
                     );
                 }
             }
-            Ok((failed, old.salt()))
+            Ok((failed, old.salt(), stale))
         })?;
-        let (failed, old_salt) = failed;
+        let (failed, old_salt, stale) = failed;
         // YubiKey entries hold the old file key: they open nothing any more.
         crate::yubikey::forget_all(self, old_salt);
         let local = (failed > 0).then(|| {
@@ -1199,9 +1219,54 @@ impl Store {
         let synced = (stuck > 0).then(|| {
             tr!("W folderze pliku z hostami zostały kopie ze starym hasłem ({stuck}): usuń je ręcznie.", "Copies with the old password are left in the hosts file's folder ({stuck}): remove them by hand.")
         });
-        Ok(match (local, synced) {
+        let warning = match (local, synced) {
             (Some(a), Some(b)) => Some(format!("{a} {b}")),
             (a, b) => a.or(b),
+        };
+        Ok(PasswordChanged { warning, stale })
+    }
+
+    /// Deletes the backups the last password change listed, wherever rotation moved them
+    /// since; a slot holding anything else (or what the key opens) stays. An error names what
+    /// is left that the key does not open.
+    fn delete_stale_backups(&self) -> Res<()> {
+        let _writing = self.writer();
+        self.with_open(|open| {
+            let mut stale = self.stale();
+            let mut left = Vec::new();
+            let mut error = None;
+            let mut closed = Vec::new();
+            for copy in vault::backup_paths(&self.backups(&self.path())) {
+                let Some(found) = stat(&copy) else {
+                    continue;
+                };
+                if vault::read(&copy).is_ok_and(|b| open.key.open(&b).is_ok()) {
+                    continue;
+                }
+                if stale.contains(&found) {
+                    match std::fs::remove_file(&copy) {
+                        Ok(()) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            left.push(found);
+                            error = Some(e);
+                        }
+                    }
+                }
+                let name = copy.file_name().unwrap_or_default();
+                closed.push(name.to_string_lossy().into_owned());
+            }
+            *stale = left;
+            let names = closed.join(", ");
+            let why = error.map(|e| format!(" ({e})")).unwrap_or_default();
+            if closed.is_empty() {
+                Ok(())
+            } else {
+                Err(tr!(
+                    "Zostały kopie, których obecne hasło nie otwiera: {names}{why}",
+                    "Copies the current password does not open are left: {names}{why}"
+                ))
+            }
         })
     }
 
@@ -1328,7 +1393,8 @@ pub fn lock_now(store: &Store, sessions: &Sessions) {
 
 /// Background work while the app runs: auto-lock (its own task, no file access, so a hung
 /// network share cannot keep the file open) and checking the file (every 2 s, conflict
-/// copies every ~20 s; reads happen on a blocking thread).
+/// copies every ~20 s; reads happen on a blocking thread). The tray icon is redrawn by a
+/// task of its own too.
 pub fn start(app: AppHandle) {
     let lock_app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1342,6 +1408,17 @@ pub fn start(app: AppHandle) {
                 auto_lock(&app.state::<Store>(), &app.state::<Sessions>());
             })
             .await;
+        }
+    });
+    // On its own: redrawing the icon can hang (the main thread, the desktop's tray) and must
+    // not hold up the auto-lock.
+    let tray_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(POLL);
+        loop {
+            interval.tick().await;
+            let app = tray_app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || crate::tray::refresh(&app)).await;
         }
     });
     tauri::async_runtime::spawn(async move {
@@ -1865,6 +1942,14 @@ pub fn settings_confirm_quit(store: State<'_, Store>, on: bool) -> Res<()> {
     store.require_unlocked()?;
     let mut config = Config::load(&store.data);
     config.confirm_quit = on;
+    config.save(&store.data)
+}
+
+#[tauri::command]
+pub fn set_system_titlebar(store: State<'_, Store>, on: bool) -> Res<()> {
+    store.require_unlocked()?;
+    let mut config = Config::load(&store.data);
+    config.system_titlebar = on;
     config.save(&store.data)
 }
 
@@ -2538,13 +2623,13 @@ fn new_location(store: &Store, dir: &Path) -> Res<()> {
 }
 
 /// Changes the master password (see [`Store::change_key`]). Other devices notice the new
-/// key, pause changes and ask for the new password. Returns a warning, if any.
+/// key, pause changes and ask for the new password.
 #[tauri::command]
 pub async fn vault_change_password<R: Runtime>(
     app: AppHandle<R>,
     current: String,
     new: String,
-) -> Res<Option<String>> {
+) -> Res<PasswordChanged> {
     let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
     blocking(app, move |store| {
         check_master_password(&new)?;
@@ -2582,12 +2667,12 @@ pub(crate) fn check_current(store: &Store, current: &Zeroizing<String>) -> Res<[
 }
 
 /// A new master password without the old one (forgotten, the file opened with a YubiKey):
-/// the touch of a key added for the current password stands in for it. Returns a warning.
+/// the touch of a key added for the current password stands in for it.
 #[tauri::command]
 pub async fn vault_change_password_yubikey<R: Runtime>(
     app: AppHandle<R>,
     new: String,
-) -> Res<Option<String>> {
+) -> Res<PasswordChanged> {
     let new = Zeroizing::new(new);
     blocking(app, move |store| change_password_yubikey(store, new)).await
 }
@@ -2595,7 +2680,7 @@ pub async fn vault_change_password_yubikey<R: Runtime>(
 pub(crate) fn change_password_yubikey(
     store: &Store,
     new: Zeroizing<String>,
-) -> Res<Option<String>> {
+) -> Res<PasswordChanged> {
     check_master_password(&new)?;
     let proven = crate::yubikey::prove(store)?;
     let new_key = vault::Key::new(new.as_bytes()).map_err(vault_error)?;
@@ -2603,9 +2688,9 @@ pub(crate) fn change_password_yubikey(
 }
 
 /// The rest of both password changes: the new key, and what still opens with the old one.
-fn password_changed(store: &Store, new_key: vault::Key, checked: [u8; 16]) -> Res<Option<String>> {
+fn password_changed(store: &Store, new_key: vault::Key, checked: [u8; 16]) -> Res<PasswordChanged> {
     // Still the key the user was checked against (not locked and reopened meanwhile).
-    let warning = store.change_key(new_key, Some(checked))?;
+    let mut changed = store.change_key(new_key, Some(checked))?;
     // The copy the previous version left still opens with the old password.
     let old = crate::migrate::old_folder(&store.data).map(|p| {
         tr!(
@@ -2614,10 +2699,23 @@ fn password_changed(store: &Store, new_key: vault::Key, checked: [u8; 16]) -> Re
             p.display()
         )
     });
-    Ok(match (warning, old) {
-        (Some(w), Some(o)) => Some(format!("{w} {o}")),
-        (w, o) => w.or(o),
-    })
+    let elsewhere = trs!(
+        "Starym hasłem dalej otwierają się kopie spoza Mugs (historia chmury, kopie systemu, inne komputery).",
+        "Copies outside Mugs (cloud history, system backups, other computers) still open with the old password."
+    );
+    let warnings: Vec<String> = [changed.warning, old, Some(elsewhere.into())]
+        .into_iter()
+        .flatten()
+        .collect();
+    changed.warning = Some(warnings.join(" "));
+    Ok(changed)
+}
+
+/// Deletes the backups the last password change could not re-encrypt ([`PasswordChanged`]).
+/// No arguments: the page names no path.
+#[tauri::command]
+pub async fn vault_delete_stale_backups<R: Runtime>(app: AppHandle<R>) -> Res<()> {
+    blocking(app, |store| store.delete_stale_backups()).await
 }
 
 #[cfg(test)]
@@ -3386,7 +3484,8 @@ mod tests {
         assert_eq!(
             store
                 .change_key(vault::Key::new(b"a brand new password").unwrap(), None)
-                .unwrap(),
+                .unwrap()
+                .warning,
             None
         );
         let mut files = vault::backup_paths(&store.backups(&store.path()));
@@ -3641,6 +3740,76 @@ mod tests {
     }
 
     #[test]
+    fn backups_that_keep_an_old_password_are_listed_and_deleted_only_from_the_list() {
+        let (_d, store) = store();
+        open_new(&store);
+        let baks = vault::backup_paths(&store.backups(&store.path()));
+        std::fs::create_dir_all(baks[0].parent().unwrap()).unwrap();
+        let foreign = vault::Key::new(b"some other password").unwrap();
+        std::fs::write(&baks[0], foreign.seal(b"{}").unwrap()).unwrap();
+        std::fs::write(&baks[1], b"damaged").unwrap();
+        let change = |pw: &[u8]| {
+            store
+                .change_key(vault::Key::new(pw).unwrap(), None)
+                .unwrap()
+        };
+        let changed = change(b"a brand new password");
+        // Kept, one place further on (the save of the change rotated them).
+        let names: Vec<_> = changed.stale.iter().map(String::as_str).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].ends_with(".bak2") && names[1].ends_with(".bak3"));
+        assert_eq!(std::fs::read(&baks[2]).unwrap(), b"damaged");
+
+        // Another save moves one on and drops the other; a file not listed appears.
+        let save = || {
+            let _writing = store.writer();
+            store
+                .with_open(|o| {
+                    let doc = o.doc.clone();
+                    store.save(o, doc, None)
+                })
+                .unwrap();
+        };
+        save();
+        std::fs::write(&baks[0], b"not listed").unwrap();
+        let good = std::fs::read(&baks[1]).unwrap();
+        let error = store.delete_stale_backups().unwrap_err();
+        assert!(
+            error.contains(".bak1") && !error.contains(".bak2"),
+            "{error}"
+        );
+        assert!(!baks[2].exists(), "found where rotation put it");
+        assert_eq!(std::fs::read(&baks[0]).unwrap(), b"not listed");
+        assert_eq!(std::fs::read(&baks[1]).unwrap(), good);
+        std::fs::write(&baks[0], &good).unwrap();
+        store.delete_stale_backups().unwrap();
+
+        // The list goes with a lock, a change of file and the next password change.
+        let remembered = || vec![stat(&baks[0]).unwrap()];
+        *store.stale() = remembered();
+        store.set_path(store.path());
+        assert!(store.stale().is_empty());
+        *store.stale() = remembered();
+        drop(store.end_session());
+        assert!(store.stale().is_empty());
+        assert!(store.delete_stale_backups().is_err(), "locked");
+        assert!(baks[0].exists());
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_deleted_is_an_error_and_stays_listed() {
+        let (_d, store) = store();
+        open_new(&store);
+        let baks = vault::backup_paths(&store.backups(&store.path()));
+        // A directory: listed like any copy, and not removable as a file.
+        std::fs::create_dir_all(&baks[0]).unwrap();
+        let new = vault::Key::new(b"a brand new password").unwrap();
+        assert_eq!(store.change_key(new, None).unwrap().stale.len(), 1);
+        assert!(store.delete_stale_backups().unwrap_err().contains(".bak"));
+        assert_eq!(store.stale().len(), 1, "another try is possible");
+    }
+
+    #[test]
     fn restoring_a_copy_warns_about_older_ones() {
         let (_d, store) = store();
         open_new(&store);
@@ -3674,6 +3843,27 @@ mod tests {
             .unwrap();
         let heard = heard.lock().unwrap();
         assert!(heard.iter().any(|e| e.contains("oldCopies")), "{heard:?}");
+    }
+
+    #[test]
+    fn the_trays_lock_locks_once_and_tells_the_page() {
+        let (d, store) = store();
+        open_new(&store);
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        *store.file.events.lock().unwrap() = Some(Channel::new({
+            let heard = heard.clone();
+            move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                    heard.lock().unwrap().push(s);
+                }
+                Ok(())
+            }
+        }));
+        let sessions = sessions(&d);
+        crate::tray::lock_file(&store, &sessions);
+        crate::tray::lock_file(&store, &sessions);
+        assert!(store.require_unlocked().is_err());
+        assert_eq!(*heard.lock().unwrap(), [r#"{"kind":"locked","reason":""}"#]);
     }
 
     #[test]
@@ -3716,7 +3906,7 @@ mod tests {
         let warning = store
             .change_key(vault::Key::new(b"yet another password").unwrap(), None)
             .unwrap();
-        assert!(warning.is_some());
+        assert!(warning.warning.is_some());
         assert!(conflicts.join("1-druga-wersja.mrmv").exists());
     }
 

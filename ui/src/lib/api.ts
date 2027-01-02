@@ -18,6 +18,11 @@ export type VncInput =
   | 'ReleaseAll';
 /** Which defaults a host takes: the terminals' (SSH, Telnet) or RDP's. */
 export type Group = 'terminal' | 'rdp';
+export interface PasswordChanged {
+  warning: string | null;
+  /** Copies that could not be re-encrypted: they may still open with the old password. */
+  stale: string[];
+}
 /** Built-in key maps, or one of the file's own (`{ custom: id }`). */
 export type BuiltInKeyMap = 'standard' | 'backspace-ctrl-h' | 'vt100' | 'vt220' | 'vt320' | 'aixterm' | 'sco';
 export type KeyMap = BuiltInKeyMap | { custom: string };
@@ -314,6 +319,17 @@ export interface NodeInput {
   settings: SettingsInput;
 }
 
+/** One forwarding rule of an open SSH session (`tunnels_list`). */
+export interface Tunnel {
+  session: number;
+  rule: number;
+  host: string;
+  kind: 'local' | 'remote' | 'dynamic';
+  listen: string;
+  target: string | null;
+  state: 'on' | 'off' | 'error';
+  error: string | null;
+}
 /** A saved command (library of commands). */
 export interface Snippet {
   id: string;
@@ -660,12 +676,27 @@ async function call<T>(cmd: string, args?: Record<string, unknown> | Uint8Array,
   throw new Error('Brak backendu Tauri.');
 }
 
+export interface WindowChrome { custom: boolean; os: 'windows' | 'macos' | 'linux'; systemTitlebar: boolean }
+
+/** What the program was started with (`mugs name`, `ssh://`, `rdp://`). */
+export type LaunchRequest =
+  | { kind: 'name'; text: string }
+  | { kind: 'link'; protocol: 'ssh' | 'rdp'; user: string | null; host: string; port: number | null };
+
 export const api = {
   version: () => call<string>('app_version'),
   /** The text for "Copy diagnostics": version, system and error codes only. */
   diagnostics: () => call<string>('diagnostics_report'),
   isFullscreen: () => (inTauri ? getCurrentWindow().isFullscreen() : call<boolean>('window_is_fullscreen')),
   setFullscreen: (on: boolean) => (inTauri ? getCurrentWindow().setFullscreen(on) : call<void>('window_set_fullscreen', { on })),
+  /** Who draws the title bar; `systemTitlebar` is the saved choice (Linux, from the next start). */
+  windowChrome: () => call<WindowChrome>('window_chrome'),
+  setSystemTitlebar: (on: boolean) => call<void>('set_system_titlebar', { on }),
+  minimizeWindow: () => (inTauri ? getCurrentWindow().minimize() : call<void>('window_minimize')),
+  toggleMaximizeWindow: () => (inTauri ? getCurrentWindow().toggleMaximize() : call<void>('window_toggle_maximize')),
+  /** As the system's X: the backend still asks about open sessions. */
+  closeWindow: () => (inTauri ? getCurrentWindow().close() : call<void>('window_close')),
+  isMaximized: () => (inTauri ? getCurrentWindow().isMaximized() : call<boolean>('window_is_maximized')),
   /** The backend says this window (no other) was minimized or restored. */
   onMinimized: (on: (minimized: boolean) => void) => {
     if (inTauri) invoke('minimized_events', { events: new Channel<boolean>(on) }).catch((e) => console.error(e));
@@ -778,6 +809,13 @@ export const api = {
     });
   },
   serialPorts: () => call<string[]>('serial_ports'),
+  /** The next request from outside (`mugs name`, a link), taken off the queue; `null`: none. */
+  launchNext: () => call<LaunchRequest | null>('launch_next'),
+  /** A signal that a new request waits. */
+  launchWatch(onSignal: () => void) {
+    const onRequest = inTauri ? new Channel<null>(onSignal) : { onmessage: onSignal };
+    return call<void>('launch_watch', { onRequest });
+  },
   /** A host typed into the quick connect field (kept in memory only): the id to connect to. */
   quickHost: (protocol: 'ssh' | 'telnet' | 'rdp', user: string | null, address: string, port: number | null) =>
     call<string>('quick_host', { protocol, user, address, port }),
@@ -863,6 +901,8 @@ export const api = {
     return call<{ sent: number; exists: string[]; total: number }>('sftp_upload', { id, dir, batch, replace, progress });
   },
   sftpCancel: (id: number) => call<void>('sftp_cancel', { id }),
+  tunnelsList: () => call<Tunnel[]>('tunnels_list'),
+  tunnelSet: (session: number, rule: number, on: boolean) => call<void>('tunnel_set', { session, rule, on }),
   addons: () => call<Addons>('addons_list'),
   addonPreview: (from: AddonFrom) => call<AddonPreview>('addon_preview', { from }),
   addonInstall: (digest: string, control: boolean) => call<Addon>('addon_install', { digest, control }),
@@ -958,12 +998,15 @@ export const api = {
   /** Before the file is made: where (`local`: the app's folder, else a folder picked). */
   newLocation: (local: boolean) => call<boolean>('vault_new_location', { local }),
   removeOldFolder: () => call<void>('old_data_remove'),
-  /** Resolves to a warning (some copies could not be re-encrypted) or null. */
   changePassword: (current: string, next: string) =>
-    call<string | null>('vault_change_password', { current, new: next }),
+    call<PasswordChanged>('vault_change_password', { current, new: next }),
   /** A new password without the old one: the user touches a YubiKey added for the current
-   *  password. Added YubiKeys are dropped (add them again). Resolves to a warning or null. */
-  changePasswordYubikey: (next: string) => call<string | null>('vault_change_password_yubikey', { new: next }),
+   *  password. Added YubiKeys are dropped (add them again). */
+  changePasswordYubikey: (next: string) => call<PasswordChanged>('vault_change_password_yubikey', { new: next }),
+  /** Removes the copies the last password change reported as `stale`. */
+  deleteStaleBackups: () => call<void>('vault_delete_stale_backups'),
+  /** A web address in the system's browser (http and https only). */
+  linkOpen: (url: string) => call<void>('link_open', { url }),
   /** The language of the backend's messages (and of the RDP process started after this). */
   setLanguage: (lang: 'pl' | 'en') => call<void>('set_language', { lang }),
 };

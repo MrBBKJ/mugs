@@ -40,14 +40,19 @@ jobs:
 
           **Before you update:** if you update from a version older than 0.7.1, the hosts file gets a new format (10), and older versions cannot open it once a 0.7.1 or newer version has saved it. Update every computer that shares the file.
 
+          **What's new**
+
+          - **Links:** Ctrl+click (⌘+click on a Mac) opens web addresses from the terminal; `mugs name`, `ssh://` and `rdp://` open hosts in Mugs
+          - **Tunnels:** a Tunnels view lists the port forwarding rules of a session; switch each one on or off
+          - **Window:** Mugs has its own title bar, or the system one in Settings
+          - **Tray:** an icon in the system tray with Show window, Lock and Quit
+          - **Passwords:** after a password change Mugs asks about the copies that still open with the old password
+          - **Speed:** large SFTP folders list faster and the file panel stays light with thousands of files; without WebGL an idle terminal uses less processor
+
           **Fixes**
 
-          - **Password fields:** Caps Lock shows one amber arrow in the field
-          - **Narrow panes:** questions over a session fit in a small window
-          - **Tabs:** tab groups and their names are easier to read
-          - **Command palette and shortcuts:** corrected results and one-line rows
-          - **Unlock screen, host form and menus:** small layout and wording fixes
-          - **Linux:** the D-Bus library is updated (RUSTSEC-2026-0740)
+          - **AppImage:** the sound and the graphics card decoder of RDP work on newer distributions
+          - **Windows:** on a busy computer RDP no longer loses H.264 pictures
 
           KDE's remote desktop server needs the host option "Allow without NLA", and H.264 on the server (on Fedora, for example, the full ffmpeg from RPM Fusion).
 

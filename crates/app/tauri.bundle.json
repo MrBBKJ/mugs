@@ -28,7 +28,8 @@
     "windows": {
       "nsis": {
         "installMode": "both",
-        "languages": ["English", "Polish"]
+        "languages": ["English", "Polish"],
+        "installerHooks": "../../packaging/windows/installer-hooks.nsh"
       }
     },
     "macOS": {

@@ -3,6 +3,10 @@
 import type { Dict, Msg } from '../i18n.ts';
 
 export const pl = {
+  'common.window.minimize': 'Minimalizuj okno',
+  'common.window.maximize': 'Maksymalizuj okno',
+  'common.window.restore': 'Przywróć okno',
+  'common.window.close': 'Zamknij okno',
   'common.autoLock.0': 'Wyłączona',
   'common.autoLock.5': 'Po 5 min',
   'common.autoLock.15': 'Po 15 min',
@@ -176,6 +180,10 @@ export const pl = {
 } as const satisfies Record<string, Msg>;
 
 export const en: Dict<typeof pl> = {
+  'common.window.minimize': 'Minimize window',
+  'common.window.maximize': 'Maximize window',
+  'common.window.restore': 'Restore window',
+  'common.window.close': 'Close window',
   'common.autoLock.0': 'Off',
   'common.autoLock.5': 'After 5 min',
   'common.autoLock.15': 'After 15 min',

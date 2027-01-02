@@ -59,6 +59,32 @@ fn exe() -> Result<PathBuf, String> {
     }
 }
 
+/// The RDP process of an AppImage takes this computer's libraries first: GStreamer's plugins
+/// (sound, the graphics card) are the system's and do not load into the older GStreamer and
+/// GLib of the image. The image's stay for what the system does not have.
+fn rdp_process() -> Result<Command, String> {
+    let mut command = Command::new(exe()?);
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
+        let set = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        if let Some(path) = system_libs_first(&set, |d| d.is_dir()) {
+            command.env("LD_LIBRARY_PATH", path);
+        }
+    }
+    Ok(command)
+}
+
+fn system_libs_first(
+    set: &std::ffi::OsStr,
+    is_dir: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::ffi::OsString> {
+    let system = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|d| is_dir(d));
+    let image = std::env::split_paths(set).filter(|p| !p.as_os_str().is_empty());
+    std::env::join_paths(system.chain(image)).ok()
+}
+
 /// Print queues of this computer (CUPS), the system's default one first; none when `lpstat`
 /// is missing, fails or takes too long.
 pub async fn printers() -> Vec<String> {
@@ -222,7 +248,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Starts the process and connects. The password travels only over the child's stdin.
 pub async fn open(c: Connect) -> Result<Outcome, String> {
-    let mut command = Command::new(exe()?);
+    let mut command = rdp_process()?;
     // Windows opens a console window for a console program started by one without a console.
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
@@ -546,7 +572,7 @@ pub async fn rdp_graphics_cards() -> Result<Vec<Card>, String> {
     if !cfg!(target_os = "linux") {
         return Ok(Vec::new());
     }
-    let mut command = Command::new(exe()?);
+    let mut command = rdp_process()?;
     command
         .arg("--cards")
         .stdin(Stdio::null())
@@ -683,6 +709,18 @@ mod tests {
             ["one", "two", "three"]
         );
         assert!(queues("", default).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_searches_the_system_libraries_first() {
+        let set = std::ffi::OsStr::new("/tmp/.mount_x/usr/lib:");
+        let path = system_libs_first(set, |d| d == std::path::Path::new("/usr/lib")).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs,
+            [PathBuf::from("/usr/lib"), "/tmp/.mount_x/usr/lib".into()]
+        );
     }
 
     #[test]

@@ -4,18 +4,21 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// How often the serial reader looks whether the session was closed.
 const SERIAL_POLL: Duration = Duration::from_millis(200);
-/// Chunks waiting each way; a full queue holds the sender back.
+/// Writes waiting for the terminal; a full queue holds the sender back.
 const QUEUE: usize = 32;
+/// Output bytes waiting to be taken; at this many the reading thread waits (one read over at
+/// most).
+const HELD: usize = 64 * 1024;
 
 pub struct Session {
     pub input: Input,
@@ -35,19 +38,88 @@ struct Shell {
 }
 
 pub struct Output {
-    read: mpsc::Receiver<Vec<u8>>,
+    read: Arc<Buffer>,
     broken: Arc<AtomicBool>,
 }
 
+/// What the reading thread has read and `next` has not taken yet.
+#[derive(Default)]
+struct Buffer {
+    held: Mutex<Held>,
+    /// For `next`: bytes came, or the reading ended.
+    ready: Notify,
+    /// For the reading thread: there is room, or nobody takes anything any more.
+    room: Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    bytes: Vec<u8>,
+    ended: bool,
+    unwanted: bool,
+}
+
+impl Buffer {
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for room. `false`: the `Output` is gone.
+    fn put(&self, bytes: &[u8]) -> bool {
+        let mut held = self
+            .room
+            .wait_while(self.lock(), |h| h.bytes.len() >= HELD && !h.unwanted)
+            .unwrap_or_else(PoisonError::into_inner);
+        if held.unwanted {
+            return false;
+        }
+        held.bytes.extend_from_slice(bytes);
+        drop(held);
+        self.ready.notify_one();
+        true
+    }
+}
+
+/// The reading thread's end: dropped (however the thread ends), the output ends.
+struct Reading(Arc<Buffer>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.lock().ended = true;
+        self.0.ready.notify_one();
+    }
+}
+
 impl Output {
-    /// Next chunk of terminal data, or `None` when the shell ended or the port went away.
+    /// All the terminal data there is (at once, as soon as there is any), or `None` when the
+    /// shell ended or the port went away. Safe to cancel.
     pub async fn next(&mut self) -> Option<Vec<u8>> {
-        self.read.recv().await
+        loop {
+            {
+                let mut held = self.read.lock();
+                if !held.bytes.is_empty() {
+                    let bytes = std::mem::take(&mut held.bytes);
+                    self.read.room.notify_one();
+                    return Some(bytes);
+                }
+                if held.ended {
+                    return None;
+                }
+            }
+            self.read.ready.notified().await;
+        }
     }
 
     /// After `next` gave `None`: the serial port failed (unplugged), nobody closed it.
     pub fn dropped(&self) -> bool {
         self.broken.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.read.lock().unwanted = true;
+        self.read.room.notify_one();
     }
 }
 
@@ -198,7 +270,8 @@ fn pump(
     shell: Option<Shell>,
     failures_drop: bool,
 ) -> Session {
-    let (out_tx, out_rx) = mpsc::channel(QUEUE);
+    let output = Arc::new(Buffer::default());
+    let reading = Reading(output.clone());
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(QUEUE);
     let stop = Arc::new(AtomicBool::new(false));
     let broken = Arc::new(AtomicBool::new(false));
@@ -208,7 +281,7 @@ fn pump(
         while !stopped.load(Ordering::Acquire) {
             match read.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    if !reading.0.put(&buf[..n]) {
                         break;
                     }
                 }
@@ -238,7 +311,7 @@ fn pump(
             shell,
         },
         output: Output {
-            read: out_rx,
+            read: output,
             broken,
         },
     }
@@ -320,6 +393,71 @@ mod tests {
         assert_eq!(only("/tmp/.mount_x/usr/lib"), Some("".into()));
         assert_eq!(only("/usr/bin:/bin"), None);
         assert_eq!(only("/tmp/.mount_xy/bin"), None);
+    }
+
+    /// Gives `left` numbered bytes, `step` at a time.
+    struct Source {
+        at: usize,
+        left: usize,
+        step: usize,
+        /// Held while the reading thread runs.
+        _alive: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.step.min(self.left).min(buf.len());
+            for b in &mut buf[..n] {
+                *b = (self.at % 251) as u8;
+                self.at += 1;
+            }
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    fn source(left: usize, step: usize) -> (Session, std::sync::mpsc::Receiver<()>) {
+        let (alive, ended) = std::sync::mpsc::channel();
+        let read = Source {
+            at: 0,
+            left,
+            step,
+            _alive: alive,
+        };
+        let s = pump(Box::new(read), Box::new(std::io::sink()), None, false);
+        (s, ended)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_arrives_whole_and_in_order_in_bounded_pieces() {
+        let total = 3 * HELD + 7;
+        for step in [57, 16 * 1024] {
+            let (mut s, reader) = source(total, step);
+            let mut got = Vec::new();
+            while let Some(chunk) = s.output.next().await {
+                assert!(chunk.len() < HELD + 16 * 1024, "{}", chunk.len());
+                got.extend(chunk);
+                // A slow receiver: the buffer fills.
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(got.len(), total);
+            assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+            // Only the end of the thread disconnects the channel.
+            assert!(reader.recv_timeout(Duration::from_secs(5)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reader_held_back_ends_when_the_output_goes() {
+        let (s, reader) = source(usize::MAX, 16 * 1024);
+        while s.output.read.lock().bytes.len() < HELD {
+            thread::yield_now();
+        }
+        drop(s.output);
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

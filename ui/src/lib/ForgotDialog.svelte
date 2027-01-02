@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, isOldPassword } from './api';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import Mug from './Mug.svelte';
   import NewPassword from './NewPassword.svelte';
@@ -34,6 +35,8 @@
   /** Warning from the backend after the password change (e.g. the key list was cleared). */
   let warning = $state('');
   let first = $state<HTMLInputElement>();
+  /** Copies the change could not re-encrypt: asked whether to delete them. */
+  let stale = $state<string[]>([]);
   onMount(() => {
     dialog.showModal();
     dialog.querySelector<HTMLElement>('.opt')?.focus();
@@ -63,13 +66,28 @@
     error = '';
     busy = touching = true;
     try {
-      warning = (await api.changePasswordYubikey(password)) ?? '';
+      const changed = await api.changePasswordYubikey(password);
+      warning = changed.warning ?? '';
+      stale = changed.stale;
       confirm = '';
       step = 'readd';
     } catch (err) {
       error = String(err);
     } finally {
       busy = touching = false;
+    }
+  }
+
+  // `busy`: Skip must not close the window while this runs, its error would be lost.
+  async function deleteStale() {
+    error = '';
+    busy = true;
+    try {
+      await api.deleteStaleBackups();
+    } catch (err) {
+      error = String(err);
+    } finally {
+      busy = false;
     }
   }
 
@@ -142,6 +160,12 @@
     {/if}
   </div>
 </dialog>
+
+{#if stale.length}
+  <ConfirmDialog title={t('vault.stale.title')} text={t('vault.stale.text')} code={stale.join('\n')}
+    cancel={t('vault.stale.keep')} ok={t('vault.stale.delete')}
+    onanswer={(yes) => { stale = []; if (yes) deleteStale(); }} />
+{/if}
 
 <style>
   dialog {

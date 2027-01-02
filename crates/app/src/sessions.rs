@@ -294,6 +294,8 @@ struct Live {
     /// SSH: the file panel (SFTP). Shared with transfers, which must not hold `Live` (its
     /// command sender keeps the connection open).
     sftp: Arc<crate::sftp::Slot>,
+    /// See [`Session::tunnels`]; holds nothing that keeps the connection.
+    tunnels: Option<(String, Arc<ssh::Tunnels>)>,
 }
 
 impl Live {
@@ -588,6 +590,8 @@ enum Command {
     Exec(Run, oneshot::Sender<Result<ssh::Ran, ssh::ExecError>>),
     /// SSH: run a command in a terminal on a channel of its own (see [`ssh::Input::terminal`]).
     Terminal(TerminalRequest),
+    /// SSH: turn a forwarding rule on or off (see [`ssh::Input::set_tunnel`]).
+    Tunnel(usize, bool, oneshot::Sender<()>),
     /// Telnet: something harmless now and then, so firewalls and NAT keep an idle session
     /// (SSH has its own keepalive; RDP's TCP keepalive is in the RDP process).
     Keepalive,
@@ -754,6 +758,54 @@ impl Sessions {
         Ok(rx)
     }
 
+    /// The forwarding rules of the open SSH sessions, oldest session first.
+    fn tunnels(&self) -> Vec<TunnelRow> {
+        let mut rows: Vec<TunnelRow> = lock(&self.live)
+            .iter()
+            .filter_map(|(id, l)| l.tunnels.as_ref().map(|t| (*id, t)))
+            .flat_map(|(session, (host, tunnels))| {
+                (0..).zip(tunnels.list()).map(move |(rule, t)| TunnelRow {
+                    session,
+                    rule,
+                    host: host.clone(),
+                    kind: match (&t.forward.target, t.forward.remote) {
+                        (None, _) => "dynamic",
+                        (_, true) => "remote",
+                        (_, false) => "local",
+                    },
+                    listen: t.forward.listen(),
+                    target: t.forward.destination(),
+                    state: match (t.on, &t.error) {
+                        (true, _) => "on",
+                        (false, Some(_)) => "error",
+                        (false, None) => "off",
+                    },
+                    error: t.error,
+                })
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.session, r.rule));
+        rows
+    }
+
+    /// Only a rule the session was opened with, by its number: nothing of the rule itself
+    /// comes from the page.
+    async fn set_tunnel(&self, id: u64, rule: u32, on: bool) -> Result<(), String> {
+        let count = self.get(id)?.tunnels.as_ref().map(|t| t.1.list().len());
+        if count.is_none_or(|n| rule as usize >= n) {
+            return Err(trs!("Nie ma takiego tunelu.", "There is no such tunnel.").into());
+        }
+        let (reply, done) = oneshot::channel();
+        self.send(id, Command::Tunnel(rule as usize, on, reply))?;
+        done.await.map_err(|_| {
+            trs!(
+                "Sesja jest już zamknięta.",
+                "The session is already closed."
+            )
+            .into()
+        })
+    }
+
     /// A session in Windows' own client is open (it counts as activity for the auto-lock).
     pub fn windows_client_open(&self) -> bool {
         lock(&self.live).values().any(|l| l.windows_client)
@@ -838,6 +890,7 @@ impl Sessions {
                 window,
                 view: View::sink(Channel::new(|_| Ok(()))),
                 sftp: Arc::default(),
+                tunnels: None,
             }),
         );
         id
@@ -1224,6 +1277,14 @@ impl Conn {
             (Conn::Console(i), Command::Text(t)) => i.data(codec::encode(encoding, &t)).await,
             (Conn::Console(i), Command::Resize(c, r, _)) => i.resize(clamp(c), clamp(r)).await,
             (Conn::Console(i), Command::Keepalive) => i.ping().await,
+            (Conn::Ssh(i), Command::Tunnel(rule, on, reply)) => {
+                let set = i.set_tunnel(rule, on);
+                tauri::async_runtime::spawn(async move {
+                    set.await;
+                    let _ = reply.send(());
+                });
+                true
+            }
             // Text for RDP / pointer input for terminals: not applicable, ignore.
             _ => true,
         }
@@ -2335,6 +2396,7 @@ pub async fn session_open_local(
         security_keys: None,
         encoding: codec::Charset::UTF8,
         keepalive: None,
+        tunnels: None,
     };
     // Only RDP sessions ask for anything on this channel.
     let (_, file_requests) = mpsc::unbounded_channel();
@@ -2400,6 +2462,7 @@ pub(crate) async fn open_terminal(
         security_keys: None,
         encoding,
         keepalive: None,
+        tunnels: None,
     };
     let (_, file_requests) = mpsc::unbounded_channel();
     let view = View::sink(output);
@@ -2488,6 +2551,7 @@ pub(crate) async fn start_console(
         security_keys: None,
         encoding: codec::Charset::UTF8,
         keepalive,
+        tunnels: None,
     };
     let (_, file_requests) = mpsc::unbounded_channel();
     let view = View::sink(output);
@@ -2875,6 +2939,13 @@ async fn open(
     let session = Session {
         files: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&rdp_files)),
         security_keys: matches!(out, Out::Rdp(..)).then(|| Arc::clone(&security_keys)),
+        tunnels: match &conn_w {
+            Conn::Ssh(input) => Some(input.tunnels())
+                .filter(|t| !t.list().is_empty())
+                .zip(names.last())
+                .map(|(t, name)| (name.clone(), t)),
+            _ => None,
+        },
         conn: conn_w,
         out,
         ends_on_lock: (external || embedded) && ends_on_lock(&extras),
@@ -3549,6 +3620,8 @@ struct Session {
     encoding: codec::Charset,
     /// Telnet: IAC NOP this often (`None`: off).
     keepalive: Option<Duration>,
+    /// SSH with forwarding rules: the host's name and what the rules are doing.
+    tunnels: Option<(String, Arc<ssh::Tunnels>)>,
 }
 
 /// Puts the connected session in the map (unless the file was locked meanwhile) and starts
@@ -3602,6 +3675,7 @@ async fn start(
                 ends_on_lock: new.ends_on_lock,
                 window: new.window,
                 view: Arc::clone(&view),
+                tunnels: new.tunnels,
                 sftp: Arc::new(match conn_w {
                     Conn::Ssh(_) => crate::sftp::Slot::ssh(new.encoding),
                     _ => crate::sftp::Slot::default(),
@@ -5268,6 +5342,40 @@ pub fn vnc_input(
     sessions.send(id, Command::Vnc(input))
 }
 
+/// One forwarding rule of an open session, for the tunnel view.
+#[derive(Serialize)]
+pub struct TunnelRow {
+    session: u64,
+    rule: u32,
+    host: String,
+    kind: &'static str,
+    listen: String,
+    target: Option<String>,
+    state: &'static str,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub fn tunnels_list(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+) -> Result<Vec<TunnelRow>, String> {
+    store.require_unlocked()?;
+    Ok(sessions.tunnels())
+}
+
+#[tauri::command]
+pub async fn tunnel_set(
+    sessions: State<'_, Sessions>,
+    store: State<'_, crate::store::Store>,
+    session: u64,
+    rule: u32,
+    on: bool,
+) -> Result<(), String> {
+    store.require_unlocked()?;
+    sessions.set_tunnel(session, rule, on).await
+}
+
 /// Keyboard input. Sync on purpose: runs in arrival order, so keystrokes stay in order.
 #[tauri::command]
 pub fn session_write(
@@ -6292,6 +6400,7 @@ mod window_tests {
                 security_keys: None,
                 encoding: codec::Charset::UTF8,
                 keepalive: None,
+                tunnels: None,
             };
             let closed = Channel::new(|_| Ok(()));
             start(

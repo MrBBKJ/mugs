@@ -32,7 +32,7 @@
 <style>
   /* Held near the top, not centred: opening a section then moves nothing above it. */
   dialog {
-    width: min(560px, calc(100vw - 32px)); margin-block: clamp(16px, 8vh, 80px) auto; padding: 0; color: var(--fg);
+    width: min(560px, calc(100vw - 32px)); margin-block: max(var(--bar-h), min(8vh, 80px)) auto; padding: 0; color: var(--fg);
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
 </style>

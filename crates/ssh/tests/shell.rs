@@ -1,6 +1,7 @@
 //! Runs the client against in-process russh servers on 127.0.0.1.
 //! Host keys in tests/fixtures are test-only keys, used by nothing else.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,6 +104,10 @@ static FOREIGN_REFUSED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(N
 
 /// A tunnel target the test bastion never answers for.
 const STALL: &str = "stall.test";
+
+/// The `-R` listeners of the test servers, to stop on `cancel-tcpip-forward`.
+static REMOTE_LISTENERS: std::sync::Mutex<BTreeMap<u32, tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// SFTP that knows only its home folder.
 struct Home;
@@ -266,6 +271,7 @@ impl server::Handler for EchoShell {
             return Ok(false);
         };
         let (handle, address, port) = (session.handle(), address.to_string(), *port);
+        let listens_on = port as u16;
         // A hostile server: tries a port the client never asked for (it must refuse).
         let probe = handle.clone();
         tokio::spawn(async move {
@@ -274,7 +280,7 @@ impl server::Handler for EchoShell {
                 .await;
             *FOREIGN_REFUSED.lock().unwrap() = Some(opened.is_err());
         });
-        tokio::spawn(async move {
+        let accepting = tokio::spawn(async move {
             while let Ok((mut tcp, peer)) = listener.accept().await {
                 let Ok(channel) = handle
                     .channel_open_forwarded_tcpip(
@@ -293,6 +299,26 @@ impl server::Handler for EchoShell {
                 });
             }
         });
+        REMOTE_LISTENERS
+            .lock()
+            .unwrap()
+            .insert(u32::from(listens_on), accepting);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _: &str,
+        port: u32,
+        _: &mut ServerSession,
+    ) -> Result<bool, Self::Error> {
+        let listener = REMOTE_LISTENERS.lock().unwrap().remove(&port);
+        let Some(listener) = listener else {
+            return Ok(false);
+        };
+        // The port is free before the answer, as with a real server.
+        listener.abort();
+        let _ = listener.await;
         Ok(true)
     }
 
@@ -1431,6 +1457,123 @@ async fn local_and_remote_forwards_carry_bytes_and_a_failed_one_is_told() {
             .await
             .is_err()
     );
+}
+
+/// A connection through the forward that has answered; for `-D`, asked to go to `echo`.
+async fn held(port: u16, socks: Option<u16>) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = match socks {
+        Some(echo) => {
+            let (c, code) = socks_connect(port, &[1, 127, 0, 0, 1], echo).await;
+            assert_eq!(code, 0);
+            c
+        }
+        None => tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap(),
+    };
+    c.write_all(b"ping").await.unwrap();
+    let mut back = [0; 4];
+    tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut back))
+        .await
+        .expect("no answer through the forward")
+        .unwrap();
+    c
+}
+
+async fn refused_here(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+}
+
+fn states(s: &Session) -> Vec<(bool, bool)> {
+    let rules = s.input.tunnels().list();
+    rules.iter().map(|t| (t.on, t.error.is_some())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_are_turned_off_and_on_again_and_end_with_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let kh = dir.path().join("known_hosts");
+    let key = host_key("host_a");
+    let port = server(key.clone()).await;
+    learn_known_hosts_path("127.0.0.1", port, key.public_key(), &kh).unwrap();
+    let echo = echo_server().await;
+    let (local, remote, other, socks) = (free_port(), free_port(), free_port(), free_port());
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = taken.local_addr().unwrap().port();
+    let rule = |remote, bind_port, target: bool| Forward {
+        remote,
+        bind: None,
+        bind_port,
+        target: target.then(|| ("127.0.0.1".into(), echo)),
+    };
+    let o = Options {
+        forwards: vec![
+            rule(false, local, true),
+            rule(true, remote, true),
+            rule(false, socks, false),
+            rule(true, other, true),
+            rule(false, busy, true),
+        ],
+        ask: None,
+        ..opts(&kh)
+    };
+    let mut s = connect(vec![hop(port, Some("secret"))], o).await.unwrap();
+    read_until(&mut s.output, &format!("-L 127.0.0.1:{busy}")).await;
+    let on = (true, false);
+    let off = (false, false);
+    let failed = (false, true);
+    assert_eq!(states(&s), [on, on, on, on, failed]);
+
+    let kept = held(other, None).await;
+    for (at, listening, through) in [(0, local, None), (1, remote, None), (2, socks, Some(echo))] {
+        let mut open = held(listening, through).await;
+        // Twice each way: the second time changes nothing.
+        s.input.set_tunnel(at, false).await;
+        s.input.set_tunnel(at, false).await;
+        assert_eq!(states(&s)[at], off, "rule {at}");
+        closed(&mut open).await;
+        assert!(refused_here(listening).await, "rule {at} still listens");
+        s.input.set_tunnel(at, true).await;
+        s.input.set_tunnel(at, true).await;
+        assert_eq!(states(&s)[at], on, "rule {at}");
+        drop(held(listening, through).await);
+    }
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut kept = kept;
+        kept.write_all(b"ping").await.unwrap();
+        let mut back = [0; 4];
+        kept.read_exact(&mut back)
+            .await
+            .expect("another -R rule's connection ended");
+    }
+
+    // A port in use is the rule's error only; it works once the port is free.
+    s.input.set_tunnel(4, true).await;
+    assert_eq!(states(&s)[4], failed);
+    s.input.send(b"still here\n").await.unwrap();
+    read_until(&mut s.output, "still here").await;
+    drop(taken);
+    s.input.set_tunnel(4, true).await;
+    assert_eq!(states(&s)[4], on);
+    drop(held(busy, None).await);
+    s.input.set_tunnel(99, true).await;
+
+    let tunnels = s.input.tunnels();
+    let late = s.input.set_tunnel(0, false);
+    let again = s.input.set_tunnel(0, true);
+    s.input.close().await;
+    drop(s);
+    late.await;
+    again.await;
+    assert!(tunnels.list().iter().all(|t| !t.on));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for port in [local, socks, busy] {
+        assert!(refused_here(port).await, "{port} still listens");
+    }
 }
 
 /// Sends `bytes` to the proxy and returns all it answers until it closes the connection.

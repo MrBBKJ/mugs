@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.8.0-3cc8b4" alt="version 0.8.0">
+<img src="https://img.shields.io/badge/version-0.9.0-3cc8b4" alt="version 0.9.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP%20%7C%20VNC-5b6b7d" alt="protocols SSH, Telnet, RDP, VNC">
@@ -33,6 +33,20 @@ Paczki są na stronie [Releases](../../releases), razem z sumami SHA-256.
 
 Przy pierwszym uruchomieniu system ostrzega, bo paczki nie są podpisane.
 
+**Z terminala i z linków:** `mugs nazwa` wyszukuje wśród Twoich hostów, a linki `ssh://` i `rdp://` otwierają się
+w Mugs. Nic nie łączy się bez potwierdzenia, a link z hasłem jest odrzucany. Instalator Windows i paczki dla Linuksa
+same ustawiają polecenie `mugs`. Na macOS dopisz do `~/.zshrc`:
+
+```sh
+mugs() { open -na Mugs --args "$@"; }
+```
+
+AppImage podlinkuj do katalogu z `PATH`:
+
+```sh
+ln -s ~/Applications/Mugs.AppImage ~/.local/bin/mugs
+```
+
 **Aktualizacja z wersji starszej niż 0.7.1:** plik z hostami dostaje nowy format i starsze wersje już go potem nie
 otworzą. Zaktualizuj wszystkie komputery, które korzystają z tego pliku.
 
@@ -42,7 +56,7 @@ trzech systemach, ale wersji na Windows i macOS nikt jeszcze nie sprawdził ręc
 ## Co potrafi
 
 - **SSH:** klucze, agent SSH, hasła, certyfikaty, kody jednorazowe (2FA), bastiony, przekierowanie
-  portów (`-L`, `-R`, `-D`)
+  portów (`-L`, `-R`, `-D`) z widokiem tuneli, w którym każdą regułę włączysz i wyłączysz
 - **SFTP:** pliki obok terminala; pobieranie całych folderów, wysyłanie przez przeciągnięcie
 - **RDP:** dźwięk, schowek z plikami, kilka monitorów, udostępnianie folderów, drukarek i kart
   inteligentnych
@@ -55,6 +69,9 @@ trzech systemach, ale wersji na Windows i macOS nikt jeszcze nie sprawdził ręc
   zamykaniem
 - **Dodatki:** monitor zasobów, usługi i logi, Docker, dyski, sieć, aktualizacje, bezpieczeństwo
 - **Import:** mRemoteNG z hasłami, PuTTY, RDCMan, `~/.ssh/config`, pliki `.rdp`
+- **Linki:** Ctrl+klik (⌘+klik na Macu) otwiera adres www z terminala
+- **Okno i zasobnik:** własny pasek tytułu (systemowy jako opcja w Ustawieniach); ikona w zasobniku
+  pokazuje stan i daje polecenia Pokaż okno, Zablokuj i Zakończ
 - **Poza tym:** lokalny terminal, port szeregowy, notatki, zapis sesji, motywy, własne skróty
 
 Więcej o każdej funkcji: [Szczegóły](#szczegóły).
@@ -114,6 +131,7 @@ ręcznie, a po tagu `v*` publikuje je też z sumami kontrolnymi jako wydanie na 
   wskazać zaufane urzędy certyfikacji.
 - Działają pytania serwera: kody jednorazowe i nowe hasło, gdy serwer go zażąda.
 - Przekierowanie portów ustawiasz dla hosta. Tunel SOCKS5 (`-D`) nasłuchuje tylko na tym komputerze.
+  Tunele… w menu pokazują reguły otwartej sesji, a każdą możesz tam włączyć albo wyłączyć.
 - Panel SFTP może podążać za folderem terminala. Mugs pyta, zanim zastąpi plik na serwerze.
 - Dla hostów SSH, Telnet i RDP możesz włączyć ponowne łączenie po zerwaniu sesji.
 
@@ -177,6 +195,8 @@ ręcznie, a po tagu `v*` publikuje je też z sumami kontrolnymi jako wydanie na 
 - Plik może leżeć we wspólnym folderze. Gdy dwie kopie się różnią, wybierasz wersję osobno dla każdego
   hosta.
 - Wybrane hosty, foldery i ustawienia wyeksportujesz do pliku i wczytasz na innym komputerze.
+- Po zmianie hasła Mugs pyta, czy usunąć kopie na tym komputerze, które nadal otwierają się starym
+  hasłem.
 
 ### Aktualizacje, dziennik błędów i pochodzenie paczek
 

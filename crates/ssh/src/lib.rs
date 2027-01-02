@@ -119,7 +119,8 @@ pub struct Forward {
 }
 
 /// The server's ports this connection asked to listen on (`-R`), and where each leads here.
-type Remote = Arc<Mutex<Vec<(u32, String, u16)>>>;
+/// The connections of an entry end when it is removed (its sender is dropped).
+type Remote = Arc<Mutex<Vec<(u32, String, u16, watch::Sender<()>)>>>;
 
 pub struct Options {
     /// The app's own known_hosts file (OpenSSH format).
@@ -469,8 +470,8 @@ impl client::Handler for Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|(port, ..)| *port == connected_port)
-            .map(|(_, host, port)| (host.clone(), *port));
-        let Some((host, port)) = to else {
+            .map(|(_, host, port, gone)| (host.clone(), *port, gone.subscribe()));
+        let Some((host, port, mut gone)) = to else {
             return refuse(reply).await;
         };
         let Ok(place) = self.remote_places.clone().try_acquire_owned() else {
@@ -480,10 +481,18 @@ impl client::Handler for Client {
         while self.remote_tasks.try_join_next().is_some() {}
         self.remote_tasks.spawn(async move {
             let _place = place;
-            let connect = tcp::connect(&host, port);
-            if let Ok(Ok(mut local)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-                let mut remote = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+            let serve = async {
+                let connect = tcp::connect(&host, port);
+                if let Ok(Ok(mut local)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                } else {
+                    let _ = channel.close().await;
+                }
+            };
+            tokio::select! {
+                _ = serve => {}
+                _ = gone.changed() => {}
             }
         });
         Ok(())
@@ -769,6 +778,7 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
     let (read, write) = channel.split();
     let handle = Arc::new(handle);
     let (listeners, notes) = start_forwards(&handle, &remote, &opts.forwards, opts.timeout).await;
+    let timeout = opts.timeout;
     let old_openssh = old_openssh(
         &server
             .lock()
@@ -787,44 +797,189 @@ pub async fn connect(hops: &[Hop], opts: &Options) -> Result<Session, HopError> 
             handle,
             bastions: handles,
             write,
-            _listeners: listeners,
+            listeners,
+            remote,
+            turn: Arc::default(),
+            timeout,
         },
     })
 }
 
-/// The tasks that listen for `-L` and `-D` forwards; they stop when the session goes.
-struct Listeners(Vec<tokio::task::JoinHandle<()>>);
+/// The forwarding rules of an open connection and what each is doing. It holds nothing that
+/// keeps the connection, so it can be read from anywhere.
+#[derive(Default)]
+pub struct Tunnels(Mutex<Table>);
+
+#[derive(Default)]
+struct Table {
+    /// The connection is gone: nothing may listen any more.
+    closed: bool,
+    rules: Vec<Rule>,
+}
+
+struct Rule {
+    forward: Forward,
+    on: bool,
+    error: Option<Why>,
+    /// `-L` and `-D`: the task that listens here.
+    listener: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// One rule of [`Tunnels::list`].
+pub struct Tunnel {
+    pub forward: Forward,
+    pub on: bool,
+    /// Why it is not on, though it was asked for.
+    pub error: Option<String>,
+}
+
+impl Tunnels {
+    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// In the order of [`Options::forwards`].
+    pub fn list(&self) -> Vec<Tunnel> {
+        self.table()
+            .rules
+            .iter()
+            .map(|r| Tunnel {
+                forward: r.forward.clone(),
+                on: r.on,
+                error: r.error.as_ref().map(Why::text),
+            })
+            .collect()
+    }
+
+    /// Records how turning rule `at` on went. A listener for a connection gone meanwhile is
+    /// stopped.
+    fn started(&self, at: usize, started: Result<Option<tokio::task::JoinHandle<()>>, Why>) {
+        let mut table = self.table();
+        let closed = table.closed;
+        let Some(rule) = table.rules.get_mut(at) else {
+            return;
+        };
+        match started {
+            Ok(Some(task)) if closed => task.abort(),
+            Ok(task) => (rule.on, rule.error, rule.listener) = (true, None, task),
+            Err(why) => (rule.on, rule.error) = (false, Some(why)),
+        }
+    }
+}
+
+/// Why a rule is not on.
+#[derive(Debug)]
+enum Why {
+    Busy,
+    Refused,
+    NoAnswer,
+    NotLoopback,
+    NoAddress,
+    /// The operating system's own words.
+    Os(String),
+}
+
+impl Why {
+    fn os(e: std::io::Error) -> Why {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            Why::Busy
+        } else {
+            Why::Os(e.to_string())
+        }
+    }
+
+    /// For the interface.
+    fn text(&self) -> String {
+        match self {
+            Why::Busy => trs!("port jest zajęty", "the port is in use").into(),
+            Why::Refused => trs!("serwer odmówił", "the server refused").into(),
+            Why::NoAnswer => trs!("serwer nie odpowiedział", "the server did not answer").into(),
+            Why::NotLoopback => trs!("tylko adres loopback", "loopback addresses only").into(),
+            Why::NoAddress => trs!("nie ma takiego adresu", "no such address").into(),
+            Why::Os(e) => e.clone(),
+        }
+    }
+
+    /// For the terminal, whose character set may not have Polish letters.
+    fn plain(&self) -> String {
+        match self {
+            Why::Busy => trs!("port jest zajety", "the port is in use").into(),
+            Why::Refused => trs!("serwer odmowil", "the server refused").into(),
+            Why::NoAnswer => trs!("serwer nie odpowiedzial", "the server did not answer").into(),
+            _ => self.text(),
+        }
+    }
+}
+
+/// Owned by the session: when it goes, so does every listener.
+struct Listeners(Arc<Tunnels>);
 
 impl Drop for Listeners {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+        let mut table = self.0.table();
+        table.closed = true;
+        for rule in &mut table.rules {
+            rule.on = false;
+            if let Some(task) = rule.listener.take() {
+                task.abort();
+            }
         }
+    }
+}
+
+fn bracketed(address: &str) -> String {
+    if address.contains(':') {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    }
+}
+
+impl Forward {
+    /// `address:port` of the listening side.
+    pub fn listen(&self) -> String {
+        let bind = match (self.remote, self.bind.as_deref()) {
+            (_, Some(b)) => b,
+            (false, None) => "127.0.0.1",
+            (true, None) => "localhost",
+        };
+        format!("{}:{}", bracketed(bind), self.bind_port)
+    }
+
+    /// `host:port` the other side connects to; `None`: `-D`.
+    pub fn destination(&self) -> Option<String> {
+        let (host, port) = self.target.as_ref()?;
+        Some(format!("{}:{port}", bracketed(host)))
     }
 }
 
 /// `-L 127.0.0.1:8080 -> db:5432`, for the notes in the terminal.
 fn describe(f: &Forward) -> String {
-    let bind = match (f.remote, f.bind.as_deref()) {
-        (_, Some(b)) => b,
-        (false, None) => "127.0.0.1",
-        (true, None) => "localhost",
-    };
-    let bind = if bind.contains(':') {
-        format!("[{bind}]")
-    } else {
-        bind.to_string()
-    };
-    let Some((host, port)) = &f.target else {
-        return format!("-D {bind}:{}", f.bind_port);
-    };
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.clone()
-    };
-    let side = if f.remote { "-R" } else { "-L" };
-    format!("{side} {bind}:{} -> {host}:{port}", f.bind_port)
+    match f.destination() {
+        None => format!("-D {}", f.listen()),
+        Some(to) => {
+            let side = if f.remote { "-R" } else { "-L" };
+            format!("{side} {} -> {to}", f.listen())
+        }
+    }
+}
+
+/// Turns one rule on: the listening task for `-L` and `-D`, nothing to keep for `-R`.
+async fn start_rule(
+    handle: &Arc<client::Handle<Client>>,
+    remote: &Remote,
+    f: &Forward,
+    timeout: Duration,
+) -> Result<Option<tokio::task::JoinHandle<()>>, Why> {
+    match &f.target {
+        None => socks_forward(handle, f).await.map(Some),
+        Some((host, port)) if f.remote => remote_forward(handle, remote, f, (host, *port), timeout)
+            .await
+            .map(|()| None),
+        Some((host, port)) => local_forward(handle, f, (host, *port)).await.map(Some),
+    }
 }
 
 /// Sets up every forward; one that fails does not stop the others or the session, it is only
@@ -835,20 +990,22 @@ async fn start_forwards(
     forwards: &[Forward],
     timeout: Duration,
 ) -> (Listeners, Vec<u8>) {
-    let mut tasks = Vec::new();
+    let rules = forwards.iter().map(|f| Rule {
+        forward: f.clone(),
+        on: false,
+        error: None,
+        listener: None,
+    });
+    // The guard first: a connect given up on half way leaves no listener behind.
+    let listeners = Listeners(Arc::new(Tunnels(Mutex::new(Table {
+        closed: false,
+        rules: rules.collect(),
+    }))));
     let mut notes = String::new();
-    for f in forwards {
-        let started = match &f.target {
-            None => socks_forward(handle, f).await.map(|task| tasks.push(task)),
-            Some((host, port)) if f.remote => {
-                remote_forward(handle, remote, f, (host, *port), timeout).await
-            }
-            Some((host, port)) => local_forward(handle, f, (host, *port))
-                .await
-                .map(|task| tasks.push(task)),
-        };
-        notes.push_str(&match started {
-            Ok(()) => tr!(
+    for (at, f) in forwards.iter().enumerate() {
+        let started = start_rule(handle, remote, f, timeout).await;
+        notes.push_str(&match &started {
+            Ok(_) => tr!(
                 "\r\n[Menedzer sesji: przekierowanie {}]",
                 "\r\n[Session manager: forwarding {}]",
                 describe(f)
@@ -857,14 +1014,15 @@ async fn start_forwards(
                 "\r\n[Menedzer sesji: przekierowanie {} nie dziala: {}]",
                 "\r\n[Session manager: forwarding {} failed: {}]",
                 describe(f),
-                why
+                why.plain()
             ),
         });
+        listeners.0.started(at, started);
     }
     if !notes.is_empty() {
         notes.push_str("\r\n");
     }
-    (Listeners(tasks), notes.into_bytes())
+    (listeners, notes.into_bytes())
 }
 
 /// `-L`: listens here; each connection becomes a direct-tcpip channel to `host:port` from the
@@ -874,7 +1032,7 @@ async fn local_forward(
     handle: &Arc<client::Handle<Client>>,
     f: &Forward,
     (host, port): (&str, u16),
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<tokio::task::JoinHandle<()>, Why> {
     let bind = match f.bind.as_deref() {
         None => "127.0.0.1",
         Some("*") => "0.0.0.0",
@@ -922,7 +1080,7 @@ async fn local_forward(
 async fn socks_forward(
     handle: &Arc<client::Handle<Client>>,
     f: &Forward,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<tokio::task::JoinHandle<()>, Why> {
     let bind = match f.bind.as_deref() {
         None | Some("localhost") => "127.0.0.1",
         Some(b) => b,
@@ -931,7 +1089,7 @@ async fn socks_forward(
         .parse::<std::net::IpAddr>()
         .is_ok_and(|a| a.is_loopback())
     {
-        return Err(trs!("tylko adres loopback", "loopback addresses only").into());
+        return Err(Why::NotLoopback);
     }
     let listener = listen(bind, f.bind_port).await?;
     let weak = Arc::downgrade(handle);
@@ -1050,12 +1208,12 @@ async fn socks_request(local: &mut tokio::net::TcpStream) -> std::io::Result<(St
 /// A listener on `bind:port` that never takes the port over from a local service: macOS and
 /// Windows let 127.0.0.1:port be bound over a service on every address, and that service's
 /// local clients would then reach the SSH server instead.
-async fn listen(bind: &str, port: u16) -> Result<tokio::net::TcpListener, String> {
+async fn listen(bind: &str, port: u16) -> Result<tokio::net::TcpListener, Why> {
     let addr = tokio::net::lookup_host((bind, port))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(Why::os)?
         .next()
-        .ok_or_else(|| trs!("nie ma takiego adresu", "no such address").to_string())?;
+        .ok_or(Why::NoAddress)?;
     let bound = |addr: std::net::SocketAddr| {
         let socket = if addr.is_ipv4() {
             tokio::net::TcpSocket::new_v4()
@@ -1076,11 +1234,18 @@ async fn listen(bind: &str, port: u16) -> Result<tokio::net::TcpListener, String
         } else {
             std::net::Ipv6Addr::UNSPECIFIED.into()
         };
-        bound((every, port).into()).map_err(|e| e.to_string())?;
+        bound((every, port).into()).map_err(Why::os)?;
     }
-    bound(addr)
-        .and_then(|s| s.listen(128))
-        .map_err(|e| e.to_string())
+    bound(addr).and_then(|s| s.listen(128)).map_err(Why::os)
+}
+
+/// The address a `-R` rule names to the server, to listen and to stop.
+fn remote_bind(f: &Forward) -> &str {
+    match f.bind.as_deref() {
+        None => "localhost",
+        Some("*") => "",
+        Some(b) => b,
+    }
 }
 
 /// `-R`: asks the server to listen; what it then opens on that port is let through (see
@@ -1091,12 +1256,8 @@ async fn remote_forward(
     f: &Forward,
     (host, host_port): (&str, u16),
     timeout: Duration,
-) -> Result<(), String> {
-    let bind = match f.bind.as_deref() {
-        None => "localhost",
-        Some("*") => "",
-        Some(b) => b,
-    };
+) -> Result<(), Why> {
+    let bind = remote_bind(f);
     let port = u32::from(f.bind_port);
     let table = || {
         remote
@@ -1104,15 +1265,15 @@ async fn remote_forward(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     // In the table first: the server may open a channel as soon as it listens.
-    table().push((port, host.to_string(), host_port));
+    table().push((port, host.to_string(), host_port, watch::Sender::new(())));
     let asked = tokio::time::timeout(timeout, handle.tcpip_forward(bind, port)).await;
     match asked {
         Ok(Ok(_)) => Ok(()),
         failed => {
             table().retain(|(p, ..)| *p != port);
             Err(match failed {
-                Err(_) => trs!("serwer nie odpowiedzial", "the server did not answer").into(),
-                _ => trs!("serwer odmowil", "the server refused").into(),
+                Err(_) => Why::NoAnswer,
+                _ => Why::Refused,
             })
         }
     }
@@ -2351,10 +2512,70 @@ pub struct Input {
     /// Kept alive for the tunnel; disconnected after the target.
     bastions: Vec<client::Handle<Client>>,
     write: ChannelWriteHalf<client::Msg>,
-    _listeners: Listeners,
+    listeners: Listeners,
+    remote: Remote,
+    /// Rules are turned on and off one at a time.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// [`Options::timeout`], for `-R` requests.
+    timeout: Duration,
 }
 
 impl Input {
+    pub fn tunnels(&self) -> Arc<Tunnels> {
+        self.listeners.0.clone()
+    }
+
+    /// Turns rule `at` of [`Input::tunnels`] on or off; off also ends its connections. A
+    /// failure is left in the rule, the session goes on. The future holds no borrow, so that
+    /// it can run beside the terminal.
+    pub fn set_tunnel(&self, at: usize, on: bool) -> impl Future<Output = ()> + Send + use<> {
+        let handle = self.handle.clone();
+        let (tunnels, remote) = (self.tunnels(), self.remote.clone());
+        let (turn, timeout) = (self.turn.clone(), self.timeout);
+        async move {
+            let _turn = turn.lock().await;
+            let (forward, was, listener) = {
+                let mut table = tunnels.table();
+                if table.closed {
+                    return;
+                }
+                let Some(rule) = table.rules.get_mut(at) else {
+                    return;
+                };
+                if on && rule.on {
+                    return;
+                }
+                (rule.forward.clone(), rule.on, rule.listener.take())
+            };
+            if on {
+                let started = start_rule(&handle, &remote, &forward, timeout).await;
+                tunnels.started(at, started);
+                return;
+            }
+            let mut error = None;
+            if let Some(task) = listener {
+                task.abort();
+                // The port is free once the task is gone, not once it is told to go.
+                let _ = task.await;
+            } else if was {
+                let port = u32::from(forward.bind_port);
+                remote
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|(p, ..)| *p != port);
+                let cancel = handle.cancel_tcpip_forward(remote_bind(&forward), port);
+                error = match tokio::time::timeout(timeout, cancel).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(_)) => Some(Why::Refused),
+                    Err(_) => Some(Why::NoAnswer),
+                };
+            }
+            if let Some(rule) = tunnels.table().rules.get_mut(at) {
+                (rule.on, rule.error) = (false, error);
+            }
+        }
+    }
+
     pub async fn send(&self, bytes: &[u8]) -> Result<(), Error> {
         self.write.data(bytes).await.map_err(protocol)
     }

@@ -4,6 +4,8 @@ class FileState {
   conflict = $state(0);
   /** Bumped when a newer version from another device was loaded. */
   reloaded = $state(0);
+  /** Bumped when a request from outside waits (`launch_next`). */
+  launch = $state(0);
   #notice = $state('');
   /** The button that repairs what the notice says; set after `notice`, any new one drops it. */
   fix = $state<'lock' | 'update' | null>(null);

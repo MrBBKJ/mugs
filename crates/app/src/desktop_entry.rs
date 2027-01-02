@@ -18,6 +18,7 @@ const APP_ID: &str = "mugs";
 const OLD_ID: &str = "multiremotemanager";
 /// Marks an entry this code wrote: only such an entry is ever rewritten.
 const MARK: &str = "X-Menedzer-Sesji-AppImage=true";
+const SCHEMES: &str = "x-scheme-handler/ssh;x-scheme-handler/rdp;";
 const ICON: &[u8] = include_bytes!("../icons/128x128.png");
 
 /// Writes (or updates) the entry for the running AppImage; does nothing outside an AppImage,
@@ -49,7 +50,12 @@ pub fn integrate_appimage() {
         forget(&data, &image);
         return;
     };
-    let _ = write(&data, &image);
+    if write(&data, &image).is_ok_and(|changed| changed) {
+        // GNOME finds a scheme's programs through the folder's cache; without the tool, none.
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(data.join("applications"))
+            .spawn();
+    }
 }
 
 /// This process's user (`/proc/self` belongs to it, on Linux) and its group, if only that user
@@ -131,8 +137,11 @@ fn forget(data: &Path, image: &Path) {
         .flatten()
         .any(|p| {
             plain(p).is_some_and(|p| {
-                let exec = format!("\nExec=\"{p}\"\n");
-                text.windows(exec.len()).any(|w| w == exec.as_bytes())
+                // Now with `%u`, before links without it.
+                [" %u", ""].iter().any(|args| {
+                    let exec = format!("\nExec=\"{p}\"{args}\n");
+                    text.windows(exec.len()).any(|w| w == exec.as_bytes())
+                })
             })
         });
     if starts {
@@ -140,10 +149,11 @@ fn forget(data: &Path, image: &Path) {
     }
 }
 
-fn write(data: &Path, image: &Path) -> std::io::Result<()> {
+/// Whether the entry was (re)written.
+fn write(data: &Path, image: &Path) -> std::io::Result<bool> {
     let icon = data.join(format!("icons/hicolor/128x128/apps/{APP_ID}.png"));
     let Some(wanted) = contents(image, &icon) else {
-        return Ok(());
+        return Ok(false);
     };
     let entry = data.join("applications").join(format!("{APP_ID}.desktop"));
     // Read as bytes: an entry that is not UTF-8 is someone else's too. Only a missing entry or
@@ -163,7 +173,7 @@ fn write(data: &Path, image: &Path) -> std::io::Result<()> {
         std::fs::write(&icon, ICON)?;
     }
     remove_ours(data, OLD_ID);
-    Ok(())
+    Ok(write)
 }
 
 /// The entry `id` (and its icon) an AppImage wrote; only one with our mark.
@@ -193,7 +203,7 @@ fn contents(image: &Path, icon: &Path) -> Option<String> {
     let (path, icon) = (plain(image)?, plain(icon)?);
     Some(format!(
         "[Desktop Entry]\nType=Application\nName=Mugs\nComment=Menedżer sesji SSH, Telnet i RDP\n\
-         Exec=\"{path}\"\nIcon={icon}\nStartupWMClass={APP_ID}\nCategories=Network;RemoteAccess;\nTerminal=false\n{MARK}\n"
+         Exec=\"{path}\" %u\nMimeType={SCHEMES}\nIcon={icon}\nStartupWMClass={APP_ID}\nCategories=Network;RemoteAccess;\nTerminal=false\n{MARK}\n"
     ))
 }
 
@@ -212,9 +222,10 @@ mod tests {
         .unwrap();
         let text = std::fs::read_to_string(&entry).unwrap();
         assert!(
-            text.contains("Exec=\"/home/a/Pobrane/Menedżer sesji.AppImage\"\n"),
+            text.contains("Exec=\"/home/a/Pobrane/Menedżer sesji.AppImage\" %u\n"),
             "{text}"
         );
+        assert!(text.contains(&format!("MimeType={SCHEMES}\n")), "{text}");
         let icon = dir.path().join("icons/hicolor/128x128/apps/mugs.png");
         assert!(
             text.contains(&format!("Icon={}\n", icon.display())),
@@ -328,6 +339,11 @@ mod tests {
         assert!(entry.exists(), "an entry for another AppImage stays");
         forget(&data, &link);
         assert!(!entry.exists(), "also when started through a link");
+        // An entry of an earlier version, without `%u`.
+        let old = format!("[Desktop Entry]\nExec=\"{}\"\n{MARK}\n", real.display());
+        std::fs::write(&entry, old).unwrap();
+        forget(&data, &real);
+        assert!(!entry.exists());
         std::fs::write(&entry, format!("Exec=\"{}\"\n", real.display())).unwrap();
         forget(&data, &real);
         assert!(entry.exists(), "not ours");

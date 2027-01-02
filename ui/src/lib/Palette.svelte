@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { Snippet, TreeNode } from './api';
   import { paletteRows, type PaletteRow } from './palette';
   import { shortcuts } from './shortcuts.svelte';
   import { t } from './i18n';
 
   /** Ctrl K: one field over open tabs, hosts and saved commands. Arrows move, Enter picks. */
-  let { tabs, nodes, snippets, to, onpick, onclose }: {
+  let { tabs, nodes, snippets, to, start = '', onpick, onclose }: {
+    /** What the field holds when opened (`mugs name`). */
+    start?: string;
     tabs: { key: number; title: string; address: string }[];
     nodes: TreeNode[];
     /** Those that can be sent now, and where they would go. */
@@ -16,7 +18,7 @@
     onclose: () => void;
   } = $props();
 
-  let query = $state('');
+  let query = $state(untrack(() => start));
   let dialog: HTMLDialogElement;
   let list = $state<HTMLDivElement>();
 
@@ -94,7 +96,7 @@
 
 <style>
   dialog {
-    width: min(560px, calc(100vw - 32px)); max-height: min(480px, calc(100vh - 64px)); margin-top: min(12vh, 96px); padding: 0; overflow: hidden;
+    width: min(560px, calc(100vw - 32px)); --max-h: 480px; max-height: min(var(--max-h), calc(100vh - 64px)); margin-top: min(12vh, 96px); padding: 0; overflow: hidden;
     color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; }

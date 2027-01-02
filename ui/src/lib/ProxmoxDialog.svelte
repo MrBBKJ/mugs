@@ -294,7 +294,7 @@ pveum user token add mugs@pve mugs --privsep 0`;
 
 <style>
   dialog {
-    width: min(560px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 64px)); padding: 20px; color: var(--fg);
+    width: min(560px, calc(100vw - 32px)); --max-h: 640px; max-height: min(var(--max-h), calc(100vh - 64px)); padding: 20px; color: var(--fg);
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-xl); box-shadow: var(--shadow-modal);
   }
   dialog[open] { display: flex; flex-direction: column; }

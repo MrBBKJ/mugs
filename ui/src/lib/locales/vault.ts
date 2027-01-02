@@ -53,6 +53,11 @@ export const pl = {
   'vault.readd.title': 'Dodaj YubiKey ponownie',
   'vault.skip': 'Pomiń',
   'vault.addYubikey': 'Dodaj YubiKey',
+  // Kopie ze starym hasłem
+  'vault.stale.title': 'Stare kopie zapasowe',
+  'vault.stale.text': 'Te kopie mogą dalej otwierać się starym hasłem. Usunąć je?',
+  'vault.stale.keep': 'Zostaw',
+  'vault.stale.delete': 'Usuń',
   // Dwie wersje pliku
   'vault.conflict.title': 'Dwie wersje pliku z hostami',
   'vault.conflict.olderTitle': 'Starsza wersja w folderze',
@@ -127,6 +132,10 @@ export const en: Dict<typeof pl> = {
   'vault.readd.title': 'Add the YubiKey again',
   'vault.skip': 'Skip',
   'vault.addYubikey': 'Add YubiKey',
+  'vault.stale.title': 'Old backup copies',
+  'vault.stale.text': 'These copies may still open with the old password. Delete them?',
+  'vault.stale.keep': 'Keep',
+  'vault.stale.delete': 'Delete',
   'vault.conflict.title': 'Two versions of the hosts file',
   'vault.conflict.olderTitle': 'Older version in the folder',
   'vault.conflict.older': 'Older version',

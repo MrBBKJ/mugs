@@ -408,3 +408,8 @@ export const clearsScreen = (text: string) => /\x1b\[2J|\x1bc|\x1b\[(?:1;1)?H\x1
 
 /** Moves the `used` rows at the top of the screen into the history and goes home. */
 export const intoHistory = (rows: number, used: number) => `\x1b[${rows};1H${'\r\n'.repeat(used)}\x1b[H`;
+
+/** A link in the terminal opens only on Ctrl+click (⌘+click on a Mac), and only a web address. */
+export function opensLink(e: { button: number; ctrlKey: boolean; metaKey: boolean }, uri: string, mac: boolean): boolean {
+  return e.button === 0 && (mac ? e.metaKey : e.ctrlKey) && /^https?:\/\//i.test(uri);
+}

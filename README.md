@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<img src="https://img.shields.io/badge/version-0.8.0-3cc8b4" alt="version 0.8.0">
+<img src="https://img.shields.io/badge/version-0.9.0-3cc8b4" alt="version 0.9.0">
 <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="license MIT OR Apache-2.0">
 <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey" alt="platform Linux, Windows, macOS">
 <img src="https://img.shields.io/badge/protocols-SSH%20%7C%20Telnet%20%7C%20RDP%20%7C%20VNC-5b6b7d" alt="protocols SSH, Telnet, RDP, VNC">
@@ -33,6 +33,20 @@ Packages are on the [Releases](../../releases) page, with SHA-256 checksums.
 
 The system warns on first start because the packages are not code-signed.
 
+**From a terminal and from links:** `mugs name` searches your hosts, and `ssh://` and `rdp://` links open in Mugs.
+Nothing connects until you confirm it, and a link with a password in it is refused. The Windows installer and the
+Linux packages set up the `mugs` command themselves. On macOS add to `~/.zshrc`:
+
+```sh
+mugs() { open -na Mugs --args "$@"; }
+```
+
+For an AppImage, link it into a folder of your `PATH`:
+
+```sh
+ln -s ~/Applications/Mugs.AppImage ~/.local/bin/mugs
+```
+
 **Updating from a version older than 0.7.1:** the hosts file gets a new format, and older versions cannot open it
 afterwards. Update every computer that shares the file.
 
@@ -42,7 +56,7 @@ the Windows and macOS builds have not been tested by hand yet.
 ## Features
 
 - **SSH:** keys, SSH agent, passwords, certificates, one-time codes (2FA), jump hosts, port
-  forwarding (`-L`, `-R`, `-D`)
+  forwarding (`-L`, `-R`, `-D`) with a Tunnels view to switch each rule on and off
 - **SFTP:** files next to the terminal; download whole folders, drag files in to upload
 - **RDP:** sound, clipboard with files, several monitors, shared folders, printers and smart cards
 - **VNC and Telnet:** built-in clients, clearly marked as not encrypted
@@ -53,6 +67,9 @@ the Windows and macOS builds have not been tested by hand yet.
 - **Proxmox VE:** virtual machines and containers in the host tree, with console, start and shutdown
 - **Add-ons:** resource monitor, services and logs, Docker, disks, network, updates, security
 - **Import:** mRemoteNG with passwords, PuTTY, RDCMan, `~/.ssh/config`, `.rdp` files
+- **Links:** Ctrl+click (⌘+click on a Mac) opens a web address from the terminal
+- **Window and tray:** Mugs draws its own title bar (the system one is an option in Settings); an icon
+  in the system tray shows the state and offers Show window, Lock and Quit
 - **Also:** local terminal, serial port, notes, session logs, themes, your own shortcuts
 
 More about each in [Details](#details).
@@ -111,7 +128,8 @@ by hand, and on a `v*` tag also publishes them with checksums as a GitHub releas
   Certificates show how long they are valid and Mugs warns before they end. You can trust
   certificate authorities.
 - Questions from the server work: one-time codes, and a new password when the server demands one.
-- Port forwarding is set per host. The SOCKS5 tunnel (`-D`) listens on this computer only.
+- Port forwarding is set per host. The SOCKS5 tunnel (`-D`) listens on this computer only. Tunnels…
+  in the menu lists the rules of an open session, and each one can be switched on or off there.
 - The SFTP panel can follow the folder of the terminal. Mugs asks before it replaces a file on the
   server.
 - SSH, Telnet and RDP hosts can be set to reconnect after a drop.
@@ -176,6 +194,8 @@ by hand, and on a `v*` tag also publishes them with checksums as a GitHub releas
 - The file can live in a shared folder. When two copies differ, you pick the version host by host.
 - Mugs keeps the last three versions of the file. Settings shows what restoring one would change.
 - Hosts, folders and settings you choose can be exported to a file and imported on another computer.
+- After a password change Mugs asks whether to delete the copies on this computer that still open with
+  the old password.
 
 ### Updates, error log and package origin
 

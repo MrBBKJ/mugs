@@ -4,6 +4,7 @@
   import { t } from './i18n';
   import { language, type LangPref } from './language.svelte';
   import { gpu } from './gpu.svelte';
+  import { chrome } from './chrome.svelte';
   import { pasting } from './pasting.svelte';
   import { MAC } from './combo';
   import { api, type FileSettings, type GraphicsCard } from './api';
@@ -74,6 +75,18 @@
       errors.folders = String(e);
     } finally {
       busy = false;
+    }
+  }
+
+  async function systemTitlebar(el: HTMLInputElement) {
+    const on = el.checked;
+    errors.general = '';
+    try {
+      await api.setSystemTitlebar(on);
+      chrome.systemTitlebar = on;
+    } catch (e) {
+      el.checked = chrome.systemTitlebar;
+      errors.general = String(e);
     }
   }
 
@@ -152,6 +165,13 @@
       <input id="pp-quit" type="checkbox" role="switch" disabled={!settings} checked={settings?.confirmQuit ?? true}
         onchange={(e) => confirmQuit(e.currentTarget)} />
     </div>
+    {#if chrome.os === 'linux'}
+      <div class="set-row">
+        <label class="name" for="pp-titlebar">{t('settings.systemTitlebar')}
+          {#if chrome.systemTitlebar === chrome.custom}<span class="sub">{t('settings.afterRestart')}</span>{/if}</label>
+        <input id="pp-titlebar" type="checkbox" role="switch" checked={chrome.systemTitlebar} onchange={(e) => systemTitlebar(e.currentTarget)} />
+      </div>
+    {/if}
     {@render failed('general')}
   </section>
 

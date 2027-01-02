@@ -6,7 +6,7 @@ import { WINDOWS } from './combo';
 import { PARAM } from './addons';
 import { passwordOk } from './validate';
 import { listenPort, MAX_FORWARDS, parseForwards, type Rule } from './forwards';
-import { type ConnectionNote, MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP, PROTOCOLS } from './api';
+import { type ConnectionNote, MAX_NOTES, MAX_SNIPPET_TEXT, NO_JUMP, PROTOCOLS, type Tunnel } from './api';
 import type {
   Addon, AddonAction, AddonFrom, AddonPreview, AddonViewDef, Label,
   ExportPick,
@@ -36,7 +36,9 @@ const snippetDigest = (s: StoredSnippet) => JSON.stringify([s.name, s.text, s.en
 const snippetApproved = (s: StoredSnippet) => snippetApprovals.get(s.id) === snippetDigest(s);
 type FakeEntry = { name: string; dir?: boolean; size?: number };
 const sftpFs: Record<string, FakeEntry[]> = {
-  '/': [{ name: 'home', dir: true }, { name: 'etc', dir: true }],
+  '/': [{ name: 'home', dir: true }, { name: 'etc', dir: true }, { name: 'wielki', dir: true }],
+  // A folder too long to show whole (`sftp_list` cuts it at 10 000, as the backend does).
+  '/wielki': Array.from({ length: 10_050 }, (_, i) => ({ name: i < 50 ? `katalog-${String(i).padStart(2, '0')}` : `plik-${String(i).padStart(5, '0')}.log`, dir: i < 50, size: i * 137 })),
   '/home': [{ name: 'admin', dir: true }],
   '/home/admin': [{ name: 'logi', dir: true }, { name: '.bashrc', size: 3771 }, { name: 'backup.tar.gz', size: 734003200 }, { name: 'notatki.txt', size: 1200 }],
   '/home/admin/logi': [{ name: 'app.log', size: 52428 }],
@@ -152,6 +154,13 @@ function mockBackups() {
   fileEvents?.onmessage({ kind: 'dropped', token: ++dropToken, x, y });
 };
 let conflict: unknown = null;
+/** `__launch({ kind: 'name', text: 'web' })`: a request from outside, as `mugs web` or a link. */
+const launches: unknown[] = [];
+let launchWatcher: { onmessage: (m: null) => void } | undefined;
+(window as any).__launch = (request: unknown) => {
+  launches.push(request);
+  launchWatcher?.onmessage(null);
+};
 // `__demo()`: a host tree and shells with believable output, for the README screenshots.
 (window as any).__demo = (en = false, forwards = false) => {
   const host = (name: string, address: string, protocol: 'ssh' | 'telnet' | 'rdp', username?: string): N =>
@@ -665,6 +674,16 @@ const certUntil = (p: string): number => (window as any).__certUntil ?? now() + 
 let defaultKey: string | null = null;
 const sshKeys = (): string[] => (window as any).__sshKeys ?? [];
 
+/** The forwarding of each open session. `window.__tunnelFail = 'text'`: switching one on fails. */
+const tunnels = new Map<number, Omit<Tunnel, 'session' | 'rule'>[]>();
+function tunnelsOf(host: string, rules: string[]) {
+  const at = (s: string) => (s.includes(':') ? s : `127.0.0.1:${s}`);
+  return parseForwards(rules.join('\n')).filter((r) => !r.raw).map((r) => ({
+    host, kind: r.remote ? 'remote' as const : r.dest ? 'local' as const : 'dynamic' as const,
+    listen: at(r.src), target: r.dest || null, state: 'on' as const, error: null,
+  }));
+}
+
 function openSession(a: Record<string, any>): unknown {
   const host = path(a.host)?.at(-1);
   if (!host || host.folder) throw { kind: 'failed', message: 'Połączyć można się tylko z hostem.' };
@@ -738,8 +757,9 @@ function openSession(a: Record<string, any>): unknown {
   const w = window as any;
   const demo = w.__demoShell ? demoShell(host.name, e.username?.value || 'admin') : null;
   w.__writes = [];
+  if (a.approve !== 'skip') tunnels.set(id, tunnelsOf(host.name, rules));
   // `__drop(id)`: the connection breaks by itself (what the backend reports as dropped).
-  (w.__dropped ??= new Map()).set(id, () => { shells.delete(id); a.closed.onmessage('Połączenie zostało zerwane.'); });
+  (w.__dropped ??= new Map()).set(id, () => { shells.delete(id); tunnels.delete(id); a.closed.onmessage('Połączenie zostało zerwane.'); });
   w.__drop = (sid: number) => w.__dropped.get(sid)?.();
   // As the backend: a closed session still reports its end, a moment later.
   ends.set(id, () => setTimeout(() => a.closed.onmessage('Sesja zamknięta.'), 200));
@@ -1049,6 +1069,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return;
     case 'window_attention': (window as any).__attention = ((window as any).__attention ?? 0) + 1; return null;
     case 'set_language': return;
+    case 'launch_watch': launchWatcher = a.onRequest; return;
+    case 'launch_next': need(); return launches.shift() ?? null;
     case 'vault_status': return { path: vaultPath, exists, backups: false, unlocked, inAppFolder: vaultPath.startsWith('/mock/'), migrationError: (window as any).__migrationError ?? null, sessionsEpoch: (window as any).__sessionsEpoch ?? 0 };
     case 'vault_create':
       if (!strongEnough(a.password)) throw WEAK_PASSWORD;
@@ -1311,6 +1333,27 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       return device.updateCheck ? ((window as any).__newVersion ?? null) : null;
     case 'update_open': (window as any).__releasePage = true; return null;
     case 'app_quit': (window as any).__quit = true; return null;
+    // The preview's address picks the system: ?os=windows|macos|linux, &custom=0 (the system's bar).
+    case 'window_chrome': {
+      const q = new URLSearchParams(location.search);
+      const system = sessionStorage.getItem('mock.systemTitlebar');
+      return { os: q.get('os') ?? 'linux', custom: q.get('custom') !== '0', systemTitlebar: system ? system === '1' : q.get('custom') === '0' };
+    }
+    case 'set_system_titlebar': sessionStorage.setItem('mock.systemTitlebar', a.on ? '1' : '0'); return null;
+    case 'window_minimize': (window as any).__minimized = true; return null;
+    case 'window_toggle_maximize': {
+      const w = window as any;
+      w.__maximized = !w.__maximized;
+      window.dispatchEvent(new Event('resize'));
+      return null;
+    }
+    case 'window_is_maximized': return !!(window as any).__maximized;
+    case 'window_close': {
+      const sessions = shells.size + desks.size;
+      if (sessions && device.confirmQuit !== false) fileEvents?.onmessage({ kind: 'quitAsked', sessions });
+      else (window as any).__quit = true;
+      return null;
+    }
     case 'session_log_auto':
       if (!unlocked) throw 'Plik z hostami jest zablokowany: odblokuj go, aby to zrobić.';
       if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
@@ -1330,13 +1373,23 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       unlocked = exists = false; shells.clear(); roots.length = 0; vaultPath = `/mock/hosts-${now()}-1.mrmv`;
       return old;
     }
+    // `window.__staleDeleteFails = true`: the copies cannot be removed.
+    case 'vault_delete_stale_backups':
+      need();
+      if ((window as any).__staleDeleteFails) throw 'Nie udało się usunąć kopii.';
+      (window as any).__staleBackups = [];
+      return null;
+    case 'link_open':
+      if (!/^https?:\/\//i.test(a.url)) throw 'Można otworzyć tylko adres http lub https.';
+      (window as any).__link = a.url; return null;
     case 'vault_change_password':
       need();
       if (!strongEnough(a.new)) throw WEAK_PASSWORD;
       if (a.current !== masterPassword) throw 'Obecne hasło jest nieprawidłowe.';
       masterPassword = a.new;
       ykKeys = []; // they hold the old key (`change_key`)
-      return null;
+      // `window.__staleBackups = ['hosts.mrmv.bak1']`: copies that could not be re-encrypted.
+      return { warning: null, stale: (window as any).__staleBackups ?? [] };
     // The simulated YubiKey 12345678 stands in for the old password (touch: 0.8 s).
     case 'vault_change_password_yubikey':
       need();
@@ -1346,7 +1399,7 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
         if (!ykKeys.some((k) => k.serial === 12345678)) return reject('YubiKey 12345678 nie jest dodany do tego pliku przy obecnym haśle.');
         masterPassword = a.new;
         ykKeys = [];
-        resolve(null);
+        resolve({ warning: null, stale: (window as any).__staleBackups ?? [] });
       }, 800));
     case 'keymaps_get':
       need();
@@ -1506,8 +1559,8 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       if (!entries) throw 'Nie ma takiego pliku albo folderu.';
       const parent = path === '/' ? null : path.slice(0, path.lastIndexOf('/')) || '/';
       return {
-        path: b64(path), shown: path, parent: parent && b64(parent), more: false,
-        entries: entries.map((e) => ({ raw: b64(e.name), name: e.name, dir: !!e.dir, link: false, size: e.dir ? null : (e.size ?? 0), modified: 1764770000 })),
+        path: b64(path), shown: path, parent: parent && b64(parent), more: entries.length > 10_000,
+        entries: entries.slice(0, 10_000).map((e) => ({ raw: b64(e.name), name: e.name, dir: !!e.dir, link: false, size: e.dir ? null : (e.size ?? 0), modified: 1764770000 })),
       };
     }
     case 'sftp_pick_download': return 1;
@@ -1780,9 +1833,18 @@ export function mockInvoke(cmd: string, a: Record<string, any> = {}, options?: {
       if (!shells.has(a.id)) throw 'Sesja jest już zamknięta.';
       logStopped = a.on ? a.stopped : null;
       return a.on ? '/home/ja/sesja.log' : null;
+    case 'tunnels_list': need(); return [...tunnels].flatMap(([session, list]) => list.map((t, rule) => ({ session, rule, ...t })));
+    case 'tunnel_set': {
+      need();
+      const t = tunnels.get(a.session)?.[a.rule];
+      if (!t) throw 'Sesja jest już zamknięta.';
+      const fail: string | null = a.on ? ((window as any).__tunnelFail ?? null) : null;
+      Object.assign(t, { state: fail ? 'error' : a.on ? 'on' : 'off', error: fail });
+      return null;
+    }
     case 'session_close':
       if (shells.delete(a.id)) ends.get(a.id)?.();
-      ends.delete(a.id); desks.delete(a.id); externals.delete(a.id); return;
+      ends.delete(a.id); tunnels.delete(a.id); desks.delete(a.id); externals.delete(a.id); return;
     case 'tree': need(); return view(roots);
     case 'proxmox_settings': {
       need();

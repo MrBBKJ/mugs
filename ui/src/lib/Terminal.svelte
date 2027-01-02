@@ -4,14 +4,16 @@
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { SearchAddon } from '@xterm/addon-search';
+  import { WebLinksAddon } from '@xterm/addon-web-links';
   import '@xterm/xterm/css/xterm.css';
   import { api, type Action, type Addon, type Binding, type LookValues, type Opened } from './api';
   import { BASE_FONT,
     actionText, applyUdk, deviceAttributes, fits, fontFor, fontInstalled, fontStack, matches, MAX_FONT, MIN_FONT, NRCS_FINAL,
-    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path, localStamp, SESSION_END, endLine, clearsScreen, intoHistory } from './vt';
+    palette, WIDE_COLS, xtermTheme, type Cell, type UdkState, osc7Path, localStamp, SESSION_END, endLine, clearsScreen, intoHistory, opensLink } from './vt';
   import { Connection, type TabStatus } from './connection.svelte';
   import { loadFont } from './fonts';
   import { drawWithGpu, gpu } from './gpu.svelte';
+  import { blinkByClock } from './blink';
   import { Acks } from './acks';
   import { inOwnNotes, typingElsewhere } from './focus';
   import { settingsRevision } from './revision.svelte';
@@ -251,6 +253,10 @@
     });
     term.loadAddon(fit);
     term.loadAddon(search);
+    // Addresses written in the text (not OSC 8, see above).
+    term.loadAddon(new WebLinksAddon((e, uri) => {
+      if (opensLink(e, uri, MAC)) api.linkOpen(uri).catch((err) => (toolbarError = String(err)));
+    }));
     term.open(box);
     term.attachCustomKeyEventHandler(keys);
     // DECCOLM: note the switch; xterm.js resizes the buffer, then `layout` fits the font.
@@ -381,18 +387,21 @@
   // Before the size below: the cells differ a little between the two ways of drawing.
   $effect(() => {
     void redraw;
-    if (!active || !gpu.on || !term) return;
+    if (!active || !term) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const stop = drawWithGpu(term, () => {
+    // While xterm.js draws itself.
+    let plain: (() => void) | undefined;
+    const stop = gpu.on ? drawWithGpu(term, () => {
+      plain = blinkByClock(term);
       layout();
       // Losses far apart (each after a sleep) do not count together.
       if (Date.now() - lostAt > 60_000) losses = 0;
       lostAt = Date.now();
       if (++losses <= 3) timer = setTimeout(() => redraw++, 1000);
-    });
-    if (!stop) return;
+    }) : null;
+    if (!stop) return untrack(() => blinkByClock(term));
     untrack(layout);
-    return () => { clearTimeout(timer); stop(); };
+    return () => { clearTimeout(timer); plain?.(); stop(); };
   });
 
   // A tab that becomes visible again needs its size recomputed.
@@ -802,6 +811,11 @@
 </div>
 
 <style>
+  /* The cursor blinked by a timer (`blinkByClock`): xterm.js's own animation, held at one of its halves. */
+  @media (prefers-reduced-motion: no-preference) {
+    :global(.cursor-clock .xterm-cursor-blink) { animation-play-state: paused !important; }
+    :global(.cursor-clock.cursor-off .xterm-cursor-blink) { animation-delay: -0.75s !important; }
+  }
   .session { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--term-bg); }
   .hidden { visibility: hidden; }
   .main { position: relative; flex: 1; min-height: 0; display: flex; }

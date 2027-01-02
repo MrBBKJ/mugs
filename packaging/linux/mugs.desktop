@@ -2,7 +2,8 @@
 Categories=Network;RemoteAccess;
 Comment={{comment}}
 Comment[pl]=Menedżer sesji SSH, Telnet i RDP
-Exec={{exec}}
+Exec={{exec}} %u
+MimeType=x-scheme-handler/ssh;x-scheme-handler/rdp;
 StartupWMClass={{exec}}
 Icon={{icon}}
 Name=Mugs

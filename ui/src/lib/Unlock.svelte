@@ -260,6 +260,8 @@
 
 <style>
   .unlock { height: 100%; display: grid; place-items: center; padding: var(--space-4); overflow: auto; }
+  /* Long messages make the screen scroll: its top stays clear of the window's strip. */
+  :global(:root[data-custom]) .unlock { padding-top: var(--bar-h); }
   .box {
     width: min(720px, 100%); min-height: 380px; display: grid; grid-template-columns: 5fr 7fr; overflow: hidden;
     border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--bg);

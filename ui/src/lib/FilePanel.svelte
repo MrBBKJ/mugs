@@ -29,6 +29,8 @@
   let backups = $state<BackupView[] | null>(null);
   /** Asking before the previous version's folder is removed. */
   let removingOld = $state(false);
+  /** Copies a password change could not re-encrypt: asked whether to delete them. */
+  let stale = $state<string[]>([]);
   /** Which password window is open. */
   let asking = $state<'change' | 'yubikey' | 'export' | null>(null);
   /** `'ask'`: about unsaved changes first. */
@@ -85,10 +87,23 @@
   }
 
   async function changePassword([current, next]: string[]) {
-    const warning = await api.changePassword(current, next);
+    const changed = await api.changePassword(current, next);
     done = t('settings.file.passwordChanged');
-    error = warning ?? '';
+    error = changed.warning ?? '';
+    stale = changed.stale;
     await load();
+  }
+
+  // Not through `act`: the warning of the password change stays on the screen.
+  async function deleteStale() {
+    busy = true;
+    try {
+      await api.deleteStaleBackups();
+    } catch (e) {
+      error = [error, String(e)].filter(Boolean).join('\n');
+    }
+    await loadBackups();
+    busy = false;
   }
 
   // The main password proves the owner is at the keyboard; the key itself is touched afterwards.
@@ -180,6 +195,13 @@
     fields={[{ label: t('settings.file.password'), autocomplete: 'current-password' }]} />
 {/if}
 
+<!-- After the password window is gone: closing it must not move the focus off "Zostaw". -->
+{#if stale.length && !asking}
+  <ConfirmDialog title={t('vault.stale.title')} text={t('vault.stale.text')} code={stale.join('\n')}
+    cancel={t('vault.stale.keep')} ok={t('vault.stale.delete')}
+    onanswer={(yes) => { stale = []; if (yes) deleteStale(); }} />
+{/if}
+
 {#if importing === 'ask'}
   <ConfirmDialog title={t('settings.file.unsavedAsk')} ok={t('settings.file.unsavedOk')} text={t('settings.file.unsavedText')}
     onanswer={(yes) => (importing = yes ? 'open' : null)} />
@@ -200,5 +222,6 @@
 
 <style>
   .buttons { justify-content: flex-start; flex-wrap: wrap; }
+  .error { white-space: pre-line; }
   .done { margin: 0; color: var(--accent); }
 </style>

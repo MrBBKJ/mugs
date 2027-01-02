@@ -233,19 +233,15 @@ impl Key {
     }
 
     /// Re-encrypts the vault file at `path` (a backup or a kept copy) from `self` to `new`,
-    /// in place. A copy of this file that cannot be re-encrypted (damaged, or `foreign`: from
-    /// an older password) is deleted with [`Leftover::Remove`], so no copy still opens with
-    /// an old password; otherwise (it may belong to another vault file, or be the damaged main
-    /// file `vault_restore` keeps in `conflicts/`) it is left alone. With `Remove`, an entry
-    /// that is not a readable regular file at all (too large, a link, a directory) is an error
-    /// left for the caller.
+    /// in place. What cannot be re-encrypted (another key's, too large, not a regular file) is
+    /// left alone; a damaged one too, unless [`Leftover::KeepForeign`] deletes it.
     pub fn rekey_file(&self, path: &Path, new: &Key, leftover: Leftover) -> Result<Rekeyed, Error> {
         let bytes = match read(path) {
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Rekeyed::Missing);
             }
             // Not readable as a vault at all (too large, not a regular file): nothing opens it.
-            Err(Error::TooLarge | Error::NotAVaultFile) if leftover != Leftover::Remove => {
+            Err(Error::TooLarge | Error::NotAVaultFile) => {
                 return Ok(Rekeyed::Kept);
             }
             other => other?,
@@ -259,9 +255,9 @@ impl Key {
                 })?;
                 Ok(Rekeyed::Done)
             }
-            Err(Error::OtherKey) if leftover != Leftover::Remove => Ok(Rekeyed::Kept),
-            // Damaged under this key: kept only where `vault_restore` puts the damaged main
-            // file; a damaged last-seen copy is worth nothing and old-password bytes go.
+            Err(Error::OtherKey) => Ok(Rekeyed::Kept),
+            // Damaged under this key: a damaged last-seen copy is worth nothing and
+            // old-password bytes go.
             Err(_) if leftover == Leftover::KeepAll => Ok(Rekeyed::Kept),
             Err(_) => {
                 remove_if_exists(path)?;
@@ -344,12 +340,10 @@ impl Key {
 /// What [`Key::rekey_file`] does with a file it cannot re-encrypt.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Leftover {
-    /// Deleted (backups: no copy may still open with an old password); an entry that is not
-    /// a readable regular file is an error instead.
-    Remove,
     /// Sealed with another key (another vault's file) kept; damaged ones deleted.
     KeepForeign,
-    /// Kept whatever it is (`conflicts/`: the damaged main file `vault_restore` keeps).
+    /// Kept whatever it is (backups: the user decides; `conflicts/`: the damaged main file
+    /// `vault_restore` keeps).
     KeepAll,
 }
 
@@ -358,7 +352,7 @@ pub enum Leftover {
 pub enum Rekeyed {
     Done,
     Removed,
-    /// Sealed with another key, left alone.
+    /// Not re-encrypted (another key's, or unreadable), left alone.
     Kept,
     Missing,
 }
@@ -1048,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn rekey_rewrites_what_it_can_and_removes_the_rest() {
+    fn rekey_rewrites_what_it_can_and_keeps_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let old = Key::new_with(PW, KdfParams::MIN).unwrap();
         let new = Key::new_with(b"another password!", KdfParams::MIN).unwrap();
@@ -1058,7 +1052,7 @@ mod tests {
         let ancient = Key::new_with(PW, KdfParams::MIN).unwrap();
         fs::write(&older, ancient.seal(b"older password").unwrap()).unwrap();
         assert_eq!(
-            old.rekey_file(&mine, &new, Leftover::Remove).unwrap(),
+            old.rekey_file(&mine, &new, Leftover::KeepAll).unwrap(),
             Rekeyed::Done
         );
         let kept = dir.path().join("other-vault");
@@ -1068,11 +1062,11 @@ mod tests {
             Rekeyed::Kept
         );
         assert_eq!(
-            old.rekey_file(&older, &new, Leftover::Remove).unwrap(),
-            Rekeyed::Removed
+            old.rekey_file(&older, &new, Leftover::KeepAll).unwrap(),
+            Rekeyed::Kept
         );
         assert_eq!(
-            old.rekey_file(&dir.path().join("missing"), &new, Leftover::Remove)
+            old.rekey_file(&dir.path().join("missing"), &new, Leftover::KeepAll)
                 .unwrap(),
             Rekeyed::Missing
         );
@@ -1082,8 +1076,8 @@ mod tests {
             "old key no longer opens it"
         );
         assert!(
-            !older.exists(),
-            "a copy only an old password opens is removed"
+            older.exists(),
+            "a copy only an old password opens stays for the user"
         );
     }
 
@@ -1121,7 +1115,7 @@ mod tests {
             );
         }
         assert_eq!(fs::read(&damaged).unwrap(), bytes, "left as it was");
-        // Last seen copies: a damaged one goes, another vault's stays; backups: both go.
+        // Last seen copies: a damaged one goes, another vault's stays.
         let theirs = dir.path().join("theirs");
         fs::write(
             &theirs,
@@ -1140,10 +1134,6 @@ mod tests {
         fs::write(&again, &bytes).unwrap();
         assert_eq!(
             old.rekey_file(&again, &new, Leftover::KeepForeign).unwrap(),
-            Rekeyed::Removed
-        );
-        assert_eq!(
-            old.rekey_file(&damaged, &new, Leftover::Remove).unwrap(),
             Rekeyed::Removed
         );
     }

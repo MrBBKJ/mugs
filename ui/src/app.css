@@ -10,6 +10,16 @@
 /* Darker on cream; own themes keep the one above. */
 :root:not([data-theme]), [data-theme='light'], [data-theme='system'] { --ok: light-dark(#166534, #4ade80); }
 
+/* The window's bar is a shade darker than the panels under it. */
+:root, [data-theme] { --frame: light-dark(color-mix(in srgb, var(--surface), #000 5%), color-mix(in srgb, var(--surface), #000 43%)); }
+:root { --bar-h: 44px; --tab-h: 37px; --lights: 0px; }
+:root[data-os='macos'][data-custom] { --bar-h: 52px; --tab-h: 41px; }
+/* Room for the system's own buttons, gone in full screen. */
+:root[data-os='macos'][data-custom][data-lights] { --lights: 78px; }
+/* The program's own bar stays free above every window, so it can be moved and closed. */
+:root[data-custom] dialog:not(.lock-screen) { max-height: min(var(--max-h, 100vh), calc(100vh - 2 * var(--bar-h))) !important; }
+:root[data-custom] dialog form.host { max-height: calc(100vh - 2 * var(--bar-h) - 2px); }
+
 /* Colours: one set of variables per theme; components use only these. Checked for contrast:
    text 4.5:1 or more, borders of fields 3:1 or more, in every theme. */
 :root, [data-theme='light'] {

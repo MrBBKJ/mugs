@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-tcp = { version = "0.8.1", path = "../tcp" }
+tcp = { version = "0.9.0", path = "../tcp" }
 tokio = { version = "1.54.1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 
 [dev-dependencies]

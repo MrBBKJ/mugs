@@ -109,10 +109,10 @@
     flex: none; display: flex; align-items: center; gap: var(--space-2); height: 36px; padding-right: var(--space-1);
     font-size: var(--text-help); color: var(--fg); user-select: none; white-space: nowrap; overflow: hidden;
     background: light-dark(color-mix(in srgb, var(--c) 14%, var(--surface)), color-mix(in srgb, var(--c) 24%, var(--surface)));
-    border-top: 2px solid var(--c);
+    border-bottom: 2px solid var(--c);
     font-variant-numeric: tabular-nums;
   }
-  .split { height: 38px; border-top: 0; border-bottom: 2px solid var(--c); cursor: grab; }
+  .split { height: 38px; cursor: grab; }
   .pane-head > * { flex: none; }
   .id { align-self: stretch; display: flex; align-items: center; gap: var(--space-2); flex: 0 1 auto; min-width: 0; padding: 0 var(--space-3); font-size: var(--text-lg); }
   .on .id { background: var(--c); color: var(--ink); }

@@ -114,10 +114,7 @@ pub async fn update_check(store: State<'_, Store>) -> Res<Option<String>> {
 /// Opens the release page in the browser. The address is fixed here, never from the window.
 #[tauri::command]
 pub async fn update_open() -> Res<()> {
-    let opened = tauri::async_runtime::spawn_blocking(|| browser().status())
-        .await
-        .map_err(|e| e.to_string())?;
-    if opened.is_ok_and(|s| s.success()) {
+    if open_in_browser(LATEST.into()).await? {
         return Ok(());
     }
     Err(tr!(
@@ -126,26 +123,66 @@ pub async fn update_open() -> Res<()> {
     ))
 }
 
+/// Opens a web address from the terminal (Ctrl+click) in the browser. Untrusted text: only
+/// http and https, and what is opened is the address as the parser writes it.
+#[tauri::command]
+pub async fn link_open(store: State<'_, Store>, url: String) -> Res<()> {
+    store.require_unlocked()?;
+    let url = web_address(&url).ok_or(trs!(
+        "Tego adresu nie można otworzyć.",
+        "This address cannot be opened."
+    ))?;
+    if open_in_browser(url).await? {
+        return Ok(());
+    }
+    Err(trs!(
+        "Nie udało się otworzyć przeglądarki.",
+        "Could not open the browser."
+    )
+    .into())
+}
+
+fn web_address(text: &str) -> Option<String> {
+    // Before parsing: the parser drops tabs and newlines and trims the ends without a word.
+    let bad = |c: char| c.is_control() || c.is_whitespace();
+    if text.contains(bad) {
+        return None;
+    }
+    let url = tauri::Url::parse(text).ok()?;
+    // A quote left as it is (none is expected) would end up in a Windows command line.
+    (matches!(url.scheme(), "http" | "https") && !url.as_str().contains(['"', ' ']))
+        .then(|| url.into())
+}
+
+/// Whether the system's opener said it worked.
+async fn open_in_browser(url: String) -> Res<bool> {
+    let opened = tauri::async_runtime::spawn_blocking(move || browser(&url).status())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(opened.is_ok_and(|s| s.success()))
+}
+
 #[cfg(target_os = "macos")]
-fn browser() -> std::process::Command {
+fn browser(url: &str) -> std::process::Command {
     let mut c = std::process::Command::new("/usr/bin/open");
-    c.arg(LATEST);
+    c.arg(url);
     c
 }
 
+// Not through cmd: `&` and `%` mean nothing to rundll32.
 #[cfg(windows)]
-fn browser() -> std::process::Command {
+fn browser(url: &str) -> std::process::Command {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let mut c =
         std::process::Command::new(std::path::Path::new(&root).join("System32\\rundll32.exe"));
-    c.args(["url.dll,FileProtocolHandler", LATEST]);
+    c.args(["url.dll,FileProtocolHandler", url]);
     c
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn browser() -> std::process::Command {
+fn browser(url: &str) -> std::process::Command {
     let mut c = std::process::Command::new("xdg-open");
-    c.arg(LATEST);
+    c.arg(url);
     c
 }
 
@@ -183,6 +220,36 @@ mod tests {
             from_location("https://github.com/MrBBKJ/mugs/releases"),
             None
         );
+    }
+
+    #[test]
+    fn only_web_addresses_are_opened() {
+        assert_eq!(
+            web_address("HTTP://Example.com/a?b=1&c=%20#d").as_deref(),
+            Some("http://example.com/a?b=1&c=%20#d")
+        );
+        assert_eq!(
+            web_address("https://example.com/\"&calc").as_deref(),
+            Some("https://example.com/%22&calc")
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "ssh://host",
+            "-a",
+            "example.com",
+            "https://exa\"mple.com/",
+            "https://example.com/a b",
+            " https://example.com",
+            "https://exam\nple.com",
+            "https://example.com/\t",
+            "https://example.com/\u{0}",
+            "https://example.com/\u{1b}[0m",
+            "https://example.com/\u{85}",
+        ] {
+            assert_eq!(web_address(bad), None, "{bad:?}");
+        }
     }
 
     /// Run by hand: asks GitHub.

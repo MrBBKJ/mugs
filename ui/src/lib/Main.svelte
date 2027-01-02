@@ -1,7 +1,10 @@
 <script lang="ts">
   import { notifyPrefs, tell } from './notify';
-  import { parseQuick, quickHosts } from './quick';
+  import { parseQuick, quickHosts, type QuickTarget } from './quick';
+  import { launchLine } from './launch';
   import Icon from './Icon.svelte';
+  import { chrome } from './chrome.svelte';
+  import WindowButtons from './WindowButtons.svelte';
   import TreeItem from './TreeItem.svelte';
   import HostCard from './HostCard.svelte';
   import { ms, still } from './motion';
@@ -13,7 +16,7 @@
   import Terminal from './Terminal.svelte';
   import RdpView from './RdpView.svelte';
   import VncView from './VncView.svelte';
-  import { type ProxmoxAction, type ProxmoxError, type ProxmoxVm, api, type Addon, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
+  import { type ProxmoxAction, type ProxmoxError, type ProxmoxVm, api, type Addon, type LaunchRequest, type RdpBackend, type Snippet, type SortBy, type TreeNode } from './api';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import { commandRows } from './commandRows';
@@ -26,6 +29,7 @@
   import ProxmoxDialog from './ProxmoxDialog.svelte';
   import SerialDialog from './SerialDialog.svelte';
   import WorkspaceDialog from './WorkspaceDialog.svelte';
+  import TunnelsDialog from './TunnelsDialog.svelte';
   import { capture, MAX_TABS, removeWorkspace, saveWorkspace, workspaces, type Workspace } from './workspaces';
   import { others } from './fmt';
   import { asking } from './transfers.svelte';
@@ -81,6 +85,7 @@
       askRdpClient = false;
       workspaceAsk = false;
       palette = false;
+      tunnelsOpen = false;
       // "Lock" was what the notice asked for: unlocked again, the file is read anew.
       if (untrack(() => fileState.fix) === 'lock') fileState.notice = '';
       wasLocked = true;
@@ -150,6 +155,17 @@
   let version = $state('');
   api.version().then((v) => (version = v), () => (version = '?'));
   const openUpdate = () => api.updateOpen().catch((e) => (fileState.notice = String(e)));
+  /** macOS with the program's bar: the system's buttons are in its left corner. */
+  const macBar = $derived(chrome.custom && chrome.os === 'macos');
+  const brandUpd = $derived(!macBar && !!update.version);
+  /** Empty places of the bar move the window (double click maximizes it). */
+  const drag = $derived(chrome.custom ? true : undefined);
+  function openPalette() {
+    menu = null;
+    tree.unhint();
+    paletteStart = null;
+    palette = true;
+  }
   const updateAbout = $derived(update.version ? `${t('main.update', { version: update.version })}: ${t('main.update.title')}` : '');
 
   const tabs = new TabsState((host) => quickHosts.get(host) ?? index.get(host));
@@ -157,7 +173,9 @@
   /** `bad`: nothing to connect to in `text`; `failed`: refused, shown in `error`. */
   async function quickConnect(text: string): Promise<'done' | 'bad' | 'failed'> {
     const to = parseQuick(text);
-    if (!to) return 'bad';
+    return to ? connectQuick(to) : 'bad';
+  }
+  async function connectQuick(to: QuickTarget): Promise<'done' | 'failed'> {
     try {
       const id = await api.quickHost(to.protocol, to.user, to.address, to.port);
       quickHosts.set(id, { name: (to.user ? `${to.user}@` : '') + to.address, address: to.address, protocol: to.protocol });
@@ -209,8 +227,41 @@
     ask();
     return () => { current = false; clearTimeout(timer); };
   });
+  /** The window of the open sessions' port forwarding, and the button its focus goes back to. */
+  let tunnelsOpen = $state(false);
+  let tunnelsBack: HTMLElement | null = null;
+  async function closeTunnels() {
+    tunnelsOpen = false;
+    await tick();
+    tunnelsBack?.focus();
+  }
   /** Ctrl K. */
   let palette = $state(false);
+  /** Opened by `mugs name`: its text, and hosts only; `null`: everything. */
+  let paletteStart = $state<string | null>(null);
+
+  // Requests from outside: a name is searched for, a link is asked about; nothing connects by itself.
+  let linkAsk = $state<Extract<LaunchRequest, { kind: 'link' }> | null>(null);
+  const launch = launchLine(api.launchNext, () => !locked && !document.querySelector('dialog[open]'), (r) => {
+    menu = null;
+    tree.unhint();
+    if (r.kind === 'link') linkAsk = r;
+    else {
+      paletteStart = r.text;
+      palette = true;
+    }
+  });
+  onDestroy(launch.stop);
+  $effect(() => {
+    void fileState.launch;
+    if (!locked) untrack(launch.poke);
+  });
+  function answerLink(yes: boolean) {
+    const l = linkAsk;
+    linkAsk = null;
+    // The fields as shown, not read again from a string.
+    if (yes && l) void connectQuick({ protocol: l.protocol, user: l.user, address: l.host, port: l.port });
+  }
   const focusSession = (key: number) => views.querySelector<HTMLElement>(`[data-key="${key}"] :is(.xterm-helper-textarea, canvas)`)?.focus();
   /** The tab a command from the palette would go to: a terminal that takes text now. */
   const typing = $derived.by(() => {
@@ -253,7 +304,7 @@
   // A question that needs the program around it: nobody is left with a bare screen.
   $effect(() => {
     if (full === null) return;
-    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || palette || serialAsk || workspaceAsk || notesFor || proxmoxFor
+    if (asking[0] || ask || snippetAsk || showConflict || settings || editor || importing || exporting || askRdpClient || palette || linkAsk || serialAsk || workspaceAsk || tunnelsOpen || notesFor || proxmoxFor
       || waiting > before.waiting || (conflictPending && !before.conflict)) full = null;
   });
   const isFull = $derived(full !== null);
@@ -425,11 +476,14 @@
   }
 
   /** Width of the tree panel (px), draggable by its edge. Remembered per device. */
-  const SIDEBAR_DEFAULT = 300, SIDEBAR_MIN = 200, SIDEBAR_MAX = 520, SIDEBAR_STEP = 16;
+  const SIDEBAR_DEFAULT = 300, SIDEBAR_MAX = 520, SIDEBAR_STEP = 16;
+  // macOS: the system's buttons and the panel's toggle stand beside the three tools.
+  const SIDEBAR_MIN = $derived(macBar ? 240 : 200);
   /** The program's own width (not `innerWidth`, which can count a scrollbar or zoom). */
   let winWidth = $state(1280);
   let sidebarRaw = $state(readSidebarWidth());
-  const sidebarMax = $derived(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.floor(winWidth * 0.6))));
+  // With the program's bar, the right part keeps room for a tab and the window's buttons.
+  const sidebarMax = $derived(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, Math.floor(winWidth * 0.6), chrome.custom ? winWidth - 560 : SIDEBAR_MAX)));
   const sidebarWidth = $derived(Math.min(sidebarMax, Math.max(SIDEBAR_MIN, sidebarRaw)));
   function readSidebarWidth(): number {
     try {
@@ -582,7 +636,11 @@
   function moreMenu(e: MouseEvent) {
     const b = e.currentTarget as HTMLElement;
     const r = b.getBoundingClientRect();
-    const items: MenuItem[] = [{ label: t('main.newFolder'), icon: 'folderPlus', action: () => create(true) }, 'separator', ...treeItems()];
+    const items: MenuItem[] = [
+      { label: t('main.newFolder'), icon: 'folderPlus', action: () => create(true) },
+      { label: t('main.tunnels.menu'), icon: 'arrowRight', action: () => { tunnelsBack = b; tunnelsOpen = true; } },
+      'separator', ...treeItems(),
+    ];
     menu = { x: r.left, y: r.bottom + 4, label: t('main.menu.tree'), back: b, items };
   }
 
@@ -1293,14 +1351,10 @@
     // In a dialog (host editor, Settings, import, a question, any open <dialog>) only locking
     // and its own keys work.
     const inDialog = !!(e.target as Element | null)?.closest?.('dialog[open]');
-    if ((editor || settings || importing || exporting || workspaceAsk || ask || snippetAsk || showConflict || notesFor || proxmoxFor || palette || inDialog) && id !== 'lock') return;
+    if ((editor || settings || importing || exporting || workspaceAsk || tunnelsOpen || ask || snippetAsk || showConflict || notesFor || proxmoxFor || palette || linkAsk || inDialog) && id !== 'lock') return;
     const full = tabs.shown.length >= MAX_PANES;
     const act: Record<ActionId, () => void> = {
-      search: () => {
-        menu = null;
-        tree.unhint();
-        palette = true;
-      },
+      search: openPalette,
       find: () => {}, // a terminal tab's own (Terminal.svelte)
       newHost: () => create(false),
       settings: () => (settings ??= 'hosty'),
@@ -1374,6 +1428,12 @@
   {/if}
 {/snippet}
 
+{#snippet sideToggle()}
+    <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
+      title={sidebarOpen ? t('main.hideTree') : `${t('main.showTree')} (Mugs ${version})`}
+      aria-label={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
+{/snippet}
+
 {#snippet sessionCount()}
   {#if tabs.list.length}
     <span class="count" title="{sessionsAbout}&#10;{t('main.openSessions', { n: tabs.list.length })}">
@@ -1384,16 +1444,20 @@
   {/if}
 {/snippet}
 
-<div class={['shell', { collapsed: !sidebarOpen, sliding, full: isFull }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
+<div class={['shell', { collapsed: !sidebarOpen, sliding, full: isFull, mac: macBar }]} style:--sidebar-w="{sidebarWidth}px" bind:clientWidth={winWidth}>
   <aside class="sidebar" id="sidebar" inert={!sidebarOpen || isFull} aria-hidden={!sidebarOpen || isFull}>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="sizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label={t('main.sidebar.width')}
       aria-valuenow={sidebarWidth} aria-valuemin={SIDEBAR_MIN} aria-valuemax={sidebarMax} title={t('main.sidebar.widthTip')}
       onpointerdown={dragSidebar} onkeydown={sidebarKey} ondblclick={() => setSidebarWidth(SIDEBAR_DEFAULT)}></div>
-    <div class={['brand', update.version && 'with-upd', update.version && sidebarWidth < 290 && 'tight', update.version && sidebarWidth < 252 && 'tighter']} role="toolbar" aria-label={t('main.sidebar.hosts')}>
-      <span class="logo" aria-hidden="true" title="Mugs {version}"><Icon name="logo" size={21} stroke={1.75} /></span>
-      <span class="app-name" title="{t('main.sidebar.about')} ({version})">Mugs</span>
-      {#if update.version}<button type="button" class="upd" title={updateAbout} aria-label={updateAbout} onclick={openUpdate}>{update.version}</button>{/if}
+    <div class={['brand', brandUpd && 'with-upd', brandUpd && sidebarWidth < 290 && 'tight', brandUpd && sidebarWidth < 252 && 'tighter']} role="toolbar" aria-label={t('main.sidebar.hosts')}
+      data-tauri-drag-region={chrome.custom ? 'deep' : undefined}>
+      <!-- The system's bar already names the program, as does the menu bar on macOS. -->
+      {#if chrome.custom && !macBar}
+        <span class="logo" aria-hidden="true"><Icon name="logo" size={17} stroke={1.75} /></span>
+        <span class="app-name">Mugs</span>
+      {/if}
+      {#if brandUpd}<button type="button" class="upd" title={updateAbout} aria-label={updateAbout} onclick={openUpdate}>{update.version}</button>{/if}
       <span class="spacer"></span>
       <button type="button" class="icon" title={t('main.thisComputer')} aria-label={t('main.thisComputer')} aria-haspopup="menu"
         aria-expanded={menu?.label === t('main.thisComputer')} onclick={computerMenu}><Icon name="terminal" /></button>
@@ -1477,17 +1541,17 @@
     </div>
   </aside>
 
+  <!-- macOS: outside the bar of the tabs, whose colours it would take while typing into several panes. -->
+  {#if macBar}{@render sideToggle()}{/if}
   <main class="sessions">
-    <div class={['tabbar', { many: tabs.broadcast }]}>
-    <button class="icon side-toggle" aria-controls="sidebar" aria-expanded={sidebarOpen}
-      title={sidebarOpen ? t('main.hideTree') : `${t('main.showTree')} (Mugs ${version})`}
-      aria-label={t(sidebarOpen ? 'main.hideTree' : 'main.showTree')} onclick={toggleSidebar}><Icon name="panel" size={16} /></button>
+    <div class={['tabbar', { many: tabs.broadcast }]} data-tauri-drag-region={drag}>
+    {#if !macBar}{@render sideToggle()}{/if}
     {#if scrolled.over}
       <button type="button" class="icon tab-arrow back" disabled={!scrolled.left} aria-label={t('main.tabbar.left')}
         title={t('main.tabbar.left')} onclick={() => scrollTabs(-1)}><Icon name="chevron" size={16} /></button>
     {/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="tabs" role="tablist" aria-label={t('main.sessions')} tabindex="-1" onwheel={tabWheel} onscroll={measureTabs} bind:this={tabStrip}
+    <div class="tabs" role="tablist" aria-label={t('main.sessions')} tabindex="-1" onwheel={tabWheel} onscroll={measureTabs} bind:this={tabStrip} data-tauri-drag-region={drag}
       ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore ??= -1; } }}
       ondragleave={(e) => { if (e.target === e.currentTarget) tabBefore = null; }}
       ondrop={(e) => barDrop(e, tabBefore ?? -1)}>
@@ -1511,16 +1575,24 @@
       <button type="button" class="icon tab-arrow" disabled={!scrolled.right} aria-label={t('main.tabbar.right')}
         title={t('main.tabbar.right')} onclick={() => scrollTabs(1)}><Icon name="chevron" size={16} /></button>
     {/if}
+      <button type="button" class="icon new-tab" title={withKeys(t('main.newTab'), 'search')} aria-label={t('main.newTab')}
+        aria-haspopup="dialog" onclick={openPalette}><Icon name="plus" size={16} /></button>
+      <!-- The empty part of the bar: it moves the window, and takes a tab dropped past the last one. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="bar-space" data-tauri-drag-region={drag}
+        ondragover={(e) => { if (barDrag()) { e.preventDefault(); tabBefore = -1; } }}
+        ondragleave={() => (tabBefore = null)}
+        ondrop={(e) => barDrop(e, -1)}></div>
       <div class="bar-msgs">{#if !sidebarOpen}{@render messages()}{/if}</div>
       {#if !tabs.broadcast && terminalPanes().length >= 2}
         <button type="button" class="layout-button" aria-pressed="false" onclick={startSharing} aria-label={t('main.broadcast.start')}
           title={t('main.broadcast.startTip')}>
-          <Icon name="keyboard" size={16} /><span class="btn-label">{t('main.broadcast.short')}</span></button>
+          <Icon name="keyboard" size={16} /></button>
       {/if}
       {#if tabs.list.length}
         <button type="button" class="layout-button" aria-haspopup="menu" aria-expanded={menu?.label === t('main.layout.menu')}
           aria-label={t('main.layout', { name: layoutName })} title={t('main.layout', { name: layoutName })}
-          onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} /> <span class="btn-label">{t('main.layout', { name: layoutName })}</span>
+          onclick={layoutMenu}><Icon name={tabs.layout ? 'columns' : 'square'} size={16} />
           <Icon name="chevronDown" size={14} /></button>
       {/if}
       {#if tabs.broadcast}
@@ -1534,9 +1606,13 @@
         <button type="button" class="many-off" onclick={() => (tabs.broadcast = false)}
           title={t('main.broadcast.off')} aria-label={t('main.broadcast.off')}>{t('main.broadcast.offShort')}<Icon name="x" size={13} /></button>
       {/if}
-      {#if !sidebarOpen}
-        {@render sessionCount()}
+      {#if !sidebarOpen}{@render sessionCount()}{/if}
+      {#if !sidebarOpen || macBar}
         {#if update.version}<button type="button" class="icon upd-icon" title={updateAbout} aria-label={updateAbout} onclick={openUpdate}><Icon name="download" size={16} /></button>{/if}
+      {/if}
+      {#if chrome.custom && !macBar}
+        <span class="bar-sep" aria-hidden="true"></span>
+        <WindowButtons />
       {/if}
     </div>
     <div class="views" bind:this={views}>
@@ -1663,8 +1739,22 @@
   <WorkspaceDialog onclose={() => (workspaceAsk = false)} onsave={saveAs} />
 {/if}
 
+{#if tunnelsOpen}
+  <TunnelsDialog onclose={closeTunnels} />
+{/if}
+
 {#if ask}
   <ConfirmDialog title={ask.title} text={ask.text} ok={ask.ok} onanswer={(yes) => { const a = ask; ask = null; if (yes) a?.action(); }} />
+{/if}
+
+{#if linkAsk && !locked}
+  <ConfirmDialog title={t('main.link.title')} ok={t('main.connect')} safe onanswer={answerLink}
+    fields={[
+      [t('host.protocol'), linkAsk.protocol.toUpperCase()],
+      [t('host.address'), linkAsk.host],
+      [t('main.serial.port'), String(linkAsk.port ?? (linkAsk.protocol === 'rdp' ? 3389 : 22))],
+      ...(linkAsk.user ? [[t('host.user'), linkAsk.user] as [string, string]] : []),
+    ]} />
 {/if}
 
 {#if snippetAsk}
@@ -1672,7 +1762,7 @@
     rows={commandRows(snippetAsk.s.text, true)} ok={t('main.snippets.approve')} onanswer={answerSnippet} />
 {/if}
 
-{#if askRdpClient && !ask && !snippetAsk && !settings && !editor}
+{#if askRdpClient && !ask && !snippetAsk && !settings && !editor && !linkAsk && !palette}
   <RdpClientDialog onanswer={answerRdpClient} />
 {/if}
 
@@ -1688,7 +1778,8 @@
 {/if}
 
 {#if palette}
-  <Palette tabs={tabs.list} {nodes} snippets={typing ? snippetsFor(typing.host) : []} to={typing ? sendingTo(typing) : ''}
+  {const all = $derived(paletteStart === null)}
+  <Palette start={paletteStart ?? ''} tabs={all ? tabs.list : []} {nodes} snippets={all && typing ? snippetsFor(typing.host) : []} to={typing ? sendingTo(typing) : ''}
     onpick={picked} onclose={() => (palette = false)} />
 {/if}
 
@@ -1733,7 +1824,7 @@
 
 <style>
   .shell {
-    display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%;
+    position: relative; display: grid; grid-template-columns: var(--sidebar-w, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%;
   }
   /* Collapsed, the panel's column is 0 wide; the panel keeps its width and is pushed out to the
      left (its right edge follows the column's), so it slides away instead of squeezing its tree.
@@ -1743,6 +1834,12 @@
   .shell > .sidebar { width: var(--sidebar-w, 300px); justify-self: end; }
   .shell.collapsed > .sidebar { visibility: hidden; }
   .shell.sliding.collapsed > .sidebar { transition: visibility 0s linear var(--dur-pop); }
+  /* macOS: the toggle sits by the system's buttons, whether the panel is shown or not. */
+  .mac .side-toggle { position: absolute; z-index: 4; top: calc((var(--bar-h) - 32px) / 2); left: calc(var(--lights) + 4px); margin: 0; }
+  .mac .brand { padding-left: calc(var(--lights) + 44px); }
+  .mac.collapsed .tabbar { padding-left: calc(var(--lights) + 44px); }
+  /* On the amber bar (typing into several panes) the panel's toggle takes its ink. */
+  .mac.collapsed:has(.tabbar.many) > .side-toggle { color: #241800; }
   .side-toggle {
     flex: none; align-self: center; width: 32px; height: 32px; margin: 0 4px; padding: 0; display: grid; place-items: center;
     border: 0; border-radius: var(--radius); background: none; color: var(--fg-muted);
@@ -1751,7 +1848,7 @@
   .side-toggle[aria-expanded='false'] { color: var(--accent); }
   /* A remote desktop on the whole screen: one cell, nothing of the program around it. */
   .shell.full { grid-template-columns: minmax(0, 1fr); }
-  .shell.full > .sidebar, .full .tabbar, .full .divider { display: none; }
+  .shell.full > .sidebar, .shell.full > .side-toggle, .full .tabbar, .full .divider { display: none; }
   .shell.full .sessions { grid-template-rows: minmax(0, 1fr); }
   .sidebar {
     display: grid; grid-template-rows: auto auto minmax(0, 1fr) fit-content(40%) auto; grid-template-columns: minmax(0, 1fr); min-height: 0;
@@ -1762,11 +1859,14 @@
   .sizer::before { content: ''; position: absolute; inset: 0 3px; background: transparent; }
   .sizer:hover::before, .sizer:focus-visible::before { inset: 0 2px; background: var(--accent); }
   .sizer:focus-visible { outline: none; }
-  .brand { display: flex; align-items: center; gap: 4px; padding: 12px 16px 8px; }
+  /* The bar's part over the panel; it covers the panel's right border. */
+  .brand { position: relative; display: flex; align-items: center; gap: 4px; height: var(--bar-h); margin-right: -1px; padding: 0 9px 0 14px; background: var(--frame); }
+  /* The drag script takes only the bar itself and what has no own job. */
+  .logo, .app-name { pointer-events: none; }
   /* Boxes of the three buttons are 32 square and the last one ends on the same edge as the buttons below. */
   .brand button.icon { width: var(--control-h); height: var(--control-h); flex: none; }
   .logo {
-    flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius);
+    flex: none; width: 24px; height: 24px; margin-right: 4px; display: grid; place-items: center; border-radius: var(--radius);
     background: var(--logo-bg, var(--accent)); color: var(--logo-ink, var(--on-accent));
   }
   /* The new version's tag needs room: a narrow column drops the name, then tightens. */
@@ -1775,14 +1875,15 @@
     background: var(--accent); color: var(--on-accent); font-size: var(--text-sm); font-weight: 600; font-variant-numeric: tabular-nums;
   }
   .upd:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 82%, var(--fg)); }
-  .brand.with-upd { gap: 2px; padding-inline: 12px; }
+  .brand.with-upd { gap: 2px; padding-left: 12px; }
   .brand.tight .app-name { display: none; }
   .brand.tighter { gap: 1px; padding-inline: 6px; }
+  .brand.with-upd .logo { margin-right: 0; }
   .brand.tighter button.icon { width: 26px; }
   .brand.tighter .upd { margin: 0; padding: 0 4px; }
   .upd-icon { flex: none; align-self: center; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; color: var(--accent); }
-  .app-name { min-width: 0; font-weight: 500; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .find-row { margin: 4px 16px 8px; }
+  .app-name { min-width: 0; font-weight: 600; letter-spacing: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .find-row { margin: 8px 16px; }
   .find-row .search { margin: 0; }
   .side-foot { display: flex; align-items: center; gap: 4px; padding: 12px 16px; border-top: 1px solid var(--line); }
   .side-foot .spacer { display: flex; justify-content: flex-end; min-width: 0; padding: 0 var(--space-2); }
@@ -1817,23 +1918,28 @@
   .bar-msgs .live:empty { display: none; }
   .sessions { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
   .tabbar {
-    display: flex; align-items: flex-end; gap: 8px; min-width: 0; height: 48px; padding-right: 12px;
-    /* A shadow, not a border: the active tab covers it and joins the host bar below. */
-    background: var(--surface); box-shadow: inset 0 -1px var(--line); color: var(--fg);
+    display: flex; align-items: flex-end; gap: 4px; min-width: 0; height: var(--bar-h); padding-right: 8px;
+    background: var(--frame); color: var(--fg); user-select: none;
   }
+  :global(:root[data-custom]:not([data-os='macos'])) .tabbar { padding-right: 0; }
   /* Typing into several panes: the whole bar turns amber, in every theme (its own dark ink). */
   .tabbar.many {
-    color-scheme: light; --surface: #f2b84b; --fg: #241800; --fg-muted: #3d2c00; --muted: rgb(36 24 0 / 0.12);
+    color-scheme: light; --surface: #f2b84b; --frame: #f2b84b; --fg: #241800; --fg-muted: #3d2c00; --muted: rgb(36 24 0 / 0.12);
     --line: rgb(36 24 0 / 0.35); --border: #5a3800; --accent: #241800; --ring: #241800; --warn: #5a3800; --danger: #8a1a12;
   }
-  .tabs { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 2px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding-right: var(--space-2); }
+  .tabs { flex: 0 1 auto; min-width: 0; display: flex; align-items: flex-end; gap: 4px; height: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-padding-inline: var(--space-4); padding: 0 9px; }
   .tabs::-webkit-scrollbar { display: none; }
-  .tab-arrow { flex: none; align-self: center; width: 28px; height: 32px; padding: 0; display: grid; place-items: center; }
+  .tab-arrow { flex: none; align-self: center; width: 24px; height: 32px; padding: 0; display: grid; place-items: center; }
   .tab-arrow.back :global(svg) { transform: rotate(180deg); }
+  .new-tab { flex: none; align-self: center; }
+  /* Room to take the window by, also with the tabs filling the bar. */
+  .bar-space { flex: 1 1 0; min-width: 24px; align-self: stretch; }
+  .bar-sep { flex: none; align-self: center; width: 1px; height: 16px; margin-left: 4px; background: var(--line); }
   .layout-button {
-    flex: none; align-self: center; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px;
-    background: none; white-space: nowrap;
+    flex: none; align-self: center; display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px;
+    border-color: transparent; background: none; white-space: nowrap;
   }
+  .layout-button:hover:not(:disabled) { background: color-mix(in srgb, var(--fg) 12%, transparent); }
   .views { position: relative; min-height: 0; background: var(--bg); }
   /* The header's contents follow the pane's width (container queries below). */
   .slot { position: absolute; display: flex; flex-direction: column; container-type: inline-size; }
@@ -1855,10 +1961,6 @@
   /* The pane with the keyboard: framed in its host's colour (the accent when it has none). */
   /* Only while the keyboard is inside this pane (the tab shows it too). */
   .slot.focus { outline: 1px solid var(--accent); outline-offset: -1px; z-index: 1; }
-  /* A narrow window: the tabs keep the room, the buttons show icons (their names stay for screen readers). */
-  @media (max-width: 1400px) {
-    .btn-label { display: none; }
-  }
   /* The panes typing goes to: a frame over the content, so no pane changes size. */
   .slot.shared::after { content: ''; position: absolute; inset: 0; border: 3px solid var(--warn); pointer-events: none; z-index: 2; }
   .many-text { flex: 0 1 auto; align-self: center; display: flex; align-items: center; gap: 8px; min-width: 72px; font-weight: 600; white-space: nowrap; }
@@ -1870,12 +1972,12 @@
   @media (max-width: 1400px) {
     .many-telnet > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
-  /* The tabs keep some room beside the words. */
-  .tabbar.many .tabs { flex: 1 1 110px; min-width: 0; }
+  .tabbar.many .bar-space { min-width: 16px; }
   @media (max-width: 1000px) {
-    .tabbar.many { gap: 4px; padding-right: 4px; }
+    .tabbar.many { gap: 2px; }
     .tabbar.many .side-toggle { margin: 0; }
-    .tabbar.many .tab-arrow { width: 20px; }
+    /* Little room beside the window's buttons: the wheel and the keyboard still reach every tab. */
+    .tabbar.many .tab-arrow, .tabbar.many .new-tab { display: none; }
     .tabbar.many .layout-button { gap: 2px; padding: 0 6px; }
     .many-text { gap: 4px; }
     .many-text > :global(svg) { display: none; }

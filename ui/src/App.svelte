@@ -6,6 +6,8 @@
   import ConfirmDialog from './lib/ConfirmDialog.svelte';
   import { t } from './lib/i18n';
   import { forgetTransfers } from './lib/transfers.svelte';
+  import { loadChrome } from './lib/chrome.svelte';
+  import WindowStrip from './lib/WindowStrip.svelte';
 
   // A chunk of its own: the unlock screen paints without the terminals' code.
   const mainView = import('./lib/Main.svelte');
@@ -52,6 +54,7 @@
     }
   }
   refresh();
+  loadChrome().catch((e) => console.error(e));
   // A reloaded webview has no focused RDP view: make sure no system-key grab is left on.
   api.rdpKeygrab(null).catch(() => {});
 
@@ -91,6 +94,8 @@
     }
   }).catch(() => {});
 
+  api.launchWatch(() => fileState.launch++).catch(() => {});
+
   // Any key, click or scroll in the app counts as activity for auto-lock (at most every 20 s).
   let lastPing = 0;
   function activity() {
@@ -105,6 +110,8 @@
 <!-- Files dragged in from outside must never navigate the webview (the backend also blocks it). -->
 <svelte:window ondragover={(e) => { e.preventDefault(); if (e.dataTransfer?.types.includes('Files')) e.dataTransfer.dropEffect = 'copy'; }} ondrop={(e) => e.preventDefault()}
   onkeydowncapture={activity} onpointerdowncapture={activity} onwheelcapture={activity} />
+
+<WindowStrip bare={!shown || !!error} />
 
 {#if quitAsk !== null}
   <ConfirmDialog title={t('main.quit.title')}

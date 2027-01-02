@@ -62,6 +62,9 @@ pub struct Store {
     writing: Mutex<()>,
     /// See [`Store::version`].
     external: AtomicU64,
+    /// Backups the last password change could not re-encrypt (size and time, which rotation
+    /// keeps): all that [`Store::delete_stale_backups`] may delete.
+    pub(crate) stale: Mutex<Vec<crate::file::Stat>>,
     /// Counts locks: tells one unlocked session of a file from the next.
     session: AtomicU64,
     /// A probe sealed with the key that was open at the last lock (no data in it).
@@ -106,6 +109,7 @@ impl Store {
             reach: crate::status::Reach::new(config.host_check_minutes),
             writing: Mutex::new(()),
             external: AtomicU64::new(0),
+            stale: Mutex::default(),
             session: AtomicU64::new(0),
             locked_key: Mutex::default(),
             sessions_epoch: AtomicU64::new(0),
@@ -123,6 +127,11 @@ impl Store {
 
     pub(crate) fn set_path(&self, path: PathBuf) {
         *self.path.lock().unwrap_or_else(PoisonError::into_inner) = path;
+        self.stale().clear();
+    }
+
+    pub(crate) fn stale(&self) -> MutexGuard<'_, Vec<crate::file::Stat>> {
+        self.stale.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits for an edit being written ([`Store::change_with`] writes without `open`
@@ -176,6 +185,7 @@ impl Store {
     pub(crate) fn end_session(&self) -> Option<Open> {
         let mut open = self.lock();
         self.session.fetch_add(1, Ordering::SeqCst);
+        self.stale().clear();
         if let Some(o) = open.as_ref() {
             // An empty probe (sealing failed) opens with no key: sessions then end.
             *self.locked_key() = Some(o.key.seal(b"locked").unwrap_or_default());

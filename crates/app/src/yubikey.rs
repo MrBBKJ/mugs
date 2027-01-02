@@ -688,7 +688,14 @@ pub(crate) mod tests {
         let other = vault::Key::new(b"Inne haslo 789!").unwrap();
         let e = store.change_key(other, Some([0; 16])).unwrap_err();
         assert!(e.contains("w międzyczasie"), "{e}");
-        change("Nowe haslo 456!").unwrap();
+        let bak = vault::backup_paths(&store.backups(&store.path())).swap_remove(0);
+        std::fs::create_dir_all(bak.parent().unwrap()).unwrap();
+        std::fs::write(&bak, b"not a vault").unwrap();
+        let changed = change("Nowe haslo 456!").unwrap();
+        // The save rotated it to the second place.
+        assert_eq!(changed.stale.len(), 1);
+        assert!(changed.stale[0].ends_with(".bak2"), "{:?}", changed.stale);
+        assert!(changed.warning.unwrap().contains("spoza Mugs"));
         let bytes = vault::read(&store.path()).unwrap();
         assert!(vault::open(&bytes, b"master password 123").is_err());
         assert!(vault::open(&bytes, b"Nowe haslo 456!").is_ok());
